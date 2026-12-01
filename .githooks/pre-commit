@@ -7,10 +7,10 @@
 set -e
 
 run_npm() {
-  # Call npm.cmd directly on Windows (not the POSIX npm shim) and avoid
-  # cmd.exe re-parsing of arguments.
-  if command -v npm.cmd >/dev/null 2>&1; then
-    npm.cmd "$@"
+  # GitHub Desktop ships sh but not Bash, which the POSIX npm shim needs.
+  # Run the Windows shim through cmd and keep MSYS from rewriting its switches.
+  if [ "${OS:-}" = Windows_NT ]; then
+    MSYS2_ARG_CONV_EXCL='/d;/c' cmd.exe /d /c npm.cmd "$@"
   else
     npm "$@"
   fi

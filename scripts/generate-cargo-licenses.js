@@ -66,10 +66,10 @@ const SOURCE_REVISION_OVERRIDES = new Map([
   ],
 ]);
 
-// These exact published packages and source revisions contain no license file
-// or license header beyond the SPDX declaration in Cargo.toml. Preserve the
-// omission visibly in the generated notice instead of fabricating a generic
-// license blob. The UI still exposes the declared SPDX references.
+// These exact published packages and source revisions have no standalone
+// license text for the notice generator to recover. Preserve the omission
+// visibly instead of fabricating a generic license blob. The UI still exposes
+// the declared SPDX references.
 const REVIEWED_SOURCE_OMISSIONS = new Map([
   [
     "selectors@0.36.1",
@@ -83,6 +83,16 @@ const REVIEWED_SOURCE_OMISSIONS = new Map([
       pathInRepository: "selectors",
       reason:
         "The selectors 0.38.0 crate and this exact immutable stylo revision contain no license text under selectors or at the repository root beyond the MPL-2.0 SPDX declaration in Cargo.toml.",
+    },
+  ],
+  [
+    "selectors@0.41.0",
+    {
+      repository: "https://github.com/servo/stylo",
+      revision: "34d25f741765a0bdb894f8271852e633299352d8",
+      pathInRepository: "selectors",
+      reason:
+        "The selectors 0.41.0 crate and this exact Stylo revision have no standalone license text in selectors or at the repository root. Cargo.toml declares MPL-2.0, and source headers link to https://mozilla.org/MPL/2.0/.",
     },
   ],
   [
