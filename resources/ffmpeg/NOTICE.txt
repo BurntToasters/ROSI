@@ -3,8 +3,9 @@ FFmpeg 9.0.2 Binary Distribution Notice
 
 This application includes FFmpeg 9.0.2 programs, ffmpeg and ffprobe, built by
 BurntToasters for macOS, Linux, and Windows on x64 and arm64. ffplay is not
-included. The binaries are the exact files pinned by SHA-256 for FFmpeg 9.0.2
-in the application build. The corresponding source code and build recipe are
+included. The binaries are built from the files pinned by SHA-256 for FFmpeg 9.0.2
+in the application build. On macOS and Windows the application build adds a
+code signature to them and changes nothing else. The corresponding source code and build recipe are
 described in SOURCE_OFFER.txt.
 
 Build identity
@@ -13,10 +14,15 @@ Build identity
                     946fcce07b6dcd0331c8cc609192aeff5e1924f8, with no patches.
   Source release:   BurntToasters/ffmpeg-static-builds, tag ffmpeg-v9.0.2
                     (commit 8e3fc17631b300341ef33c9fbee1adf34a0f0523).
-  Build recipe:     BurntToasters/ffmpeg_osx-builder, commit
-                    33b2b6044689977a97a4ba9749adb25ee390ae6a (dependency pins
-                    in scripts/lib/versions.sh; configure flags in
+  Build recipe:     BurntToasters/ffmpeg_osx-builder (dependency pins in
+                    scripts/lib/versions.sh; configure flags in
                     scripts/lib/ffmpeg.sh).
+                    macOS and Linux: commit
+                    33b2b6044689977a97a4ba9749adb25ee390ae6a.
+                    Windows: commit
+                    9cccb91a09a63e8068e442cfff7ca28455d19fdd. It differs from
+                    the commit above only by a build-time patch to libvpl in
+                    scripts/lib/deps.sh.
   Copyright:        Copyright (c) 2000-2026 the FFmpeg developers.
 
 License
@@ -26,8 +32,13 @@ FFmpeg is configured with --enable-gpl and without --enable-nonfree and
 under the GNU General Public License, version 2 or later (GPL-2.0-or-later).
 The GPL-2.0 text is in ffmpeg/LICENSE.txt. That file also contains the
 LGPL-2.1 and LGPL-2.0 texts that cover the LGPL-licensed libraries listed
-below. The FreeType License (FTL) and the WTFPL text for zimg are reproduced
-in the sections below.
+below. The WTFPL text for zimg is reproduced in the sections below.
+
+FreeType is offered by its authors under two licenses: the FreeType License
+(FTL) or the GNU General Public License, version 2 or any later version.
+FreeType states that the FTL is not compatible with GPL version 2. FreeType
+is therefore used in these programs under GPL-2.0-or-later. The FTL text is
+reproduced below only to credit the FreeType project.
 
 License by platform
 -------------------
@@ -44,11 +55,13 @@ License by platform
   Windows x64:            GPL-2.0-or-later. The libraries listed below are
                           statically linked. libstdc++ and libgcc are linked
                           statically under the GCC Runtime Library Exception.
-                          Other Windows DLLs come from the system.
+                          The MinGW-w64 runtime and winpthreads are linked
+                          statically. Other Windows DLLs come from the system.
   Windows arm64:          GPL-2.0-or-later. The libraries listed below are
                           statically linked, including libc++ and libunwind
-                          from the LLVM project. Other Windows DLLs come from
-                          the system.
+                          from the LLVM project, the MinGW-w64 runtime, and
+                          winpthreads. Other Windows DLLs come from the
+                          system.
 
 Statically linked components
 ----------------------------
@@ -58,15 +71,15 @@ Versions are the pinned versions in the builder (scripts/lib/versions.sh).
   Component                 Version        License                              Platforms
   ------------------------- -------------- ------------------------------------ ---------------------------
   FFmpeg                    9.0.2          GPL-2.0-or-later                     All
-  x264                      stable b35605a GPL-2.0                              All
-  x265                      3.6 aa7f602    GPL-2.0                              All
-  vid.stab                  1.1.1          GPL-2.0                              All
+  x264                      stable b35605a GPL-2.0-or-later                     All
+  x265                      3.6 aa7f602    GPL-2.0-or-later                     All
+  vid.stab                  1.1.1          GPL-2.0-or-later                     All
   libvpx                    1.14.1         BSD-3-Clause + patent grant          All
   libaom                    3.9.1          BSD-2-Clause + patent grant          All
   SVT-AV1                   4.3.0          BSD-3-Clause-Clear + patent grant    All
   libbluray                 1.3.4          LGPL-2.1-or-later                    All
   libudfread                1.2.0          LGPL-2.1-or-later                    All
-  LAME (libmp3lame)         master ab5a540 LGPL-2.0                             All
+  LAME (libmp3lame)         master ab5a540 LGPL-2.0-or-later                    All
   Opus                      1.5.2          BSD-3-Clause                         All
   libogg                    1.3.5          BSD-3-Clause                         All
   libvorbis                 1.3.7          BSD-3-Clause                         All
@@ -77,7 +90,7 @@ Versions are the pinned versions in the builder (scripts/lib/versions.sh).
   zimg                      3.0.5          WTFPL, version 2                     All
   Kvazaar                   2.3.1          BSD-3-Clause                         All
   zlib                      1.3.1          zlib                                 All
-  FreeType                  2.13.2         FreeType License (FTL)               All
+  FreeType                  2.13.2         GPL-2.0-or-later (dual: FTL or GPL)  All
   libpng                    1.6.43         libpng License                       All (through FreeType)
   HarfBuzz                  8.5.0          MIT                                  All
   FriBidi                   1.0.14         LGPL-2.1-or-later                    All (through libass)
@@ -88,10 +101,13 @@ Versions are the pinned versions in the builder (scripts/lib/versions.sh).
   nv-codec-headers          n12.1.14.0     MIT (headers only)                   Linux x64/arm64, Windows x64
   AMF headers               1.5.3          MIT (headers only)                   Windows x64
   oneVPL dispatcher         2.17.0         MIT                                  Windows x64
-  Implib.so (VA-API stubs)  master         see TODO 4                           Linux x64/arm64
+  Implib.so (VA-API stubs)  master a3e167c MIT                                  Linux x64/arm64
+  libva                     2.20.0         MIT (headers only)                   Linux x64/arm64
   libc++ and libunwind      LLVM toolchain Apache-2.0 WITH LLVM-exception       Windows arm64
   libstdc++ and libgcc      GCC toolchain  GPL-3.0-or-later WITH GCC Runtime    Windows x64
                                            Library Exception
+  MinGW-w64 runtime         MSYS2 toolchain ZPL-2.1 and other permissive terms  Windows x64/arm64
+  winpthreads               MSYS2 toolchain MIT and BSD-3-Clause                Windows x64/arm64
 
 Built in the builder but not linked into these binaries: XZ Utils, libxml2,
 and Enca. Build-time tools (CMake, NASM, pkg-config, Python, gperf, 7-Zip) are
@@ -103,8 +119,10 @@ Copyright and permission notices (verbatim)
 
 Each block below is the upstream license or notice file for the component,
 copied unchanged from the upstream source archive or source tree that the
-builder pins (see SOURCE_OFFER.txt). Sections 1 to 19 are permissive licenses;
-the copyleft and LGPL components follow in the section after them.
+builder pins (see SOURCE_OFFER.txt). Sections 1 to 19 are permissive licenses,
+except that FreeType (section 5) is used under GPL-2.0-or-later. The copyleft
+and LGPL components follow in section 20. Sections 21 to 28 cover the GPU
+headers, the VA-API stubs, and the Windows runtime libraries.
 
 1. zlib 1.3.1
    Platforms: all platforms
@@ -515,8 +533,14 @@ be appreciated.
 
 ------------------------------------------------------------------------
 
-5. FreeType 2.13.2 (FreeType License, FTL)
+5. FreeType 2.13.2 (used under GPL-2.0-or-later; FTL text shown as credit)
    Platforms: all platforms
+
+   FreeType is dual licensed. These programs use it under the GNU General
+   Public License, version 2 or later (text: GPL-2.0 in ffmpeg/LICENSE.txt),
+   because FreeType's LICENSE.TXT states that the FTL is incompatible with
+   GPL version 2. Portions of this software are copyright (C) 1996-2023 The
+   FreeType Project (www.freetype.org). All rights reserved.
 
    Source: upstream archive freetype-2.13.2; file docs/FTL.TXT
 
@@ -1513,18 +1537,23 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 20. Copyleft and LGPL components (copyright lines and license references)
 
+   FreeType 2.13.2
+      License: GPL-2.0-or-later (text: GPL-2.0 in ffmpeg/LICENSE.txt); see section 5
+      Platforms: all platforms
+      Copyright (C) 1996-2023 by David Turner, Robert Wilhelm, and Werner Lemberg
+
    x264 (stable, b35605a)
-      License: GPL-2.0 (text: GPL-2.0 in ffmpeg/LICENSE.txt)
+      License: GPL-2.0-or-later (text: GPL-2.0 in ffmpeg/LICENSE.txt)
       Platforms: all platforms
       Copyright (C) 2003-2025 x264 project (x264.h)
 
    x265 3.6
-      License: GPL-2.0 (text: GPL-2.0 in ffmpeg/LICENSE.txt); commercial license also offered by MulticoreWare
+      License: GPL-2.0-or-later (text: GPL-2.0 in ffmpeg/LICENSE.txt); commercial license also offered by MulticoreWare
       Platforms: all platforms
       Copyright (C) 2013-2020 MulticoreWare, Inc (source/x265.h)
 
    vid.stab 1.1.1
-      License: GPL-2.0 (text: GPL-2.0 in ffmpeg/LICENSE.txt)
+      License: GPL-2.0-or-later (text: GPL-2.0 in ffmpeg/LICENSE.txt)
       Platforms: all platforms
       Copyright (C) Georg Martius - June 2007 (src/libvidstab.h)
       Copyright (C) Georg Martius - January 2013 (src/localmotion2transform.h)
@@ -1543,7 +1572,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
       Copyright (C) 2014-2015 VLC authors and VideoLAN (src/udfread.c)
 
    LAME (libmp3lame, master ab5a540)
-      License: LGPL-2.0 (text: LGPL-2.0 in ffmpeg/LICENSE.txt)
+      License: LGPL-2.0-or-later (text: LGPL-2.0 in ffmpeg/LICENSE.txt)
       Platforms: all platforms
       Copyrights (c) 1999-1007 by The LAME Project (README)
       Copyrights (c) 1999,2000,2001 by Mark Taylor (README)
@@ -1559,28 +1588,531 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
       Platforms: macOS and Windows
       Copyright (C) 1999-2008, 2011, 2016, 2018, 2020, 2022 Free Software Foundation, Inc. (lib/iconv.c)
 
-Notices not yet reproduced (TODO)
----------------------------------
-Each TODO names what is missing. These texts are not in the local source
-cache, so they are not reproduced above. Do not replace them with a guess.
+------------------------------------------------------------------------
 
-  TODO 1: nv-codec-headers n12.1.14.0 (MIT). Add the copyright holder and the
-          full MIT notice from the upstream LICENSE file of nv-codec-headers.
-  TODO 2: AMF headers 1.5.3 (MIT). Add the copyright holder and the full MIT
-          notice from the upstream LICENSE file of the AMF headers.
-  TODO 3: oneVPL dispatcher 2.17.0 (MIT). Add the copyright holder and the full
-          MIT notice from the upstream LICENSE file of libvpl.
-  TODO 4: Implib.so (yugr/Implib.so, master). Add the license, copyright holder,
-          and full notice from the upstream project, and confirm whether any
-          generated stub code from it is compiled into the Linux binaries.
-  TODO 5: libc++ and libunwind from the LLVM toolchain used for Windows arm64
-          (Apache-2.0 WITH LLVM-exception). Add the Apache-2.0 text and the
-          LLVM exception text from the LLVM project LICENSE.TXT used by the
-          toolchain, and the copyright notice that file contains.
-  TODO 6: libstdc++ and libgcc for Windows x64 (GPL-3.0-or-later WITH GCC
-          Runtime Library Exception). Add the GCC Runtime Library Exception
-          text (GCC COPYING.RUNTIME) and confirm which GPL-3.0 text applies to
-          the toolchain's libstdc++.
+21. nv-codec-headers n12.1.14.0 (MIT, headers only)
+   Platforms: Linux x64 and arm64, Windows x64
+
+   Source: FFmpeg/nv-codec-headers, commit 1889e62e2d35ff7aa9baca2bceb14f053785e6f1;
+   the notice at the top of include/ffnvcodec/nvEncodeAPI.h. The other headers
+   carry the same permission notice with their own copyright lines.
+
+This copyright notice applies to this header file only:
+
+Copyright (c) 2010-2023 NVIDIA Corporation
+
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the software, and to permit persons to whom the
+software is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+ 
+
+------------------------------------------------------------------------
+
+22. AMF headers 1.5.3 (MIT, headers only)
+   Platforms: Windows x64
+
+   Source: GPUOpen-LibrariesAndSDKs/AMF, tag v1.5.3; file LICENSE.txt
+
+Notice Regarding Standards.  AMD does not provide a license or sublicense to
+any Intellectual Property Rights relating to any standards, including but not
+limited to any audio and/or video codec technologies such as MPEG-2, MPEG-4;
+AVC/H.264; HEVC/H.265; AAC decode/FFMPEG; AAC encode/FFMPEG; VC-1; and MP3
+(collectively, the "Media Technologies"). For clarity, you will pay any
+royalties due for such third party technologies, which may include the Media
+Technologies that are owed as a result of AMD providing the Software to you.
+
+This software uses libraries from the FFmpeg project under the LGPLv2.1.
+
+MIT license 
+
+Copyright (c) 2016 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+------------------------------------------------------------------------
+
+23. oneVPL dispatcher (libvpl) 2.17.0 (MIT)
+   Platforms: Windows x64
+
+   Source: intel/libvpl, tag v2.17.0; file LICENSE
+
+MIT License
+
+Copyright (c) 2020 Intel Corporation
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
+
+24. Implib.so (MIT)
+   Platforms: Linux x64 and arm64
+
+   Source: yugr/Implib.so, commit a3e167cf978a5b8a38ec0f710d8c4331e8dcdd9a; file
+   LICENSE.txt. The builder runs implib-gen.py to generate the lazy-loading
+   stubs for libva.so.2 and libva-drm.so.2. The generated stub code is compiled
+   into the Linux programs.
+
+The MIT License (MIT)
+
+Copyright (c) 2017-2025 Yury Gribov
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+------------------------------------------------------------------------
+
+25. libva 2.20.0 (MIT, headers only)
+   Platforms: Linux x64 and arm64
+
+   Source: intel/libva, tag 2.20.0; file COPYING. Only the headers are used at build
+   time. libva itself is loaded from the system at run time.
+
+    Permission is hereby granted, free of charge, to any person obtaining a
+    copy of this software and associated documentation files (the
+    "Software"), to deal in the Software without restriction, including
+    without limitation the rights to use, copy, modify, merge, publish,
+    distribute, sub license, and/or sell copies of the Software, and to
+    permit persons to whom the Software is furnished to do so, subject to
+    the following conditions:
+
+    The above copyright notice and this permission notice (including the
+    next paragraph) shall be included in all copies or substantial portions
+    of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+    OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+    MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NON-INFRINGEMENT.
+    IN NO EVENT SHALL PRECISION INSIGHT AND/OR ITS SUPPLIERS BE LIABLE FOR
+    ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+    TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+    SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+------------------------------------------------------------------------
+
+26. MinGW-w64 runtime
+   Platforms: Windows x64 and arm64
+
+   Source: mingw-w64 project; file COPYING.MinGW-w64-runtime/COPYING.MinGW-w64-runtime.txt.
+   The runtime comes from the MSYS2 toolchain packages on the build machine
+   (mingw-w64-x86_64-crt for x64, mingw-w64-clang-aarch64-crt for arm64).
+
+MinGW-w64 runtime licensing
+***************************
+
+This program or library was built using MinGW-w64 and statically
+linked against the MinGW-w64 runtime. Some parts of the runtime
+are under licenses which require that the copyright and license
+notices are included when distributing the code in binary form.
+These notices are listed below.
+
+
+========================
+Overall copyright notice
+========================
+
+Copyright (c) 2009, 2010, 2011, 2012, 2013 by the mingw-w64 project
+
+This license has been certified as open source. It has also been designated
+as GPL compatible by the Free Software Foundation (FSF).
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+   1. Redistributions in source code must retain the accompanying copyright
+      notice, this list of conditions, and the following disclaimer.
+   2. Redistributions in binary form must reproduce the accompanying
+      copyright notice, this list of conditions, and the following disclaimer
+      in the documentation and/or other materials provided with the
+      distribution.
+   3. Names of the copyright holders must not be used to endorse or promote
+      products derived from this software without prior written permission
+      from the copyright holders.
+   4. The right to distribute this software or to use it for any purpose does
+      not give you the right to use Servicemarks (sm) or Trademarks (tm) of
+      the copyright holders.  Use of them is covered by separate agreement
+      with the copyright holders.
+   5. If any files are modified, you must cause the modified files to carry
+      prominent notices stating that you changed the files and the date of
+      any change.
+
+Disclaimer
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS ``AS IS'' AND ANY EXPRESSED
+OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO
+EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY DIRECT, INDIRECT,
+INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA,
+OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+======================================== 
+getopt, getopt_long, and getop_long_only
+======================================== 
+
+Copyright (c) 2002 Todd C. Miller <Todd.Miller@courtesan.com> 
+ 
+Permission to use, copy, modify, and distribute this software for any 
+purpose with or without fee is hereby granted, provided that the above 
+copyright notice and this permission notice appear in all copies. 
+ 	 
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+Sponsored in part by the Defense Advanced Research Projects
+Agency (DARPA) and Air Force Research Laboratory, Air Force
+Materiel Command, USAF, under agreement number F39502-99-1-0512.
+
+        *       *       *       *       *       *       * 
+
+Copyright (c) 2000 The NetBSD Foundation, Inc.
+All rights reserved.
+
+This code is derived from software contributed to The NetBSD Foundation
+by Dieter Baron and Thomas Klausner.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+ 1. Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+ 2. Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in the
+    documentation and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE NETBSD FOUNDATION, INC. AND CONTRIBUTORS
+``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED
+TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR
+PURPOSE ARE DISCLAIMED.  IN NO EVENT SHALL THE FOUNDATION OR CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
+
+
+===============================================================
+gdtoa: Converting between IEEE floating point numbers and ASCII
+===============================================================
+
+The author of this software is David M. Gay.
+
+Copyright (C) 1997, 1998, 1999, 2000, 2001 by Lucent Technologies
+All Rights Reserved
+
+Permission to use, copy, modify, and distribute this software and
+its documentation for any purpose and without fee is hereby
+granted, provided that the above copyright notice appear in all
+copies and that both that the copyright notice and this
+permission notice and warranty disclaimer appear in supporting
+documentation, and that the name of Lucent or any of its entities
+not be used in advertising or publicity pertaining to
+distribution of the software without specific, written prior
+permission.
+
+LUCENT DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE,
+INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+IN NO EVENT SHALL LUCENT OR ANY OF ITS ENTITIES BE LIABLE FOR ANY
+SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER
+IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+        *       *       *       *       *       *       *
+
+The author of this software is David M. Gay.
+
+Copyright (C) 2005 by David M. Gay
+All Rights Reserved
+
+Permission to use, copy, modify, and distribute this software and its
+documentation for any purpose and without fee is hereby granted,
+provided that the above copyright notice appear in all copies and that
+both that the copyright notice and this permission notice and warranty
+disclaimer appear in supporting documentation, and that the name of
+the author or any of his current or former employers not be used in
+advertising or publicity pertaining to distribution of the software
+without specific, written prior permission.
+
+THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE,
+INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.  IN
+NO EVENT SHALL THE AUTHOR OR ANY OF HIS CURRENT OR FORMER EMPLOYERS BE
+LIABLE FOR ANY SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY
+DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS,
+WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS
+SOFTWARE.
+
+        *       *       *       *       *       *       *
+
+The author of this software is David M. Gay.
+
+Copyright (C) 2004 by David M. Gay.
+All Rights Reserved
+Based on material in the rest of /netlib/fp/gdota.tar.gz,
+which is copyright (C) 1998, 2000 by Lucent Technologies.
+
+Permission to use, copy, modify, and distribute this software and
+its documentation for any purpose and without fee is hereby
+granted, provided that the above copyright notice appear in all
+copies and that both that the copyright notice and this
+permission notice and warranty disclaimer appear in supporting
+documentation, and that the name of Lucent or any of its entities
+not be used in advertising or publicity pertaining to
+distribution of the software without specific, written prior
+permission.
+
+LUCENT DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS SOFTWARE,
+INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+IN NO EVENT SHALL LUCENT OR ANY OF ITS ENTITIES BE LIABLE FOR ANY
+SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER
+IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
+ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+
+=========================
+Parts of the math library
+=========================
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunSoft, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+        *       *       *       *       *       *       *
+
+Copyright (C) 1993 by Sun Microsystems, Inc. All rights reserved.
+
+Developed at SunPro, a Sun Microsystems, Inc. business.
+Permission to use, copy, modify, and distribute this
+software is freely granted, provided that this notice
+is preserved.
+
+        *       *       *       *       *       *       *
+
+FIXME: Cephes math lib
+Copyright (C) 1984-1998 Stephen L. Moshier
+
+It sounds vague, but as to be found at
+<http://lists.debian.org/debian-legal/2004/12/msg00295.html>, it gives an
+impression that the author could be willing to give an explicit
+permission to distribute those files e.g. under a BSD style license. So
+probably there is no problem here, although it could be good to get a
+permission from the author and then add a license into the Cephes files
+in MinGW runtime. At least on follow-up it is marked that debian sees the
+version a-like BSD one. As MinGW.org (where those cephes parts are coming
+from) distributes them now over 6 years, it should be fine.
+
+=================================================
+Some string, memory and time conversion functions
+=================================================
+
+Copyright © 2005-2020 Rich Felker, et al.
+
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+===================================
+Headers and IDLs imported from Wine
+===================================
+
+Some header and IDL files were imported from the Wine project. These files
+are prominent maked in source. Their copyright belongs to contributors and
+they are distributed under LGPL license.
+
+Disclaimer
+
+This library is free software; you can redistribute it and/or
+modify it under the terms of the GNU Lesser General Public
+License as published by the Free Software Foundation; either
+version 2.1 of the License, or (at your option) any later version.
+
+This library is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+Lesser General Public License for more details.
+
+------------------------------------------------------------------------
+
+27. winpthreads (MIT and BSD-3-Clause)
+   Platforms: Windows x64 and arm64
+
+   Source: mingw-w64 project; file mingw-w64-libraries/winpthreads/COPYING. The library
+   comes from the MSYS2 toolchain packages on the build machine.
+
+Copyright (c) 2011 mingw-w64 project
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+
+
+/*
+ * Parts of this library are derived by:
+ *
+ * Posix Threads library for Microsoft Windows
+ *
+ * Use at own risk, there is no implied warranty to this code.
+ * It uses undocumented features of Microsoft Windows that can change
+ * at any time in the future.
+ *
+ * (C) 2010 Lockless Inc.
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without modification,
+ * are permitted provided that the following conditions are met:
+ *
+ *
+ *  * Redistributions of source code must retain the above copyright notice,
+ *    this list of conditions and the following disclaimer.
+ *  * Redistributions in binary form must reproduce the above copyright notice,
+ *    this list of conditions and the following disclaimer in the documentation
+ *    and/or other materials provided with the distribution.
+ *  * Neither the name of Lockless Inc. nor the names of its contributors may be
+ *    used to endorse or promote products derived from this software without
+ *    specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AN
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+ * WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED.
+ * IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT,
+ * INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING,
+ * BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+ * LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE
+ * OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED
+ * OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+------------------------------------------------------------------------
+
+28. Compiler runtime libraries (no notice required)
+
+   libstdc++ and libgcc (Windows x64) come from the MSYS2 GCC 16.2.0 toolchain.
+   They are licensed under GPL-3.0-or-later WITH the GCC Runtime Library
+   Exception 3.1. That exception permits distribution of programs that are
+   compiled with GCC and combined with these libraries under the terms of the
+   program, which here is GPL-2.0-or-later. Linux builds use libstdc++ and
+   libgcc_s from the system.
+
+   libc++, libunwind, and the compiler-rt builtins (Windows arm64) come from
+   the MSYS2 LLVM 22.1.8 toolchain. They are licensed under Apache-2.0 WITH
+   LLVM-exception. The LLVM exception waives the Apache-2.0 notice conditions
+   for portions that the compiler embeds into a program, and permits
+   combination with GPL version 2 software.
+
+   Source for these toolchain libraries: https://gcc.gnu.org,
+   https://github.com/llvm/llvm-project, and https://packages.msys2.org.
+
+------------------------------------------------------------------------
 
 ROSI Application Notice
 ------------------------

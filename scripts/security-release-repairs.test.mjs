@@ -579,7 +579,7 @@ test("the two beta-2 unreviewed dev advisories no longer resolve to affected loc
   assert.ok(braces, "braces must remain in the reviewed test-tool graph");
   assert.equal(basicFtp.dev, true);
   assert.equal(braces.dev, true);
-  assert.equal(basicFtp.version, "6.2.1");
+  assert.equal(basicFtp.version, "6.2.6");
   assert.equal(braces.version, "3.0.3");
   const audit = fs.readFileSync(
     path.join(root, "scripts", "npm-dev-audit.cjs"),

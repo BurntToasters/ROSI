@@ -1,37 +1,46 @@
-1. **yt‑dl‑p** <br>
-   License: [Unlicense] <br>
+1. **yt‑dlp** <br>
+   License: [Unlicense] for yt-dlp itself; the bundled standalone binary as a
+   whole is GPL‑3.0‑or‑later (stated by the yt-dlp project) <br>
    Link: https://github.com/yt-dlp/yt-dlp/blob/master/LICENSE <br>
+   Source: https://github.com/yt-dlp/yt-dlp <br>
+   ROSI bundles the official, unmodified yt-dlp standalone binary. It is run as
+   an external process and is not linked into ROSI. The exact list of
+   components inside that binary, with their licenses, is in
+   `yt-dlp/THIRD_PARTY_LICENSES.txt` in the app and in `assets/` in this
+   repository. The entries below are the main ones. <br>
 
-2. **mutagen** <br>
-   License: GPL v2 <br>
-   Link: https://github.com/quodlibet/mutagen/blob/master/COPYING <br>
+2. **mutagen** (inside the yt-dlp binary) <br>
+   License: GPL‑2.0‑or‑later <br>
+   Link: https://github.com/quodlibet/mutagen/blob/main/COPYING <br>
 
-3. **AtomicParsley** <br>
-   License: GPL v2 or later <br>
-   Link: https://github.com/wez/atomicparsley/blob/master/COPYING <br>
+3. **GNU Readline** (inside the Linux yt-dlp binary only) <br>
+   License: GPL‑3.0‑or‑later <br>
+   Link: https://git.savannah.gnu.org/cgit/readline.git <br>
 
-4. **pycryptodome** <br>
+4. **pycryptodome** (inside the yt-dlp binary) <br>
    License: Public domain + BSD‑2‑Clause <br>
    Link: https://github.com/Legrandin/pycryptodome/blob/master/LICENSE.rst <br>
 
-5. **phantomjs** <br>
-   License: BSD‑3‑Clause <br>
-   Link: https://github.com/ariya/phantomjs/blob/master/LICENSE.BSD <br>
+5. **OpenSSL, requests, cryptography** (inside the yt-dlp binary) <br>
+   License: Apache‑2.0 <br>
+   Link: https://www.apache.org/licenses/LICENSE-2.0 <br>
 
-6. **websockets** <br>
+6. **websockets** (inside the yt-dlp binary) <br>
    License: BSD‑3‑Clause <br>
-   Link: https://github.com/aaugustin/websockets/blob/main/LICENSE <br>
+   Link: https://github.com/python-websockets/websockets/blob/main/LICENSE <br>
 
 7. **FFmpeg** <br>
    License: GPL‑2.0‑or‑later <br>
    Link: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html <br>
-   Source: https://github.com/BurntToasters/ffmpeg-static-builds <br>
-   ROSI bundles static GPL builds of FFmpeg 9.0.2 for Windows, Linux, and macOS.
+   FFmpeg source: https://github.com/BurntToasters/ffmpeg-static-builds/releases/tag/ffmpeg-v9.0.2 <br>
+   Build scripts, configuration, and dependency pins: https://github.com/BurntToasters/ffmpeg_osx-builder <br>
+   ROSI bundles GPL builds of FFmpeg 9.0.2 (ffmpeg and ffprobe) for Windows,
+   Linux, and macOS, with their third-party libraries linked in statically.
    FFmpeg is invoked as an external process and is not linked into ROSI. The
-   complete corresponding source code, build scripts, and configuration are
-   available at https://github.com/BurntToasters/ffmpeg-static-builds/releases/tag/ffmpeg-v9.0.2.
-   A written source offer is included with the distributed binaries at
-   `ffmpeg/SOURCE_OFFER.txt`. <br>
+   exact commits, the linked libraries, and their licenses are listed in
+   `ffmpeg/SOURCE_OFFER.txt` and `ffmpeg/NOTICE.txt`, which ship with the app
+   (`resources/ffmpeg/` in this repository). `SOURCE_OFFER.txt` is also a
+   written offer for the complete corresponding source. <br>
 
 8. **Node.js** <br>
    License: MIT for Node.js itself, plus the licenses of its bundled

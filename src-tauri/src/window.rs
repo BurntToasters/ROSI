@@ -870,10 +870,29 @@ fn stop_active_work_in_background() {
 /// Flush once before stopping work so a failed write leaves it running, then
 /// flush the post-cancellation queue state before the process exits.
 fn shutdown_with_close_generation(generation: Option<u64>) -> Result<(), String> {
-    // A Deno install that started after the close request is waited for, not
-    // killed. Its slot is released when the install ends, and the install has
-    // its own timeout, so this wait is bounded.
-    while crate::deno::install_running() {
+    SHUTDOWN_STARTED.store(true, Ordering::SeqCst);
+    let result = shutdown_steps(generation);
+    if result.is_err() {
+        // ROSI stays open after a failed shutdown, so installs are allowed again.
+        SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+    }
+    result
+}
+
+/// Set while shutdown runs. A Deno install confirmed after this point does not
+/// start its package manager.
+static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn shutdown_started() -> bool {
+    SHUTDOWN_STARTED.load(Ordering::SeqCst)
+}
+
+fn shutdown_steps(generation: Option<u64>) -> Result<(), String> {
+    // A running Deno package manager is waited for, not killed. The install
+    // has its own timeout, so this wait is bounded. An unanswered confirm
+    // dialog is not waited for: it has no timeout, and an install confirmed
+    // after SHUTDOWN_STARTED is set does not start.
+    while crate::deno::installer_process_running() {
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     crate::queue::flush().map_err(|error| {

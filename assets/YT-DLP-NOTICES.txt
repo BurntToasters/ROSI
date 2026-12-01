@@ -12,39 +12,52 @@ License text: https://github.com/yt-dlp/yt-dlp/blob/master/LICENSE
 
 Bundled components inside the standalone binary
 -----------------------------------------------
-The yt-dlp standalone binary is produced with PyInstaller and statically
-bundles a Python interpreter plus several third-party components. Some of these
-are licensed under the GPL/LGPL and therefore carry a source-availability
-obligation:
+The yt-dlp standalone binary is produced with PyInstaller. It bundles a Python
+interpreter and third-party components. The yt-dlp project states that the
+PyInstaller-bundled executables include GPLv3+ licensed code, and that the
+combined work is therefore licensed under GPL-3.0-or-later. ROSI redistributes
+the official binaries unmodified.
+
+The main components are:
 
   Component        License                 Source
   ---------------  ----------------------  --------------------------------------
   yt-dlp           The Unlicense           https://github.com/yt-dlp/yt-dlp
   mutagen          GPL-2.0-or-later        https://github.com/quodlibet/mutagen
-  AtomicParsley    GPL-2.0-or-later        https://github.com/wez/atomicparsley
+  GNU Readline     GPL-3.0-or-later        https://git.savannah.gnu.org/cgit/readline.git
+                   (Linux binaries only)
+  libidn2,         LGPL-3.0-or-later       https://gitlab.com/libidn/libidn2
+  libunistring     (Linux binaries only)   https://www.gnu.org/software/libunistring
+  OpenSSL 3        Apache-2.0              https://github.com/openssl/openssl
   pycryptodome     Public domain + BSD-2   https://github.com/Legrandin/pycryptodome
   websockets       BSD-3-Clause            https://github.com/python-websockets/websockets
   certifi          MPL-2.0                 https://github.com/certifi/python-certifi
-  brotli/brotlicffi MIT                    https://github.com/google/brotli
+  brotli           MIT                     https://github.com/google/brotli
   Python           PSF License v2          https://github.com/python/cpython
 
-The authoritative, version-specific list of bundled components and their
-licenses is published by the yt-dlp project at:
+The complete, version-specific list of bundled components and their license
+texts is published by the yt-dlp project at:
   https://github.com/yt-dlp/yt-dlp/blob/2026.10.26/THIRD_PARTY_LICENSES.txt
 The exact notice for the bundled 2026.10.26 binaries is included at
   assets/yt-dlp-2026.10.26-THIRD_PARTY_LICENSES.txt
 and copied into the app's bundled licenses view and resource directory.
 
-Written Source Offer (GPLv2 Section 3(b))
------------------------------------------
-For the GPL-licensed components statically bundled in the yt-dlp binary
-distributed with ROSI (e.g. mutagen, AtomicParsley), BurntToasters offers to
-provide, for a charge no more than the cost of physically performing
-distribution, the complete corresponding source code. This offer is valid for at
-least three years from the date you received the binaries.
+Corresponding source
+--------------------
+The binaries are the official yt-dlp 2026.10.26 release files:
+  https://github.com/yt-dlp/yt-dlp/releases/tag/2026.10.26
+The source of yt-dlp for that release, and the build scripts that produce the
+binaries, are at:
+  https://github.com/yt-dlp/yt-dlp/tree/2026.10.26
+The source of each bundled component is available from the project listed for
+it in the THIRD_PARTY_LICENSES file. The yt-dlp maintainers also provide it on
+request: maintainers@yt-dlp.org.
 
-The corresponding source is also freely available from the upstream projects
-listed above. To request source on physical media, contact:
+In addition, for the GPL and LGPL components in the yt-dlp binary distributed
+with ROSI, BurntToasters offers to give any third party a complete
+machine-readable copy of the corresponding source code, for a charge no more
+than the cost of physically performing the distribution. This offer is valid
+for at least three years from the date you received the binaries. Contact:
   BurntToasters <code@rosie.run>
 
 ROSI invokes yt-dlp as an external process and is not a derivative work of

@@ -6,8 +6,8 @@ licensed under GPL-2.0-or-later, together with the third-party libraries that
 are statically linked into them. Those libraries and their licenses are listed
 in NOTICE.txt.
 
-In compliance with GPLv2 Section 3(b), BurntToasters offers to provide the
-complete corresponding source code for the exact FFmpeg binaries (and all
+In compliance with GPLv2 Section 3(b), BurntToasters offers to give any third
+party a complete machine-readable copy of the corresponding source code for the exact FFmpeg binaries (and all
 statically linked components) that are distributed with ROSI. This includes
 the build scripts and configuration used to produce those binaries.
 
@@ -37,7 +37,10 @@ checked against the builder and source repositories.
 
 2. Build scripts, configure flags and dependency pins (all platforms)
    Repository:  https://github.com/BurntToasters/ffmpeg_osx-builder
-   Commit:      33b2b6044689977a97a4ba9749adb25ee390ae6a
+   macOS and Linux binaries:  commit 33b2b6044689977a97a4ba9749adb25ee390ae6a
+   Windows binaries:          commit 9cccb91a09a63e8068e442cfff7ca28455d19fdd
+   The Windows commit differs from the other only by a build-time patch to
+   libvpl in scripts/lib/deps.sh.
    macOS x64 and arm64:    scripts/macos/build.sh
    Linux x64 and arm64:    scripts/linux/build.sh, scripts/dbuild-linux.js,
                            docker/dbuild.Dockerfile
@@ -51,7 +54,7 @@ checked against the builder and source repositories.
    SOURCE_RELEASE_NOTES_9.0.2.md and source-checksums.sha256 in the builder
    repository. The Git sources are pinned to the commits listed in
    source-git-locks.txt in that repository. The builder's build-time patches
-   to x265, libaom, Snappy, and zimg are described in
+   to x265, libaom, Snappy, zimg, and libvpl (Windows x64) are described in
    SOURCE_RELEASE_NOTES_9.0.2.md. Modified dependency trees are produced by the
    build scripts in item 2.
 
@@ -98,22 +101,22 @@ configuration in scripts/lib/ffmpeg.sh.
 Statically linked components
 ----------------------------
 
-Versions are the pinned versions in scripts/lib/versions.sh at the commit above.
+Versions are the pinned versions in scripts/lib/versions.sh at the commits above.
 "All" means macOS, Linux, and Windows, x64 and arm64. Each source URL is the
 upstream location used by the builder.
 
   Component          Version         License                           Platforms                 Source
   ------------------ --------------- --------------------------------- ------------------------- ----------------------------------------------
   FFmpeg             9.0.2           GPL-2.0-or-later                  All                       see "Exact source" item 1
-  x264               stable b35605a  GPL-2.0                           All                       https://code.videolan.org/videolan/x264
-  x265               3.6 aa7f602     GPL-2.0                           All                       https://bitbucket.org/multicoreware/x265_git
-  vid.stab           1.1.1           GPL-2.0                           All                       https://github.com/georgmartius/vid.stab
+  x264               stable b35605a  GPL-2.0-or-later                  All                       https://code.videolan.org/videolan/x264
+  x265               3.6 aa7f602     GPL-2.0-or-later                  All                       https://bitbucket.org/multicoreware/x265_git
+  vid.stab           1.1.1           GPL-2.0-or-later                  All                       https://github.com/georgmartius/vid.stab
   libvpx             1.14.1          BSD-3-Clause + patent grant       All                       https://chromium.googlesource.com/webm/libvpx
   libaom             3.9.1           BSD-2-Clause + patent grant       All                       https://aomedia.googlesource.com/aom
   SVT-AV1            4.3.0           BSD-3-Clause-Clear + patent grant All                       https://gitlab.com/AOMediaCodec/SVT-AV1
   libbluray          1.3.4           LGPL-2.1-or-later                 All                       https://code.videolan.org/videolan/libbluray
   libudfread        1.2.0           LGPL-2.1-or-later                 All                       https://code.videolan.org/videolan/libudfread
-  LAME (libmp3lame)  master ab5a540  LGPL-2.0                          All                       https://github.com/rbrito/lame
+  LAME (libmp3lame)  master ab5a540  LGPL-2.0-or-later                 All                       https://github.com/rbrito/lame
   Opus               1.5.2           BSD-3-Clause                      All                       https://downloads.xiph.org/releases/opus
   libogg             1.3.5           BSD-3-Clause                      All                       https://downloads.xiph.org/releases/ogg
   libvorbis          1.3.7           BSD-3-Clause                      All                       https://downloads.xiph.org/releases/vorbis
@@ -124,7 +127,7 @@ upstream location used by the builder.
   zimg               3.0.5           WTFPL, version 2                  All                       https://github.com/sekrit-twc/zimg
   Kvazaar            2.3.1           BSD-3-Clause                      All                       https://github.com/ultravideo/kvazaar
   zlib               1.3.1           zlib                              All                       https://zlib.net/fossils/zlib-1.3.1.tar.gz
-  FreeType           2.13.2          FreeType License (FTL)            All                       https://download-mirror.savannah.gnu.org/releases/freetype
+  FreeType           2.13.2          GPL-2.0-or-later (dual FTL/GPL)   All                       https://download-mirror.savannah.gnu.org/releases/freetype
   libpng             1.6.43          libpng License                    All (through FreeType)    https://download.sourceforge.net/libpng
   HarfBuzz           8.5.0           MIT                               All                       https://github.com/harfbuzz/harfbuzz
   FriBidi            1.0.14          LGPL-2.1-or-later                 All (through libass)      https://github.com/fribidi/fribidi
@@ -135,10 +138,13 @@ upstream location used by the builder.
   nv-codec-headers   n12.1.14.0      MIT (headers only)                Linux, Windows x64        https://github.com/FFmpeg/nv-codec-headers
   AMF headers        1.5.3           MIT (headers only)                Windows x64               https://github.com/GPUOpen-LibrariesAndSDKs/AMF
   oneVPL (libvpl)    2.17.0          MIT                               Windows x64               https://github.com/intel/libvpl
-  Implib.so          master          see NOTICE.txt TODO 4             Linux                     https://github.com/yugr/Implib.so
-  LLVM libc++        builder toolchain Apache-2.0 WITH LLVM-exception  Windows arm64             see NOTICE.txt TODO 5
-  GCC libstdc++      builder toolchain GPL-3.0-or-later WITH GCC       Windows x64               see NOTICE.txt TODO 6
+  Implib.so          master a3e167c  MIT                               Linux                     https://github.com/yugr/Implib.so
+  libva              2.20.0          MIT (headers only)                Linux                     https://github.com/intel/libva
+  LLVM libc++        MSYS2 LLVM 22.1.8 Apache-2.0 WITH LLVM-exception  Windows arm64             https://github.com/llvm/llvm-project
+  GCC libstdc++      MSYS2 GCC 16.2.0 GPL-3.0-or-later WITH GCC        Windows x64               https://gcc.gnu.org
                                        Runtime Library Exception
+  MinGW-w64 runtime  MSYS2 toolchain ZPL-2.1 and other permissive      Windows                   https://www.mingw-w64.org
+  winpthreads        MSYS2 toolchain MIT and BSD-3-Clause              Windows                   https://www.mingw-w64.org
 
 Not part of the binaries: libva, libva-drm, and the NVIDIA and AMD driver
 libraries are loaded from the system at run time on Linux and Windows. They are

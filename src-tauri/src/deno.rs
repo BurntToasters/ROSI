@@ -239,6 +239,16 @@ fn install(app: tauri::AppHandle) -> InstallResult {
             ..InstallResult::default()
         };
     }
+    // From here until the package manager exits, shutdown waits. The flag is
+    // set before the shutdown check: either shutdown sees the flag and waits,
+    // or this sees the shutdown and never starts the package manager.
+    let _installer = InstallerProcess::begin();
+    if crate::window::shutdown_started() {
+        return InstallResult {
+            cancelled: Some(true),
+            ..InstallResult::default()
+        };
+    }
     // Homebrew's automatic `brew update` can take minutes on its own; skip it
     // so the install is not killed part way through.
     let mut command =
@@ -305,6 +315,31 @@ impl Drop for InstallSlot {
 /// includes the confirm dialog, so the window close flow sees it too.
 pub fn install_running() -> bool {
     INSTALL_RUNNING.load(Ordering::SeqCst)
+}
+
+/// Set from the confirmed dialog until the package manager process exits.
+static INSTALLER_PROCESS: AtomicBool = AtomicBool::new(false);
+
+struct InstallerProcess;
+
+impl InstallerProcess {
+    fn begin() -> Self {
+        INSTALLER_PROCESS.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InstallerProcess {
+    fn drop(&mut self) {
+        INSTALLER_PROCESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// True only while the package manager may be running. Unlike
+/// `install_running`, this excludes the confirm dialog, which has no timeout,
+/// so a wait on it is bounded by the install timeout.
+pub fn installer_process_running() -> bool {
+    INSTALLER_PROCESS.load(Ordering::SeqCst)
 }
 
 #[tauri::command]

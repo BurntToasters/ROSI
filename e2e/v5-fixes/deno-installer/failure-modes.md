@@ -35,3 +35,13 @@ fail and what ROSI must do instead.
 9. **Native dialog blocks automation.** The missing-package-manager path must
    return before any native dialog, so a WebDriver run can drive it end to
    end against the real backend.
+10. **Shutdown waits on the confirm dialog.** The install slot is held while
+    the confirm dialog is open, and that dialog has no timeout. Shutdown must
+    wait only while the package manager process runs (bounded by the install
+    timeout), never on an unanswered dialog. Not drivable by WebDriver: the
+    dialog is native. Checked by reading `shutdown_with_close_generation` and
+    `install` together.
+11. **Install starts under a shutdown.** If the user confirms the dialog after
+    shutdown has begun, the package manager must not be started: it would be
+    killed when ROSI exits. The install returns `cancelled`. If shutdown
+    fails and ROSI stays open, a later install must be allowed again.

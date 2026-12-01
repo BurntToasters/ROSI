@@ -17,6 +17,9 @@
 > The `.asc` files are my normal GPG signatures which you can verify using my GPG Public Key: https://tuxedo.rosie.run/GPG/BurntToasters_0xF2FBC20F_public.asc
 > ⚠️ ROSI 5 Linux downloads are x64-only: AppImage and Flatpak. ARM64 build wiring remains for future development, but ARM64 downloads are not supported in v5.
 
+> [!NOTE]
+> These downloads include FFmpeg (GPL-2.0-or-later) and the official yt-dlp binary (GPL-3.0-or-later as a whole). Where to get the source code for both: [THIRD-PARTY-NOTICES](https://github.com/BurntToasters/ROSI/blob/main/THIRD-PARTY-NOTICES.md).
+
 ### ℹ️ Enjoying ROSI? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 
 ROSI! A cross platform yt-dlp GUI built on Tauri V2!

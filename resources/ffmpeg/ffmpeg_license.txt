@@ -7,7 +7,8 @@ license. This file contains the full license texts that apply:
 
   Part 1  GNU General Public License, version 2 (GPL-2.0). This is the license
           of the combined FFmpeg programs, because they are built with
-          --enable-gpl.
+          --enable-gpl. It also covers x264, x265, vid.stab, and FreeType,
+          which are used under GPL-2.0-or-later.
   Part 2  GNU Lesser General Public License, version 2.1 (LGPL-2.1). It covers
           the LGPL-2.1-or-later components: libbluray, libudfread, FriBidi, and
           libiconv (macOS and Windows builds).
