@@ -1,5 +1,5 @@
 // Startup bindings for queue input and actions.
-import { applyActiveDownloadProgressPhases, isMac } from '../core';
+import { isMac } from '../core';
 import { showModal } from '../overlays';
 import {
   addUrlsToQueue,
@@ -8,12 +8,13 @@ import {
   extractQueueLinks,
   noteQueueStoppedByUser,
   queueController,
+  undoQueueStoppedByUser,
   queueMessageForCount,
   setQueueStatusMessage,
   syncQueueActionBusyState,
 } from '../queue-controller';
+import { configureProgressPhases, showProgressBar } from '../progress';
 import { refs } from '../refs';
-import { settingsStore } from '../settings-store';
 import { showToast } from '../ui-helpers';
 import { api } from '../../api';
 
@@ -58,9 +59,20 @@ export function bindQueueControls() {
       const dragEvent = e as DragEvent;
       dragEvent.preventDefault();
       queueUrlInput.classList.remove('drag-over');
+      // A busy queue disables the textarea, so a drop must not write into it.
+      const busyMessage = 'Wait for the current queue action to finish, then drop the links again.';
+      if (queueController.queueActionLocks > 0 || queueUrlInput.disabled) {
+        showToast(busyMessage, { type: 'warning' });
+        return;
+      }
       const dt = dragEvent.dataTransfer;
       const text = dt ? dt.getData('text/uri-list') || dt.getData('text/plain') : '';
       const extracted = await extractQueueLinks(text);
+      // The lock may have been taken while the links were read.
+      if (queueController.queueActionLocks > 0 || queueUrlInput.disabled) {
+        showToast(busyMessage, { type: 'warning' });
+        return;
+      }
       const urls = extracted.ok ? extracted.data.urls : [];
       const dropped = urls.length > 0 ? urls.join('\n') : '';
       if (dropped) {
@@ -116,7 +128,11 @@ export function bindQueueControls() {
       try {
         const result = await api.startQueue();
         if (result && result.ok) {
-          applyActiveDownloadProgressPhases(settingsStore.settings, 'Queue download...');
+          // The queue start reply carries no phase flags, and global settings may not
+          // match the queued items. Show only the download phase until a job event
+          // reports this session's merge and convert flags.
+          configureProgressPhases(false, false);
+          showProgressBar('Queue download...');
           announceQueueAction('Queue started processing.');
         } else {
           const message = result?.error?.message || 'Could not start the queue.';
@@ -141,9 +157,10 @@ export function bindQueueControls() {
       );
       showModal({
         title: 'Clear Queue',
+        // The backend removes every item, including failed and cancelled ones.
         message: downloadRunning
-          ? 'Remove all queued and completed items? The current download will be stopped too.'
-          : 'Remove all queued and completed items?',
+          ? 'Remove every item from the queue? The current download will be stopped too.'
+          : 'Remove every item from the queue?',
         buttons: [
           { label: 'Cancel' },
           {
@@ -152,9 +169,11 @@ export function bindQueueControls() {
             action: async () => {
               const endQueueAction = beginQueueAction();
               noteQueueStoppedByUser();
+              let stopped = false;
               try {
                 const result = await api.clearQueue();
                 if (result && result.ok) {
+                  stopped = true;
                   announceQueueAction('Queue cleared.');
                 } else {
                   const message = result?.error?.message || 'Could not clear the queue.';
@@ -166,6 +185,7 @@ export function bindQueueControls() {
                 setQueueStatusMessage(message);
                 showToast(message, { type: 'error' });
               } finally {
+                if (!stopped) undoQueueStoppedByUser();
                 endQueueAction();
               }
             },
@@ -218,9 +238,11 @@ export function bindQueueControls() {
             action: async () => {
               const endQueueAction = beginQueueAction();
               noteQueueStoppedByUser();
+              let stopped = false;
               try {
                 const result = await api.cancelQueue();
                 if (result && result.ok) {
+                  stopped = true;
                   announceQueueAction('Queue cancelled.');
                 } else {
                   const message = result?.error?.message || 'Could not cancel the queue.';
@@ -232,6 +254,7 @@ export function bindQueueControls() {
                 setQueueStatusMessage(message);
                 showToast(message, { type: 'error' });
               } finally {
+                if (!stopped) undoQueueStoppedByUser();
                 endQueueAction();
               }
             },

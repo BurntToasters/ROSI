@@ -44,7 +44,9 @@ export interface Commands {
     args: { options: Ipc.PresetOptionsInput };
     result: Envelope<Ipc.DownloadRequestOptions>;
   };
-  cancel_download: { args: void; result: void };
+  // Without a sessionId the current manual download is cancelled; with one, only
+  // that session, and only while it is still the manual session (stale ids no-op).
+  cancel_download: { args: { sessionId?: number } | undefined; result: void };
   add_to_queue: {
     args: { urls: string[]; options: Ipc.DownloadRequestInput | null };
     result: Envelope<Ipc.AddResult>;
@@ -71,7 +73,8 @@ export interface Commands {
   is_packaged: { args: void; result: boolean };
   is_flatpak: { args: void; result: boolean };
   get_app_platform: { args: void; result: NodeJS.Platform };
-  check_for_updates: { args: void; result: Ipc.CheckRefusal | null };
+  // `manual` is true only for the user's Check button; startup checks omit it.
+  check_for_updates: { args: { manual?: boolean } | undefined; result: Ipc.CheckRefusal | null };
   download_update: { args: { candidateId: number }; result: Ipc.DownloadOutcome };
   install_update: { args: { candidateId: number }; result: void };
   cancel_update_download: { args: void; result: void };
@@ -83,9 +86,13 @@ export interface Commands {
 }
 
 export type CommandName = keyof Commands;
+// An args type that admits `undefined` makes the argument optional, so a call
+// that omits it still compiles.
 export type CommandArgs<K extends CommandName> = Commands[K]['args'] extends void
   ? []
-  : [Commands[K]['args']];
+  : undefined extends Commands[K]['args']
+    ? [Commands[K]['args']?]
+    : [Commands[K]['args']];
 
 // E2E-only seam: the WebDriver probe registers stubs here. A stub receives the
 // command arguments and `next`, which performs the real invoke with the same

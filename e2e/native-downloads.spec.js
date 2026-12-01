@@ -8,6 +8,7 @@ import path from "node:path";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "./helpers/app-bridge.js";
 import { readListFile } from "./helpers/persisted.js";
+import { startQueueWhenRunnerExits } from "./helpers/ui.js";
 
 const env = process.env;
 const downloads = env.ROSI_E2E_DOWNLOADS;
@@ -486,7 +487,7 @@ describe("ROSI round 2 native repairs", () => {
       (item) => item.url === retryUrl,
     );
     assert.ok(queueItem, "Retry fixture was not added to the queue");
-    assert.equal((await api("startQueue")).ok, true);
+    await startQueueWhenRunnerExits("The retry fixture run did not start");
     await browser.waitUntil(
       async () =>
         (await api("getQueue")).find((item) => item.id === queueItem.id)
@@ -499,7 +500,7 @@ describe("ROSI round 2 native repairs", () => {
     );
     await waitForNoStaging();
     assert.equal((await api("retryQueueItem", queueItem.id)).ok, true);
-    assert.equal((await api("startQueue")).ok, true);
+    await startQueueWhenRunnerExits("The queue retry did not start");
     await browser.waitUntil(
       async () =>
         (await api("getQueue")).find((item) => item.id === queueItem.id)

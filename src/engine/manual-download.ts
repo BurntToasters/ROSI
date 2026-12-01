@@ -1,6 +1,7 @@
 // Manual download lifecycle and completion handling.
 import { setButtonIconLabel } from './core';
 import {
+  configureProgressPhases,
   downloadState,
   hideProgressBar,
   revealFileLocation,
@@ -83,10 +84,18 @@ export function cancelManualDownload(operation: number) {
       pending.delete(pending.values().next().value as number);
     pending.add(operation);
   } else {
-    api.cancelDownload();
+    stopOwnSession(manualDownload.manualDownloadSessionId);
   }
   downloadState.downloadAbort?.();
   hideProgressBar();
+}
+
+/**
+ * Stops the session this operation owns. A null id means the start reply has not
+ * named one, so the stop is unscoped; only the current operation may send that.
+ */
+function stopOwnSession(sessionId: number | null) {
+  api.cancelDownload(sessionId ?? undefined);
 }
 
 /** Upper bound on remembered cancelled starts. Entries also leave when their reply or failure settles. */
@@ -98,35 +107,48 @@ export function isManualDownloadCancelled(): boolean {
 }
 
 export function receiveManualDownloadStart(
-  started: { started: boolean; sessionId?: number },
+  started: {
+    started: boolean;
+    sessionId?: number;
+    expectMerge?: boolean;
+    expectConvert?: boolean;
+  },
   operation: number
 ) {
   if (operation !== manualDownload.manualDownloadOperation) {
     // A stale reply. If its operation was cancelled while the start was
     // pending, the session it started is still running and nothing else stops it.
-    // Sending the stop is safe: the cancelled operation held the manual slot
-    // until this reply, so a newer operation cannot own a session yet.
+    // Only that session's id is sent: a newer operation may already own a session,
+    // and an unscoped stop would end it.
     if (manualDownload.cancelledPendingOperations.delete(operation) && started.started === true) {
-      api.cancelDownload();
+      if (isSafeSessionId(started.sessionId)) api.cancelDownload(started.sessionId);
     }
     return;
   }
   manualDownload.cancelledPendingOperations.delete(operation);
   manualDownload.manualDownloadStartPending = false;
   manualDownload.manualSessionIdentityReceived = true;
-  manualDownload.manualDownloadSessionId =
-    typeof started.sessionId === 'number' && Number.isSafeInteger(started.sessionId)
-      ? started.sessionId
-      : null;
+  manualDownload.manualDownloadSessionId = isSafeSessionId(started.sessionId)
+    ? started.sessionId
+    : null;
+  // The session's own flags decide the phases. The estimate shown at start can
+  // differ, for example when a preset supplies merge or convert.
+  if (typeof started.expectMerge === 'boolean' && typeof started.expectConvert === 'boolean') {
+    configureProgressPhases(started.expectMerge, started.expectConvert);
+  }
   // Cancel was pressed before this reply. Stop the session that just started.
   // Only this call sends that stop, and only for the matching operation.
-  if (isManualDownloadCancelled()) api.cancelDownload();
+  if (isManualDownloadCancelled()) stopOwnSession(manualDownload.manualDownloadSessionId);
   const earlyCompletion =
     manualDownload.manualDownloadSessionId === null
       ? undefined
       : refs.pendingManualCompletions.get(manualDownload.manualDownloadSessionId);
   refs.pendingManualCompletions.clear();
   if (earlyCompletion) showManualDownloadCompletion(earlyCompletion, operation);
+}
+
+function isSafeSessionId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value);
 }
 
 export function failManualDownloadStart(operation: number) {

@@ -173,6 +173,18 @@ pub fn resolve_validated(
     finish_resolution(options, effective)
 }
 
+/// Preset fields that describe the preset's own profile: its mode flags and
+/// the format IDs it chose for that mode. They stop applying when a request
+/// overrides the profile, so the new profile decides the mode and an audio
+/// format cannot leak into a video profile (or the reverse).
+const PROFILE_BOUND_KEYS: [&str; 5] = [
+    "advancedOptions",
+    "audioOnly",
+    "bestQuality",
+    "videoFormat",
+    "audioFormat",
+];
+
 /// The one precedence chain: settings defaults < preset < explicit overrides
 /// (nulls skipped) < forced URL. Validated requests and the URL-less preview
 /// both build their candidate here.
@@ -185,7 +197,17 @@ fn layer_candidate(
 ) -> Map<String, Value> {
     let mut candidate = to_map(&request_from_settings(url_hint, settings));
     if let Some(preset) = preset {
-        candidate.extend(crate::settings::preset_to_request_options(preset));
+        let mut preset_values = crate::settings::preset_to_request_options(preset);
+        let overrides_profile = overrides
+            .get("profile")
+            .and_then(Value::as_str)
+            .is_some_and(|profile| profile != preset.profile);
+        if overrides_profile {
+            for key in PROFILE_BOUND_KEYS {
+                preset_values.remove(key);
+            }
+        }
+        candidate.extend(preset_values);
     }
     for (key, value) in overrides {
         if !value.is_null() {

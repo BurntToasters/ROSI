@@ -22,13 +22,20 @@ aggregates every CI proof job, requires the branch to be up to date, allows the
 intentional administrator bypass, and disables force pushes and branch
 deletion. CI remains limited to tests, audits, validation, and unsigned compile
 smoke; all release building, signing, and publishing stays on the manually
-operated release VMs. Branch protection is optional: `release:preflight` does
-not check it. For both stable and beta it requires a clean local checkout of the
-release branch that exactly matches its `origin` branch, and a green hosted
-`ci-gate` check run on that exact HEAD commit. A missing, pending, failed, or
-unreadable `ci-gate` fails preflight. The only bypass is the beta-only
-`ROSI_RELEASE_ALLOW_UNVERIFIED_CI=1`, which prints an UNVERIFIED warning and
-continues. Stable releases refuse that variable.
+operated release VMs. Branch protection is not a release gate. `release:[os]`
+reads the protection of the release branch and prints a warning when it is
+missing or weaker, then continues.
+
+`release:preflight` keeps its source checks strict for both stable and beta: a
+clean local checkout of the release branch that exactly matches its `origin`
+branch, a pushed upstream, an authenticated `gh`, and (on macOS) a runnable
+`zstd`. It also reads the hosted `ci-gate` check runs for the exact HEAD commit.
+If that `ci-gate` is missing, pending, failed, or unreadable, preflight prints an
+"UNVERIFIED CI" warning and continues. `ROSI_RELEASE_ALLOW_UNVERIFIED_CI` is still
+read, but it has no effect and preflight notes that it is not needed. Stable
+releases still refuse the other overrides listed in `scripts/release-policy.cjs`.
+Because a red or missing `ci-gate` no longer stops a release, the release record
+must show the `ci-gate` run that was checked (see step 4).
 
 If the protection check fails with HTTP 404, the response alone cannot tell two
 causes apart: either `main` is not protected, or the GitHub CLI token lacks
@@ -112,13 +119,19 @@ mutable `origin/beta` branch tip.
 
 Do not run `release:preflight` on `next-X.Y.Z`; it deliberately accepts only an
 actual release branch (`beta` for beta versions and `main` for stable versions).
-Open the promotion pull request from `next-X.Y.Z` directly to `main`. All GitHub
-Actions jobs for that exact pull-request head must be green on every supported
-runner before merge. Do not treat a platform-local release build as a
-replacement for cross-platform CI. If the production-tree comparison above
-finds a runtime change, stop: that runtime must be beta-tested before stable
-promotion. Download the `e2e-*` evidence artifacts from that CI run and confirm each
-report lists every scenario as passed.
+Open the promotion pull request from `next-X.Y.Z` directly to `main`. The
+pull-request CI jobs for that exact head must be green before merge. Native E2E
+does not run on pull requests. Start it with a manual run on the same head:
+
+```sh
+gh workflow run ci.yml --ref next-X.Y.Z
+```
+
+The `native-e2e` matrix of that run produces the `e2e-*` artifacts. Download them
+and confirm each report lists every scenario as passed. Do not treat a
+platform-local release build as a replacement for cross-platform CI. If the
+production-tree comparison above finds a runtime change, stop: that runtime must
+be beta-tested before stable promotion.
 
 On a Mac, the local E2E gate runs ROSI in background mode by default
 (`ROSI_E2E_BACKGROUND=1`, see `e2e/README.md`). CI runs in the foreground. The
@@ -172,9 +185,12 @@ npm run licenses:cargo:strict
 npm run release:preflight
 ```
 
-`release:preflight` must see a green hosted `ci-gate` on this exact commit. Stable
-releases do not accept `ROSI_RELEASE_ALLOW_UNVERIFIED_CI`, so wait for CI to
-pass rather than overriding it.
+`release:preflight` reads the hosted `ci-gate` for this exact commit and warns
+"UNVERIFIED CI" when it is not green. It does not stop the release. Do not start
+the stable release until a green `ci-gate` exists for this commit (a push run on
+`main`, or a manual `ci.yml` run), and record that run's URL in the release
+record. `ROSI_RELEASE_ALLOW_UNVERIFIED_CI` has no effect and is not a way to
+skip this check.
 
 The strict Cargo license step may fetch the exact immutable VCS revisions
 recorded by crates.io when a published crate omitted a workspace-root license.
@@ -237,8 +253,9 @@ draft's target commit, so assets built from another commit cannot ship under
 the stable draft.
 
 The platform release commands intentionally skip GUI E2E on the signing VM.
-That is acceptable only because step 4 and protected CI already proved the
-exact stable commit with E2E enabled.
+That is acceptable only because step 4 already ran the complete gate with E2E
+enabled on the exact stable commit. The release command's own gate uses
+`--skip-e2e`, and hosted CI does not run native E2E without a manual dispatch.
 
 ## 6. Packaged-artifact QA
 

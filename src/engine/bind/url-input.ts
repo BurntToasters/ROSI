@@ -1,5 +1,6 @@
 // Startup bindings for the URL field and preview.
 import { getModifierKeyName } from '../core';
+import { refreshEffectiveOptionsSummary } from '../messages';
 import { clearDownloadResult } from '../manual-download';
 import { hideVideoPreview, previewState } from '../preview';
 import {
@@ -35,6 +36,8 @@ export function bindUrlInput() {
       urlInput.focus();
       urlActionState.hasUrlValidationIntent = false;
       updateUrlButtons();
+      // Clearing sets the value in code, so no input event reaches the summary.
+      refreshEffectiveOptionsSummary();
     });
     urlInput.addEventListener('input', () => {
       urlActionState.hasUrlValidationIntent = true;

@@ -173,8 +173,8 @@ function renderReadinessHint() {
   const hint = document.getElementById('downloadReadiness');
   if (!(hint instanceof HTMLElement)) return;
   const next = currentReadinessHint();
+  // The region stays rendered so that text set later is announced. Empty text collapses it.
   hint.textContent = next?.text ?? '';
-  hint.hidden = !next;
   if (next) hint.dataset.tone = next.tone;
   else delete hint.dataset.tone;
 }

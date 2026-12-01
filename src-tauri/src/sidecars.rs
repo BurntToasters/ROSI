@@ -104,6 +104,34 @@ pub fn bundled_ffmpeg() -> Option<PathBuf> {
     bundled_path(FFMPEG_SIDECAR).filter(|path| path.is_file())
 }
 
+/// The real target of a local file that can be run, or None. Network
+/// locations are refused before anything touches them: even an existence
+/// probe opens an SMB connection. A symlink is judged by the file it names,
+/// so a link called `ffmpeg` cannot point at an arbitrary program.
+fn runnable_local_file(path: &Path) -> Option<PathBuf> {
+    if crate::validation::is_network_location(path) {
+        return None;
+    }
+    let real = path.canonicalize().ok()?;
+    if crate::validation::is_network_location(&real) || !real.is_file() || !is_executable(&real) {
+        return None;
+    }
+    Some(real)
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    path.metadata()
+        .is_ok_and(|metadata| metadata.permissions().mode() & 0o111 != 0)
+}
+
+/// Windows has no execute bit; the file extension decides what runs.
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    true
+}
+
 /// Resolve a media tool from the inherited PATH first, then from the extra
 /// locations used for GUI-launched processes. Returning a canonical path makes
 /// direct probes, conversions, and guarded yt-dlp calls use one executable.
@@ -115,14 +143,14 @@ pub fn resolve_from_path(name: &OsStr) -> Option<PathBuf> {
         .filter(|directory| directory.is_absolute())
     {
         let candidate = directory.join(name);
-        if candidate.is_file() {
-            return candidate.canonicalize().ok();
+        if let Some(found) = runnable_local_file(&candidate) {
+            return Some(found);
         }
         #[cfg(windows)]
         if candidate.extension().is_none() {
             let with_exe = candidate.with_extension("exe");
-            if with_exe.is_file() {
-                return with_exe.canonicalize().ok();
+            if let Some(found) = runnable_local_file(&with_exe) {
+                return Some(found);
             }
         }
     }
@@ -148,6 +176,11 @@ fn resolve_custom_ffmpeg(custom: &str) -> Option<PathBuf> {
         return Some(PathBuf::from(trimmed));
     }
     let mut candidate = crate::validation::resolve_path(trimmed);
+    // Returned unprobed: effective_ffmpeg refuses a network location without
+    // touching it, and is_dir() or exists() would contact the share.
+    if crate::validation::is_network_location(&candidate) {
+        return Some(candidate);
+    }
     if candidate.is_dir() {
         candidate = candidate.join(format!("ffmpeg{EXE_SUFFIX}"));
     } else if cfg!(windows) && !candidate.exists() && candidate.extension().is_none() {
@@ -178,11 +211,11 @@ pub fn effective_ffmpeg(custom: Option<&str>) -> PathBuf {
                 "Custom ffmpeg command was not found on PATH, falling back: {}",
                 resolved.display()
             ));
-        } else if resolved.exists() {
-            return resolved;
+        } else if let Some(real) = runnable_local_file(&resolved) {
+            return real;
         } else {
             crate::logging::warn(&format!(
-                "Custom ffmpeg path does not exist, falling back: {}",
+                "Custom ffmpeg path is missing, remote, not a file, or not executable, falling back: {}",
                 resolved.display()
             ));
         }

@@ -306,10 +306,12 @@ pub fn build_event(
         total_bytes: non_negative(metrics.total_bytes),
         speed_bytes_per_second: non_negative(metrics.speed_bytes_per_second),
         eta_seconds: non_negative(metrics.eta_seconds),
+        expect_merge: plan.expect_merge,
+        expect_convert: plan.expect_convert,
     }
 }
 
-pub fn idle_event(queue: Option<&QueueProgress>) -> JobProgressEvent {
+pub fn idle_event(plan: Plan, queue: Option<&QueueProgress>) -> JobProgressEvent {
     JobProgressEvent {
         phase: Phase::Idle,
         session_id: None,
@@ -324,6 +326,8 @@ pub fn idle_event(queue: Option<&QueueProgress>) -> JobProgressEvent {
         total_bytes: None,
         speed_bytes_per_second: None,
         eta_seconds: None,
+        expect_merge: plan.expect_merge,
+        expect_convert: plan.expect_convert,
     }
 }
 

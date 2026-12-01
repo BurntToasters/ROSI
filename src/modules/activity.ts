@@ -383,6 +383,8 @@ function renderActivityList(
   if (visibleRows.length === 0) {
     const empty = document.createElement('p');
     empty.className = 'history-empty';
+    // #history-list has role="list", so its only child must be a listitem.
+    empty.setAttribute('role', 'listitem');
     empty.textContent =
       rows.length === 0
         ? 'No downloads yet. Finished, failed, and cancelled downloads will appear here.'

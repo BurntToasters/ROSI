@@ -864,11 +864,11 @@ if (
       const times = parseRepeat(process.argv.slice(2));
       const profile = parseE2eProfile(process.argv.slice(2), process.env);
       // Ad-hoc and group repeats write per-run evidence; stability reads that path.
-      const fullSuite =
-        e2eOnlySpec(process.env.ROSI_E2E_ONLY) === null &&
-        parseE2eGroups(process.argv.slice(2), process.env).length === 0;
+      const onlySpec = e2eOnlySpec(process.env.ROSI_E2E_ONLY);
+      const groups = parseE2eGroups(process.argv.slice(2), process.env);
+      const fullSuite = onlySpec === null && groups.length === 0;
       return times > 1
-        ? runStability(times, main, { profile, fullSuite })
+        ? runStability(times, main, { profile, fullSuite, onlySpec, groups })
         : main();
     })
     .catch((error) => {

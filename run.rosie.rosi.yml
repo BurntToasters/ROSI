@@ -51,15 +51,33 @@ modules:
         set -eu
         PINNED="$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)"[[:space:]]*$/\1/p' rust-toolchain.toml)"
         test -n "$PINNED"
-        # TODO(pin): rustup-init is still fetched from the moving sh.rustup.rs
-        # URL. The repo names no rustup release to pin it to, so no version is
-        # guessed here; pin a release tag and its checksum before shipping.
-        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "$PINNED" --profile minimal
+        # rustup-init is pinned to a release tag and to the SHA-256 that
+        # static.rust-lang.org publishes for that archive. It is verified
+        # before it runs, so the moving sh.rustup.rs script is never executed.
+        case "$FLATPAK_ARCH" in
+          aarch64)
+            rustup_triple=aarch64-unknown-linux-gnu
+            rustup_sha256=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282
+            ;;
+          x86_64)
+            rustup_triple=x86_64-unknown-linux-gnu
+            rustup_sha256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+            ;;
+          *)
+            echo "Unsupported FLATPAK_ARCH=$FLATPAK_ARCH (expected x86_64 or aarch64)" >&2
+            exit 1
+            ;;
+        esac
+        curl --proto '=https' --tlsv1.2 -sSf -o rustup-init "https://static.rust-lang.org/rustup/archive/1.29.3/${rustup_triple}/rustup-init"
+        printf '%s  %s\n' "$rustup_sha256" rustup-init | sha256sum -c -
+        chmod 0755 rustup-init
+        ./rustup-init -y --default-toolchain "$PINNED" --profile minimal
+        rm -f rustup-init
         test "$(rustc --version | cut -d' ' -f2)" = "$PINNED"
       # The node24 SDK ships npm 11, older than the npm 12 that engines requires.
       # npm is pinned to the exact version CI uses (NPM_VERSION in ci.yml).
       - npm install --global npm@12.2.1 --ignore-scripts --engine-strict=false --before="$(date -u -d '3 days ago' +%Y-%m-%dT%H:%M:%SZ)" --prefix /run/build/rosi/npm-global
-      - npm ci --engine-strict=false
+      - npm ci --ignore-scripts --engine-strict=false
       - npm run sync-version
       - |
         case "$FLATPAK_ARCH" in
@@ -106,7 +124,7 @@ modules:
         install -Dm644 "$node_license" /app/share/rosi/licenses/node/LICENSE
       # Only this build sets ROSI_FLATPAK_NODE_LICENSE, so only the Flatpak's
       # in-app licenses list gains the Node.js notice.
-      - ROSI_FLATPAK_NODE_LICENSE=/app/share/rosi/licenses/node/LICENSE npm run licenses
+      - ROSI_FLATPAK_NODE_LICENSE=/app/share/rosi/licenses/node/LICENSE npm run release:licenses
       - npm run build
       # The SDK's CFLAGS carry -O2, which cc-rs appends after aws-lc-sys's -O0
       # for jitterentropy, and that source refuses to compile optimized. cc-rs
@@ -127,6 +145,12 @@ modules:
           install -Dm755 "src-tauri/binaries/${sidecar}-${triple}" "/app/bin/${sidecar}"
         done
       - install -Dm644 assets/YT-DLP-NOTICES.txt /app/share/rosi/licenses/yt-dlp/YT-DLP-NOTICES.txt
+      # The bundled-components license named by YT-DLP-NOTICES.txt. Its file
+      # name comes from the manifest, so a yt-dlp bump needs no change here.
+      - |
+        ytdlp_license="$(node -p 'require("./assets/ytdlp-checksums.json").license.file')"
+        test -f "assets/$ytdlp_license"
+        install -Dm644 "assets/$ytdlp_license" "/app/share/rosi/licenses/yt-dlp/$ytdlp_license"
       - install -Dm644 resources/ffmpeg/NOTICE.txt /app/share/rosi/licenses/ffmpeg/NOTICE.txt
       - install -Dm644 resources/ffmpeg/ffmpeg_license.txt /app/share/rosi/licenses/ffmpeg/LICENSE.txt
       - install -Dm644 resources/ffmpeg/SOURCE_OFFER.txt /app/share/rosi/licenses/ffmpeg/SOURCE_OFFER.txt

@@ -17,9 +17,13 @@ registry (`window.__ROSI_E2E_IPC_STUBS__`, read by `call()` in
    `ok: false` and a new code must replace the old code, and a later success must
    clear it. Check: after a `NEWER_VERSION` refusal then a plain `IO_ERROR`
    refusal, the store holds `IO_ERROR`; after a passing save it is null.
-3. **A real `NEWER_VERSION` refusal stops counting as preserved.** The reset
-   must not break the preserved path. Check: a `NEWER_VERSION` refusal resolves
-   true and leaves the code at `NEWER_VERSION`.
+3. **A real `NEWER_VERSION` refusal reports a save.** Waiters get only the real
+   result (E-H8), so a newer file must not resolve `persistSettings` true, which
+   would let downloads and queue starts read settings that never reached disk.
+   Check: a `NEWER_VERSION` refusal resolves false, leaves the code at
+   `NEWER_VERSION`, and sets `#settingsSaveFeedback` to `data-state="error"`
+   (the newer-version message, not retryable). Lifecycle callers proceed through
+   `newerVersionOwnsSettings()`; row 10 covers the close.
 4. **The catch stays silent.** A thrown save must reach the log. Check: the
    `log_error` stub records a line that names the settings save failure.
 5. **The thrown save leaves no visible failure.** The settings panel feedback

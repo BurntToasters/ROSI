@@ -1,7 +1,7 @@
 /* ── App shell: header / stage / footer, sized to the window ── */
 .main-content {
   width: 100%;
-  height: 100vh;
+  min-height: 0;
 }
 
 .app-shell {
@@ -11,7 +11,7 @@
 }
 
 .main-stage {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -179,7 +179,7 @@
 
 .flat-ui-toggle-wrap input:checked + .flat-ui-toggle-slider::after {
   transform: translateX(16px);
-  background: #ffffff;
+  background: var(--accent-contrast);
   box-shadow: none;
 }
 
@@ -489,7 +489,11 @@
   color: var(--warning-text);
 }
 
-.download-readiness[hidden],
+/* The live region stays in the accessibility tree. Empty, it takes no space. */
+.download-readiness:empty {
+  margin: 0;
+}
+
 .download-folder-feedback[hidden] {
   display: none;
 }

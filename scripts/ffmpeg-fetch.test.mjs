@@ -221,7 +221,11 @@ function listing(dir) {
 test("F7: matching hashes install both binaries", () => {
   const { stage, dest } = makeInstall({
     label: "ok",
-    staged: { "ffmpeg.exe": "new-ffmpeg", "ffprobe.exe": "new-ffprobe" },
+    staged: {
+      "ffmpeg.exe": "new-ffmpeg",
+      "ffprobe.exe": "new-ffprobe",
+      "unlisted.dll": "not installed",
+    },
     existing: { "PLACE_BINARIES_HERE.txt": "keep" },
   });
   const manifest = manifestFor("win", "x64", {

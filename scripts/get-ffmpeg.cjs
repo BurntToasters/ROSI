@@ -5,7 +5,9 @@
  * get-ffmpeg.cjs
  *
  * Downloads ffmpeg/ffprobe binaries from the internal server defined by
- * FFMPEG_DL_SERVER in .env, then extracts them into resources/ffmpeg/.
+ * FFMPEG_DL_SERVER in .env. Only ffmpeg and ffprobe (plus .exe on Windows) are
+ * extracted, and each is checked against resources/ffmpeg/checksums.json before
+ * anything is installed into resources/ffmpeg/.
  *
  * Usage:
  *   node scripts/get-ffmpeg.cjs               # current OS (x64 and arm64)
@@ -70,6 +72,9 @@ const ALL_TARGETS = [
   { platform: "linux", arch: "x64" },
   { platform: "linux", arch: "arm64" },
 ];
+
+/** The only binaries taken from an archive. Everything else is ignored. */
+const BINARY_NAMES = ["ffmpeg", "ffprobe"];
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -332,37 +337,76 @@ function find7z() {
   return null;
 }
 
-/** Extract a .7z archive into a destination directory.
+/** Extract only the named members of a .7z archive into destDir. Other
+ * members are never unpacked. The caller verifies the extracted binaries
+ * before anything is installed.
  * @param {string} sevenZipBin
  * @param {string} archivePath
  * @param {string} destDir
+ * @param {string[]} memberNames
  */
-function extract7z(sevenZipBin, archivePath, destDir) {
+function extract7z(sevenZipBin, archivePath, destDir, memberNames) {
   fs.mkdirSync(destDir, { recursive: true });
-  execFileSync(sevenZipBin, ["x", archivePath, `-o${destDir}`, "-y"], {
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  execFileSync(
+    sevenZipBin,
+    ["x", archivePath, `-o${destDir}`, "-y", "--", ...memberNames],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+}
+
+/**
+ * File names installed from an archive: ffmpeg and ffprobe, with .exe on Windows.
+ * @param {string} platform
+ * @returns {string[]}
+ */
+function binaryFileNames(platform) {
+  const ext = platform === "win" ? ".exe" : "";
+  return BINARY_NAMES.map((binary) => `${binary}${ext}`);
+}
+
+/**
+ * The checksums.json entry for one binary, or null. The legacy single-binary
+ * shape (path + sha256 on the target) still describes ffmpeg.
+ * @param {Record<string, any> | undefined | null} entry
+ * @param {string} binary
+ * @returns {{ path?: string, sha256?: string } | null}
+ */
+function expectedBinary(entry, binary) {
+  return (
+    entry?.binaries?.[binary] ??
+    (binary === "ffmpeg" && entry?.path && entry?.sha256
+      ? { path: entry.path, sha256: entry.sha256 }
+      : null)
+  );
+}
+
+/** @param {string} file */
+function sha256File(file) {
+  return crypto
+    .createHash("sha256")
+    .update(fs.readFileSync(file))
+    .digest("hex");
 }
 
 // ─── Main ────────────────────────────────────────────────────────────────────
 
 /**
+ * True only when both binaries are on disk and match checksums.json. A stale
+ * or unverifiable binary is not current, so --missing-only refetches it.
  * @param {{ platform: string, arch: string }} target
+ * @param {Record<string, any> | null} manifest
  */
-function targetIsPresent({ platform, arch }) {
-  const ext = platform === "win" ? ".exe" : "";
-  return ["ffmpeg", "ffprobe"].every((binary) =>
-    fs.existsSync(
-      path.join(
-        projectRoot,
-        "resources",
-        "ffmpeg",
-        platform,
-        arch,
-        `${binary}${ext}`,
-      ),
-    ),
-  );
+function targetIsCurrent({ platform, arch }, manifest) {
+  const entry = manifest?.[`${platform}:${arch}`];
+  const dir = path.join(projectRoot, "resources", "ffmpeg", platform, arch);
+  return binaryFileNames(platform).every((fileName, index) => {
+    const expected = expectedBinary(entry, BINARY_NAMES[index]);
+    const file = path.join(dir, fileName);
+    if (typeof expected?.sha256 !== "string") return false;
+    if (!SHA256_PATTERN.test(expected.sha256)) return false;
+    if (!fs.existsSync(file)) return false;
+    return sha256File(file) === expected.sha256.toLowerCase();
+  });
 }
 
 const SHA256_PATTERN = /^[0-9a-f]{64}$/i;
@@ -433,20 +477,20 @@ function verifyAndInstall({
   const ext = platform === "win" ? ".exe" : "";
   const key = `${platform}:${arch}`;
   const entry = manifest?.[key];
+  // Every regular file is listed so symlinks and special files are refused,
+  // but only ffmpeg and ffprobe are ever installed.
   const files = listStagedFiles(stageDir);
   /** @type {string[]} */
   const verified = [];
   /** @type {string[]} */
   const unverified = [];
+  /** @type {string[]} */
+  const toInstall = [];
 
-  for (const binary of ["ffmpeg", "ffprobe"]) {
+  for (const binary of BINARY_NAMES) {
     const fileName = `${binary}${ext}`;
     const expectedPath = `resources/ffmpeg/${platform}/${arch}/${fileName}`;
-    const expected =
-      entry?.binaries?.[binary] ??
-      (binary === "ffmpeg" && entry?.path && entry?.sha256
-        ? { path: entry.path, sha256: entry.sha256 }
-        : null);
+    const expected = expectedBinary(entry, binary);
     const present = files.includes(fileName);
     if (!expected) {
       // Only the update flow may install an unlisted binary; it regenerates the
@@ -456,7 +500,10 @@ function verifyAndInstall({
           `${key} ${binary}: no checksum entry in checksums.json. Run the update flow (npm run get:ffmpeg:update) to add one.`,
         );
       }
-      if (present) unverified.push(binary);
+      if (present) {
+        unverified.push(binary);
+        toInstall.push(fileName);
+      }
       continue;
     }
     if (
@@ -475,19 +522,17 @@ function verifyAndInstall({
         `${key}: archive has no ${fileName} but checksums.json lists it.`,
       );
     }
-    const actual = crypto
-      .createHash("sha256")
-      .update(fs.readFileSync(path.join(stageDir, fileName)))
-      .digest("hex");
+    const actual = sha256File(path.join(stageDir, fileName));
     if (actual !== expected.sha256.toLowerCase()) {
       throw new Error(
         `${key}: SHA-256 mismatch for ${binary}\n  expected: ${expected.sha256}\n  actual:   ${actual}`,
       );
     }
     verified.push(binary);
+    toInstall.push(fileName);
   }
 
-  installFiles(stageDir, destDir, files);
+  installFiles(stageDir, destDir, toInstall);
   return { verified, unverified };
 }
 
@@ -541,9 +586,9 @@ function installFiles(stageDir, destDir, files) {
 }
 
 async function main() {
-  // --missing-only: fetch only targets whose ffmpeg/ffprobe are absent. Used
-  // by workspace:bootstrap so release VMs self-provision; present binaries
-  // are left alone and still verified later by prepare-sidecars.
+  // --missing-only: fetch only targets whose ffmpeg/ffprobe are absent or do
+  // not match checksums.json. Used by workspace:bootstrap so release VMs
+  // self-provision. A current target is left alone without a download.
   const rawArgs = process.argv.slice(2);
   const missingOnly = rawArgs.includes("--missing-only");
   // Set only by update-ffmpeg, which drops the old manifest before downloading.
@@ -553,10 +598,24 @@ async function main() {
       (arg) => arg !== "--missing-only" && arg !== "--allow-unlisted",
     ),
   );
+
+  /** @type {Record<string, any> | null} */
+  let manifest = null;
+  try {
+    manifest = loadManifest();
+  } catch (err) {
+    console.error(
+      `\nError: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    process.exit(1);
+  }
+
   if (missingOnly) {
-    targets = targets.filter((target) => !targetIsPresent(target));
+    targets = targets.filter((target) => !targetIsCurrent(target, manifest));
     if (targets.length === 0) {
-      console.log("ffmpeg binaries already present for the requested targets.");
+      console.log(
+        "ffmpeg binaries present and verified for the requested targets.",
+      );
       return;
     }
   }
@@ -572,17 +631,6 @@ async function main() {
     console.error("Add it to your .env file:");
     console.error(
       "  FFMPEG_DL_SERVER=https://your-server.example/ffmpeg/latest/",
-    );
-    process.exit(1);
-  }
-
-  /** @type {Record<string, any> | null} */
-  let manifest = null;
-  try {
-    manifest = loadManifest();
-  } catch (err) {
-    console.error(
-      `\nError: ${err instanceof Error ? err.message : String(err)}`,
     );
     process.exit(1);
   }
@@ -632,7 +680,7 @@ async function main() {
       if (!failure) {
         console.log(`${tag} Extracting for verification ...`);
         try {
-          extract7z(sevenZipBin, tmpFile, stageDir);
+          extract7z(sevenZipBin, tmpFile, stageDir, binaryFileNames(platform));
         } catch (err) {
           failure = `Extraction failed: ${err instanceof Error ? err.message : String(err)}`;
         }

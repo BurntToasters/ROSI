@@ -424,14 +424,17 @@ pub fn dispatch_from_argv() -> Option<i32> {
     }
     #[cfg(windows)]
     {
-        let name = _argv0.file_name()?.to_str()?.to_ascii_lowercase();
+        // argv[0] is caller-supplied (it can be a bare or relative name), so
+        // the alias is identified by this process's own image path instead.
+        let exe = std::env::current_exe().ok()?;
+        let name = exe.file_name()?.to_str()?.to_ascii_lowercase();
         let stem = name.strip_suffix(".exe").unwrap_or(&name);
         let kind = match stem {
             "ffmpeg" => ToolKind::Ffmpeg,
             "ffprobe" => ToolKind::Ffprobe,
             _ => return None,
         };
-        let directory = _argv0.parent()?;
+        let directory = exe.parent()?;
         Some(run_tool(
             &directory.join(CONFIG_FILE),
             directory,
@@ -564,14 +567,9 @@ fn alias_path(directory: &Path, tool: &str) -> PathBuf {
     directory.join(alias_name(tool))
 }
 
+/// Created owner-only in one step, so no other user sees it at 0755 first.
 fn create_private_directory(path: &Path) -> std::io::Result<()> {
-    fs::create_dir(path)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    crate::fs_util::private_dir_builder().create(path)
 }
 
 fn encode_config(config: &LauncherConfig) -> Result<Vec<u8>, String> {
@@ -611,13 +609,23 @@ fn install_executable_alias(
             .ok_or_else(|| "Media-tool config path is not UTF-8.".to_string())?;
         let mut script = String::from("#!/bin/sh\n");
         for (name, value) in loader_environment() {
-            if let Some(value) = value.to_str() {
-                script.push_str(name);
-                script.push('=');
-                script.push_str(&shell_quote(value));
-                script.push_str("; export ");
-                script.push_str(name);
-                script.push('\n');
+            // A loader path ROSI does not have must not be inherited from the
+            // caller (a PyInstaller parent sets these for its own children). A
+            // value that is not UTF-8 cannot be written here, so it is unset too.
+            match value.as_ref().and_then(|value| value.to_str()) {
+                Some(value) => {
+                    script.push_str(name);
+                    script.push('=');
+                    script.push_str(&shell_quote(value));
+                    script.push_str("; export ");
+                    script.push_str(name);
+                    script.push('\n');
+                }
+                None => {
+                    script.push_str("unset ");
+                    script.push_str(name);
+                    script.push('\n');
+                }
             }
         }
         script.push_str("exec ");
@@ -674,8 +682,10 @@ fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// Every loader variable the wrapper controls, with ROSI's value or None when
+/// ROSI does not have it.
 #[cfg(unix)]
-fn loader_environment() -> Vec<(&'static str, OsString)> {
+fn loader_environment() -> Vec<(&'static str, Option<OsString>)> {
     #[cfg(target_os = "linux")]
     const NAMES: &[&str] = &["LD_LIBRARY_PATH"];
     #[cfg(target_os = "macos")]
@@ -687,7 +697,7 @@ fn loader_environment() -> Vec<(&'static str, OsString)> {
     ];
     NAMES
         .iter()
-        .filter_map(|name| std::env::var_os(name).map(|value| (*name, value)))
+        .map(|name| (*name, std::env::var_os(name)))
         .collect()
 }
 
@@ -707,9 +717,22 @@ fn read_private_config(path: &Path, directory: &Path) -> Result<LauncherConfig, 
         }
     }
 
-    let metadata = fs::symlink_metadata(path)
+    // Checked through the handle that is read, so a link swapped in after a
+    // path check cannot redirect the read (O_NOFOLLOW refuses a final link).
+    #[cfg(not(unix))]
+    {
+        let link = fs::symlink_metadata(path)
+            .map_err(|error| format!("private launcher config is unavailable: {error}"))?;
+        if link.file_type().is_symlink() {
+            return Err("private launcher config is not a bounded regular file".into());
+        }
+    }
+    let file = open_private_config(path)
         .map_err(|error| format!("private launcher config is unavailable: {error}"))?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() || metadata.len() > CONFIG_LIMIT {
+    let metadata = file
+        .metadata()
+        .map_err(|error| format!("private launcher config is unavailable: {error}"))?;
+    if !metadata.is_file() || metadata.len() > CONFIG_LIMIT {
         return Err("private launcher config is not a bounded regular file".into());
     }
     #[cfg(unix)]
@@ -721,8 +744,8 @@ fn read_private_config(path: &Path, directory: &Path) -> Result<LauncherConfig, 
     }
 
     let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    File::open(path)
-        .and_then(|file| file.take(CONFIG_LIMIT + 1).read_to_end(&mut bytes))
+    file.take(CONFIG_LIMIT + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("Could not read private launcher config: {error}"))?;
     if bytes.len() as u64 > CONFIG_LIMIT {
         return Err("private launcher config exceeds its size limit".into());
@@ -739,6 +762,19 @@ fn read_private_config(path: &Path, directory: &Path) -> Result<LauncherConfig, 
         validate_tool_path(path)?;
     }
     Ok(config)
+}
+
+/// Opens the config for reading without following a link at its final
+/// component. Unix only: Windows has no O_NOFOLLOW, and its path check runs first.
+fn open_private_config(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(path)
 }
 
 fn validate_tool_path(path: &Path) -> Result<(), String> {

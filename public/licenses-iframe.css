@@ -1,4 +1,21 @@
+@font-face {
+  font-family: 'Manrope';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/Manrope-400.ttf') format('truetype');
+}
+
+@font-face {
+  font-family: 'Manrope';
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url('/fonts/Manrope-600.ttf') format('truetype');
+}
+
 :root {
+  color-scheme: dark;
   --font-sans: 'Manrope', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
   --frame-bg-start: #0d1016;
   --frame-bg-end: #10141b;
@@ -15,7 +32,11 @@
   --details-bg: rgba(255, 255, 255, 0.06);
   --link-color: #67e8f9;
   --button-bg: linear-gradient(to bottom, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
-  --button-hover-bg: linear-gradient(to bottom, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.08));
+  --button-hover-bg: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.16),
+    rgba(255, 255, 255, 0.08)
+  );
   --divider-color: rgba(255, 255, 255, 0.2);
   --npm-package-bg: rgba(0, 0, 0, 0.22);
   --npm-error: #fca5a5;
@@ -75,7 +96,11 @@
   --details-bg: rgba(255, 255, 255, 0.06);
   --link-color: #67e8f9;
   --button-bg: linear-gradient(to bottom, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
-  --button-hover-bg: linear-gradient(to bottom, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.08));
+  --button-hover-bg: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.16),
+    rgba(255, 255, 255, 0.08)
+  );
   --divider-color: rgba(255, 255, 255, 0.2);
   --npm-package-bg: rgba(0, 0, 0, 0.22);
   --npm-error: #fca5a5;
@@ -97,13 +122,18 @@
   --details-bg: rgba(255, 255, 255, 0.06);
   --link-color: #c4b5fd;
   --button-bg: linear-gradient(to bottom, rgba(255, 255, 255, 0.1), rgba(255, 255, 255, 0.05));
-  --button-hover-bg: linear-gradient(to bottom, rgba(255, 255, 255, 0.16), rgba(255, 255, 255, 0.08));
+  --button-hover-bg: linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.16),
+    rgba(255, 255, 255, 0.08)
+  );
   --divider-color: rgba(255, 255, 255, 0.2);
   --npm-package-bg: rgba(0, 0, 0, 0.15);
   --npm-error: #ff9999;
 }
 
 :root[data-theme='light'] {
+  color-scheme: light;
   --frame-bg-start: #f5f7fb;
   --frame-bg-end: #e8eff8;
   --frame-text: #0f172a;
@@ -241,7 +271,12 @@ summary {
   cursor: pointer;
   font-weight: 500;
   color: var(--link-color);
-  outline: none;
+}
+
+summary:focus-visible {
+  outline: 2px solid var(--link-color);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
 
 a {

@@ -50,6 +50,57 @@ export const reconcileSettingsInPlace = (value: RosiSettings) => {
   }
 };
 
+/**
+ * Writes a value the renderer derived itself, such as a localStorage fallback. It is
+ * not a user edit, so no revision is bumped; the next save sends it as a change.
+ */
+export function applyDerivedSetting<K extends keyof RosiSettings>(key: K, value: RosiSettings[K]) {
+  const previous = settingsStore.reconcilingSettings;
+  settingsStore.reconcilingSettings = true;
+  try {
+    settingsStore.settings[key] = value;
+  } finally {
+    settingsStore.reconcilingSettings = previous;
+  }
+}
+
+/**
+ * Puts a snapshot back after a wizard or skip rollback. A rollback is not a user edit,
+ * so it bumps no revision. When the restored values equal the backend-confirmed state
+ * and no save is pending, nothing is unsaved, so the saved revision catches up.
+ */
+export function restoreSettingsWithoutRevision(snapshot: RosiSettings) {
+  const current = settingsStore.settings as unknown as Record<string, unknown>;
+  const source = snapshot as unknown as Record<string, unknown>;
+  const previous = settingsStore.reconcilingSettings;
+  settingsStore.reconcilingSettings = true;
+  try {
+    Object.keys(current).forEach((key) => {
+      if (!Object.prototype.hasOwnProperty.call(source, key)) delete current[key];
+    });
+    Object.assign(current, source);
+  } finally {
+    settingsStore.reconcilingSettings = previous;
+  }
+  const idle =
+    !settingsStore.settingsSaveInFlight &&
+    settingsStore.settingsSaveWaiters.length === 0 &&
+    !settingsStore.persistDebounceTimer;
+  if (idle && settingsStore.backendSettings) {
+    if (settingsValuesMatch(settingsStore.settings, settingsStore.backendSettings)) {
+      settingsStore.settingsSavedRevision = settingsStore.settingsRevision;
+    }
+  }
+}
+
+/**
+ * A newer ROSI owns settings.json, so this renderer's saves never reach disk. Lifecycle
+ * actions (close, restart, wizard finish) may proceed; saved-state actions are refused.
+ */
+export function newerVersionOwnsSettings(): boolean {
+  return settingsStore.lastSettingsSaveErrorCode === 'NEWER_VERSION';
+}
+
 const SAVED_FEEDBACK_MS = 4_000;
 let savedFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -213,8 +264,10 @@ export async function drainSettingsSaves() {
   const latestRevision = settingsStore.settingsRevision;
   // A newer ROSI owns settings.json: the file is preserved and the user was
   // told once. Callers proceed with the in-memory values.
-  const preserved = !saved && settingsStore.lastSettingsSaveErrorCode === 'NEWER_VERSION';
-  settleSettingsSaveWaiters(snapshotRevision, saved || preserved, latestRevision);
+  // Waiters get only the real result. Downloads and queue starts must not proceed on
+  // a save that never reached disk, because Rust would read the newer file.
+  const preserved = !saved && newerVersionOwnsSettings();
+  settleSettingsSaveWaiters(snapshotRevision, saved, latestRevision);
   if (rejectedMessage) {
     showSettingsSaveError(
       `This setting was not changed. ${rejectedMessage} Other settings were saved.`,
@@ -304,7 +357,9 @@ export function confirmInterruptActiveWork(action: string): Promise<boolean> {
 
 export async function flushBeforeRestart(action: string) {
   if (!(await confirmInterruptActiveWork(action))) return false;
-  return persistSettings({ immediate: true });
+  const saved = await persistSettings({ immediate: true });
+  // Restart and update install keep going when a newer ROSI owns the file, as close does.
+  return saved || newerVersionOwnsSettings();
 }
 
 export async function restartAfterSettingsFlush() {

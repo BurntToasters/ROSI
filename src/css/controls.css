@@ -75,7 +75,7 @@
 }
 
 .status-icon--warning {
-  color: var(--warning);
+  color: var(--warning-text);
 }
 
 .btn:hover:not(:disabled) {

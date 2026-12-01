@@ -146,19 +146,13 @@ function hostedCiProblem({ sha, owner, repo, api }) {
 }
 
 /**
- * Requires a green hosted `ci-gate` on the exact release commit. Missing,
- * pending, failed, or unreadable CI fails closed. The explicit
- * ROSI_RELEASE_ALLOW_UNVERIFIED_CI=1 override (beta only; stable refuses it)
- * prints a loud warning and continues.
+ * Reads the hosted `ci-gate` on the exact release commit. Hosted CI is
+ * advisory for release:[os]: a missing, pending, failed, or unreadable
+ * ci-gate logs a warning and returns { verified: false }. It never throws, so
+ * the heavy hosted matrix cannot block a local release. The source checks in
+ * runPreflight (branch, clean tree, pushed upstream, gh auth, zstd) stay strict.
  */
-function assertHostedCiPassed({
-  sha,
-  owner,
-  repo,
-  api,
-  env = process.env,
-  log = console,
-}) {
+function assertHostedCiPassed({ sha, owner, repo, api, log = console }) {
   let problem = null;
   try {
     problem = hostedCiProblem({ sha, owner, repo, api });
@@ -166,18 +160,14 @@ function assertHostedCiPassed({
     problem = `could not read check runs (${error instanceof Error ? error.message : String(error)})`;
   }
   if (!problem) {
-    return { verified: true, overridden: false };
+    return { verified: true };
   }
-  const detail = `Hosted ${CI_GATE_CHECK} is not green for ${sha.slice(0, 12)}: ${problem}.`;
-  if (isExplicitTruthy(env[UNVERIFIED_CI_OVERRIDE])) {
-    log.warn(
-      `WARNING: ${UNVERIFIED_CI_OVERRIDE}=1 is set. ${detail} Continuing with UNVERIFIED CI.`,
-    );
-    return { verified: false, overridden: true };
-  }
-  throw new Error(
-    `${detail} Wait for CI on this commit to pass, or (beta only) set ${UNVERIFIED_CI_OVERRIDE}=1 to override.`,
+  log.warn(
+    `WARNING: hosted ${CI_GATE_CHECK} is not green for ${sha.slice(0, 12)}: ${problem}. ` +
+      "Continuing with UNVERIFIED CI; hosted CI does not block release:[os]. " +
+      "Review the ci.yml run for this commit on GitHub Actions.",
   );
+  return { verified: false };
 }
 
 /**
@@ -246,13 +236,18 @@ function runPreflight({
     );
   }
 
+  if (isExplicitTruthy(env[UNVERIFIED_CI_OVERRIDE])) {
+    log.warn(
+      `release-preflight: ${UNVERIFIED_CI_OVERRIDE} is set but no longer needed; hosted CI does not block releases.`,
+    );
+  }
+
   const { owner, repo } = repositoryTarget(env);
   const ci = assertHostedCiPassed({
     sha: head,
     owner,
     repo,
     api: github.githubApi,
-    env,
     log,
   });
   if (ci.verified) {

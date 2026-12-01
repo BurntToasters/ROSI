@@ -193,6 +193,11 @@ export function noteQueueStoppedByUser() {
   if (queueController.queueRun.phase === 'running') queueController.queueRun.phase = 'stopping';
 }
 
+/** A stop the backend refused leaves the run going, so its drain must notify as usual. */
+export function undoQueueStoppedByUser() {
+  if (queueController.queueRun.phase === 'stopping') queueController.queueRun.phase = 'running';
+}
+
 /**
  * Tracks a queue run from the snapshots alone and sends one notification when
  * it drains on its own: a downloading item was seen, then nothing is
@@ -230,7 +235,8 @@ function observeQueueRun(queue: RosiQueueItem[]) {
   run.phase = 'idle';
   const outcomes = Array.from(run.outcomes.values());
   run.outcomes.clear();
-  if (!notify || !settingsStore.settings.notifications) return;
+  // A run that finished nothing (for example, it was cleared) has no counts to report.
+  if (!notify || outcomes.length === 0 || !settingsStore.settings.notifications) return;
   const completed = outcomes.filter((status) => status === 'completed').length;
   const failed = outcomes.length - completed;
   void api.showNotification({
@@ -251,7 +257,7 @@ export function renderQueue(queue: RosiQueueItem[]) {
   // for the unlock in syncQueueActionBusyState.
   const panelFocusWanted = queueController.focusPanelOnRender;
   const panelLocked = queueController.queueActionLocks > 0;
-  renderQueueRows(
+  const focusApplied = renderQueueRows(
     queue,
     { queueList: refs.queueList, queueSection: refs.queueSection, queueCount: refs.queueCount },
     {
@@ -260,6 +266,7 @@ export function renderQueue(queue: RosiQueueItem[]) {
       focusPanelRequested: panelFocusWanted && !panelLocked,
       focusPanelControl: refs.queueUrlInput,
       retryQueueItem: async (id: string) => {
+        if (refuseDuringQueueAction()) return;
         queueController.focusQueueItemId = id;
         const endQueueAction = beginQueueAction();
         try {
@@ -294,6 +301,7 @@ export function renderQueue(queue: RosiQueueItem[]) {
         }
       },
       reorderQueueItem: async (id: string, direction: 'up' | 'down') => {
+        if (refuseDuringQueueAction()) return;
         queueController.focusQueueItemId = id;
         const endQueueAction = beginQueueAction();
         try {
@@ -348,6 +356,7 @@ export function renderQueue(queue: RosiQueueItem[]) {
       },
       rowErrorFor,
       removeFromQueue: async (id: string) => {
+        if (refuseDuringQueueAction()) return;
         // Focus moves to the Remove control of the next row, else the previous
         // row, else the queue panel's URL input. Downloading rows have no Remove.
         const queue = queueController.currentQueue;
@@ -386,10 +395,27 @@ export function renderQueue(queue: RosiQueueItem[]) {
       },
     }
   );
-  queueController.focusQueueItemId = null;
-  queueController.focusQueueAction = null;
-  queueController.focusPanelOnRender = false;
-  if (panelFocusWanted && panelLocked) queueController.panelFocusPending = true;
+  if (panelFocusWanted && panelLocked) {
+    queueController.panelFocusPending = true;
+    queueController.focusPanelOnRender = false;
+  }
+  // A pending target waits for a render that can show it. While an action holds the
+  // lock, an unrelated update that does not apply it leaves it in place.
+  if (focusApplied || queueController.queueActionLocks === 0) {
+    queueController.focusQueueItemId = null;
+    queueController.focusQueueAction = null;
+    queueController.focusPanelOnRender = false;
+  }
+}
+
+/**
+ * Row actions wait for the queue action in flight, the same as the panel controls.
+ * Returns true, after saying so, when the action must not start.
+ */
+function refuseDuringQueueAction(): boolean {
+  if (queueController.queueActionLocks === 0) return false;
+  setQueueStatusMessage('Wait for the current queue action to finish.');
+  return true;
 }
 
 /** Drops a pending focus move after a removal failed, so it cannot apply later. */

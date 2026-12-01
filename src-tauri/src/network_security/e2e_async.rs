@@ -244,22 +244,25 @@ fn run_capacity_phase(
     }
     let at_capacity = guard.shared.metrics.snapshot();
 
+    // Queue every pending client first, then wait once for the full count. Waiting
+    // after each client lets a loaded machine spend longer than the proxy's
+    // admission timeout filling the queue, so the earliest clients expire before
+    // the last ones arrive and the count never reaches the limit.
     let mut pending = Vec::with_capacity(MAX_PENDING_PROXY_CLIENTS);
     for index in 0..MAX_PENDING_PROXY_CLIENTS {
         let mut client = connect_e2e_client(proxy_address)?;
         client
             .write_all(connect_request.as_bytes())
             .map_err(|error| format!("could not queue E2E client {index}: {error}"))?;
-        let expected_pending = index + 1;
-        if !wait_for_proxy_metrics(&guard.shared.metrics, Duration::from_secs(2), |snapshot| {
-            snapshot.pending_admissions >= expected_pending
-        }) {
-            return Err(format!(
-                "pending admission queue stopped at {} of {MAX_PENDING_PROXY_CLIENTS}",
-                guard.shared.metrics.snapshot().pending_admissions
-            ));
-        }
         pending.push(client);
+    }
+    if !wait_for_proxy_metrics(&guard.shared.metrics, Duration::from_secs(3), |snapshot| {
+        snapshot.pending_admissions >= MAX_PENDING_PROXY_CLIENTS
+    }) {
+        return Err(format!(
+            "pending admission queue stopped at {} of {MAX_PENDING_PROXY_CLIENTS}",
+            guard.shared.metrics.snapshot().pending_admissions
+        ));
     }
 
     let mut overload = connect_e2e_client(proxy_address)?;

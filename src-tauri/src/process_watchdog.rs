@@ -30,6 +30,11 @@ pub const GRACE_PERIOD: Duration = Duration::from_secs(5);
 const CLEAN_EXIT: &[u8] = b"q";
 const MAX_LINE: usize = 32;
 const MAX_GROUPS: usize = 4096;
+/// The pipe is non-blocking, so a full pipe reports `WouldBlock`. The watchdog
+/// drains it continuously, so a bounded wait keeps the message instead of
+/// dropping it. The caller logs the error if the wait is exhausted.
+const WRITE_RETRY_ATTEMPTS: u32 = 100;
+const WRITE_RETRY_PAUSE: Duration = Duration::from_millis(5);
 
 // ROSI side.
 
@@ -77,7 +82,10 @@ pub fn register_group(pgid: u32) -> io::Result<()> {
     send(format!("+{pgid}\n").as_bytes())
 }
 
-/// Tells the watchdog a child process group has ended.
+/// Tells the watchdog a child process group has ended. A full pipe is retried
+/// for a bounded time (`WRITE_RETRY_ATTEMPTS`), and the error is returned if
+/// the message still cannot be written, so a stale group is never dropped
+/// silently.
 pub fn unregister_group(pgid: u32) -> io::Result<()> {
     send(format!("-{pgid}\n").as_bytes())
 }
@@ -98,6 +106,7 @@ fn send(message: &[u8]) -> io::Result<()> {
     let Some(pipe) = guard.as_ref() else {
         return Ok(());
     };
+    let mut blocked_attempts = 0;
     loop {
         // SAFETY: the descriptor stays open while `guard` holds the pipe, and
         // the buffer is valid for `message.len()` bytes.
@@ -110,10 +119,15 @@ fn send(message: &[u8]) -> io::Result<()> {
         };
         if written < 0 {
             let error = io::Error::last_os_error();
-            if error.kind() == io::ErrorKind::Interrupted {
-                continue;
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                io::ErrorKind::WouldBlock if blocked_attempts < WRITE_RETRY_ATTEMPTS => {
+                    blocked_attempts += 1;
+                    std::thread::sleep(WRITE_RETRY_PAUSE);
+                    continue;
+                }
+                _ => return Err(error),
             }
-            return Err(error);
         }
         // Writes up to PIPE_BUF are all or nothing, so a short write means the
         // pipe is not usable.

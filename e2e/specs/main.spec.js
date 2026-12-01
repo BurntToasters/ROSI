@@ -669,6 +669,56 @@ function boxShadows(selectors) {
   );
 }
 
+// Flat UI replaces raised shadows with a zero, transparent layer (U-H1) instead
+// of "none", because "none" cannot join a comma-separated shadow list. Accept
+// either form, but only when every layer is invisible: its color is fully
+// transparent, or its offsets, blur and spread are all zero.
+function splitShadowLayers(value) {
+  const layers = [];
+  let depth = 0;
+  let current = "";
+  for (const char of value) {
+    if (char === "(") depth += 1;
+    if (char === ")") depth -= 1;
+    if (char === "," && depth === 0) {
+      layers.push(current.trim());
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  if (current.trim()) layers.push(current.trim());
+  return layers;
+}
+
+function isInvisibleShadowLayer(layer) {
+  const color = layer.match(/rgba?\(([^)]*)\)/);
+  if (!color) return false;
+  const channels = color[1].split(",").map((part) => part.trim());
+  const alpha = channels.length === 4 ? Number.parseFloat(channels[3]) : 1;
+  const lengths = layer
+    .replace(color[0], " ")
+    .replace(/\binset\b/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((token) => Number.parseFloat(token));
+  if (lengths.some((length) => !Number.isFinite(length))) return false;
+  const transparent = alpha === 0;
+  const zeroGeometry =
+    lengths.length >= 2 &&
+    lengths.length <= 4 &&
+    lengths.every((length) => length === 0);
+  return transparent || zeroGeometry;
+}
+
+function hasNoVisibleShadow(value) {
+  if (value === "none") return true;
+  if (typeof value !== "string" || value === "missing") return false;
+  const layers = splitShadowLayers(value);
+  return layers.length > 0 && layers.every(isInvisibleShadowLayer);
+}
+
 describe("ROSI main window", () => {
   before(async () => {
     await $("#url").waitForExist({ timeout: 60_000 });
@@ -1053,7 +1103,7 @@ describe("ROSI main window", () => {
         () => boxShadows(selectors),
         "Flat UI control shadows",
         (shadows) =>
-          selectors.every((selector) => shadows[selector] === "none"),
+          selectors.every((selector) => hasNoVisibleShadow(shadows[selector])),
       );
       const flat = flatSample.snapshot;
       assert.equal(
@@ -1061,15 +1111,14 @@ describe("ROSI main window", () => {
         "true",
       );
       for (const selector of selectors) {
-        assert.equal(
-          flat[selector],
-          "none",
-          `${selector} kept a shadow in Flat UI (settled=${flatSample.readyAndStable}, observed=${JSON.stringify(flat)})`,
+        assert.ok(
+          hasNoVisibleShadow(flat[selector]),
+          `${selector} kept a visible shadow in Flat UI (settled=${flatSample.readyAndStable}, observed=${JSON.stringify(flat)})`,
         );
       }
       assert.ok(
         flatSample.readyAndStable,
-        `Flat UI control shadows did not settle to none: ${JSON.stringify(flat)}`,
+        `Flat UI control shadows did not settle to no visible shadow: ${JSON.stringify(flat)}`,
       );
 
       await setRenderedPreferences({ flatUi: false });

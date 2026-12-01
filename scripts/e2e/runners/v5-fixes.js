@@ -4,7 +4,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { REPO_ROOT } from "../../../e2e/helpers/profile.js";
 import { sha256 } from "../../../e2e/helpers/media-server.js";
-import { ARTIFACT_DIR, e2eChildEnv, relativeToRepo } from "../common.js";
+import {
+  ARTIFACT_DIR,
+  e2eChildEnv,
+  gitCommit,
+  relativeToRepo,
+} from "../common.js";
 import { caseSkipProblems } from "../manifest.js";
 import { verifyRunnerReport } from "../runner-report.js";
 import { pruneRunnerArtifacts } from "../prune-artifacts.js";
@@ -95,7 +100,39 @@ export function runV5FixesRunner(area, binary, ffmpeg) {
   });
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
-  return { ...result, binarySha256 };
+  return {
+    ...result,
+    binarySha256,
+    commit: gitCommit(),
+    version: packageVersion(),
+  };
+}
+
+function packageVersion() {
+  return JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  ).version;
+}
+
+/**
+ * The number of tests a WebdriverIO pass finished with a pass verdict, read
+ * from the executed-test lines wdio.conf.js appends. Zero when the file is
+ * missing or unreadable.
+ */
+export function executedTestCount(executedPath) {
+  if (!executedPath || !fs.existsSync(executedPath)) return 0;
+  return fs
+    .readFileSync(executedPath, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => {
+      try {
+        return JSON.parse(line);
+      } catch {
+        return null;
+      }
+    })
+    .filter((record) => record?.passed === true).length;
 }
 
 /**
@@ -172,8 +209,8 @@ export function findRunnerReport(
     };
   }
   // Network and persistence runners use different verdict keys; both count.
-  // Their embedded self-hash is not checked here: network and async-proxy
-  // hash their body before adding `passed`, and persistence writes a sidecar.
+  // Every runner hashes its own report, with `passed` included, so the same
+  // identity and self-hash checks apply to all of them.
   const problems = [];
   if (typeof expected.binarySha256 !== "string" || !expected.binarySha256) {
     problems.push(`${area.area} has no gate binary hash to verify against`);
@@ -183,7 +220,12 @@ export function findRunnerReport(
       label: area.area,
       verdict: true,
       binarySha256: expected.binarySha256 || undefined,
+      commit: expected.commit || undefined,
+      version: expected.version || undefined,
+      platform: expected.platform || undefined,
+      arch: expected.arch || undefined,
       startedAfter: gateStartedMs,
+      selfHash: true,
     }),
   );
   const skipped = reportedSkips(report);
@@ -254,7 +296,10 @@ export function v5AreaScenario(
     } else {
       const found = findRunnerReport(area, ARTIFACT_DIR, gateStartedMs, {
         binarySha256: runnerResult.binarySha256,
+        commit: runnerResult.commit,
+        version: runnerResult.version,
         platform,
+        arch: process.arch,
       });
       report = found.file ? relativeToRepo(found.file) : null;
       skippedCases = found.skipped ?? [];
@@ -266,6 +311,15 @@ export function v5AreaScenario(
     pass?.status !== "passed"
   ) {
     problems.push(pass?.reason ? `specs: ${pass.reason}` : "specs did not run");
+  } else if (
+    area.skipFiles.length === 0 &&
+    area.specs.length > 0 &&
+    pass?.status === "passed" &&
+    executedTestCount(pass.executedPath) === 0
+  ) {
+    // WebdriverIO exits 0 when its specs or grep select no test, so a green
+    // pass alone does not prove the area ran.
+    problems.push("specs ran no tests: the pass executed 0 passing tests");
   }
   // Runner-owned areas report their own files; only WebdriverIO passes write
   // shots and skip records to the pass results file. A spec that does not

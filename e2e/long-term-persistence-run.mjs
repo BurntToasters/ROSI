@@ -10,6 +10,8 @@ import {
   REPO_ROOT,
 } from "./helpers/profile.js";
 import { pruneRunnerArtifacts } from "../scripts/e2e/prune-artifacts.js";
+import { spawnSyncTree } from "../scripts/e2e/process-tree.js";
+import { cleanupProfile } from "../scripts/e2e/common.js";
 
 const artifactRoot = path.resolve(
   REPO_ROOT,
@@ -68,7 +70,10 @@ for (const source of sourceFiles) {
 }
 fs.writeFileSync(
   path.join(artifactRoot, "working-tree.patch"),
-  spawnSync("git", ["diff", "--binary", "HEAD"], { cwd: REPO_ROOT }).stdout,
+  spawnSync("git", ["diff", "--binary", "HEAD"], {
+    cwd: REPO_ROOT,
+    maxBuffer: 256 * 1024 * 1024,
+  }).stdout,
 );
 
 function newProfile(options) {
@@ -98,7 +103,9 @@ function run(mode, profile, expectedQueueCount) {
   );
   fs.mkdirSync(directory, { recursive: true });
   snapshot(profile, path.join(directory, "before"));
-  const result = spawnSync(
+  // spawnSyncTree stops the whole launch tree on timeout, so no WebDriver app
+  // outlives a timed-out launch.
+  const result = spawnSyncTree(
     process.execPath,
     [
       path.join(REPO_ROOT, "node_modules/@wdio/cli/bin/wdio.js"),
@@ -240,7 +247,10 @@ try {
     }).stdout.trim(),
     binarySha256: hash(fs.readFileSync(binary)),
     workingTreeDiffSha256: hash(
-      spawnSync("git", ["diff", "--binary", "HEAD"], { cwd: REPO_ROOT }).stdout,
+      spawnSync("git", ["diff", "--binary", "HEAD"], {
+        cwd: REPO_ROOT,
+        maxBuffer: 256 * 1024 * 1024,
+      }).stdout,
     ),
     sourceSha256: Object.fromEntries(
       sourceFiles.map((file) => [
@@ -276,8 +286,9 @@ try {
   console.log(
     `Long-term repair evidence: ${path.join(artifactRoot, "report.json")}`,
   );
-  for (const profile of profiles)
-    fs.rmSync(profile.profileDir, { recursive: true, force: true });
+  // cleanupProfile retries and never throws: a Windows EBUSY leaves the profile
+  // for OS cleanup instead of aborting the runner after the report is written.
+  for (const profile of profiles) cleanupProfile(profile.profileDir);
 }
 process.exitCode =
   observations.length === 15 &&

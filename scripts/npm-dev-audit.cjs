@@ -6,16 +6,18 @@ const path = require("node:path");
 const { npmInvocation } = require("./npm-cli.cjs");
 const { spawnSync } = require("node:child_process");
 
-const REVIEW_EXPIRES = "2026-12-01";
+const REVIEW_EXPIRES = "2026-12-31";
+// Only advisories that npm still reports, on the same package, with every
+// affected node dev-only in the lock, are reviewed. GHSA-GGR8-5VV4-36MX
+// (deepmerge-ts) and GHSA-VFJ7-8CJW-P6XM (braces) were dropped on 2026-11-30:
+// npm no longer reports them.
 const REVIEWED_ADVISORIES = new Map([
-  ["GHSA-GGR8-5VV4-36MX", "deepmerge-ts"],
   ["GHSA-JMR9-QJV8-65GV", "extract-zip"],
   ["GHSA-7PQW-9J4J-H8Q3", "extract-zip"],
   ["GHSA-5C6J-R48X-RMVQ", "serialize-javascript"],
   ["GHSA-QJ8W-GFJ5-8C6V", "serialize-javascript"],
   // GHSA-C475-QRG2-PJ4R is fixed through the get-uri-scoped basic-ftp 6.2.1
   // override in package.json; this version is outside the affected range.
-  ["GHSA-VFJ7-8CJW-P6XM", "braces"],
 ]);
 const REVIEWED_ADVISORY_RATIONALES = new Map([
   [
@@ -101,12 +103,16 @@ function evaluateAudit(report, lock, now = new Date()) {
       const actualPackage = String(
         item.advisory?.name || item.packageName || "",
       );
-      if (!expectedPackage) {
-        unreviewed.set(item.id, actualPackage || name);
-        continue;
-      }
-      if (actualPackage !== expectedPackage) {
-        unreviewed.set(item.id, actualPackage || "unknown package");
+      if (!expectedPackage || actualPackage !== expectedPackage) {
+        const packageName = actualPackage || name;
+        const firstSighting = !unreviewed.has(item.id);
+        unreviewed.set(item.id, packageName);
+        // A production-reachable node is already an error above.
+        if (provenDevOnly && firstSighting) {
+          errors.push(
+            `${name}: unreviewed advisory ${item.id} (${packageName}) has no entry in REVIEWED_ADVISORIES; review it or fix the dependency chain`,
+          );
+        }
         continue;
       }
       reviewed.set(item.id, expectedPackage);

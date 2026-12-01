@@ -236,6 +236,21 @@ pub fn command<P: AsRef<OsStr>>(
 struct ManagedState {
     status: Option<std::process::ExitStatus>,
     terminating: bool,
+    /// True while this child's process group is registered with the watchdog.
+    #[cfg(unix)]
+    watchdog_registered: bool,
+}
+
+#[cfg(unix)]
+impl ManagedState {
+    /// Removes the group from the watchdog once. Call it only while the group
+    /// leader is still unreaped or has just been reaped, so its PGID cannot be
+    /// reused by an unrelated process before the watchdog forgets it.
+    fn unregister_watchdog(&mut self, pgid: u32) {
+        if std::mem::take(&mut self.watchdog_registered) {
+            watchdog_unregister(pgid);
+        }
+    }
 }
 
 /// Shared child handle with a short polling gate around reaping. Tree
@@ -401,7 +416,7 @@ impl ManagedChild {
                     // is an orphaned helper and must not outlive the operation.
                     signal_group(self.child.id(), libc::SIGKILL);
                     // The group is dead and its leader still pins the PGID.
-                    watchdog_unregister(self.child.id());
+                    state.unregister_watchdog(self.child.id());
                 }
                 Some(self.child.wait()?)
             } else {
@@ -601,6 +616,8 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Arc<ManagedChild>> {
         state: Mutex::new(ManagedState {
             status: None,
             terminating: false,
+            #[cfg(unix)]
+            watchdog_registered: process_group,
         }),
         #[cfg(unix)]
         process_group,
@@ -627,6 +644,26 @@ fn watchdog_note(result: std::io::Result<()>) {
 #[cfg(unix)]
 fn watchdog_unregister(pgid: u32) {
     watchdog_note(crate::process_watchdog::unregister_group(pgid));
+}
+
+#[cfg(unix)]
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        let pid = self.child.id();
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.watchdog_registered {
+            return;
+        }
+        if state.status.is_none() {
+            // No waiter remains, so the group must not run unattended. The
+            // leader is still unreaped, which keeps the PGID from being reused.
+            signal_group(pid, libc::SIGKILL);
+        }
+        state.unregister_watchdog(pid);
+    }
 }
 
 #[cfg(unix)]
@@ -703,7 +740,7 @@ pub fn terminate_tree(child: &Arc<ManagedChild>) {
         if child.process_group {
             // Every branch above has killed the group or the leader, and the
             // unreaped leader still pins the PGID.
-            watchdog_unregister(pid);
+            state.unregister_watchdog(pid);
         }
         if let Ok(status) = child.child.wait() {
             state.status = Some(status);

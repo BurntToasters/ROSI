@@ -250,10 +250,15 @@ fn is_allowed_download_base(resolved: &Path) -> bool {
                     .any(|base| is_path_within(&real, base));
         }
     }
-    // An admin share of this machine (\\localhost\C$\...) is a local path.
+    // An admin share of this machine (\\localhost\C$\...) is a local path. Its
+    // real location is checked too, so 8.3 short names and junctions under the
+    // share cannot name a system folder.
     #[cfg(windows)]
     if let Some(local) = local_admin_share_path(resolved) {
-        if is_within_windows_system_dirs(&local) && !is_within_real_home(&local) {
+        let real_local = real_path_of_existing_ancestor(&local).unwrap_or_else(|| local.clone());
+        if [&local, &real_local].into_iter().any(|candidate| {
+            is_within_windows_system_dirs(candidate) && !is_within_real_home(candidate)
+        }) {
             return false;
         }
     }
@@ -286,7 +291,7 @@ fn real_path_of_existing_ancestor(path: &Path) -> Option<PathBuf> {
 /// UNC paths, and drive letters mapped to a network share. Device paths
 /// (`\\?\C:\`, `\\.\C:\`) are local.
 #[cfg(windows)]
-fn is_network_location(path: &Path) -> bool {
+pub(crate) fn is_network_location(path: &Path) -> bool {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     // DRIVE_REMOTE from Win32_System_WindowsProgramming, which ROSI does not enable.
@@ -315,6 +320,12 @@ fn is_network_location(path: &Path) -> bool {
     unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
 }
 
+/// Other platforms have no UNC or remote drive letters to refuse.
+#[cfg(not(windows))]
+pub(crate) fn is_network_location(_path: &Path) -> bool {
+    false
+}
+
 /// `\\localhost\C$\rest` (or any 127.x.x.x address, ::1, or this computer's
 /// name) as `C:\rest`, and `\\localhost\ADMIN$\rest` as `%SystemRoot%\rest`.
 /// The `\\.\UNC\` and `\\?\UNC\` forms are accepted too. Other UNC paths
@@ -325,20 +336,23 @@ fn local_admin_share_path(path: &Path) -> Option<PathBuf> {
     let text = path.to_string_lossy().replace('/', r"\");
     let unc = [r"\\?\UNC\", r"\\.\UNC\"]
         .iter()
-        .find_map(|prefix| text.strip_prefix(*prefix))
+        .find_map(|prefix| strip_prefix_ignore_ascii_case(&text, prefix))
         .or_else(|| text.strip_prefix(r"\\"))?;
     let mut parts = unc.splitn(3, '\\');
-    let host = parts.next()?;
+    let host_text = parts.next()?;
     let share = parts.next()?;
     let rest = parts.next().unwrap_or("");
+    // `localhost.` and `COMPUTER.` name the same machine as the bare name.
+    let host = host_text.trim_end_matches('.');
     let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
-    let is_local_host = ["localhost", "127.0.0.1", "::1", "[::1]", "."]
-        .iter()
-        .any(|name| host.eq_ignore_ascii_case(name))
+    let is_local_host = host_text == "."
+        || ["localhost", "127.0.0.1", "::1", "[::1]"]
+            .iter()
+            .any(|name| host.eq_ignore_ascii_case(name))
         || host
             .parse::<Ipv4Addr>()
             .is_ok_and(|address| address.is_loopback())
-        || (!computer.is_empty() && host.eq_ignore_ascii_case(&computer));
+        || (!computer.is_empty() && host.eq_ignore_ascii_case(computer.trim_end_matches('.')));
     if !is_local_host {
         return None;
     }
@@ -350,6 +364,14 @@ fn local_admin_share_path(path: &Path) -> Option<PathBuf> {
         return None;
     }
     Some(PathBuf::from(format!(r"{drive}:\{rest}")))
+}
+
+/// `strip_prefix` for an ASCII prefix that Windows spells in either case.
+#[cfg(windows)]
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
 }
 
 #[cfg(windows)]
@@ -620,6 +642,10 @@ pub fn validate_ffmpeg_path_shape(value: &str) -> Option<String> {
         .file_name()
         .map(|name| name.to_string_lossy().to_lowercase())
         .unwrap_or_default();
+    // Loaded settings are refused here, before any probe can reach a share.
+    if is_network_location(&resolved) {
+        return None;
+    }
     (base == "ffmpeg" || base == "ffmpeg.exe").then(|| resolved.to_string_lossy().into_owned())
 }
 

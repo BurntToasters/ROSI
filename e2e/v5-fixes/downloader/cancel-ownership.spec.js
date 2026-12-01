@@ -89,15 +89,19 @@ describe("V5 fix A2: cancel ownership", () => {
   let queueBytes;
   let manualBytes;
   let clipBytes;
+  let manualCBytes;
 
   before(async () => {
     queueBytes = deterministicBytes(SLOW_BYTES, "cancel-ownership:queue");
     manualBytes = deterministicBytes(SLOW_BYTES, "cancel-ownership:manual");
+    manualCBytes = deterministicBytes(SLOW_BYTES, "cancel-ownership:manual-c");
     clipBytes = deterministicBytes(FAST_BYTES, "cancel-ownership:clip");
     server = await startMediaServer({
       "/queue-item.mp4": { body: queueBytes, slow: true },
       "/manual-item.mp4": { body: manualBytes, slow: true },
       "/manual-b.mp4": { body: manualBytes, slow: true },
+      "/manual-c.mp4": { body: manualCBytes, slow: true },
+      "/manual-c2.mp4": { body: manualCBytes, slow: true },
       "/clip.mp4": { body: clipBytes },
     });
     await waitForAppReady();
@@ -256,5 +260,108 @@ describe("V5 fix A2: cancel ownership", () => {
         };
       },
     );
+  });
+  it("(c) a stale or unknown session id leaves the live manual download running", async () => {
+    const url = `${server.baseUrl}/manual-c.mp4`;
+    await check("stale session ids do not end a manual download", async () => {
+      assert.equal(
+        (await activityFor(url)).length,
+        0,
+        "manual URL already has activity before the manual start",
+      );
+      let started = null;
+      await browser.waitUntil(
+        async () => {
+          const response = await api("downloadVideo", {
+            url,
+            outputPath: downloads,
+            convertEnabled: false,
+            hookBrowser: false,
+            gpuAcceleration: false,
+          });
+          if (response.ok === true) started = response.data;
+          return response.ok === true;
+        },
+        {
+          timeout: 60_000,
+          interval: 500,
+          timeoutMsg: "manual download was never accepted",
+        },
+      );
+      assert.equal(started?.started, true);
+      await waitForRequest(
+        server,
+        "/manual-c.mp4",
+        "yt-dlp never requested the manual download",
+      );
+      // An id one below the live session belongs to no running session. The
+      // far id is outside anything ROSI has issued in this run.
+      await api("cancelDownload", started.sessionId - 1);
+      await api("cancelDownload", 987_654_321);
+      const outcomes = [];
+      for (let sample = 0; sample < CANCEL_OBSERVATION_SAMPLES; sample += 1) {
+        outcomes.push((await activityFor(url)).map((entry) => entry.outcome));
+        await browser.pause(CANCEL_OBSERVATION_INTERVAL_MS);
+      }
+      assert.deepEqual(
+        [...new Set(outcomes.map((list) => list.join("|")))],
+        [""],
+        `the stale-id cancel recorded an outcome: ${JSON.stringify(outcomes.at(-1))}`,
+      );
+      const entry = await waitForOutcome(
+        url,
+        "success",
+        120_000,
+        "the live manual download did not complete after stale-id cancels",
+      );
+      assert.ok(entry.outputPath, "completion is missing outputPath");
+      assert.equal(
+        sha256(fs.readFileSync(entry.outputPath)),
+        sha256(manualCBytes),
+      );
+      return {
+        staleSessionId: started.sessionId - 1,
+        liveSessionId: started.sessionId,
+        outcome: entry.outcome,
+      };
+    });
+  });
+
+  it("(c2) cancel with the live session id ends exactly that session", async () => {
+    const url = `${server.baseUrl}/manual-c2.mp4`;
+    await check("the live session id cancels its own download", async () => {
+      let started = null;
+      await browser.waitUntil(
+        async () => {
+          const response = await api("downloadVideo", {
+            url,
+            outputPath: downloads,
+            convertEnabled: false,
+            hookBrowser: false,
+            gpuAcceleration: false,
+          });
+          if (response.ok === true) started = response.data;
+          return response.ok === true;
+        },
+        {
+          timeout: 60_000,
+          interval: 500,
+          timeoutMsg: "second manual download was never accepted",
+        },
+      );
+      await waitForRequest(
+        server,
+        "/manual-c2.mp4",
+        "yt-dlp never requested the second manual download",
+      );
+      await api("cancelDownload", started.sessionId);
+      const entry = await waitForOutcome(
+        url,
+        "cancelled",
+        60_000,
+        "the live session id did not cancel its download",
+      );
+      return { outcome: entry.outcome, sessionId: started.sessionId };
+    });
   });
 });

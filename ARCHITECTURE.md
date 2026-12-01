@@ -52,6 +52,13 @@ split into focused modules:
 Commands return the same `{ ok, data } | { ok: false, error }` envelopes the v4
 Electron IPC used, so the renderer contract is unchanged.
 
+Three 5.1 command changes are typed in the generated IPC types. `cancel_download`
+takes an optional `sessionId`, so a stale cancel cannot stop a newer session.
+`check_for_updates` takes `{ manual? }`, and a refused check returns a
+`CheckRefusal` whose reason is `busy`, `dev-mode`, or `message`. `updater-status`
+events carry the check origin (`manual` or `background`). Details are in
+[IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md).
+
 Persisted state lives in the Tauri app data directory for `run.rosie.rosi`
 (`settings.json`, `download-queue.json`, `download-activity.json`,
 `download-stats.json`, `logs/rosi.log`).
@@ -117,6 +124,10 @@ normal loaders validate everything, and the result is recorded in
 builds. The release pipeline (`scripts/run-release.js`, `release-session.js`,
 `gpg-sign.js`, `ensure-draft-release.cjs`, `verify-release-draft.js`,
 `publish-release.cjs`) is shared with Zinnia; see [build-setup.md](build-setup.md).
+The local release commands check the source (branch, clean tree, pushed
+upstream) strictly, and only warn about hosted CI. Hosted CI runs fast checks on
+pushes and pull requests and the native E2E matrix only on manual dispatch
+(`.github/workflows/ci.yml`).
 
 The vendored `src-tauri/vendor/tauri-plugin-updater` carries install-safety
 patches, documented in `src-tauri/vendor/tauri-plugin-updater/PATCHES.md`.

@@ -82,3 +82,24 @@ browserChoice: "firefox" }` still passes no cookie arguments. Check
     `network/run.mjs`, which sets `ROSI_E2E_SPECS`. Run.mjs requires exactly 7
     passing preview-cookie observations, so a missing or skipped spec fails the
     area.
+
+## Beta.3 wave 2: IPv6 documentation range 3fff::/20 (ip_policy.rs)
+
+Covered by the `ipv6-documentation-literal` case in `network-policy.spec.js`.
+`is_public_ipv6` treats `3fff::/20` as non-public. The second 16-bit group must
+have its top four bits zero, so the mask is `0xf000`. The earlier `0xfff0` mask
+checked the wrong bits and let `3fff:0010::1` count as public. The case sends
+that literal to `getFormats` and `addToQueue`; both must stop at the URL
+pre-check, with no connection.
+
+1. `3fff:0010::1` (second group `0x0010`): non-public with `0xf000`. Check:
+   `getFormats` returns `INVALID_URL`, and the queue adds nothing and skips one.
+2. The boundary `3fff:0fff::1` (top four bits of the second group zero): also
+   non-public. NOT run; the case uses the documented example.
+3. `3fff:1000::1` (outside `/20`): must be treated as public by the mask. NOT
+   run: it would reach the network and the result would depend on the host's
+   connectivity, so the control is not safe to run here.
+4. The same rule for the address policy matrix (`policyMatrix.addresses`) is
+   covered by the existing `address-policy-matrix` case, which uses the
+   product's fixed table. That table is not changed here.
+5. Windows: IPv6 literal handling is the same code; no Windows run here.

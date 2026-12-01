@@ -36,7 +36,6 @@ export function refuseDuringQueueRun(): boolean {
   if (hint instanceof HTMLElement) {
     hint.textContent = QUEUE_RUNNING_REASON;
     hint.dataset.tone = 'blocked';
-    hint.hidden = false;
     if (queueReasonTimer !== null) clearTimeout(queueReasonTimer);
     queueReasonTimer = setTimeout(() => {
       queueReasonTimer = null;

@@ -15,6 +15,7 @@ import {
   sha256,
   startMediaServer,
 } from "./helpers/media-server.js";
+import { cleanupProfile } from "../scripts/e2e/common.js";
 
 if (process.platform === "win32") {
   throw new Error(
@@ -763,7 +764,6 @@ const mediaRoutes = {
   "/trigger-cancel-tree.mp4": { file: tone },
   "/large-output.mp4": { file: tone },
   "/force-gpu-fail.webm": { file: vp8, contentType: "video/webm" },
-  "/cancel-probe.webm": { file: vp8, contentType: "video/webm" },
   "/vp8.webm": { file: vp8, contentType: "video/webm" },
   "/list.html": {
     body: Buffer.from(
@@ -1144,6 +1144,7 @@ try {
     path.join(artifactDir, "repair-report.json"),
     `${JSON.stringify(report, null, 2)}\n`,
   );
-  fs.rmSync(profile.profileDir, { recursive: true, force: true });
+  // Never throws, so a locked Windows profile cannot skip the exit code below.
+  cleanupProfile(profile.profileDir);
 }
 process.exitCode = exitCode === 0 ? 0 : 1;

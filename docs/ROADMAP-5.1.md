@@ -14,11 +14,41 @@ Check acceptance criteria against evidence from the change that produces it.
 Where a plan adds a dependency, the change must be approved on its own; this
 roadmap does not add one.
 
+## 5.1.0 scope status
+
+This table is the release-scope view. It follows the deferred list in the 5.1.0
+action plan. "In 5.1.0" means the change is in the source tree of this release
+candidate; it does not mean platform proof exists (see
+[IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md)). Nothing here is shipped until
+5.1.0 is released.
+
+| #   | Item                                                   | In 5.1.0                                                                                                | Deferred to                                                                                                                                                        |
+| --- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Split renderer engine into feature modules             | Feature modules in `src/engine/` and `src/engine/bind/`; ES imports (B6)                                | 5.1.x: `initializeRenderer` factory and TS circular-import refactor                                                                                                |
+| 2   | Typed command layer, generated IPC types               | `commands.ts`, generated `ipc-types.ts`, and the bug-driven IPC changes listed in IMPLEMENTATION-5.1.md | 5.1.x: method list of `RosiRendererApi` generated from `commands.ts`; larger TS-to-Rust migrations                                                                 |
+| 3   | Serde enums and typed IPC structs                      | Settings enums (5.0.0-beta.4)                                                                           | 5.1.x / 5.2: typed IPC structs in place of `serde_json::Value`; `SaveSettingsOutcome`, activity partial DTO, playlist URL heuristic, Preset CRUD, `get_app_info()` |
+| 4   | Replace downloader and queue locks with a state thread | Coordinator and session owner (B7); the globals are removed                                             | Full-gate proof at HEAD on every required platform                                                                                                                 |
+| 5   | Async proxy relay on the Tokio runtime                 | Tokio relay in `network_security_async.rs` (256 active, 128 pending)                                    | 5.1.x: `DnsResolverPool` rewrite (blocking threads and 25 ms poll in `network_security.rs`)                                                                        |
+| 6   | Regroup E2E suites by feature                          | `e2e/suites.json`, `--group` selection, and `scenarioGroups` in reports                                 | 5.1.x: rename of the 12 `ui-polish` `*audit*` files; trimming `scripts/test-e2e.js` under 800 lines                                                                |
+| 7   | Centralize user-facing strings                         | Not in 5.1.0                                                                                            | Beyond 5.1                                                                                                                                                         |
+| 8   | macOS sidecar entitlements                             | Not in 5.1.0; `entitlements.sidecar.plist` exists but is not used                                       | 5.1.x / 5.2: pipeline redesign (see ARCHITECTURE.md)                                                                                                               |
+| 9   | Signed yt-dlp-only update channel                      | Not in 5.1.0                                                                                            | Beyond 5.1                                                                                                                                                         |
+| 10  | Dual-key updater support                               | Not in 5.1.0                                                                                            | Beyond 5.1                                                                                                                                                         |
+| 11  | Deno end of life                                       | Not a 5.1.0 change. Deno code remains and is tracked in ARCHITECTURE.md                                 | Replace the Deno pieces when yt-dlp chooses a runtime                                                                                                              |
+| 12  | Flathub or a hosted Flatpak repository                 | Sideloaded Flatpak packaging remains in the required Linux x64 release scope                            | Beyond 5.1 (new hosting); Linux arm64 also beyond 5.1                                                                                                              |
+
+Also deferred from the 5.1.0 plan, and not roadmap items: rebuilding
+`BurntToasters/ffmpeg-static-builds` as a trimmed or shared-library FFmpeg
+(5.1.x / 5.2, see [FFMPEG-SIZE-5.1.md](FFMPEG-SIZE-5.1.md)); the macOS privileged
+root-install redesign (`S-M8`); and Linux `PR_SET_PDEATHSIG` as a verified
+feature. The code in `process_util.rs` already requests PDEATHSIG, but no Linux
+run has proved it.
+
 ## 1. Split the renderer engine into feature modules
 
 **Status (2026-11-07): partial implementation present.** Feature logic lives in
 `src/engine/`, and per-feature event binding in `src/engine/bind/`.
-`src/rosiEngine.ts` is 439 lines and still defines `initializeRenderer`
+`src/rosiEngine.ts` is 502 lines (checked at e0e2a0f plus the working tree) and still defines `initializeRenderer`
 (line 101). No `window.rosiModules` reference remains in `src/`; the modules are
 ES imports (see B6). The extraction is useful existing work, but
 the acceptance criteria below are not all met. No completion is claimed here.
@@ -430,16 +460,32 @@ updater gate requires a manual reinstall for the same reason.
 
 ## Deferred to 5.1.x
 
-These items are not required for 5.1.0. They are planned for 5.1.x and have not
-started. The proof gaps for the accepted milestones are in
+These items are not required for 5.1.0. The 5.1.0 action plan defers them to
+5.1.x or 5.2, and none has started unless a note below says otherwise. The proof
+gaps for the accepted milestones are in
 [IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md).
+
+- **5.1.x / 5.2:** trimmed or shared-library FFmpeg rebuild; larger
+  TS-to-Rust migrations (`get_app_info()`, Preset CRUD,
+  `reset_settings_section()`, OS notifications in Rust, `SaveSettingsOutcome`,
+  activity partial DTO, playlist URL heuristic); `DnsResolverPool` rewrite;
+  macOS `entitlements.sidecar.plist` pipeline redesign, macOS privileged
+  root-install redesign (`S-M8`), and Linux `PR_SET_PDEATHSIG` as a verified
+  feature; `.url-input-container` flex-well rewrite, dead CSS and HTML class
+  sweeps, TS circular-import and `initializeRenderer` factory refactor, renaming
+  the 12 `ui-polish` `*audit*` files, and trimming `scripts/test-e2e.js` under
+  800 lines.
+- **Beyond 5.1:** an independent yt-dlp update channel, updater key rotation,
+  new Flatpak hosting, Linux arm64, and major product features (see
+  IMPLEMENTATION-5.1.md).
 
 ### Open follow-ups from the 5.1 audit plan
 
 These items came from the audit plan that previously lived in `plan.md`. Each
-was checked against source at HEAD `8e32e90`. HEAD is now `306ecf5`, so recheck an
-item against current source before relying on it. Items already done in source were
-dropped, and no results from these checks are claimed as passing evidence.
+was checked against source at HEAD `8e32e90`, then at `306ecf5`. HEAD is now
+`e0e2a0f`, so recheck an item against current source before relying on it. Items
+already done in source were dropped, and no results from these checks are
+claimed as passing evidence.
 
 - **Full-gate evidence at HEAD.** Run `npm run test:all -- --require-clean-proof`
   on macOS arm64, Windows x64, Windows arm64, and Linux x64. Each required
@@ -453,7 +499,9 @@ dropped, and no results from these checks are claimed as passing evidence.
   mode the Reset-All modal click and the close-flow scenario in `main.spec.js`
   have failed. Either make background mode reliable, or require
   `ROSI_E2E_FOREGROUND=1` for release evidence and state that in `e2e/README.md`
-  and `docs/RELEASE-STABLE.md`.
+  and `docs/RELEASE-STABLE.md`. `docs/RELEASE-STABLE.md` now requires the release
+  record to name the window mode that produced the evidence. Choosing between the
+  two options is still open.
 - **ui-polish triage (workstream D0): triage done, one row open.** The audit
   recorded 4 of 8 failing assertions in background mode and 5 of 8 in foreground
   mode on `6f244bd`. Each row is classified in
@@ -472,13 +520,18 @@ dropped, and no results from these checks are claimed as passing evidence.
   (`MINIMAL_SETTINGS_VERSION` and the object beside it) keeps a hand-written
   settings object used only when `get_default_settings` fails. Keep it as a
   documented fallback or remove it.
-- **Downloader split (workstream B10).** `src-tauri/src/downloader.rs` is 1,710
-  lines on 2026-11-14 (uncommitted tree), down from 3,207. Conversion, publication, and session ownership already
-  live in `downloader/`. The rest of the split is not a 5.1.0 blocker.
+- **Downloader split (workstream B10).** `src-tauri/src/downloader.rs` is 2,190
+  lines at e0e2a0f plus the working tree (3,207 at the audit, 1,710 on
+  2026-11-14 in an earlier uncommitted tree). Conversion, publication, and
+  session ownership already live in `downloader/`. The rest of the split is not
+  a 5.1.0 blocker and is deferred to 5.1.x.
 
 ### B7: Finish coordinator ownership (roadmap item 4)
 
-**Precondition.** The full gate, `npm run test:all -- --require-clean-proof`,
+**Status: done in source (parts A and B), included in 5.1.0.** Full-gate proof at
+HEAD on every required platform is still outstanding.
+
+**Precondition (historical).** The full gate, `npm run test:all -- --require-clean-proof`,
 must be green on every required platform (macOS 15 and newer, Linux x64,
 Windows x64, and Windows arm64) before this change starts. Today it is green
 only on macOS arm64. Before the port, write failure-mode rows for

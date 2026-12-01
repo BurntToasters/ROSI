@@ -10,6 +10,16 @@ export function getPlaylistMode(): 'current' | 'all' | 'range' {
   return value === 'all' || value === 'range' ? value : 'current';
 }
 
+// Marks both range inputs invalid for assistive tech. aria-describedby on the
+// inputs points at the inline error, which carries the message.
+function setRangeInvalid(invalid: boolean) {
+  for (const input of [refs.playlistRangeStart, refs.playlistRangeEnd]) {
+    if (!input) continue;
+    if (invalid) input.setAttribute('aria-invalid', 'true');
+    else input.removeAttribute('aria-invalid');
+  }
+}
+
 export function syncPlaylistRangeVisibility() {
   refs.playlistRangeFields?.classList.toggle('hidden', getPlaylistMode() !== 'range');
 }
@@ -17,6 +27,7 @@ export function syncPlaylistRangeVisibility() {
 export function resetPlaylistScope() {
   refs.playlistScope?.classList.add('hidden');
   if (refs.playlistScopeError) refs.playlistScopeError.textContent = '';
+  setRangeInvalid(false);
   const currentRadio = document.querySelector<HTMLInputElement>(
     'input[name="playlist-scope"][value="current"]'
   );
@@ -42,11 +53,13 @@ export function showPlaylistScope(itemCount: number | null) {
 export function validatePlaylistSelection():
   { ok: true; selection: RosiPlaylistSelection } | { ok: false; message: string } {
   if (!refs.playlistScope || refs.playlistScope.classList.contains('hidden')) {
+    setRangeInvalid(false);
     return { ok: true, selection: { mode: 'current' } };
   }
   const mode = getPlaylistMode();
   if (mode !== 'range') {
     if (refs.playlistScopeError) refs.playlistScopeError.textContent = '';
+    setRangeInvalid(false);
     return { ok: true, selection: { mode } };
   }
   const start = Number(refs.playlistRangeStart?.value);
@@ -60,9 +73,11 @@ export function validatePlaylistSelection():
   ) {
     const message = `Enter a playlist range using whole numbers from 1 to ${MAX_PLAYLIST_INDEX}, with the first value no larger than the second.`;
     if (refs.playlistScopeError) refs.playlistScopeError.textContent = message;
+    setRangeInvalid(true);
     return { ok: false, message };
   }
   if (refs.playlistScopeError) refs.playlistScopeError.textContent = '';
+  setRangeInvalid(false);
   return { ok: true, selection: { mode: 'range', start, end } };
 }
 
@@ -116,6 +131,7 @@ export function applyPlaylistSelectionToRadios(playlist: RosiPlaylistSelection |
   }
   syncPlaylistRangeVisibility();
   if (refs.playlistScopeError) refs.playlistScopeError.textContent = '';
+  setRangeInvalid(false);
 }
 
 export function isPlaylistScopeVisible() {

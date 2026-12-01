@@ -83,7 +83,7 @@ delays, so both modes use the same waits.
 | `download-process-targeted.spec.js` via `run-download-process.mjs`  | Download and process (captions, sidecars, GPU, playlists)                         | Same runner with `ROSI_REPAIRS_SPEC`, verified report (macOS and Linux)         |
 | `download-session.spec.js` via `download-session-run.mjs`           | Download and process (artwork, queue drain)                                       | Runner, `result.json` verified under `e2e/artifacts/audit4-repairs/`            |
 | `platform-probes/probes.spec.js` via `run-probes.mjs`               | Security (`--security`), renderer (`--ui`), process termination (`--termination`) | Four launches, one per mode, macOS only. Every `invariantPassed` must be `true` |
-| `renderer-dom-checks/run.cjs`                                       | Renderer and updater (jsdom, no app)                                              | Node runner, all 15 checks must pass                                            |
+| `renderer-dom-checks/run.cjs`                                       | Renderer and updater (jsdom, no app)                                              | Node runner, all 15 checks must pass, and the two E-H7 guards must pass         |
 | `e2e/v5-fixes/<area>/*.spec.js` (no `run.mjs` in the area)          | Whatever the area covers                                                          | WebdriverIO pass per area, one fresh profile each                               |
 | `e2e/v5-fixes/<area>/run.mjs` and the specs it drives               | Whatever the area covers                                                          | Runner only, after the build; verified report (see below)                       |
 | `e2e/v5-fixes/network/run.mjs`                                      | Security and network policy                                                       | Runner, `report.json` under `e2e/artifacts/v5-fixes-network/`                   |
@@ -195,6 +195,81 @@ result is inferred from existing E2E report files.
   so earlier runs are kept and told apart by mtime.
 - Runner specs run with `ROSI_E2E_SPECS=./v5-fixes/<area>/<spec>`. WebdriverIO
   resolves that pattern relative to `e2e/`, the directory of the config file.
+
+### Wave 3 renderer and UI coverage
+
+- `e2e/v5-fixes/ui-polish/wave3-renderer.spec.js` (WebdriverIO pass, the
+  `ui-polish` area) covers the Wave 3 renderer fixes with 15 scenarios: stale
+  cancelled starts (E-H1), preset request keys and popover focus (E-H2), Ask
+  Every Time and the saved folder (E-H4), the effective-options summary (E-H5),
+  wizard save failure and newer settings (E-H8), the drained queue notice after a
+  refused Clear, Caps Lock shortcuts, the chrome inert and status-region checks,
+  settings sections, the licenses Flat UI mirror, and in-place queue progress.
+  Its inventory is `wave3-renderer.failure-modes.md` beside it. Each run writes
+  `e2e/artifacts/v5-fixes-ui-polish/<stamp>-wave3-renderer-<pid>/report.json` with
+  a `.sha256` sidecar. `wave3-a11y-settings-search` is expected to fail: on macOS
+  the search still matches a platform-hidden GPU option through its visible
+  Conversion row. That is a product finding, not an allowed skip.
+- `renderer-dom-checks/updater.cjs` adds the E-H7 busy-refusal and
+  background-status results (jsdom). `run.cjs` gates them as two `guards`
+  (`updater-busy-refusal-immediate`, `updater-background-status-keeps-manual-check`)
+  that set a nonzero exit status. They sit outside the 15-entry `checks` list
+  because the gate's renderer count is fixed in
+  `scripts/e2e/runners/renderer-dom-checks.js`. `renderer-dom-checks/preview.cjs` now asserts
+  the cancel-and-supersede contract for E-H3: changing the URL cancels the
+  in-flight lookup and previews the new URL without waiting, and a late reply for
+  the old URL does not overwrite the new preview.
+- `state-updater.spec.js`, "keeps the app open when a renderer close flush
+  outlives its deadline", now asserts the expired-close rejection without a
+  webview modal. The rejection is observed through the bridge wrapper, not a
+  modal.
+- Measured on the local Mac arm64 machine, focused run
+  (`ROSI_E2E_ONLY=./v5-fixes/ui-polish/wave3-renderer.spec.js npm run test:e2e`):
+  total **32.3 s**, WebdriverIO pass **23.5 s**, incremental build **7.6 s**. The
+  renderer DOM runner took **5.6 s**.
+
+### Beta.3 backend coverage (Wave 2 fixes and A8/C6/A11 specs)
+
+- `v5-fixes/downloader/run.mjs`: `process-watchdog` (A8) SIGKILLs ROSI during a
+  slow download and checks the yt-dlp process group with `ps` (macOS and Linux;
+  win32 is allowed to skip). `appimage-sweep` (C6) is Linux only; macOS and
+  Windows record allowed skips. `cancel-ownership.spec.js` cases (c) and (c2)
+  cover a stale and a live `cancel_download({sessionId})`.
+- `v5-fixes/queue-coordinator/cancel-records.spec.js`: concurrent cancel and
+  clear, double cancel, clear before cancel, a cancel after a newer run starts,
+  and six sampled cancels right after start (the Attempt->start window is not
+  forced; the spec logs how many samples had a yt-dlp request before cancel).
+- `v5-fixes/platform/app-bundle-refusal.spec.js`: `open_file_location` refuses
+  bundle folders on macOS (missing child, case, symlink, seven extensions, a
+  middle component). Linux and Windows record allowed skips.
+- `v5-fixes/media-dispatch/ffmpeg-path-fallback.spec.js`: a directory, a
+  non-executable file, and a symlink to a non-runnable target fall back and
+  still succeed (Windows records an allowed skip).
+- `v5-fixes/typed-formats/stdout-truncation.spec.js`: a listing and a video info
+  over 10 MB are refused as truncated; a small listing is the control.
+- `v5-fixes/download-options/audio-and-progress.spec.js`: an explicit audio
+  format ID with `audioOnly` still extracts MP3; job-progress flags match
+  plain, MP3 and extraction requests; no GPU status for MP3 or M4A conversions.
+- `v5-fixes/updater-engine/cancelled-busy.spec.js` (CB8): a check while a live
+  transfer holds the engine is refused with reason `busy`, and the refused check
+  emits no status. The earlier expectation (`null`) predated the Busy variant.
+- `v5-fixes/network/network-policy.spec.js`: `3fff:0010::1` is refused as
+  `INVALID_URL` by `getFormats` and `addToQueue` (the observation count in
+  `network/run.mjs` is now 4).
+
+Not covered by any spec yet (see each area's `failure-modes.md`): the A11a
+flush at exit (`v5-fixes/lifecycle-flush` has an inventory only; a spec that
+exits the app cannot be ended cleanly by the WebDriver teardown), the oversize
+`settings.json` refusal (the persistence runner would need a new seed, and its
+launch count is asserted by `scripts/e2e-runners.test.mjs`), Deno install
+concurrency, the 255-byte caption cap, the `WARNING:` stdout fallback, and every
+Windows-only item in the Wave 2 notes.
+
+Measured focused runs on the local Mac arm64 machine (`ROSI_E2E_ONLY`, WebDriver
+pass times from the run logs): cancel-records 1.9 s, app-bundle-refusal 1 s,
+updater cancelled-busy 2.6 s, media-dispatch ffmpeg-path-fallback 14 s,
+typed-formats stdout-truncation 26.9 s, download-options audio-and-progress
+29.4 s. The downloader runner ran as a standalone runner after a fresh E2E build.
 
 ### Manual verifiers and probes (not in the gate)
 

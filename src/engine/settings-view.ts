@@ -5,7 +5,7 @@ import { bindExternalLink as bindExternalLinkTo } from '../modules/settings';
 import { refreshEffectiveOptionsSummary, UI_MESSAGES } from './messages';
 import { isModalActive, modalQueue, showModal } from './overlays';
 import { refs } from './refs';
-import { persistSettings, settingsStore } from './settings-store';
+import { applyDerivedSetting, persistSettings, settingsStore } from './settings-store';
 import { applyFlatUi, applyTheme, updateBackgroundAnimation } from './theme';
 import { openExternalLink, toggleAdvancedUI, updateConsoleVisibility } from './ui-helpers';
 import { api } from '../api';
@@ -96,7 +96,8 @@ export const updateUIFromSettings = () => {
       typeof settingsStore.settings.flatUi === 'boolean'
         ? settingsStore.settings.flatUi
         : localStorage.getItem('rosi-flat-ui') === 'true';
-    settingsStore.settings.flatUi = isFlat;
+    // A derived value is not a user edit, so it must not make the settings unsaved.
+    applyDerivedSetting('flatUi', isFlat);
     refs.flatUiToggle.checked = isFlat;
     applyFlatUi(isFlat);
   }
@@ -286,24 +287,35 @@ export function applySettingsSearch(rawQuery: string) {
     );
   }
 
+  // Clear the previous filter first, so the layout checks below see only what the
+  // platform and build hide.
+  refs.settingsSections.forEach((section) => {
+    section.classList.remove('search-hidden');
+    section.querySelectorAll<HTMLElement>('.search-hidden').forEach((child) => {
+      child.classList.remove('search-hidden');
+    });
+  });
+
   let matches = 0;
   refs.settingsSections.forEach((section) => {
+    // A row the platform or build hides is never searched, so it cannot make an
+    // empty section appear.
     const controls = Array.from(
       section.querySelectorAll<HTMLElement>('.setting-row, .settings-btn')
-    );
+    ).filter((control) => !isExcludedFromSearch(control, section));
+    const titleElement = section.querySelector<HTMLElement>('.settings-section-title');
+    const title = (titleElement ? visibleTextOf(titleElement) : '').toLowerCase();
+    const titleMatches = title.includes(query);
     let sectionMatches = false;
     controls.forEach((control) => {
-      const isMatch = (control.textContent || '').toLowerCase().includes(query);
+      // Text inside hidden descendants (a hidden sub-control, a platform-only note)
+      // is not on screen, so it never counts as a match.
+      const isMatch = titleMatches || visibleTextOf(control).toLowerCase().includes(query);
       control.classList.toggle('search-hidden', !isMatch);
       if (isMatch) sectionMatches = true;
     });
-    const title = (
-      section.querySelector('.settings-section-title')?.textContent || ''
-    ).toLowerCase();
-    if (title.includes(query)) {
-      sectionMatches = true;
-      controls.forEach((control) => control.classList.remove('search-hidden'));
-    }
+    // A section with no visible rows is empty, even when its title matches.
+    if (controls.length === 0) sectionMatches = false;
     section.classList.toggle('search-hidden', !sectionMatches);
     if (sectionMatches) {
       matches += 1;
@@ -322,6 +334,40 @@ export function applySettingsSearch(rawQuery: string) {
         ? 'No settings match your search.'
         : `${matches} ${matches === 1 ? 'section matches' : 'sections match'} your search.`;
   }
+}
+
+/**
+ * True when the platform or build hides the control. Collapsed sections only shrink
+ * through max-height, so a collapsed row still counts as visible here.
+ */
+/** Whether the element itself is hidden from the page, by attribute, class or display. */
+function isHiddenElement(element: HTMLElement): boolean {
+  if (element.hidden || element.classList.contains('hidden')) return true;
+  return window.getComputedStyle(element).display === 'none';
+}
+
+/** The text a user can read in the element: text under hidden descendants is skipped. */
+function visibleTextOf(root: HTMLElement): string {
+  const parts: string[] = [];
+  const collect = (parent: Node) => {
+    parent.childNodes.forEach((child) => {
+      if (child.nodeType === Node.TEXT_NODE) {
+        parts.push(child.textContent ?? '');
+      } else if (child instanceof HTMLElement && !isHiddenElement(child)) {
+        collect(child);
+      }
+    });
+  };
+  collect(root);
+  return parts.join(' ');
+}
+
+function isExcludedFromSearch(control: HTMLElement, section: HTMLElement): boolean {
+  for (let node: HTMLElement | null = control; node; node = node.parentElement) {
+    if (isHiddenElement(node)) return true;
+    if (node === section) break;
+  }
+  return false;
 }
 
 export const setSettingsSectionCollapsed = (header: HTMLElement, collapsed: boolean) => {

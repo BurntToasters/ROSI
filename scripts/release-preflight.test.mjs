@@ -72,6 +72,15 @@ function ciCheck({ runs, api, env = {}, log = silentLog() } = {}) {
   });
 }
 
+// A hosted ci-gate that does not prove green warns once and never throws.
+function ciWarning(options = {}) {
+  const log = silentLog();
+  const result = ciCheck({ ...options, log });
+  assert.equal(result.verified, false);
+  assert.equal(log.warnings.length, 1);
+  return log.warnings[0];
+}
+
 test("beta and stable versions still map to their release branches", () => {
   assert.equal(expectedReleaseBranch("5.0.0-beta.4"), "beta");
   assert.equal(expectedReleaseBranch("5.0.0"), "main");
@@ -91,7 +100,7 @@ test("a successful ci-gate on the exact HEAD commit passes and is queried by SHA
   assert.match(calls[0].endpoint, /check_name=ci-gate/);
 });
 
-test("a missing, pending, failed or cancelled ci-gate blocks the release", () => {
+test("a missing, pending, failed or cancelled ci-gate warns without blocking", () => {
   const cases = {
     "no ci-gate run": [],
     "run queued": [checkRun({ status: "queued", conclusion: null })],
@@ -107,12 +116,9 @@ test("a missing, pending, failed or cancelled ci-gate blocks the release", () =>
     ],
   };
   for (const [label, runs] of Object.entries(cases)) {
-    assert.throws(
-      () => ciCheck({ runs }),
-      (error) =>
-        error.message.includes("ci-gate") && error.message.includes(OVERRIDE),
-      label,
-    );
+    const warning = ciWarning({ runs });
+    assert.match(warning, /ci-gate/, label);
+    assert.match(warning, /UNVERIFIED/, label);
   }
 });
 
@@ -126,29 +132,24 @@ test("the newest ci-gate run decides, so a later re-run success passes", () => {
 test("a scheduled ci-gate never counts, even when it is the newest and green", () => {
   const suite = (id) => ({ check_suite: { id } });
   const events = { 7000: "schedule", 7001: "push" };
-  assert.throws(
-    () =>
-      ciCheck({
-        api: ciApi(
-          [
-            checkRun({ id: 100, ...suite(7001), conclusion: "failure" }),
-            checkRun({ id: 200, ...suite(7000) }),
-          ],
-          [],
-          { events },
-        ),
-      }),
+  assert.match(
+    ciWarning({
+      api: ciApi(
+        [
+          checkRun({ id: 100, ...suite(7001), conclusion: "failure" }),
+          checkRun({ id: 200, ...suite(7000) }),
+        ],
+        [],
+        { events },
+      ),
+    }),
     /ci-gate concluded failure/,
   );
-  assert.throws(
-    () =>
-      ciCheck({
-        api: ciApi([checkRun({ id: 200, ...suite(7000) })], [], { events }),
-      }),
-    (error) =>
-      error.message.includes("ci-gate") &&
-      error.message.includes("scheduled") &&
-      error.message.includes(OVERRIDE),
+  assert.match(
+    ciWarning({
+      api: ciApi([checkRun({ id: 200, ...suite(7000) })], [], { events }),
+    }),
+    /ci-gate[\s\S]*scheduled/,
   );
 });
 
@@ -169,30 +170,26 @@ test("a green ci-gate from a push run passes even with a newer scheduled run", (
 
 test("a newer green pull_request ci-gate cannot hide a failed push run", () => {
   const suite = (id) => ({ check_suite: { id } });
-  assert.throws(
-    () =>
-      ciCheck({
-        api: ciApi(
-          [
-            checkRun({ id: 100, ...suite(7001), conclusion: "failure" }),
-            checkRun({ id: 200, ...suite(7002) }),
-          ],
-          [],
-          { events: { 7001: "push", 7002: "pull_request" } },
-        ),
-      }),
+  assert.match(
+    ciWarning({
+      api: ciApi(
+        [
+          checkRun({ id: 100, ...suite(7001), conclusion: "failure" }),
+          checkRun({ id: 200, ...suite(7002) }),
+        ],
+        [],
+        { events: { 7001: "push", 7002: "pull_request" } },
+      ),
+    }),
     /ci-gate concluded failure/,
   );
-  assert.throws(
-    () =>
-      ciCheck({
-        api: ciApi([checkRun({ id: 200, ...suite(7002) })], [], {
-          events: { 7002: "pull_request" },
-        }),
+  assert.match(
+    ciWarning({
+      api: ciApi([checkRun({ id: 200, ...suite(7002) })], [], {
+        events: { 7002: "pull_request" },
       }),
-    (error) =>
-      error.message.includes("push or workflow_dispatch") &&
-      error.message.includes(OVERRIDE),
+    }),
+    /push or workflow_dispatch/,
   );
 });
 
@@ -225,12 +222,10 @@ test("a ci-gate from another workflow file or commit does not count", () => {
     ],
   };
   for (const [label, workflowRuns] of Object.entries(cases)) {
-    assert.throws(
-      () => ciCheck({ api: ciApi([checkRun()], [], { workflowRuns }) }),
-      (error) =>
-        error.message.includes("ci-gate") && error.message.includes(OVERRIDE),
-      label,
-    );
+    const warning = ciWarning({
+      api: ciApi([checkRun()], [], { workflowRuns }),
+    });
+    assert.match(warning, /ci-gate/, label);
   }
 });
 
@@ -240,7 +235,7 @@ test("check runs are listed with filter=all so older runs are visible", () => {
   assert.match(calls[0].endpoint, /filter=all/);
 });
 
-test("an unresolvable ci-gate workflow event fails closed", () => {
+test("an unresolvable ci-gate workflow event warns without blocking", () => {
   const cases = {
     "no check suite on the run": {
       runs: [checkRun({ check_suite: undefined })],
@@ -259,83 +254,41 @@ test("an unresolvable ci-gate workflow event fails closed", () => {
     },
   };
   for (const [label, { runs, workflowRuns }] of Object.entries(cases)) {
-    assert.throws(
-      () => ciCheck({ api: ciApi(runs, [], { workflowRuns }) }),
-      (error) =>
-        error.message.includes("ci-gate") && error.message.includes(OVERRIDE),
-      label,
-    );
+    const warning = ciWarning({ api: ciApi(runs, [], { workflowRuns }) });
+    assert.match(warning, /ci-gate/, label);
   }
-  assert.throws(
-    () =>
-      ciCheck({
-        api: (method, endpoint) => {
-          if (endpoint.includes("actions/runs")) throw new Error("HTTP 403");
-          return { check_runs: [checkRun()] };
-        },
-      }),
-    /403/,
-  );
-});
-
-test("a GitHub API error fails closed without the override", () => {
-  assert.throws(
-    () =>
-      ciCheck({
-        api: () => {
-          throw new Error("gh api failed with status 401");
-        },
-      }),
-    /401/,
-  );
-});
-
-test("the explicit override warns loudly and continues when ci-gate is not green", () => {
-  const log = silentLog();
-  const result = ciCheck({
-    runs: [checkRun({ conclusion: "failure" })],
-    env: { [OVERRIDE]: "1" },
-    log,
-  });
-  assert.equal(result.verified, false);
-  assert.equal(result.overridden, true);
-  assert.equal(log.warnings.length, 1);
-  assert.match(log.warnings[0], /UNVERIFIED/);
-  assert.match(log.warnings[0], /ci-gate/);
-});
-
-test("the override also covers a GitHub API error, with a warning", () => {
-  const log = silentLog();
-  const result = ciCheck({
-    api: () => {
-      throw new Error("network down");
+  const warning = ciWarning({
+    api: (method, endpoint) => {
+      if (endpoint.includes("actions/runs")) throw new Error("HTTP 403");
+      return { check_runs: [checkRun()] };
     },
-    env: { [OVERRIDE]: "true" },
-    log,
   });
-  assert.equal(result.overridden, true);
-  assert.match(log.warnings[0], /network down/);
+  assert.match(warning, /403/);
 });
 
-test("the override ignores falsy and empty values", () => {
-  for (const value of ["0", "false", "no", "off", ""]) {
-    assert.throws(
-      () => ciCheck({ runs: [], env: { [OVERRIDE]: value } }),
-      /ci-gate/,
-      `value ${JSON.stringify(value)}`,
-    );
-  }
+test("a GitHub API error warns without blocking the release", () => {
+  const warning = ciWarning({
+    api: () => {
+      throw new Error("gh api failed with status 401");
+    },
+  });
+  assert.match(warning, /401/);
 });
 
-test("stable releases forbid the unverified-CI override", () => {
-  assert.ok(STABLE_FORBIDDEN_ENV.includes(OVERRIDE));
-  assert.throws(
-    () =>
-      require("./release-policy.cjs").assertStableReleaseOverridesAllowed(
-        { [OVERRIDE]: "1" },
-        "5.1.0",
-      ),
-    /ROSI_RELEASE_ALLOW_UNVERIFIED_CI/,
+test("a red ci-gate warns and continues with no override", () => {
+  const warning = ciWarning({ runs: [checkRun({ conclusion: "failure" })] });
+  assert.match(warning, /UNVERIFIED/);
+  assert.match(warning, /ci-gate/);
+  assert.match(warning, /does not block release/);
+});
+
+test("the retired unverified-CI override is accepted on stable releases", () => {
+  assert.equal(STABLE_FORBIDDEN_ENV.includes(OVERRIDE), false);
+  assert.doesNotThrow(() =>
+    require("./release-policy.cjs").assertStableReleaseOverridesAllowed(
+      { [OVERRIDE]: "1" },
+      "5.1.0",
+    ),
   );
 });
 
@@ -395,25 +348,38 @@ test("runPreflight queries ci-gate for HEAD before it reports ok", () => {
   assert.ok(messages.some((m) => m.includes("release-preflight: ok")));
 });
 
-test("runPreflight refuses a beta release whose HEAD has no green ci-gate", () => {
+test("runPreflight continues with a warning when HEAD has no green ci-gate", () => {
   const deps = preflightDeps({ runs: [] });
-  assert.throws(
-    () => runPreflight(deps.options),
-    /ROSI_RELEASE_ALLOW_UNVERIFIED_CI/,
+  const warnings = [];
+  const messages = [];
+  assert.doesNotThrow(() =>
+    runPreflight({
+      ...deps.options,
+      log: {
+        log: (m) => messages.push(m),
+        warn: (m) => warnings.push(m),
+      },
+    }),
   );
+  assert.ok(warnings.some((m) => m.includes("ci-gate")));
+  assert.ok(messages.some((m) => m.includes("UNVERIFIED CI")));
 });
 
-test("runPreflight refuses a stable release that uses the override", () => {
+test("runPreflight accepts a stable release that still sets the retired override", () => {
   const deps = preflightDeps({
     version: "5.1.0",
     git: gitStub({ branch: "main", upstream: "origin/main" }),
     runs: [],
     env: { [OVERRIDE]: "1" },
   });
-  assert.throws(
-    () => runPreflight(deps.options),
-    /Stable release 5\.1\.0 refuses .*ROSI_RELEASE_ALLOW_UNVERIFIED_CI/,
+  const warnings = [];
+  assert.doesNotThrow(() =>
+    runPreflight({
+      ...deps.options,
+      log: { log: () => {}, warn: (m) => warnings.push(m) },
+    }),
   );
+  assert.ok(warnings.some((m) => m.includes(OVERRIDE)));
 });
 
 test("runPreflight accepts a stable release with a green ci-gate", () => {

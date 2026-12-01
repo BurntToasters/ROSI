@@ -1,5 +1,5 @@
 diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/Cargo.toml b/Cargo.toml
---- a/Cargo.toml	2026-11-18 10:37:46
+--- a/Cargo.toml	2006-07-23 18:21:28
 +++ b/Cargo.toml	2026-11-18 10:36:35
 @@ -187,6 +187,10 @@
  [target.'cfg(target_os = "macos")'.dependencies.tar]
@@ -416,8 +416,8 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
 +}
 diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/appimage_install.rs b/src/appimage_install.rs
 --- a/src/appimage_install.rs	1969-12-31 16:00:00
-+++ b/src/appimage_install.rs	2026-10-19 10:10:44
-@@ -0,0 +1,1115 @@
++++ b/src/appimage_install.rs	2026-11-30 12:46:02
+@@ -0,0 +1,1111 @@
 +// The AppImage helpers are compiled for macOS only because the shared module
 +// list includes it; their callers are Linux and BSD only. Keep dead_code quiet there.
 +#![cfg_attr(target_os = "macos", allow(dead_code))]
@@ -425,7 +425,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
 +use std::{
 +    fs::{self, Metadata, OpenOptions},
 +    io::{self, Write},
-+    os::unix::fs::{MetadataExt, PermissionsExt},
++    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
 +    path::{Path, PathBuf},
 +    sync::atomic::{AtomicU64, Ordering},
 +};
@@ -981,14 +981,10 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
 +            ".tauri-appimage-update-{}-{sequence}",
 +            std::process::id()
 +        ));
-+        match fs::create_dir(&path) {
-+            Ok(()) => {
-+                if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
-+                    let _ = fs::remove_dir(&path);
-+                    return Err(error);
-+                }
-+                return Ok(path);
-+            }
++        // Created with mode 0o700 in the mkdir call itself, so the directory is
++        // never visible with a wider mode (no chmod after create).
++        match fs::DirBuilder::new().mode(0o700).create(&path) {
++            Ok(()) => return Ok(path),
 +            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
 +            Err(error) => return Err(error),
 +        }
@@ -1534,7 +1530,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
 +    }
 +}
 diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/commands.rs b/src/commands.rs
---- a/src/commands.rs	2026-11-18 10:37:46
+--- a/src/commands.rs	2006-07-23 18:21:28
 +++ b/src/commands.rs	2026-10-17 23:54:00
 @@ -46,6 +46,7 @@
      timeout: Option<u64>,
@@ -1553,7 +1549,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      let updater = builder.build()?;
      let update = updater.check().await?;
 diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/error.rs b/src/error.rs
---- a/src/error.rs	2026-11-18 10:37:46
+--- a/src/error.rs	2006-07-23 18:21:28
 +++ b/src/error.rs	2026-10-17 23:54:00
 @@ -89,6 +89,9 @@
      /// The package manager could not install the downloaded Linux package.
@@ -1567,8 +1563,8 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      InvalidUpdaterFormat,
 diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/install_safety.rs b/src/install_safety.rs
 --- a/src/install_safety.rs	1969-12-31 16:00:00
-+++ b/src/install_safety.rs	2026-11-07 21:44:44
-@@ -0,0 +1,1120 @@
++++ b/src/install_safety.rs	2026-11-30 13:00:38
+@@ -0,0 +1,1125 @@
 +// Copyright 2019-2023 Tauri Programme within The Commons Conservancy
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-License-Identifier: MIT
@@ -2236,6 +2232,11 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
 +                    .prefix(".rosi-update-staging-")
 +                    .tempdir_in(parent)?;
 +                copy_dir_all(src, staging.path())?;
++                // The tempdir is created 0700. Give the staged root the source
++                // root's mode before it becomes `dst`, or the installed bundle
++                // root keeps 0700. Set after the copy, so a read-only source
++                // mode cannot block the copy itself.
++                std::fs::set_permissions(staging.path(), std::fs::metadata(src)?.permissions())?;
 +                std::fs::rename(staging.path(), dst)?;
 +                let _ = std::fs::remove_dir_all(src);
 +                Ok(())
@@ -2690,7 +2691,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
 +    }
 +}
 diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs	2026-11-18 10:37:46
+--- a/src/lib.rs	2006-07-23 18:21:28
 +++ b/src/lib.rs	2026-10-17 23:54:00
 @@ -31,6 +31,7 @@
  mod commands;
@@ -2792,8 +2793,8 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
                  Ok(())
              })
 diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/updater.rs b/src/updater.rs
---- a/src/updater.rs	2026-11-18 10:37:46
-+++ b/src/updater.rs	2026-11-07 21:44:44
+--- a/src/updater.rs	2006-07-23 18:21:28
++++ b/src/updater.rs	2026-11-30 12:45:55
 @@ -22,7 +22,7 @@
  };
  use semver::Version;
@@ -3138,7 +3139,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
              ShellExecuteW(
                  std::ptr::null_mut(),
                  w!("open"),
-@@ -1042,12 +1190,16 @@
+@@ -1042,17 +1190,22 @@
                  std::ptr::null(),
                  SW_SHOW,
              )
@@ -3161,7 +3162,14 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      }
  
      fn updater_parameters(&self, updater_type: &WindowsUpdaterType) -> OsString {
-@@ -1219,113 +1371,36 @@
+         let install_mode = self.context.config.install_mode();
+-        let current_args = &self.context.current_exe_args[1..];
++        // ROSI: `.get(1..)` instead of `[1..]`, so empty args cannot panic.
++        let current_args = self.context.current_exe_args.get(1..).unwrap_or_default();
+ 
+         match updater_type {
+             WindowsUpdaterType::Nsis { .. } => {
+@@ -1219,113 +1372,36 @@
      }
  
      fn install_appimage(&self, bytes: &[u8]) -> Result<()> {
@@ -3300,7 +3308,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      fn install_deb(&self, bytes: &[u8]) -> Result<()> {
          // First verify the bytes are actually a .deb package
          if !infer::archive::is_deb(bytes) {
-@@ -1333,7 +1408,7 @@
+@@ -1333,7 +1409,7 @@
              return Err(Error::InvalidUpdaterFormat);
          }
  
@@ -3309,7 +3317,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      }
  
      fn install_rpm(&self, bytes: &[u8]) -> Result<()> {
-@@ -1341,29 +1416,43 @@
+@@ -1341,29 +1417,43 @@
          if !infer::archive::is_rpm(bytes) {
              return Err(Error::InvalidUpdaterFormat);
          }
@@ -3366,7 +3374,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
                  }
                  // If write fails, continue to next temp location
              }
-@@ -1377,68 +1466,78 @@
+@@ -1377,68 +1467,78 @@
          &self,
          pkg_path: &Path,
          install_cmd: &str,
@@ -3492,7 +3500,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
          }
  
          Err(Error::AuthenticationFailed)
-@@ -1446,34 +1545,105 @@
+@@ -1446,34 +1546,105 @@
  
      fn install_with_sudo(
          &self,
@@ -3609,7 +3617,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
  /// MacOS
  #[cfg(target_os = "macos")]
  impl Update {
-@@ -1484,143 +1654,182 @@
+@@ -1484,146 +1655,186 @@
      /// │          └── ...
      /// └── ...
      fn install_inner(&self, bytes: &[u8]) -> Result<()> {
@@ -3913,8 +3921,13 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
 +            Err(err) => return Err(err.into()),
          }
  
-         let _ = std::process::Command::new("touch")
-@@ -1631,115 +1840,388 @@
+-        let _ = std::process::Command::new("touch")
++        // ROSI: absolute path, so a PATH lookup cannot pick another `touch`.
++        let _ = std::process::Command::new("/usr/bin/touch")
+             .arg(&self.extract_path)
+             .status();
+ 
+@@ -1631,115 +1842,388 @@
      }
  }
  
@@ -4384,7 +4397,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
  }
  
  /// Gets the base target string used by the updater. If bundle type is available it
-@@ -1985,49 +2467,7 @@
+@@ -1985,49 +2469,7 @@
          .collect()
  }
  
@@ -4434,7 +4447,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
  trait PathExt {
      fn wrap_in_quotes(&self) -> Self;
  }
-@@ -2116,13 +2556,13 @@
+@@ -2116,13 +2558,13 @@
  
      // A throwaway key pair generated with `tauri signer generate`, and the signature of the
      // payload `test` made with `tauri signer sign --app-version 2.0.0`.
@@ -4451,7 +4464,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
          base64::engine::general_purpose::STANDARD.encode(value)
      }
  
-@@ -2344,15 +2784,22 @@
+@@ -2344,15 +2786,22 @@
          assert!(restored.context.config.require_signed_version);
      }
  
@@ -4477,7 +4490,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
          let update = builder()
              .executable_path(&appimage)
              .build()
-@@ -2363,12 +2810,9 @@
+@@ -2363,12 +2812,9 @@
          (dir, appimage, update)
      }
  
@@ -4491,7 +4504,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      }
  
      #[cfg(all(target_os = "linux", feature = "zip"))]
-@@ -2389,11 +2833,12 @@
+@@ -2389,11 +2835,12 @@
      #[cfg(target_os = "linux")]
      fn appimage_install_rejects_a_payload_that_is_not_an_appimage() {
          let (_dir, appimage, update) = appimage_update();
@@ -4506,7 +4519,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      }
  
      #[test]
-@@ -2402,7 +2847,6 @@
+@@ -2402,7 +2849,6 @@
          use std::os::unix::fs::PermissionsExt;
  
          let (_dir, appimage, update) = appimage_update();
@@ -4514,7 +4527,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
          update.install_appimage(&new_appimage()).unwrap();
          assert_eq!(std::fs::read(&appimage).unwrap(), new_appimage());
          assert_eq!(
-@@ -2429,7 +2873,7 @@
+@@ -2429,7 +2875,7 @@
              update.install_appimage(&compressed_appimage("readme.txt", b"hello")),
              Err(Error::BinaryNotFoundInArchive)
          ));
@@ -4523,7 +4536,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      }
  
      #[test]
-@@ -2441,7 +2885,7 @@
+@@ -2441,7 +2887,7 @@
              update.install_appimage(b"\x1f\x8b\x08\x00 compressed AppImage"),
              Err(Error::InvalidUpdaterFormat)
          ));
@@ -4532,7 +4545,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      }
  }
  
-@@ -2501,280 +2945,122 @@
+@@ -2501,280 +2947,122 @@
          assert!(verify_signed_version(comment, "2024-01-02", true).is_err());
      }
  
@@ -4907,7 +4920,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHE
      #[cfg(windows)]
      fn it_wraps_correctly() {
          use super::PathExt;
-@@ -2875,5 +3161,589 @@
+@@ -2875,5 +3163,589 @@
          for (orig, escaped) in cases.iter().zip(cases_escaped) {
              assert_eq!(escape_nsis_current_exe_arg(OsStr::new(orig)), escaped);
          }

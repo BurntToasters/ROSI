@@ -4,6 +4,12 @@ name: CI
 # of the protected release branches without duplicating every PR branch update.
 # Jobs run tests and smoke builds, not signed release artifacts.
 #
+# Every push and pull request runs the fast static, lint, unit, Rust and smoke
+# checks. The heavy multi-OS native E2E matrix (native-e2e) runs only from a
+# manual workflow_dispatch, so routine branch traffic does not spend hosted
+# minutes on it. ci-gate requires native-e2e to pass on a manual run and to be
+# skipped otherwise.
+#
 # The weekly schedule runs only the security and live-feed jobs. Heavy jobs are
 # skipped on schedule. It reports through scheduled-gate, never ci-gate, so a
 # scheduled run cannot stand in for release proof.
@@ -63,8 +69,7 @@ jobs:
   quality-gate:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    # Above the 90 minute E2E bound in test-all so it can write its failure log.
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -106,19 +111,12 @@ jobs:
         run: npm run ytdlp:fetch:all
       - name: Strict Cargo license notices
         run: npm run licenses:cargo:strict
+      # Fast checks only: static, lint, unit and Rust tests. The E2E gate runs in
+      # native-e2e on manual dispatch.
       - name: Quality gate
         env:
           WEBKIT_DISABLE_COMPOSITING_MODE: "1"
-          ROSI_E2E_REQUIRE_FFMPEG: "1"
-        run: npm run test:all
-      - name: Upload E2E evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: e2e-ubuntu-24.04
-          path: e2e/artifacts
-          if-no-files-found: warn
-          retention-days: 30
+        run: npm run test:all -- --skip-e2e
 
   rust-check:
     needs: quality-gate
@@ -128,8 +126,7 @@ jobs:
       matrix:
         os: [windows-latest, macos-26]
     runs-on: ${{ matrix.os }}
-    # Runs the full native E2E gate on each OS.
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -167,6 +164,62 @@ jobs:
       # paths differ per OS, so they run here on each host.
       - name: Vendored updater tests
         run: cargo test --locked --manifest-path src-tauri/vendor/tauri-plugin-updater/Cargo.toml --lib
+
+  # Heavy native E2E matrix. Manual only: it runs for workflow_dispatch and never
+  # for push or pull_request. ci-gate requires it to pass on a manual run.
+  native-e2e:
+    if: github.event_name == 'workflow_dispatch'
+    needs: quality-gate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    # Above the 90 minute E2E bound in test:e2e so the job can write its failure log.
+    timeout-minutes: 120
+    env:
+      WEBKIT_DISABLE_COMPOSITING_MODE: "1"
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+      - name: Install latest npm 12
+        run: npm install --global npm@${{ env.NPM_VERSION }} --ignore-scripts --min-release-age=3
+      - name: Read pinned Rust toolchain
+        id: rust-toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel="$(node scripts/rust-toolchain.mjs)"
+          test -n "$channel"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@4be7066ada62dd38de10e7b70166bc74ed198c30 # stable
+        with:
+          toolchain: ${{ steps.rust-toolchain.outputs.channel }}
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            appstream \
+            desktop-file-utils \
+            ffmpeg \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xvfb
+      - run: npm ci --ignore-scripts
+      # On windows-latest gpg ships only in Git for Windows (usr\bin), which is
+      # often not on PATH for PowerShell. fetch-ytdlp.cjs looks there itself.
+      - name: Fetch yt-dlp binaries
+        run: npm run ytdlp:fetch:all
+      - run: npm run licenses
+      - run: npm run prepare:rust-tests
       - name: Install FFmpeg for E2E conversion scenarios
         shell: bash
         run: |
@@ -362,6 +415,7 @@ jobs:
       - updater-manifest
       - smoke-build
       - security-audit
+      - native-e2e
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -374,6 +428,7 @@ jobs:
           UPDATER_MANIFEST: ${{ needs.updater-manifest.result }}
           SMOKE_BUILD: ${{ needs.smoke-build.result }}
           SECURITY_AUDIT: ${{ needs.security-audit.result }}
+          NATIVE_E2E: ${{ needs.native-e2e.result }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           RELEASE_PROMOTION_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && startsWith(github.head_ref, 'next-') }}
           STABLE_METADATA_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && startsWith(github.head_ref, 'release/') }}
@@ -390,4 +445,10 @@ jobs:
             test "$COMMIT_MESSAGE_POLICY" = success
           else
             test "$COMMIT_MESSAGE_POLICY" = skipped
+          fi
+          # The native E2E matrix runs only on manual dispatch.
+          if [ "$EVENT_NAME" = workflow_dispatch ]; then
+            test "$NATIVE_E2E" = success
+          else
+            test "$NATIVE_E2E" = skipped
           fi

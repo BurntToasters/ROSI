@@ -111,6 +111,69 @@ const clickModalButton = (label) => {
 
 (async () => {
   updater.setupAutoUpdater(async () => true);
+  await turn();
+
+  // E-H7 (Wave 3): a manual check while an update download is active is
+  // refused at once. The renderer shows the refusal toast and never starts
+  // the 30 s check timer, so no "Update Check Timed Out" modal can follow.
+  const bodyText = () => w.document.body.textContent;
+  const checkButton = w.document.getElementById("checkUpdateBtn");
+  const checkInvocationsBefore = commandsNamed("check_for_updates").length;
+  updater.showUpdateBanner();
+  // The check button's handler is bound by the download bindings, which this
+  // harness does not run, so the check is started directly.
+  void updater.checkForUpdates();
+  await until(
+    () => bodyText().includes("An update is already downloading."),
+    "the busy refusal toast did not appear",
+  );
+  const busyRefusal = {
+    toastShown: bodyText().includes("An update is already downloading."),
+    buttonLoading: checkButton.classList.contains("loading"),
+    checkInvocationsAdded:
+      commandsNamed("check_for_updates").length - checkInvocationsBefore,
+  };
+  // The refusal must not open a modal later either. This is a negative
+  // window: the 30 s timeout would fire far beyond it, so one second is
+  // enough to show that no modal was queued by the refused check.
+  await new Promise((resolve) => setTimeout(resolve, 1000));
+  busyRefusal.modalActiveAfterWindow =
+    w.document.getElementById("app-modal")?.classList.contains("active") ===
+    true;
+  updater.hideUpdateBanner();
+
+  // E-H7 (Wave 3): a background-origin result never ends the manual check.
+  // The manual check's own result (origin "manual") does.
+  void updater.checkForUpdates();
+  await until(
+    () => checkButton.classList.contains("loading"),
+    "the manual check did not start",
+  );
+  emit("updater-status", {
+    status: "not-available",
+    version: "5.0.0-beta.2",
+    isBeta: false,
+    origin: "background",
+  });
+  await turn();
+  const backgroundKeepsManualCheck = {
+    buttonLoadingAfterBackground: checkButton.classList.contains("loading"),
+  };
+  emit("updater-status", {
+    status: "not-available",
+    version: "5.0.0-beta.2",
+    isBeta: false,
+    origin: "manual",
+  });
+  await until(
+    () => !checkButton.classList.contains("loading"),
+    "the manual result did not end the manual check",
+  );
+  backgroundKeepsManualCheck.buttonLoadingAfterManual =
+    checkButton.classList.contains("loading");
+  if (w.document.getElementById("app-modal")?.classList.contains("active")) {
+    clickModalButton("OK");
+  }
 
   // Channel change: the renderer forwards the channel; Rust saves and revalidates it.
   updater.notifyUpdateChannelChanged("auto");
@@ -194,6 +257,8 @@ const clickModalButton = (label) => {
   console.log(
     JSON.stringify(
       {
+        busyRefusal,
+        backgroundKeepsManualCheck,
         channelForwarded,
         firstPrompt,
         activePromptAfterSecondCheck,

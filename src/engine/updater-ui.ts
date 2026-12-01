@@ -3,7 +3,7 @@
 // and calls the updater commands. Failure modes: e2e/v5-fixes/updater-engine/failure-modes.md.
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { call, fire } from '../commands';
-import type { UpdaterProgressEvent, UpdaterStatusEvent } from '../generated/ipc-types';
+import type { CheckOrigin, UpdaterProgressEvent, UpdaterStatusEvent } from '../generated/ipc-types';
 import { logError } from './core';
 import { formatUpdateProgressInfo } from '../modules/updates';
 import { currentModalData, modalQueue, retireModal, showModal } from './overlays';
@@ -14,6 +14,8 @@ import { api } from '../api';
 // The public ROSI website, the same host as the website and support links.
 const ROSI_WEBSITE_URL = 'https://rosie.run';
 
+// True while the user's Check button waits for its result. Only the Check
+// button sets it, and only a manual-origin event from Rust clears it.
 export let isManualUpdateCheck = false;
 export let updateCheckTimeout: ReturnType<typeof setTimeout> | null = null;
 export let updateCheckBtnRef: HTMLButtonElement | null = null;
@@ -83,10 +85,16 @@ export async function checkForUpdates() {
   }, 30000);
 
   try {
-    // Null means the check started (its result arrives as updater-status events)
-    // or the Rust updater was busy with another operation and sent no event.
-    // The transfer case is refused above; the timeout covers any other busy case.
-    const refusal = await call('check_for_updates');
+    // Null means the check started; its result arrives as a manual-origin
+    // updater-status event. A refusal is returned, never silently dropped.
+    const refusal = await call('check_for_updates', { manual: true });
+
+    if (refusal?.reason === 'busy') {
+      // Installing or downloading: the check is refused at once, so no spinner or timeout.
+      finishManualUpdateCheck();
+      showToast(refusal.message, { type: 'info' });
+      return;
+    }
 
     if (refusal?.reason === 'dev-mode') {
       finishManualUpdateCheck();
@@ -123,6 +131,11 @@ export async function checkForUpdates() {
 /** Startup check: the result arrives as events, so nothing is shown for a refusal. */
 export async function checkForUpdatesOnStartup(): Promise<void> {
   await call('check_for_updates');
+}
+
+/** The origin Rust attaches to an event; downloads and cancels carry none. */
+function eventOrigin(data: UpdaterStatusEvent): CheckOrigin | null {
+  return 'origin' in data ? (data.origin ?? null) : null;
 }
 
 /** The channel changed; Rust saves it and revalidates the update identity. */
@@ -289,8 +302,14 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
 
   updaterCleanupFunctions.push(
     subscribe<UpdaterStatusEvent>('updater-status', (data) => {
-      const wasManualCheck = isManualUpdateCheck;
-      if (isManualUpdateCheck && data.status !== 'checking') {
+      // Only a manual-origin result settles the user's Check button. A background
+      // or startup result never consumes it. A downloaded event has no origin:
+      // Rust emits it when a check finds a kept candidate, and a check cannot start
+      // while a download runs, so while a manual check waits it is that check's result.
+      const isManualEvent = eventOrigin(data) === 'manual';
+      const settlesManualCheck =
+        isManualEvent || (data.status === 'downloaded' && isManualUpdateCheck);
+      if (settlesManualCheck && data.status !== 'checking') {
         finishManualUpdateCheck();
       }
 
@@ -314,7 +333,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
               title: isBetaUpdate ? 'Beta Update Available!' : 'Update Available!',
               key: 'updater-candidate',
               message: `${isBetaUpdate ? 'A new beta version' : 'A new version'} (v${version}) of ROSI is available!\n\nFlatpak builds cannot be updated inside the app. Open the release page to download and reinstall it.`,
-              priority: wasManualCheck,
+              priority: isManualEvent,
               buttons: [
                 {
                   label: 'Open Release Page',
@@ -335,7 +354,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
             message: isBetaUpdate
               ? `A new beta version (v${version}) of ROSI is available!\n\nWould you like to download and install it?`
               : `A new version (v${version}) of ROSI is available!\n\nWould you like to download and install it?`,
-            priority: wasManualCheck,
+            priority: isManualEvent,
             buttons: [
               {
                 label: 'Download & Install',
@@ -345,6 +364,9 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
                   showUpdateBanner();
                   try {
                     const result = await call('download_update', { candidateId });
+                    // A status event for a newer candidate, a check, or a cancel already
+                    // changed the UI; a late settlement for this candidate must not add to it.
+                    if (updaterCandidateId !== candidateId) return;
                     if (result.cancelled) {
                       // The cancelled status event owns the message.
                       hideUpdateBanner();
@@ -355,6 +377,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
                       showUpdateError(result.error ?? 'The update could not be downloaded.');
                     }
                   } catch (error) {
+                    if (updaterCandidateId !== candidateId) return;
                     hideUpdateBanner();
                     showUpdateError(errorMessage(error));
                   }
@@ -371,7 +394,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
           hideUpdateBanner();
-          if (wasManualCheck) {
+          if (isManualEvent) {
             showModal({
               title: 'ROSI Is Up to Date!',
               message: `You are running the latest version (v${data.version}).`,
@@ -386,7 +409,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
           hideUpdateBanner();
-          if (data.kind === 'feed' && !wasManualCheck) break;
+          if (data.kind === 'feed' && !isManualEvent) break;
           showUpdateError(data.message);
           break;
 

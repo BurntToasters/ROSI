@@ -129,9 +129,13 @@ async function applySectionReset(keys: string[]) {
     if (subtitleLangsError) subtitleLangsError.textContent = '';
   }
   applyTheme(settingsStore.settings.theme ?? 'system');
-  // Same notice as the channel select, so the updater retires a candidate from the old channel.
-  notifyChannelIfChanged(previousChannel, settingsStore.settings.updateChannel);
+  // The updater learns the new channel only after the reset is saved. Rust writes the
+  // channel to disk on this notice, so a failed reset must not change it.
   const saved = await persistSettings({ immediate: true });
+  if (saved) {
+    // Same notice as the channel select, so the updater retires a candidate from the old channel.
+    notifyChannelIfChanged(previousChannel, settingsStore.settings.updateChannel);
+  }
   showToast(saved ? UI_MESSAGES.settings.resetSaved : UI_MESSAGES.settings.resetFailed, {
     type: saved ? 'success' : 'error',
   });

@@ -10,8 +10,9 @@ const STABLE_FORBIDDEN_ENV = [
   "ALLOW_ASSET_REPLACE",
   "SKIP_E2E",
   "ROSI_ALLOW_STUB_SIDECARS",
-  "ROSI_RELEASE_ALLOW_UNVERIFIED_CI",
 ];
+// ROSI_RELEASE_ALLOW_UNVERIFIED_CI is still accepted but inert: hosted ci-gate
+// is advisory for release:[os], so no gate needs bypassing.
 
 // Stable uploads must target the canonical repository only; env retargeting
 // is a beta-fork recovery path and must not ship a stable feed elsewhere.

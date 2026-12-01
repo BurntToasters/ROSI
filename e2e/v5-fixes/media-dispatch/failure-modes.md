@@ -37,3 +37,38 @@ Recorded before the change. Spec: `launcher-reuse.spec.js` (needs the area mappe
 - Unix behaviour changes. Guard: Unix keeps one script directory per operation and removes it on `Drop`.
 
 Observable check: after two `getFormats` calls with identical settings, no more than one new launcher directory appears, and its `ffmpeg.exe` shares a file index with the ROSI binary, or the log names the hard-link error.
+
+## Beta.3 wave 2: custom FFmpeg path that cannot run falls back (sidecars.rs)
+
+Covered by `ffmpeg-path-fallback.spec.js` (WebdriverIO pass, this area). A
+request's `ffmpegPath` must end in `ffmpeg` (`validate_ffmpeg_path_shape`). At
+run time, `effective_ffmpeg` only uses a local file that is a regular file, is
+executable (Unix execute bit), and whose real target (after symlinks) is also
+such a file. Otherwise it logs one warning and uses the bundled FFmpeg. The
+spec downloads `tone.mp4` to MP3 with each bad path and checks the download
+succeeds and the warning names the path in `rosi.log`.
+
+1. A directory named `ffmpeg`: `dir/ffmpeg` is joined to a missing file, so the
+   fallback warns. Case "directory".
+2. A regular file with no execute bit: `runnable_local_file` returns None, so
+   the fallback warns. Case "not-executable".
+3. A symlink named `ffmpeg` to a non-executable file: the real target is judged,
+   so the fallback warns. Case "symlink".
+4. A symlink to an executable target is used (the positive control). NOT run:
+   the spec has no safe executable target that is not the bundled FFmpeg.
+   Covered by the main audio-extract scenario using the bundled FFmpeg.
+5. A missing file: covered by the existing `download-options` case "manual
+   download starts with a stored FFmpeg path that no longer exists" (that case
+   checks the renderer drops the stored path, not the backend warning).
+6. A bare name (`ffmpeg`) resolved on PATH: not in this spec.
+7. A network location (UNC or SMB): refused before any probe. Not runnable on
+   this host; Windows and SMB rows in the wave 2 notes are unproven here.
+8. A basename other than `ffmpeg`: refused at request validation, not at run
+   time. Not in this spec.
+9. The fallback must not fail the download. Check: the activity entry is
+   `success`, and the output is an MP3 (checked by the audio-extract pattern in
+   main.spec.js; this spec checks outcome and the warning only).
+10. The warning is logged once per resolution. The spec counts warnings for its
+    own path after the download and requires at least one.
+11. Windows: `.exe` lookup and the `current_exe` dispatch (ffmpeg_guard) are not
+    exercised. Unproven on this host.

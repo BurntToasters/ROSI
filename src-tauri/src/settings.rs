@@ -9,10 +9,15 @@ use crate::types::{
 };
 use crate::validation::{set_preset_bool, validate_download_path, validate_ffmpeg_path_value};
 use serde_json::{Map, Value};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use tauri_plugin_dialog::DialogExt;
 
 static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
+/// Save fence. Each `save_settings` holds it for read from validation through
+/// its write. `reset_settings` holds it for write until the restart, so a reset
+/// never interleaves with a save that already passed validation, and a save
+/// that starts during a reset waits instead of writing over the defaults.
+static SAVE_FENCE: RwLock<()> = RwLock::new(());
 const MAX_SETTINGS_FILE_BYTES: u64 = 2 * 1024 * 1024;
 /// The Windows settings UI offers Firefox alone, so Windows never uses another browser.
 const WINDOWS_BROWSER_CHOICE: &str = "firefox";
@@ -648,6 +653,9 @@ pub async fn save_settings(
 fn save_settings_blocking(
     settings: FalliblePayload<JsonObject<SettingsPatchInput>>,
 ) -> IpcResult<Settings> {
+    let _fence = SAVE_FENCE
+        .read()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // The renderer sends its whole snapshot. Values equal to the stored ones
     // are not changes, so they are not validated again (the validator skips
     // them); a stored FFmpeg path that is missing right now must not be
@@ -708,6 +716,11 @@ fn save_settings_blocking(
 #[tauri::command]
 pub async fn reset_settings(app: tauri::AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        // Held through the restart (the write guard is released only when
+        // `restart_with` fails), so no save can land after the defaults.
+        let _fence = SAVE_FENCE
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let defaults = default_settings();
         crate::window::restart_with(&app, || save_all(&defaults))
     })

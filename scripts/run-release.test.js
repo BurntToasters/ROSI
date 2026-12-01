@@ -43,23 +43,25 @@ test("a beta release never queries branch protection", () => {
   );
 });
 
-test("a release does not start when main's protection is too weak", () => {
+test("a release continues with a warning when main's protection is too weak", () => {
   const calls = [];
   const runner = (...args) => calls.push(args);
+  const warnings = [];
+  const log = { warn: (message) => warnings.push(message) };
   const api = () => ({
     required_status_checks: { strict: true, checks: [] },
     allow_force_pushes: { enabled: false },
     allow_deletions: { enabled: false },
   });
-  assert.throws(
-    () =>
-      main(["win"], runner, {
-        assertProtection: () =>
-          assertReleaseRunProtection({ api, version: "5.1.0", env: {} }),
-      }),
-    /does not require ci-gate/,
+  assert.doesNotThrow(() =>
+    main(["win"], runner, {
+      assertProtection: () =>
+        assertReleaseRunProtection({ api, version: "5.1.0", env: {}, log }),
+    }),
   );
-  assert.deepEqual(calls, []);
+  assert.match(warnings[0], /does not require ci-gate/);
+  assert.match(warnings[0], /does not block release/);
+  assert.equal(calls[0][0], "prerelease:prepare");
 });
 
 test("the protection check runs before any release step", () => {

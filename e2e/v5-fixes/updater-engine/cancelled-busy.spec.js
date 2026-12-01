@@ -26,6 +26,11 @@ const EXPECTED_CHECKS = 9;
 const VERSION = "9.0.7";
 const STOPPING = "still stopping";
 const ALREADY_IN_PROGRESS = "A download is already in progress.";
+// Wave 2: a check while a live transfer holds the engine is refused with reason
+// "busy" (src-tauri/src/updater.rs CHECK_BUSY_MESSAGE). A cancelled transfer that
+// is still stopping keeps the "message" refusal above.
+const CHECK_BUSY_TEXT =
+  "Another update action is running. Check again when it finishes.";
 const ANSWER_LIMIT_MS = 5_000;
 // A refused check or download emits no status, and the engine gives no signal
 // that it did not. This is how long a stray emit gets to arrive before CB3
@@ -180,6 +185,14 @@ describe("Updater engine: cancelled download still stopping", () => {
     try {
       await clickManualCheck();
       await waitForModal("Update Available!", { timeout: 20_000 });
+      // An accepted manual check announces itself with its origin tag.
+      const checkingOrigins = (await statuses())
+        .filter((event) => event.status === "checking")
+        .map((event) => event.origin);
+      assert.ok(
+        checkingOrigins.includes("manual"),
+        `no manual checking status: ${JSON.stringify(checkingOrigins)}`,
+      );
       const { candidateId } = await latestCandidate();
       await clickModalButton("Later");
 
@@ -199,14 +212,28 @@ describe("Updater engine: cancelled download still stopping", () => {
       });
       await recordRow("CB8", async () => {
         const feedBefore = requestCount("/latest-");
+        const statusBefore = (await statuses()).length;
         const check = await invoke("check_for_updates");
         assert.equal(check.ok, true, JSON.stringify(check));
-        assert.equal(check.data, null, JSON.stringify(check));
+        assert.equal(check.data?.reason, "busy", JSON.stringify(check));
+        assert.equal(
+          check.data?.message,
+          CHECK_BUSY_TEXT,
+          JSON.stringify(check),
+        );
         const download = await invoke("download_update", { candidateId });
         assert.equal(
           download.data?.error,
           ALREADY_IN_PROGRESS,
           JSON.stringify(download),
+        );
+        await new Promise((resolve) =>
+          setTimeout(resolve, STATUS_EMIT_WINDOW_MS),
+        );
+        assert.equal(
+          (await statuses()).length,
+          statusBefore,
+          "a refused check emitted an updater status",
         );
         assert.equal(
           requestCount("/latest-"),
@@ -214,7 +241,7 @@ describe("Updater engine: cancelled download still stopping", () => {
           "a check during a live download requested a feed",
         );
         return {
-          liveCheck: check.data,
+          liveCheckReason: check.data.reason,
           liveDownloadError: download.data.error,
         };
       });

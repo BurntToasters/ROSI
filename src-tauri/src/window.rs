@@ -25,6 +25,12 @@ static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 // Background stops started when the macOS window closes. A reopened window
 // stays hidden until they finish, so a stop cannot cancel work started in it.
 static BACKGROUND_STOPS: AtomicUsize = AtomicUsize::new(0);
+// Claimed by the first readiness report or the fallback timer. MAIN_READY is
+// published only when the claimed reveal runs, after the splash fade and the
+// background-stop wait.
+static REVEAL_CLAIMED: AtomicBool = AtomicBool::new(false);
+// Set while a forced-close prompt is open, so a second prompt is not stacked.
+static FORCED_CLOSE_DIALOG_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 pub fn create_splash(app: &AppHandle) {
     if app.get_webview_window(SPLASH_WINDOW).is_some() {
@@ -378,6 +384,7 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     MAIN_READY.store(false, Ordering::SeqCst);
+    REVEAL_CLAIMED.store(false, Ordering::SeqCst);
     let window = build_main(app)?;
     let generation = CLOSE_GENERATION.load(Ordering::SeqCst);
     let handle = app.clone();
@@ -385,13 +392,14 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(15));
         if CLOSE_GENERATION.load(Ordering::SeqCst) != generation
-            || MAIN_READY.load(Ordering::SeqCst)
+            || REVEAL_CLAIMED.swap(true, Ordering::SeqCst)
         {
             return;
         }
         crate::logging::warn("Main window did not report ready in time; showing it anyway.");
         let main_thread = handle.clone();
         let _ = handle.run_on_main_thread(move || {
+            MAIN_READY.store(true, Ordering::SeqCst);
             close_splash(&main_thread);
             reveal(&window);
         });
@@ -401,7 +409,7 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn mark_main_window_ready(app: AppHandle, window: WebviewWindow) {
-    if window.label() != MAIN_WINDOW || MAIN_READY.swap(true, Ordering::SeqCst) {
+    if window.label() != MAIN_WINDOW || REVEAL_CLAIMED.swap(true, Ordering::SeqCst) {
         return;
     }
     crate::logging::info("Main window reported ready.");
@@ -419,6 +427,9 @@ pub fn mark_main_window_ready(app: AppHandle, window: WebviewWindow) {
         }
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
+            // Published here, after both waits, so a relaunch that finds the
+            // window cannot reveal it earlier.
+            MAIN_READY.store(true, Ordering::SeqCst);
             close_splash(&handle);
             reveal(&window);
             crate::app_menu::flush_pending_menu_actions(&handle);
@@ -575,11 +586,29 @@ fn begin_flush_and_close(app: AppHandle) {
     });
 }
 
-/// Main window close: confirm while a download or queue is active, ask the
-/// renderer to flush pending settings, then destroy the window.
+/// Main window close: refuse while a Deno install runs, confirm while a
+/// download or queue is active, ask the renderer to flush pending settings,
+/// then destroy the window.
 pub fn on_main_close_requested(app: &AppHandle, api: &tauri::CloseRequestApi) {
     api.prevent_close();
-    if CLOSE_IN_PROGRESS.load(Ordering::SeqCst) || CLOSE_CONFIRMING.swap(true, Ordering::SeqCst) {
+    if CLOSE_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    if crate::deno::install_running() {
+        // A package manager is running Deno's installer. Closing under it would
+        // leave the install half-done, so the window stays open and any quit
+        // request is withdrawn, as a cancelled close is.
+        QUIT_REQUESTED.store(false, Ordering::SeqCst);
+        APP_QUITTING.store(false, Ordering::SeqCst);
+        crate::notices::show(
+            "Deno Is Installing",
+            "ROSI will stay open until the Deno install finishes. Close ROSI again after it completes.",
+            crate::notices::NoticeKind::Warning,
+            true,
+        );
+        return;
+    }
+    if CLOSE_CONFIRMING.swap(true, Ordering::SeqCst) {
         return;
     }
     let busy = crate::downloader::is_busy() || crate::queue::is_running();
@@ -740,6 +769,13 @@ fn offer_forced_close(
     message: &str,
     on_dismiss: impl FnOnce() + Send + 'static,
 ) {
+    if FORCED_CLOSE_DIALOG_VISIBLE.swap(true, Ordering::SeqCst) {
+        // The open prompt already offers the same two choices. This caller's
+        // dialog will never show, so release its guard now.
+        crate::logging::warn("A forced-close prompt is already open; not showing another.");
+        on_dismiss();
+        return;
+    }
     let handle = app.clone();
     let mut dialog = app
         .dialog()
@@ -754,6 +790,7 @@ fn offer_forced_close(
         dialog = dialog.parent(&window);
     }
     dialog.show(move |close| {
+        FORCED_CLOSE_DIALOG_VISIBLE.store(false, Ordering::SeqCst);
         on_dismiss();
         if !close {
             QUIT_REQUESTED.store(false, Ordering::SeqCst);
@@ -833,6 +870,12 @@ fn stop_active_work_in_background() {
 /// Flush once before stopping work so a failed write leaves it running, then
 /// flush the post-cancellation queue state before the process exits.
 fn shutdown_with_close_generation(generation: Option<u64>) -> Result<(), String> {
+    // A Deno install that started after the close request is waited for, not
+    // killed. Its slot is released when the install ends, and the install has
+    // its own timeout, so this wait is bounded.
+    while crate::deno::install_running() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     crate::queue::flush().map_err(|error| {
         crate::logging::error(&format!(
             "Could not confirm the queue before shutdown: {error}"
@@ -869,7 +912,11 @@ pub fn restart_with(
     app: &AppHandle,
     before_restart: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    APP_QUITTING.store(true, Ordering::SeqCst);
+    // Only the first restart or quit request proceeds. A concurrent one is
+    // refused and must not reset the flag that the first one still needs.
+    if APP_QUITTING.swap(true, Ordering::SeqCst) {
+        return Err("ROSI is already restarting or quitting.".into());
+    }
     if let Err(error) = shutdown().and_then(|()| before_restart()) {
         APP_QUITTING.store(false, Ordering::SeqCst);
         return Err(error);

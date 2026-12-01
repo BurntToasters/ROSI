@@ -135,6 +135,9 @@ async function runWdioPass(pass, env, sharedEnv) {
       ROSI_E2E_XDG_DOWNLOADS: pass.profile.xdgDownloads,
       ROSI_E2E_PROFILE: pass.profile.profileDir,
       ROSI_E2E_RESULTS: pass.resultsPath,
+      // wdio.conf.js appends one line per finished test here, so the gate can
+      // tell a pass that ran tests from one that matched none.
+      ROSI_E2E_EXECUTED: pass.executedPath ?? "",
       ...env,
     },
   });
@@ -295,6 +298,7 @@ export function buildWdioPasses({ onlySpec, ownerEnabled, ffmpeg, v5Areas }) {
         area,
         profile,
         resultsPath: path.join(profile.profileDir, "results.json"),
+        executedPath: path.join(profile.profileDir, "executed-tests.jsonl"),
         status: "pending",
         reason: null,
       };

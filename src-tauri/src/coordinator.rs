@@ -97,21 +97,32 @@ pub enum QueueCommand {
     },
     /// The stop helper finished cancelling and killing processes.
     StopCancelSettled,
-    /// Marks the queue cancelled. Replies whether an item is active, so the
-    /// caller cancels its session before recording the pending items.
+    /// Marks the queue cancelled. Replies with the run the cancel is taken for,
+    /// so the caller cancels that run's session before recording the pending
+    /// items.
     CancelBegin {
-        reply: Sender<Option<String>>,
+        reply: Sender<RunTicket>,
     },
+    /// Applies a cancel to the pending items it was taken for. Skipped when a
+    /// newer run has started since `CancelBegin`. Replies with only the
+    /// completions that this call transitioned, so only those are recorded.
     CancelApply {
+        epoch: u64,
         completions: Vec<(String, DownloadCompletion)>,
         /// The item that was active when the cancel began.
         active: Option<String>,
-        reply: Sender<()>,
+        reply: Sender<Vec<DownloadCompletion>>,
     },
-    /// Marks a running queue cancelled. Replies whether it was running, so the
-    /// caller cancels the session before the items are removed.
+    /// Marks a running queue cancelled. The ticket says whether it was running,
+    /// so the caller cancels the session before the items are removed.
     ClearBegin {
-        reply: Sender<bool>,
+        reply: Sender<RunTicket>,
+    },
+    /// The runner could not hand its claimed item to a window. Returns the
+    /// item to pending without an outcome and ends the run.
+    PauseRun {
+        item_id: String,
+        reply: Sender<()>,
     },
     ClearItems {
         reply: Sender<()>,
@@ -140,9 +151,11 @@ pub enum QueueCommand {
         item_id: String,
         reply: Sender<bool>,
     },
-    /// The runner's session is visible. Replies with the cancellation the
-    /// runner must apply to it, if a cancel landed while it was starting.
+    /// The runner's session is installed under `session_id`. Replies with the
+    /// cancellation it must apply before any process starts, if a cancel landed
+    /// while the runner was starting it. Records the id for later cancels.
     SessionStarted {
+        session_id: u64,
         reply: Sender<Option<bool>>,
     },
     ItemFinished {
@@ -157,6 +170,18 @@ pub enum QueueCommand {
         reply: Sender<bool>,
     },
     RunnerExited,
+}
+
+/// What a cancel or clear reads from the queue when it begins.
+pub(crate) struct RunTicket {
+    /// Whether a run was in progress when the cancel or clear began.
+    pub(crate) running: bool,
+    /// The run the cancel was taken for. Changes whenever a run starts.
+    pub(crate) epoch: u64,
+    /// The item the runner had claimed, if any.
+    pub(crate) active_item: Option<String>,
+    /// The session the runner registered for its active item, if any.
+    pub(crate) session: Option<u64>,
 }
 
 #[derive(Default)]
@@ -341,6 +366,8 @@ fn evaluate_start(queue: &mut QueueState, timed_out: bool) -> Option<IpcResult<S
     queue.cancelled = false;
     queue.runner_alive = true;
     queue.run_started_at = crate::app_state::now_ms();
+    queue.run_epoch += 1;
+    queue.active_session = None;
     std::thread::spawn(queue::run_queue);
     Some(ipc::ok(Started { started: true }))
 }
@@ -597,42 +624,54 @@ impl Coordinator {
                 self.finish_stop_if_ready(queue);
             }
             QueueCommand::CancelBegin { reply } => {
+                let ticket = run_ticket(queue);
                 queue.cancelled = true;
                 queue.running = false;
                 self.wake_cancel_waiters();
-                let _ = reply.send(queue.active_item_id.clone());
+                let _ = reply.send(ticket);
             }
             QueueCommand::CancelApply {
+                epoch,
                 completions,
                 active,
                 reply,
             } => {
-                for (id, completion) in &completions {
-                    if let Some(item) = queue
-                        .items
-                        .iter_mut()
-                        .find(|item| &item.id == id && item.status == QueueStatus::Pending)
-                    {
-                        queue::apply_completion(item, completion);
+                let mut applied = Vec::new();
+                // A cancel taken for an earlier run must not touch a newer
+                // run's items, so it does nothing once the epoch has moved on.
+                if queue.run_epoch == epoch {
+                    for (id, completion) in completions {
+                        if let Some(item) = queue
+                            .items
+                            .iter_mut()
+                            .find(|item| item.id == id && item.status == QueueStatus::Pending)
+                        {
+                            queue::apply_completion(item, &completion);
+                            applied.push(completion);
+                        }
                     }
+                    // Only the item this cancel was taken for. A Start that
+                    // interleaved may have made another item active.
+                    if queue.active_item_id == active {
+                        queue.active_item_id = None;
+                    }
+                    commit(queue);
                 }
-                // Only the item this cancel was taken for. A Start that
-                // interleaved may have made another item active.
-                if queue.active_item_id == active {
-                    queue.active_item_id = None;
-                }
-                commit(queue);
-                let _ = reply.send(());
+                let _ = reply.send(applied);
             }
             QueueCommand::ClearBegin { reply } => {
-                let running = queue.running;
-                if running {
+                let ticket = run_ticket(queue);
+                if queue.running {
                     queue.cancelled = true;
                     queue.running = false;
                     queue.active_item_id = None;
                     self.wake_cancel_waiters();
                 }
-                let _ = reply.send(running);
+                let _ = reply.send(ticket);
+            }
+            QueueCommand::PauseRun { item_id, reply } => {
+                pause_run(queue, &item_id);
+                let _ = reply.send(());
             }
             QueueCommand::ClearItems { reply } => {
                 queue.items.clear();
@@ -670,7 +709,8 @@ impl Coordinator {
                     });
                 let _ = reply.send(wanted);
             }
-            QueueCommand::SessionStarted { reply } => {
+            QueueCommand::SessionStarted { session_id, reply } => {
+                queue.active_session = Some(session_id);
                 let cancel = queue.cancelled.then_some(!queue.stopping);
                 let _ = reply.send(cancel);
             }
@@ -772,6 +812,34 @@ impl Coordinator {
         }
         self.starts = still_waiting;
     }
+}
+
+/// The run state a cancel or clear is taken for.
+fn run_ticket(queue: &QueueState) -> RunTicket {
+    RunTicket {
+        running: queue.running,
+        epoch: queue.run_epoch,
+        active_item: queue.active_item_id.clone(),
+        session: queue.active_session,
+    }
+}
+
+/// Return the runner's claimed item to pending and end the run. No outcome is
+/// recorded: the item was never attempted, so it stays queued for a later run.
+fn pause_run(queue: &mut QueueState, item_id: &str) {
+    if queue.active_item_id.as_deref() == Some(item_id) {
+        queue.active_item_id = None;
+    }
+    if let Some(entry) = queue
+        .items
+        .iter_mut()
+        .find(|entry| entry.id == item_id && entry.status == QueueStatus::Downloading)
+    {
+        queue::clear_attempt(entry);
+        entry.status = QueueStatus::Pending;
+    }
+    queue.running = false;
+    commit(queue);
 }
 
 /// Record a cancelled outcome for an item the runner claimed but never

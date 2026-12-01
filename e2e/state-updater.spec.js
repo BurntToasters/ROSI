@@ -1105,7 +1105,17 @@ describe("state and updater repair E2E", () => {
         JSON.stringify(second),
       );
       const blockedCheck = await engineInvoke("check_for_updates");
-      assert.equal(blockedCheck.data, null, JSON.stringify(blockedCheck));
+      // A check during an active download is refused with a busy reason, not null.
+      assert.equal(
+        blockedCheck.data?.reason,
+        "busy",
+        JSON.stringify(blockedCheck),
+      );
+      assert.equal(
+        typeof blockedCheck.data?.message,
+        "string",
+        JSON.stringify(blockedCheck),
+      );
       assert.equal(
         feedRequests(),
         feedBeforeBlocked,
@@ -1488,12 +1498,26 @@ describe("state and updater repair E2E", () => {
     const logFile = path.join(DATA_DIR, "logs", "rosi.log");
     await browser.execute(() => {
       window.auditOriginalSaveSettings = window.__ROSI_E2E__.api.saveSettings;
+      window.auditOriginalNotifySettingsFlushed =
+        window.__ROSI_E2E__.api.notifySettingsFlushed;
       window.auditSaveRelease = null;
+      // The expired acknowledgement is rejected by Rust. Record the rejection
+      // here: the renderer's close handler must swallow it without a modal.
+      window.auditStaleAckRejection = null;
       window.__ROSI_E2E__.api.saveSettings = async (settings) => {
         await new Promise((resolve) => {
           window.auditSaveRelease = resolve;
         });
         return window.auditOriginalSaveSettings(settings);
+      };
+      window.__ROSI_E2E__.api.notifySettingsFlushed = async (generation) => {
+        try {
+          return await window.auditOriginalNotifySettingsFlushed(generation);
+        } catch (error) {
+          window.auditStaleAckRejection =
+            error instanceof Error ? error.message : String(error);
+          throw error;
+        }
       };
       void window.__TAURI__.window.getCurrentWindow().close();
     });
@@ -1524,20 +1548,42 @@ describe("state and updater repair E2E", () => {
       );
 
       await browser.execute(() => window.auditSaveRelease?.());
+      // The renderer's close handler records the rejection on the bridge
+      // wrapper. Wait for it, then check the modal state: the expired-close
+      // rejection must not open the "ROSI Could Not Close Safely" modal.
       await browser.waitUntil(
         () =>
-          browser.execute(() => {
-            const modal = document.getElementById("app-modal");
-            return (
-              modal?.classList.contains("active") &&
-              document.getElementById("modal-title")?.textContent ===
-                "ROSI Could Not Close Safely"
-            );
-          }),
+          browser.execute(
+            () =>
+              typeof window.auditStaleAckRejection === "string" &&
+              window.auditStaleAckRejection.length > 0,
+          ),
         {
           timeout: 10_000,
           timeoutMsg: "expired close acknowledgement was not rejected",
         },
+      );
+      const rejection = await browser.execute(
+        () => window.auditStaleAckRejection,
+      );
+      assert.match(
+        rejection,
+        /The close request expired before its state flush completed\./,
+        `stale acknowledgement was rejected for another reason: ${rejection}`,
+      );
+      // The handler's catch runs after the wrapper records the rejection, and
+      // this probe runs in a later task, so a modal the handler opened is in the DOM.
+      const modal = await browser.execute(() => {
+        const element = document.getElementById("app-modal");
+        return {
+          active: element?.classList.contains("active") === true,
+          title: document.getElementById("modal-title")?.textContent ?? "",
+        };
+      });
+      assert.equal(
+        modal.title === "ROSI Could Not Close Safely" && modal.active,
+        false,
+        "the expired close rejection opened the webview modal",
       );
       await api("getSettings");
       const log = fs.readFileSync(logFile, "utf8");
@@ -1548,10 +1594,16 @@ describe("state and updater repair E2E", () => {
       record("close-pending-timeout", {
         appRemainedOpen: true,
         staleAckRejected: true,
+        staleAckRejection: rejection,
+        closeModalActive: modal.active,
+        closeModalTitle: modal.title,
       });
     } finally {
       await browser.execute(() => {
         window.__ROSI_E2E__.api.saveSettings = window.auditOriginalSaveSettings;
+        window.__ROSI_E2E__.api.notifySettingsFlushed =
+          window.auditOriginalNotifySettingsFlushed;
+        // Only a regression leaves a modal open; dismiss it so later cases start clean.
         const ok = [...document.querySelectorAll("#modal-buttons button")].find(
           (button) => button.textContent.trim() === "OK",
         );

@@ -11,7 +11,7 @@ import crypto from "crypto";
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import { fileURLToPath } from "url";
 import { MACOS_TARGETS, macosPackageName } from "./zip-macos.js";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
@@ -162,8 +162,81 @@ function notarizationArgs(env) {
 }
 
 /**
+ * The TeamIdentifier and authority codesign reports for a signed image.
+ * codesign writes its details to stderr.
+ */
+function signatureSummary(file) {
+  const result = spawnSync("codesign", ["-dvvv", file], { encoding: "utf8" });
+  const details = `${result.stdout ?? ""}${result.stderr ?? ""}`;
+  if (result.status !== 0) {
+    throw new Error(
+      `codesign could not read the signature of ${path.basename(file)}: ${details.trim()}`,
+    );
+  }
+  return {
+    teamId: details.match(/^TeamIdentifier=(\S+)$/m)?.[1] ?? null,
+    developerId: /^Authority=Developer ID Application:/m.test(details),
+  };
+}
+
+/**
+ * Fails unless the image carries a Developer ID Application signature from the
+ * release team: APPLE_TEAM_ID, or the (TEAMID) suffix of the signing identity.
+ */
+function assertDeveloperIdSignature(file, identity, env) {
+  const name = path.basename(file);
+  const { teamId, developerId } = signatureSummary(file);
+  if (!developerId) {
+    throw new Error(
+      `${name} is not signed with a Developer ID Application certificate`,
+    );
+  }
+  if (!teamId || !/^[A-Z0-9]{10}$/.test(teamId)) {
+    throw new Error(
+      `${name} has no valid TeamIdentifier (got ${teamId ?? "none"})`,
+    );
+  }
+  const expected =
+    env.APPLE_TEAM_ID || identity.match(/\(([A-Z0-9]{10})\)\s*$/)?.[1];
+  if (!expected) {
+    throw new Error(
+      "cannot tell the Apple team: set APPLE_TEAM_ID or use a signing identity ending in (TEAMID)",
+    );
+  }
+  if (teamId !== expected) {
+    throw new Error(
+      `${name} is signed by team ${teamId}, expected ${expected}`,
+    );
+  }
+}
+
+/** Gatekeeper must accept the stapled image. Runs after notarization only. */
+function assertGatekeeperAccepts(file) {
+  const result = spawnSync(
+    "spctl",
+    [
+      "--assess",
+      "--type",
+      "open",
+      "--context",
+      "context:primary-signature",
+      "-vv",
+      file,
+    ],
+    { encoding: "utf8" },
+  );
+  if (result.status !== 0) {
+    throw new Error(
+      `Gatekeeper rejected ${path.basename(file)}: ${`${result.stdout ?? ""}${result.stderr ?? ""}`.trim()}`,
+    );
+  }
+}
+
+/**
  * Converts one DMG. `output` defaults to replacing `input` in place, which
- * happens only after every check passed.
+ * happens only after every check passed. A UDZO input is converted to ULMO. An
+ * input that is already ULMO skips conversion, but it is still signed,
+ * notarized and stapled when `notarize` is set.
  */
 export function convertDmg({
   input,
@@ -176,18 +249,12 @@ export function convertDmg({
   const format = imageFormat(input);
   record.inputFormat = format;
   record.inputBytes = fs.statSync(input).size;
-  if (format === "ULMO") {
-    if (output !== input) fs.copyFileSync(input, output);
-    record.outputFormat = "ULMO";
-    record.outputBytes = record.inputBytes;
-    record.skipped = "already ULMO";
-    return record;
-  }
-  if (format !== "UDZO") {
+  if (format !== "UDZO" && format !== "ULMO") {
     throw new Error(
       `${path.basename(input)} is ${format}, expected UDZO from Tauri`,
     );
   }
+  const alreadyUlmo = format === "ULMO";
 
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-dmg-ulmo-"));
   const staged = path.join(
@@ -196,48 +263,56 @@ export function convertDmg({
   );
   const attached = [];
   try {
-    run("hdiutil", [
-      "convert",
-      input,
-      "-format",
-      "ULMO",
-      "-o",
-      staged,
-      "-quiet",
-    ]);
-    step("convert", { format: imageFormat(staged) });
-    if (imageFormat(staged) !== "ULMO")
-      throw new Error("converted image is not ULMO");
+    if (alreadyUlmo) {
+      // Nothing to convert. The copy is what gets signed, so a failure leaves
+      // `output` untouched.
+      fs.copyFileSync(input, staged);
+      record.skipped = "already ULMO";
+      step("convert-skipped", { reason: "already ULMO" });
+    } else {
+      run("hdiutil", [
+        "convert",
+        input,
+        "-format",
+        "ULMO",
+        "-o",
+        staged,
+        "-quiet",
+      ]);
+      step("convert", { format: imageFormat(staged) });
+      if (imageFormat(staged) !== "ULMO")
+        throw new Error("converted image is not ULMO");
 
-    run("hdiutil", ["verify", "-quiet", staged]);
-    step("verify");
+      run("hdiutil", ["verify", "-quiet", staged]);
+      step("verify");
 
-    attach(input, path.join(scratch, "original"), attached);
-    attach(staged, path.join(scratch, "converted"), attached);
-    const originalTree = appTree(path.join(scratch, "original"));
-    const convertedTree = appTree(path.join(scratch, "converted"));
-    detachAll(attached);
-    const difference = firstDifference(originalTree, convertedTree);
-    if (difference) {
-      throw new Error(
-        `ROSI.app differs after conversion: ${JSON.stringify(difference)}`,
-      );
+      attach(input, path.join(scratch, "original"), attached);
+      attach(staged, path.join(scratch, "converted"), attached);
+      const originalTree = appTree(path.join(scratch, "original"));
+      const convertedTree = appTree(path.join(scratch, "converted"));
+      detachAll(attached);
+      const difference = firstDifference(originalTree, convertedTree);
+      if (difference) {
+        throw new Error(
+          `ROSI.app differs after conversion: ${JSON.stringify(difference)}`,
+        );
+      }
+      step("app-tree-identical", {
+        entries: convertedTree.length,
+        sha256: crypto
+          .createHash("sha256")
+          .update(JSON.stringify(convertedTree))
+          .digest("hex"),
+      });
+
+      const stagedBytes = fs.statSync(staged).size;
+      if (stagedBytes >= record.inputBytes) {
+        throw new Error(
+          `ULMO image is ${stagedBytes} bytes, not smaller than the ${record.inputBytes}-byte input`,
+        );
+      }
+      step("smaller", { bytes: stagedBytes });
     }
-    step("app-tree-identical", {
-      entries: convertedTree.length,
-      sha256: crypto
-        .createHash("sha256")
-        .update(JSON.stringify(convertedTree))
-        .digest("hex"),
-    });
-
-    const stagedBytes = fs.statSync(staged).size;
-    if (stagedBytes >= record.inputBytes) {
-      throw new Error(
-        `ULMO image is ${stagedBytes} bytes, not smaller than the ${record.inputBytes}-byte input`,
-      );
-    }
-    step("smaller", { bytes: stagedBytes });
 
     if (notarize) {
       const identity = env.APPLE_SIGNING_IDENTITY;
@@ -249,6 +324,7 @@ export function convertDmg({
       }
       run("codesign", ["--force", "--timestamp", "--sign", identity, staged]);
       run("codesign", ["--verify", "--strict", staged]);
+      assertDeveloperIdSignature(staged, identity, env);
       step("signed");
       run("xcrun", ["notarytool", "submit", staged, "--wait", ...credentials], {
         stdio: ["ignore", "pipe", "pipe"],
@@ -257,6 +333,8 @@ export function convertDmg({
       run("xcrun", ["stapler", "staple", staged]);
       run("xcrun", ["stapler", "validate", staged]);
       step("stapled");
+      assertGatekeeperAccepts(staged);
+      step("gatekeeper");
     }
 
     fs.renameSync(staged, output);

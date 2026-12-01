@@ -437,9 +437,17 @@ ${colors.reset}`);
 }
 
 // Partial E2E selectors. Left in the environment they make the E2E gate run a
-// subset, which still exits 0, so test:all refuses them like SKIP_E2E. A blank
-// value counts as unset, as it does for the gate.
-const PARTIAL_E2E_ENV = ["ROSI_E2E_ONLY", "ROSI_E2E_GROUPS", "ROSI_E2E_REUSE"];
+// subset (ROSI_E2E_MOCHA_TITLES is read by wdio.conf.js to pick Mocha titles;
+// ROSI_E2E_REPEAT turns the gate into a stability run), which still exits 0, so
+// test:all refuses them like SKIP_E2E. A blank value counts as unset, as it does
+// for the gate.
+const PARTIAL_E2E_ENV = [
+  "ROSI_E2E_ONLY",
+  "ROSI_E2E_GROUPS",
+  "ROSI_E2E_REUSE",
+  "ROSI_E2E_MOCHA_TITLES",
+  "ROSI_E2E_REPEAT",
+];
 
 function main({
   root = resolve(__dirname, ".."),

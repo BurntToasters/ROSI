@@ -256,22 +256,31 @@ function assertDocumentedReleaseMetadata(
   assertMetainfoReleasePromotion(baseText, headText, headVersion);
 }
 
+// The exact callout, plus one optional blank line after it (CRLF tolerant).
+const BETA_CALLOUT_PATTERN =
+  /^> \[!NOTE\]\r?\n> 🅱️ This is a Beta build\.\r?\n(?:\r?\n)?/gmu;
+// Any mention of the Beta build, exact or mangled. Counted separately so a
+// malformed callout cannot slip past the exact match and survive promotion.
+const BETA_MENTION_PATTERN = /This is a Beta build/giu;
+
 function assertChangelogReleasePromotion(baseText, headText, headVersion) {
-  const betaCalloutPattern =
-    /^> \[!NOTE\]\r?\n> 🅱️ This is a Beta build\.\r?\n(?:\r?\n)?/gmu;
-  const baseCallouts = [...baseText.matchAll(betaCalloutPattern)];
-  if (baseCallouts.length !== 1) {
+  const baseExact = [...baseText.matchAll(BETA_CALLOUT_PATTERN)].length;
+  const baseMentions = [...baseText.matchAll(BETA_MENTION_PATTERN)].length;
+  if (baseExact !== 1 || baseMentions !== 1) {
     throw new Error(
-      "CHANGELOG.md base must have exactly one removable Beta callout.",
+      "CHANGELOG.md base must contain exactly one Beta callout, written exactly as " +
+        '"> [!NOTE]" followed by "> 🅱️ This is a Beta build." ' +
+        `(found ${baseExact} exact callout(s) and ${baseMentions} mention(s) of "This is a Beta build").`,
     );
   }
-  if ([...headText.matchAll(betaCalloutPattern)].length !== 0) {
+  const headMentions = [...headText.matchAll(BETA_MENTION_PATTERN)].length;
+  if (headMentions !== 0) {
     throw new Error(
-      "CHANGELOG.md stable promotion must remove the Beta callout.",
+      `CHANGELOG.md stable promotion must remove the Beta callout (found ${headMentions} mention(s) of "This is a Beta build" in the head).`,
     );
   }
 
-  const baseWithoutCallout = baseText.replace(betaCalloutPattern, "");
+  const baseWithoutCallout = baseText.replace(BETA_CALLOUT_PATTERN, "");
   const synchronized = syncChangelogForVersion(baseWithoutCallout, headVersion);
   const placeholder = "- **Fix:** (add release notes)";
   if (synchronized.split(placeholder).length - 1 !== 1) {

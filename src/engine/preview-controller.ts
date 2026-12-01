@@ -52,6 +52,12 @@ export function cancelScheduledPreview() {
   previewController.previewTargetUrl = null;
   previewController.pendingPreviewUrl = null;
   previewController.previewRequestToken += 1;
+  if (previewState.isFetchingPreview) {
+    // The lookup belongs to the URL being replaced. Stop it now, so Preview does not
+    // stay on "Cancel Preview" and the next URL's auto-preview is not held up.
+    api.cancelVideoInfo();
+    previewState.previewAbort?.();
+  }
   setPreviewButtonLabel('Preview');
 }
 

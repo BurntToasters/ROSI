@@ -46,7 +46,16 @@ itemOverallPercent: number,
 /**
  * Queue-weighted progress for queue downloads, otherwise itemOverallPercent.
  */
-overallPercent: number, queueItemId?: string | null, status: string, details?: string | null, indeterminate: boolean, downloadedBytes?: number | null, totalBytes?: number | null, speedBytesPerSecond?: number | null, etaSeconds?: number | null, };
+overallPercent: number, queueItemId?: string | null, status: string, details?: string | null, indeterminate: boolean, downloadedBytes?: number | null, totalBytes?: number | null, speedBytesPerSecond?: number | null, etaSeconds?: number | null, 
+/**
+ * Whether this session's effective settings add a merge phase. The
+ * renderer plans its phase display from these, not from global settings.
+ */
+expectMerge: boolean, 
+/**
+ * Whether this session's effective settings add a convert phase.
+ */
+expectConvert: boolean, };
 
 export type QueueStatus = "pending" | "downloading" | "completed" | "failed" | "cancelled";
 
@@ -80,7 +89,7 @@ export type QueueTextInput = { text: string, };
 
 export type ExtractedQueueUrls = { urls: Array<string>, rejected: Array<string>, rejectedCount: number, };
 
-export type DownloadStarted = { started: boolean, sessionId: number, };
+export type DownloadStarted = { started: boolean, sessionId: number, expectMerge: boolean, expectConvert: boolean, };
 
 export type QueueStarted = { started: boolean, };
 
@@ -102,17 +111,19 @@ export type NotificationInput = { title?: string, body?: string, filePath?: stri
 
 export type QueueReorderInput = { id?: string, direction?: "up" | "down", };
 
-export type UpdaterStatusEvent = { "status": "checking" } | { "status": "available", candidateId: number, version: string, releaseNotes: string | null, isBeta: boolean, 
+export type UpdaterStatusEvent = { "status": "checking", origin: CheckOrigin, } | { "status": "available", candidateId: number, version: string, releaseNotes: string | null, isBeta: boolean, 
 /**
  * Flatpak builds read the feed; the update is taken from the release page.
  */
-manualInstall: boolean, } | { "status": "not-available", version: string, isBeta: boolean, } | { "status": "error", message: string, kind: UpdaterErrorKind, } | { "status": "cancelled" } | { "status": "downloaded", candidateId: number, version: string, };
+manualInstall: boolean, origin: CheckOrigin, } | { "status": "not-available", version: string, isBeta: boolean, origin: CheckOrigin, } | { "status": "error", message: string, kind: UpdaterErrorKind, origin: CheckOrigin | null, } | { "status": "cancelled" } | { "status": "downloaded", candidateId: number, version: string, };
+
+export type CheckOrigin = "manual" | "background";
 
 export type UpdaterErrorKind = "feed" | "download" | "install";
 
 export type UpdaterProgressEvent = { percent: number, bytesPerSecond: number, transferred: number, total: number, };
 
-export type CheckRefusalReason = "dev-mode" | "message";
+export type CheckRefusalReason = "dev-mode" | "busy" | "message";
 
 export type CheckRefusal = { reason: CheckRefusalReason, message: string, };
 

@@ -567,7 +567,7 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         await waitFor(
           () =>
             [...document.querySelectorAll(".toast .toast-message")].some(
-              (node) => node.textContent.includes("Check resolutions"),
+              (node) => node.textContent.includes("Check Available Formats"),
             ),
           "the blocked download showed no refusal toast",
           10_000,

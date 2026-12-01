@@ -514,11 +514,18 @@ describe("ROSI settings drain, close save error, and wizard skip", () => {
         assert.equal(refused.saved, false);
         assert.equal(refused.code, "IO_ERROR");
 
-        // A real newer-version refusal still counts as preserved.
+        // A real newer-version refusal is not a saved state. Waiters get only the
+        // real result, so the save reports false. The store keeps the code, and
+        // the panel shows the error state for the newer-version message.
         await setAuditMode("saveMode", "newer");
-        const preserved = await persistNow();
-        assert.equal(preserved.saved, true, "NEWER_VERSION is not preserved");
-        assert.equal(preserved.code, "NEWER_VERSION");
+        const newer = await persistNow();
+        assert.equal(newer.saved, false, "NEWER_VERSION reported a saved file");
+        assert.equal(newer.code, "NEWER_VERSION");
+        assert.equal(
+          newer.feedback,
+          "error",
+          "no newer-version feedback is shown",
+        );
 
         // A later success clears the code.
         await setAuditMode("saveMode", "pass");
@@ -528,7 +535,7 @@ describe("ROSI settings drain, close save error, and wizard skip", () => {
         return {
           thrown,
           refused,
-          preserved,
+          newer,
           passed,
           loggedLines: logs.length,
         };

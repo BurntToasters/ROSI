@@ -216,6 +216,17 @@ async function detectBuildAndStartUpdater() {
   }
 }
 
+/**
+ * Rust's answer to a flush that arrives after its close deadline. By then Rust has
+ * already shown its native "Save Still Pending" dialog, so the webview must not add a second one.
+ */
+const EXPIRED_CLOSE_FLUSH_MESSAGE = 'The close request expired before its state flush completed.';
+
+function isExpiredCloseFlush(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes(EXPIRED_CLOSE_FLUSH_MESSAGE);
+}
+
 /** Phase 4: answer the backend close request after flushing settings. */
 function installCloseHandler() {
   setPrepareForCloseHandler(async (generation) => {
@@ -234,6 +245,7 @@ function installCloseHandler() {
       }
       await api.notifySettingsFlushed(generation);
     } catch (error) {
+      if (isExpiredCloseFlush(error)) return;
       const detail = error instanceof Error ? error.message : String(error);
       showModal({
         title: 'ROSI Could Not Close Safely',

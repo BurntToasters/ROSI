@@ -1883,15 +1883,10 @@ async function main() {
     signatureFiles: ascFiles,
   });
   await uploadAllAssets(release, everything);
-  // Beta clients poll /releases/latest for latest-*-beta-*.json. Sync those
-  // manifests onto the latest *stable* release during every beta sign upload,
-  // including while this tag is still a draft. That is intentional: each
-  // release:*:continue VM should publish its platform feed as soon as it
-  // signs, preserving the established automatic beta-feed behavior.
-  // Keep release:sync-beta-manifests for recovery/re-sync only.
-  if (IS_PRERELEASE) {
-    await syncBetaManifestsToLatestStable(everything, release.id);
-  }
+  // Beta manifests are not synced onto /releases/latest here. While the tag is
+  // a draft, that would change the live beta updater feed before the release is
+  // verified and published. scripts/publish-release.cjs runs the sync after the
+  // publish flip, through this file's --sync-beta-manifests mode.
 
   console.log(
     `\nDone: ${TAG} uploaded as ${release.draft ? "draft" : "published"}.\n`,

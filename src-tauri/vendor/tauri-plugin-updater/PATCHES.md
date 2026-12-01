@@ -88,6 +88,19 @@ patch -p1 -d <pristine-2.14.1-dir> -i ROSI.patch
   `resolve_trusted_system_helper`. `SSL_CERT_FILE` falls back to `/etc/pki/tls/certs/ca-bundle.crt`
   when the Debian path is absent. AppImage updates route through `appimage_archive` and
   `appimage_install`.
+- Low-risk fixes (2026-11-30, audit items S-M8 and the vendored updater item):
+  - Windows installer arguments read `current_exe_args.get(1..).unwrap_or_default()` instead
+    of `[1..]`, so an empty argument list cannot panic. Upstream indexes directly.
+  - The macOS install runs `/usr/bin/touch` by absolute path, not a `PATH` lookup.
+  - `appimage_install::create_private_work_directory` creates the work directory with
+    `DirBuilder::mode(0o700)` in the mkdir call. The earlier ROSI code used a chmod after
+    create, which left a window where the directory had the umask mode.
+    The umask can only remove bits from 0o700, so a stricter umask gives a stricter mode.
+  - EXDEV mode (audit item S-M8): `move_dir_replacing` stages the cross-device copy into a
+    `tempfile::Builder::tempdir_in` directory, which is created with mode 0700. `copy_dir_all`
+    does not change modes, so the renamed root kept 0700 and the installed bundle root came out
+    0700 instead of the source's mode. The staged root now takes the source root's permissions
+    (`set_permissions` from `metadata(src)`) after the copy and before the rename.
 - Tests: `#[cfg(test)]` modules in `updater.rs`, `install_safety.rs`, `appimage_install.rs` and
   `appimage_archive.rs` are ROSI additions. They run under `cargo test` in the `rust-check` CI job.
 - Rebased onto 2.14.1 (2026-11-18). 2.14.1 changes only `Cargo.toml`: `base64` 0.22 to 0.23

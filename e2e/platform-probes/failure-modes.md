@@ -35,3 +35,13 @@ Probes record observed defects, controls, file hashes, and screenshots. A succes
     therefore produce WebM, not a failed or mislabelled download. Expected: the
     probe records the actual extension and passes when it matches what the
     source offers.
+
+## Rendered UI invariant (`rendered-ui-diagnostics`, written before the checker)
+
+15. A sample is taken before the theme, Flat UI save, or CSS transition has settled. Expected: the sample is stale, not a product defect. The probe waits for saves and transitions first, and every sample records the root theme and Flat UI attributes it was taken under.
+16. The Download button is disabled (empty URL). `.download-btn.is-disabled` sets `box-shadow: none` by design, so a non-Flat sample cannot show a raised shadow. Expected: the samples use a valid media URL, and a disabled button fails only the `downloadEnabled` sub-result, never the shadow result, so the cause stays visible in the artifact.
+17. A geometry element is hidden (`display: none`, `visibility` not `visible`, `opacity` 0) or has zero size. Expected: the visibility sub-result fails for that sample and element.
+18. A geometry element leaves the window viewport: `main-content` (68 px header plus 760 px) has a bottom edge below the window's `innerHeight`, or any element spills past `innerWidth`. Expected: a real layout defect. The sample records `innerWidth` and `innerHeight` so the artifact shows the measured numbers. The invariant is not loosened.
+19. Flat UI leaves a visible raised shadow on the Download button. A layer counts as visible only when its colour alpha is above zero and at least one of its lengths is non-zero. Transparent or zero-sized layers and `none` pass. Expected: a product defect.
+20. The non-Flat sample has no visible shadow on the Download button. Expected: a product defect, unless the button is disabled (failure 16).
+21. The window is not focused. `documentFocused` is recorded but not gated, since an unfocused webview is not visual evidence. The Activity focus sub-result only checks DOM focus and a non-zero opacity.

@@ -145,16 +145,19 @@ fn apply_taskbar(event: &JobProgressEvent) {
     let _ = window.set_progress_bar(state);
 }
 
-fn emit_job_progress(id: u64, mut event: JobProgressEvent) {
-    with_session(id, move |session| {
-        session.reporter.hold_indeterminate(&mut event);
-        if session.reporter.should_emit(&event) {
-            crate::app_state::emit("job-progress", event.clone());
-            if session.reporter.show_taskbar {
-                apply_taskbar(&event);
-            }
+/// Emit one job-progress event for the session. Runs on the owner.
+fn emit_job_progress_locked(session: &mut Session, mut event: JobProgressEvent) {
+    session.reporter.hold_indeterminate(&mut event);
+    if session.reporter.should_emit(&event) {
+        crate::app_state::emit("job-progress", event.clone());
+        if session.reporter.show_taskbar {
+            apply_taskbar(&event);
         }
-    });
+    }
+}
+
+fn emit_job_progress(id: u64, event: JobProgressEvent) {
+    with_session(id, move |session| emit_job_progress_locked(session, event));
 }
 
 fn build_for(
@@ -202,133 +205,141 @@ fn emit_phase(id: u64, phase: Phase, percent: f64, status: &str, indeterminate: 
 /// progress output that should not also be echoed to the console.
 fn handle_progress_line(id: u64, line: &str) -> bool {
     let owned = line.to_string();
+    // One owner task updates the phase state and emits the event, so a
+    // progress line costs a single round trip.
     let result = with_session(id, move |session| {
-        let line = owned.as_str();
-        if let Some(json) = progress::try_parse_json(line) {
-            // A new playlist entry starts its own download; clear the flags the
-            // previous entry left set, so it is not reported as merging.
-            if let Some(index) = json.playlist_index {
-                if session
-                    .ytdlp_playlist_index
-                    .is_some_and(|previous| previous != index)
-                {
-                    session.ytdlp_download_finished = false;
-                    session.ytdlp_postprocess = false;
-                }
-                session.ytdlp_playlist_index = Some(index);
-            }
-            if let Some(postprocessor) = json.postprocessor.as_deref() {
-                // Post-processing reports no byte counts; it occupies the
-                // merge span of the progress plan.
-                session.ytdlp_download_finished = true;
-                session.ytdlp_postprocess = true;
-                let label = progress::postprocess_label(postprocessor);
-                return (
-                    Some(build_for(
-                        session,
-                        Phase::Merge,
-                        f64::NAN,
-                        label,
-                        None,
-                        Some(true),
-                        Metrics::default(),
-                    )),
-                    true,
-                );
-            }
-            let finished = json.status.as_deref() == Some("finished");
-            let mut phase = if session.ytdlp_postprocess {
-                Phase::Merge
-            } else {
-                Phase::Download
-            };
-            if !session.ytdlp_postprocess && finished {
-                session.ytdlp_download_finished = true;
-                phase = Phase::Download;
-            } else if session.ytdlp_download_finished && !session.ytdlp_postprocess {
-                session.ytdlp_postprocess = true;
-                phase = Phase::Merge;
-            }
-            let percent = if finished && phase == Phase::Download {
-                100.0
-            } else {
-                progress::json_to_phase_percent(&json)
-            };
-            let (status, details) = progress::format_summary(&json);
-            // A second format (bestvideo+bestaudio) downloads inside the merge
-            // span so overall progress keeps moving forward.
-            let label = if phase == Phase::Merge {
-                "Downloading...".to_string()
-            } else {
-                status
-            };
-            let metrics = Metrics {
-                downloaded_bytes: json.downloaded_bytes,
-                total_bytes: json.total_bytes.or(json.total_bytes_estimate),
-                speed_bytes_per_second: json.speed,
-                eta_seconds: json.eta,
-            };
-            return (
-                Some(build_for(
-                    session,
-                    phase,
-                    percent,
-                    &label,
-                    Some(details),
-                    Some(!percent.is_finite()),
-                    metrics,
-                )),
-                true,
-            );
+        let (event, handled) = progress_event_locked(session, &owned);
+        if let Some(event) = event {
+            emit_job_progress_locked(session, event);
         }
-        if let Some(legacy) = progress::parse_legacy(line) {
-            let details = match (&legacy.speed, &legacy.eta) {
-                (Some(speed), Some(eta)) => format!("{} • {speed} • ETA: {eta}", legacy.total_size),
-                _ if !legacy.total_size.is_empty() => format!("Size: {}", legacy.total_size),
-                _ => String::new(),
-            };
-            return (
-                Some(build_for(
-                    session,
-                    Phase::Download,
-                    legacy.percent,
-                    "Downloading...",
-                    Some(details),
-                    None,
-                    Metrics::default(),
-                )),
-                true,
-            );
+        handled
+    });
+    result.unwrap_or(true)
+}
+
+/// Update the session's phase flags from one yt-dlp line and build the event
+/// it should emit. Returns whether the line was progress output. Runs on the
+/// owner.
+fn progress_event_locked(session: &mut Session, line: &str) -> (Option<JobProgressEvent>, bool) {
+    if let Some(json) = progress::try_parse_json(line) {
+        // A new playlist entry starts its own download; clear the flags the
+        // previous entry left set, so it is not reported as merging.
+        if let Some(index) = json.playlist_index {
+            if session
+                .ytdlp_playlist_index
+                .is_some_and(|previous| previous != index)
+            {
+                session.ytdlp_download_finished = false;
+                session.ytdlp_postprocess = false;
+            }
+            session.ytdlp_playlist_index = Some(index);
         }
-        if line.contains("Merging formats") || line.contains("[Merger]") {
+        if let Some(postprocessor) = json.postprocessor.as_deref() {
+            // Post-processing reports no byte counts; it occupies the
+            // merge span of the progress plan.
+            session.ytdlp_download_finished = true;
             session.ytdlp_postprocess = true;
+            let label = progress::postprocess_label(postprocessor);
             return (
                 Some(build_for(
                     session,
                     Phase::Merge,
                     f64::NAN,
-                    "Merging video and audio...",
+                    label,
                     None,
                     Some(true),
                     Metrics::default(),
                 )),
-                false,
+                true,
             );
         }
-        (None, false)
-    });
-    let Some((event, handled)) = result else {
-        return true;
-    };
-    if let Some(event) = event {
-        emit_job_progress(id, event);
+        let finished = json.status.as_deref() == Some("finished");
+        let mut phase = if session.ytdlp_postprocess {
+            Phase::Merge
+        } else {
+            Phase::Download
+        };
+        if !session.ytdlp_postprocess && finished {
+            session.ytdlp_download_finished = true;
+            phase = Phase::Download;
+        } else if session.ytdlp_download_finished && !session.ytdlp_postprocess {
+            session.ytdlp_postprocess = true;
+            phase = Phase::Merge;
+        }
+        let percent = if finished && phase == Phase::Download {
+            100.0
+        } else {
+            progress::json_to_phase_percent(&json)
+        };
+        let (status, details) = progress::format_summary(&json);
+        // A second format (bestvideo+bestaudio) downloads inside the merge
+        // span so overall progress keeps moving forward.
+        let label = if phase == Phase::Merge {
+            "Downloading...".to_string()
+        } else {
+            status
+        };
+        let metrics = Metrics {
+            downloaded_bytes: json.downloaded_bytes,
+            total_bytes: json.total_bytes.or(json.total_bytes_estimate),
+            speed_bytes_per_second: json.speed,
+            eta_seconds: json.eta,
+        };
+        return (
+            Some(build_for(
+                session,
+                phase,
+                percent,
+                &label,
+                Some(details),
+                Some(!percent.is_finite()),
+                metrics,
+            )),
+            true,
+        );
     }
-    handled
+    if let Some(legacy) = progress::parse_legacy(line) {
+        let details = match (&legacy.speed, &legacy.eta) {
+            (Some(speed), Some(eta)) => format!("{} • {speed} • ETA: {eta}", legacy.total_size),
+            _ if !legacy.total_size.is_empty() => format!("Size: {}", legacy.total_size),
+            _ => String::new(),
+        };
+        return (
+            Some(build_for(
+                session,
+                Phase::Download,
+                legacy.percent,
+                "Downloading...",
+                Some(details),
+                None,
+                Metrics::default(),
+            )),
+            true,
+        );
+    }
+    if line.contains("Merging formats") || line.contains("[Merger]") {
+        session.ytdlp_postprocess = true;
+        return (
+            Some(build_for(
+                session,
+                Phase::Merge,
+                f64::NAN,
+                "Merging video and audio...",
+                None,
+                Some(true),
+                Metrics::default(),
+            )),
+            false,
+        );
+    }
+    (None, false)
 }
 
+/// The caller (`watch_ytdlp`'s reader) has already checked that the session is
+/// still current, so this only trims and routes the line.
 fn handle_ytdlp_line(id: u64, line: &str, is_stderr: bool) {
     let trimmed = line.trim();
-    if trimmed.is_empty() || !is_active(id) {
+    if trimmed.is_empty() {
         return;
     }
     if trimmed.starts_with('{') {
@@ -362,9 +373,32 @@ struct CompletionMeta {
     suppress_legacy_complete: bool,
 }
 
-fn partial_completion_meta(session: &Session) -> CompletionMeta {
-    let completed = session.completed_paths.clone();
-    let failed = session.failed_paths.clone();
+/// A session's partial results, copied on the owner. Sizes are read later on
+/// the caller by `partial_completion_meta`, so no disk work runs on the owner.
+struct PartialResults {
+    completed: Vec<PathBuf>,
+    failed: Vec<PathBuf>,
+    conversion_format: Option<String>,
+    conversion_failures: Vec<String>,
+}
+
+fn partial_results(session: &Session) -> PartialResults {
+    PartialResults {
+        completed: session.completed_paths.clone(),
+        failed: session.failed_paths.clone(),
+        conversion_format: session.conversion_format.clone(),
+        conversion_failures: session.conversion_failures.clone(),
+    }
+}
+
+/// Runs on the caller. Stats the completed files outside the owner.
+fn partial_completion_meta(partial: PartialResults) -> CompletionMeta {
+    let PartialResults {
+        completed,
+        failed,
+        conversion_format,
+        conversion_failures,
+    } = partial;
     let final_path = completed.last().cloned();
     let bytes = completed
         .iter()
@@ -374,13 +408,12 @@ fn partial_completion_meta(session: &Session) -> CompletionMeta {
         format: final_path
             .as_deref()
             .and_then(output_format_from_path)
-            .or_else(|| session.conversion_format.clone()),
+            .or(conversion_format),
         bytes: (!completed.is_empty()).then_some(bytes),
         file_path: final_path,
         output_paths: (!completed.is_empty()).then_some(completed),
         failed_paths: (!failed.is_empty()).then_some(failed),
-        error: (!session.conversion_failures.is_empty())
-            .then(|| session.conversion_failures.join("; ")),
+        error: (!conversion_failures.is_empty()).then(|| conversion_failures.join("; ")),
         ..CompletionMeta::default()
     }
 }
@@ -421,9 +454,8 @@ fn finish_locked(
         }
     }
     let final_path = meta.file_path.map(resolve_path);
-    let size_bytes = meta
-        .bytes
-        .or_else(|| final_path.as_deref().and_then(crate::fs_util::file_size));
+    // `complete_session` fills in `bytes` on the caller before this runs.
+    let size_bytes = meta.bytes;
     let completion = DownloadCompletion {
         id: session.completion_id.clone(),
         session_id: Some(session.id),
@@ -475,7 +507,7 @@ fn finish_locked(
         crate::app_state::emit("complete", status_message.to_string());
     }
     crate::app_state::emit("download-complete", completion.clone());
-    let mut idle = progress::idle_event(session.reporter.queue.as_ref());
+    let mut idle = progress::idle_event(session.reporter.plan, session.reporter.queue.as_ref());
     idle.session_id = Some(session.id);
     crate::app_state::emit("job-progress", idle.clone());
     if session.reporter.show_taskbar {
@@ -486,7 +518,17 @@ fn finish_locked(
 
 /// Finalize a session and route its terminal result. Only the first call for a
 /// session gets its completion, so the coordinator sees each session once.
-fn complete_session(id: u64, status_message: &str, outcome: Outcome, meta: CompletionMeta) {
+fn complete_session(id: u64, status_message: &str, outcome: Outcome, mut meta: CompletionMeta) {
+    // Disk work stays on the caller: the size of the final file is read here
+    // when no partial sizes were already summed.
+    if meta.bytes.is_none() {
+        meta.bytes = meta
+            .file_path
+            .as_deref()
+            .map(resolve_path)
+            .as_deref()
+            .and_then(crate::fs_util::file_size);
+    }
     let status_message = status_message.to_string();
     let finished =
         session_owner::run(move |slot| finish_locked(slot, id, &status_message, outcome, meta))
@@ -516,7 +558,8 @@ struct CancelPlan {
     id: u64,
     wait: bool,
     children: Vec<Arc<crate::process_util::ManagedChild>>,
-    meta: CompletionMeta,
+    partial: PartialResults,
+    show: bool,
 }
 
 /// Cancel the session held by any owner. Only the app stop path uses this:
@@ -531,6 +574,13 @@ pub fn cancel_active_session(notify: bool) {
 /// owner is left running. Never waits on the other owner's session.
 pub fn cancel_owned_session(owner: Owner, notify: bool) {
     cancel_session(None, Some(owner), notify, true, false);
+}
+
+/// Cancel one session by id, but only if `owner` still holds it. A session
+/// that already finished, or a newer one that took the slot, is left alone.
+/// This is how a queue cancel targets the run it was taken for.
+pub fn cancel_owned_session_by_id(id: u64, owner: Owner, notify: bool) {
+    cancel_session(Some(id), Some(owner), notify, true, false);
 }
 
 /// Shutdown and stop path: never announces the cancellation, and kills yt-dlp
@@ -576,7 +626,8 @@ fn cancel_session(
         crate::coordinator::await_finalized(Some(plan.id));
         return;
     }
-    complete_session(plan.id, CANCELLED_STATUS, Outcome::Cancelled, plan.meta);
+    let meta = with_cancel_notice(partial_completion_meta(plan.partial), plan.show);
+    complete_session(plan.id, CANCELLED_STATUS, Outcome::Cancelled, meta);
 }
 
 /// Owner side of a cancel: mark the session and hand its children to the caller.
@@ -596,6 +647,8 @@ fn cancel_locked(
     session.network_cancellation.send_replace(true);
     let show = notify || (notify_manual && session.owner == Owner::Manual);
     session.cancel_notify |= show;
+    // `ytdlp_exit_pending` also covers a spawn that is reserved but not yet
+    // registered: the spawning caller then finalizes the session itself.
     let wait = session.ytdlp_exit_pending || session.conversion_pending || session.ytdlp.is_some();
     if wait {
         session.ytdlp_exit_pending = true;
@@ -610,7 +663,8 @@ fn cancel_locked(
         id: session.id,
         wait,
         children,
-        meta: with_cancel_notice(partial_completion_meta(session), show),
+        partial: partial_results(session),
+        show,
     })
 }
 
@@ -765,11 +819,17 @@ pub struct OwnerConflict {
 
 /// Start a download. Validation failures are reported through the normal
 /// completion path; `Err` only means another owner holds the session slot.
+///
+/// `after_install` runs on the caller once the session is current, with its
+/// id. It returns `Some(notify)` when a cancel that landed before the session
+/// was visible must apply to it. The session is then cancelled before any
+/// validation, directory work, or process spawn.
 pub fn start_download(
     options: crate::download_options::ResolvedDownloadOptions,
     owner: Owner,
     queue_progress: Option<QueueProgress>,
     completion: Sender<DownloadCompletion>,
+    after_install: impl FnOnce(u64) -> Option<bool>,
 ) -> Result<u64, OwnerConflict> {
     let request = options.request;
     let effective = options.effective_settings;
@@ -779,6 +839,10 @@ pub fn start_download(
     let (session, network_cancel_receiver) =
         new_session(id, snapshot, owner, plan, queue_progress, &effective);
     install_session(id, session, completion)?;
+    if let Some(notify) = after_install(id) {
+        cancel_session(Some(id), Some(owner), notify, true, false);
+        return Ok(id);
+    }
 
     let requested_ffmpeg = request
         .ffmpeg_path
@@ -820,7 +884,10 @@ pub fn start_download(
     );
     announce_command(id, &url, status_messages, &args);
 
-    if !active_not_cancelled(id) {
+    // Reserve the spawn in the owner's task. A cancel that lands before this
+    // stops the start here. One that lands after waits for the spawn, and
+    // `spawn_and_register` finalizes the session if it was cancelled meanwhile.
+    if !reserve_spawn(id) {
         let _ = std::fs::remove_file(&path_output_file);
         return Ok(id);
     }
@@ -1153,8 +1220,39 @@ fn announce_command(id: u64, url: &str, status_messages: Vec<String>, args: &[St
     send_progress(id, format!("   Command: yt-dlp {display_args}"));
 }
 
+/// Reserve the right to spawn yt-dlp for this session, in one owner task.
+/// `false` when the session was already cancelled or is gone; the caller must
+/// then start nothing. A reservation makes a later cancel wait for the spawn
+/// (see `cancel_locked`), so `spawn_and_register` is the one that finalizes a
+/// session cancelled during the spawn.
+fn reserve_spawn(id: u64) -> bool {
+    with_session(id, |session| {
+        if session.cancelled {
+            false
+        } else {
+            session.ytdlp_exit_pending = true;
+            true
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// Finalize a session whose spawn did not produce a registered child. A cancel
+/// that landed during the spawn is reported as cancelled, and so is a session
+/// that is already gone (the completion is then a no-op).
+fn finish_unstarted_spawn(id: u64, progress: String, status: &str) {
+    let (cancelled, notify) = cancel_state(id);
+    if cancelled {
+        complete_cancelled(id, CompletionMeta::default(), notify);
+        return;
+    }
+    send_progress(id, progress);
+    complete_session(id, status, Outcome::Failed, CompletionMeta::default());
+}
+
 /// Spawn yt-dlp and register the child with the session. `None` when the spawn
-/// failed or the session was cancelled meanwhile.
+/// failed or the session was cancelled meanwhile. In both cases the session is
+/// finalized here, so no cancel waits on a session that nobody completes.
 fn spawn_and_register(
     id: u64,
     ytdlp: &Path,
@@ -1171,11 +1269,10 @@ fn spawn_and_register(
         Ok(child) => child,
         Err(error) => {
             let _ = std::fs::remove_file(path_output_file);
-            fail_session(
+            finish_unstarted_spawn(
                 id,
                 format!("❌ Failed to start download process: {error}"),
                 "❌ Download failed (process spawn error).",
-                CompletionMeta::default(),
             );
             return None;
         }
@@ -1194,6 +1291,11 @@ fn spawn_and_register(
     if !registered {
         crate::process_util::terminate_tree(&child);
         let _ = std::fs::remove_file(path_output_file);
+        finish_unstarted_spawn(
+            id,
+            "⏹️ Download cancelled before yt-dlp started.".to_string(),
+            "❌ Download failed (not started).",
+        );
         return None;
     }
     Some(child)
@@ -1305,6 +1407,13 @@ struct YtdlpExit {
     ffmpeg_command: PathBuf,
 }
 
+/// Lines of yt-dlp stdout that never name a downloaded file: log tags such as
+/// `WARNING:`, progress JSON, and bracketed extractor messages.
+fn is_unrelated_stdout_line(line: &str) -> bool {
+    const TAGS: &[&str] = &["WARNING:", "ERROR:", "DEBUG:", "INFO:", "[", "{"];
+    line.is_empty() || TAGS.iter().any(|tag| line.starts_with(tag))
+}
+
 fn downloaded_file_paths(exit: &YtdlpExit) -> Result<Vec<PathBuf>, String> {
     let recorded = std::fs::read_to_string(&exit.path_output_file)
         .ok()
@@ -1316,12 +1425,17 @@ fn downloaded_file_paths(exit: &YtdlpExit) -> Result<Vec<PathBuf>, String> {
                 .collect::<Vec<_>>()
         })
         .filter(|paths| !paths.is_empty());
+    // The path-output file is authoritative: a path outside the stage aborts.
+    // The stdout fallback is best effort. Its unrelated lines (warnings, JSON,
+    // bracketed tags) are skipped, and so is any line that does not name a file
+    // inside the stage, so one stray line cannot fail the whole scan.
+    let from_stdout = recorded.is_none();
     let raw_paths = recorded.unwrap_or_else(|| {
         exit.stdout
             .lines()
             .skip(usize::from(exit.stdout_cut))
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('[') && !line.starts_with('{'))
+            .filter(|line| !is_unrelated_stdout_line(line))
             .map(str::to_string)
             .collect()
     });
@@ -1330,6 +1444,9 @@ fn downloaded_file_paths(exit: &YtdlpExit) -> Result<Vec<PathBuf>, String> {
     for raw in raw_paths {
         let resolved = resolve_path(&raw);
         if !is_path_within(&resolved, &exit.stage.directory) {
+            if from_stdout {
+                continue;
+            }
             return Err(format!(
                 "Downloaded file path \"{}\" is outside the expected directory \"{}\".",
                 resolved.display(),
@@ -1803,11 +1920,19 @@ fn publish_without_conversion(mut exit: YtdlpExit, staged_downloads: Vec<PathBuf
             errors
         };
         let error = errors.join("; ");
+        // A cancel that landed while files were installed wins over the
+        // install failure, as it does for every other exit path.
+        let (cancelled, cancel_notify) = cancel_state(id);
+        let meta = completion_meta_for_paths(downloaded, failed_paths, Some(error.clone()));
+        if cancelled {
+            complete_cancelled(id, meta, cancel_notify);
+            return;
+        }
         fail_session(
             id,
             format!("❌ Could not safely install downloaded files: {error}"),
             "❌ Failed (File Installation Error).",
-            completion_meta_for_paths(downloaded, failed_paths, Some(error)),
+            meta,
         );
         return;
     }
@@ -1886,6 +2011,8 @@ fn active_not_cancelled(id: u64) -> bool {
 pub struct Started {
     started: bool,
     session_id: u64,
+    expect_merge: bool,
+    expect_convert: bool,
 }
 
 #[tauri::command]
@@ -1910,10 +2037,15 @@ fn download_video_blocking(options: FalliblePayload<DownloadRequestInput>) -> Ip
     // coordinator's sink for this session is therefore unused: its receiver is
     // dropped here and the coordinator ignores the failed send.
     let (completion, _unused_sink) = std::sync::mpsc::channel::<DownloadCompletion>();
-    match start_download(resolved, Owner::Manual, None, completion) {
+    // The plan comes from the same effective settings `start_download` uses,
+    // so the renderer does not read global settings to plan phases.
+    let plan = progress::resolve_plan(&resolved.effective_settings);
+    match start_download(resolved, Owner::Manual, None, completion, |_| None) {
         Ok(session_id) => ipc::ok(Started {
             started: true,
             session_id,
+            expect_merge: plan.expect_merge,
+            expect_convert: plan.expect_convert,
         }),
         Err(conflict) => {
             crate::logging::warn(&format!("Refused a manual download: {}", conflict.message));
@@ -1925,12 +2057,17 @@ fn download_video_blocking(options: FalliblePayload<DownloadRequestInput>) -> Ip
 }
 
 #[tauri::command]
-pub async fn cancel_download() {
+pub async fn cancel_download(session_id: Option<u64>) {
     // Cancellation waits for helper exit and file publication; keep that off
     // the async runtime's worker threads. Only a manual session is cancelled:
-    // a queue item keeps running under the queue's own cancel.
-    let _ =
-        tauri::async_runtime::spawn_blocking(|| cancel_owned_session(Owner::Manual, true)).await;
+    // a queue item keeps running under the queue's own cancel. With an id, only
+    // that session is cancelled, and only while it is still the manual session;
+    // a stale id (finished, or replaced by a newer download) is a no-op.
+    let _ = tauri::async_runtime::spawn_blocking(move || match session_id {
+        Some(id) => cancel_owned_session_by_id(id, Owner::Manual, true),
+        None => cancel_owned_session(Owner::Manual, true),
+    })
+    .await;
 }
 
 #[cfg(test)]

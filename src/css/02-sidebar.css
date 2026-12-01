@@ -227,10 +227,16 @@
   visibility: hidden;
 }
 
+/* The body clips its children, so a focus ring on a full-width control would be
+   cut at the edge. The 6px padding, cancelled by a matching negative margin,
+   gives the clip box room for the 2px outline and 2px offset without moving
+   the rows. */
 .settings-section-body {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
+  padding: 6px;
+  margin: -6px;
   overflow: hidden;
   max-height: 1200px;
   opacity: 1;
@@ -242,6 +248,38 @@
 .settings-section.collapsed .settings-section-body {
   max-height: 0;
   opacity: 0;
+}
+
+/* Grid accordion. It needs the single .settings-section-inner wrapper around the
+   rows of each body (see the markup note in the 5.1.0 report). Without that
+   wrapper these rules do not match and the max-height rules above still apply.
+   The 0fr track collapses the wrapper, and the wrapper's min-height: 0 lets it
+   shrink. Its own padding and negative margin are the focus room. */
+.settings-section-body:has(> .settings-section-inner) {
+  display: grid;
+  padding: 0;
+  margin: 0;
+  overflow: visible;
+  max-height: none;
+  grid-template-rows: 1fr;
+  transition:
+    grid-template-rows var(--transition-springy),
+    opacity var(--transition-normal);
+}
+
+.settings-section.collapsed .settings-section-body:has(> .settings-section-inner) {
+  grid-template-rows: 0fr;
+  max-height: none;
+}
+
+.settings-section-inner {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  overflow: hidden;
+  padding: 6px;
+  margin: -6px;
 }
 
 /* ── Setting rows: one card per setting, hint and nested options inside ── */
@@ -376,9 +414,11 @@
     0 0 10px var(--accent-glow);
 }
 
+/* The checked thumb takes the accent ink, which stays readable on the bright
+   cyan track in Dark (white measured 1.6-1.8:1 there). */
 .toggle-switch input:checked + .toggle-slider::after {
   transform: translateX(20px);
-  background: #ffffff;
+  background: var(--accent-contrast);
 }
 
 /* Tactile thumb stretch while pressed */

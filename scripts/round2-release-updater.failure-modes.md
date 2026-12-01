@@ -119,14 +119,15 @@ vendored updater install entry point and platform-safe cleanup ordering.
 
 31. `release:preflight` finds no `ci-gate` check run for HEAD, or the newest
     run is queued, in progress, failed, cancelled, skipped, or from another
-    app. Refuse the release and name `ROSI_RELEASE_ALLOW_UNVERIFIED_CI`.
-32. A GitHub API error while reading check runs fails closed unless the
-    override is explicitly truthy. With the override, print an UNVERIFIED
-    warning that includes the error and continue. `0`, `false`, `no`, `off`,
-    and empty values never enable it.
-33. A stable release (`main`) sets the unverified-CI override. Refuse it through
-    `assertStableReleaseOverridesAllowed`, because the variable is listed in
-    `STABLE_FORBIDDEN_ENV`.
+    app. Warn with "UNVERIFIED CI" and continue. The hosted gate is advisory
+    for `release:[os]`; the source checks (branch, clean tree, pushed upstream,
+    `gh` auth, `zstd`) still stop the release.
+32. A GitHub API error while reading check runs also warns and continues. The
+    warning includes the error. Nothing in this path throws.
+33. `ROSI_RELEASE_ALLOW_UNVERIFIED_CI` is still read. When it is truthy,
+    preflight logs that it is no longer needed and changes nothing. A stable
+    release does not refuse it, because it has no effect. The variable is not
+    in `STABLE_FORBIDDEN_ENV`.
 34. A re-run of `ci-gate` fails after an earlier success on the same SHA. The
     newest run decides. A later successful re-run passes.
 35. A build-record asset name does not map from a `SHA256SUMS-<key>.txt`

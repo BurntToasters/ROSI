@@ -146,3 +146,38 @@ separate `download-activity-update` emit with the full list.
 Scenario: "cancels every pending item with one Cancelled row each and one activity update".
 Covers F7-1, F7-2, F7-7. F7-3 to F7-6 are covered by review of the shared rule
 path (`record()` delegates to `record_batch`), not by a separate scenario.
+
+## Beta.3 wave 2: cancel_queue records only what it transitioned
+
+Covered by `cancel-records.spec.js` (wdio pass, this area). `cancel_queue`
+takes a snapshot, builds one Cancelled completion per Pending item, and applies
+them under the coordinator with the run epoch. Only items that are still
+Pending at apply time are recorded. `clear_queue` removes items in its own
+command. The two commands can interleave.
+
+1. Cancel and clear issued together: an item cancel transitioned is recorded
+   once; an item clear removed first is not recorded. Check: per URL, at most
+   one activity row, and it is `cancelled`.
+2. Clear completes before cancel's apply: cancel finds no Pending item and
+   records nothing. Same check as (1); the queue is empty afterwards.
+3. Two cancels issued together: the second finds nothing Pending. Check: one
+   row per URL, never two.
+4. A cancel with no Pending items records nothing and returns ok.
+5. The activity batch is written once (existing `cancels every pending item`
+   case, unchanged).
+6. A stale cancel (a run epoch older than the queue's) must not apply its
+   completions to a newer run's items. IPC cannot order a cancel between two
+   runs deterministically, so the spec only checks the sequential case: cancel
+   run one, start run two with new items, and confirm run two's items are
+   untouched. The epoch race itself is NOT exercised; recorded as unproven.
+7. Cancel while the Attempt->start window is open (the runner has asked
+   `Attempt` and not yet started a session): `Attempt` returns false once
+   `queue.cancelled` is set, so no yt-dlp should start for that item. The spec
+   samples this window N times (cancel right after start). Each sample checks
+   that no yt-dlp process names the item's URL after cancel returns, and that no
+   media request for it arrives after cancel returns. A sample that happens to
+   miss the window still passes, so the record reports how many samples saw a
+   yt-dlp start at all (`startedBeforeCancel`). The window is not forced.
+8. Windows: the queue cancel path has no Windows-specific branch here; the
+   Windows yt-dlp kill-order fix lives in `process_util.rs` (downloader row C12)
+   and is not covered by this spec.

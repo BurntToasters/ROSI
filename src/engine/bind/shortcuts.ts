@@ -48,7 +48,9 @@ export function bindKeyboardShortcuts() {
       return;
     }
 
-    if (modifierPressed && event.key === 'd') {
+    // Compare lowercase: with Caps Lock on, event.key is 'D'. Shift keeps its own meaning.
+    const key = event.key.toLowerCase();
+    if (modifierPressed && !event.shiftKey && key === 'd') {
       event.preventDefault();
       showModal({
         title: 'Restart Application',
@@ -85,10 +87,12 @@ export function bindKeyboardShortcuts() {
       selectDockTab(dockTab, { focus: true });
     }
 
-    if (modifierPressed && event.key === 'f') {
+    // The URL field is inert while the sidebar is open, so the shortcut waits until it closes,
+    // the same as the Alt+digit dock shortcuts.
+    if (modifierPressed && !event.shiftKey && key === 'f' && !sidebarOpen) {
       event.preventDefault();
       const urlInput = document.getElementById('url') as HTMLInputElement | null;
-      if (urlInput) {
+      if (urlInput && !urlInput.inert && urlInput.isConnected) {
         urlInput.focus();
         urlInput.select();
       }

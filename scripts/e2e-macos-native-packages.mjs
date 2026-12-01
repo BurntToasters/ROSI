@@ -574,9 +574,12 @@ async function main() {
       },
     );
 
+    // STATIC: this scenario greps the packaging scripts for the signing,
+    // stapler, and Gatekeeper calls. It does not run them, because signing and
+    // notarization need a signed release build. Its result says so.
     await scenario(
       "MNP04",
-      "signed-package acceptance requirements stay enforced",
+      "[static] signed-package acceptance calls appear in the packaging scripts",
       () => {
         const zipSource = fs.readFileSync(
           path.join(root, "scripts", "zip-macos.js"),
@@ -592,8 +595,9 @@ async function main() {
         assert.match(zstdSource, /codesign/);
         assert.match(zstdSource, /stapler.*validate/s);
         return {
+          verification: "static",
           fixtureChecks:
-            "signing, staple validation, and Gatekeeper calls remain wired",
+            "static source text only: signing, staple validation, and Gatekeeper calls appear in the scripts; their behavior is not exercised",
           nativeAcceptance:
             process.platform === "darwin" ? "not-run" : "blocked",
         };
@@ -956,9 +960,29 @@ async function main() {
       "MNP13",
       "native packaging never claims macOS acceptance on Windows",
       () => {
-        const status = process.platform === "darwin" ? "not-run" : "blocked";
-        assert(["blocked", "not-run"].includes(status));
-        return { hostPlatform: process.platform, nativeAcceptance: status };
+        if (process.platform === "darwin") {
+          // The real-build checks need signed macOS builds, so they are not run
+          // here. This branch asserts nothing on macOS.
+          return {
+            hostPlatform: "darwin",
+            nativeAcceptance: "not-run",
+            note: "not checked on macOS: the signed build checks run only with --require-real-builds",
+          };
+        }
+        // checkRealBuilds returns before it touches any file on a non-macOS
+        // host, so calling it here exercises the real blocking path.
+        const acceptance = checkRealBuilds();
+        assert.equal(
+          acceptance.status,
+          "blocked",
+          "a non-macOS host must never report native acceptance",
+        );
+        assert.match(acceptance.reason ?? "", /requires macOS/);
+        return {
+          hostPlatform: process.platform,
+          nativeAcceptance: acceptance.status,
+          reason: acceptance.reason,
+        };
       },
     );
 

@@ -221,10 +221,18 @@ test("runCommand passes a step that writes more than 1 MiB of output", () => {
 });
 
 test("main refuses partial E2E selectors left in the environment", () => {
-  for (const name of ["ROSI_E2E_ONLY", "ROSI_E2E_GROUPS", "ROSI_E2E_REUSE"]) {
+  for (const name of [
+    "ROSI_E2E_ONLY",
+    "ROSI_E2E_GROUPS",
+    "ROSI_E2E_REUSE",
+    "ROSI_E2E_MOCHA_TITLES",
+    "ROSI_E2E_REPEAT",
+  ]) {
     const previous = process.env[name];
     process.env[name] =
-      name === "ROSI_E2E_REUSE" ? "1" : "./specs/main.spec.js";
+      name === "ROSI_E2E_REUSE" || name === "ROSI_E2E_REPEAT"
+        ? "1"
+        : "./specs/main.spec.js";
     const calls = [];
     try {
       const exitCode = main({

@@ -294,6 +294,26 @@ function probeMediaStreams(filePath) {
   return JSON.parse(result.stdout).streams ?? [];
 }
 
+// Reads the JSON result of a start issued with browser.execute and parked on
+// window[key]. The read is bounded, so a start that never settles becomes a
+// recorded error instead of a 30 s executeAsync timeout.
+async function collectStarts(key) {
+  return browser.executeAsync((name, done) => {
+    const pending = Promise.resolve(
+      window[name] ?? JSON.stringify({ error: "start was never issued" }),
+    );
+    const bound = new Promise((resolve) =>
+      setTimeout(
+        () => resolve(JSON.stringify({ error: "start did not settle" })),
+        15_000,
+      ),
+    );
+    Promise.race([pending, bound]).then(done, (error) =>
+      done(JSON.stringify({ error: String(error) })),
+    );
+  }, key);
+}
+
 function killMarkedProcesses(marker) {
   for (const child of processMatches(marker)) {
     try {
@@ -806,14 +826,18 @@ describe("ROSI downloader and process repairs", () => {
 
     // F03: overlapping manual starts and a queue start must leave no helper
     // tree after both cancellation paths have acknowledged the operation.
+    // The starts are issued without waiting for them: each one settles only
+    // after the cancels below, so awaiting them inside one executeAsync always
+    // ran into its 30 s limit. Each case records its own failure and always
+    // kills its marked helpers.
+    const marker = "repair-owner-race=1";
     try {
-      const marker = "repair-owner-race=1";
       const queueUrl = `${media}/slow.mp4?${marker}&owner=queue`;
       const queued = await api("addToQueue", [queueUrl]);
       const manualUrl = `${media}/slow.mp4?${marker}&owner=manual`;
-      const starts = await browser.executeAsync(
-        (url, output, done) => {
-          Promise.all([
+      await browser.execute(
+        (url, output) => {
+          window.repairOwnerStarts = Promise.all([
             window.__ROSI_E2E__.api.downloadVideo({
               url,
               outputPath: output,
@@ -821,8 +845,8 @@ describe("ROSI downloader and process repairs", () => {
             }),
             window.__ROSI_E2E__.api.startQueue(),
           ]).then(
-            (results) => done(JSON.stringify(results)),
-            (error) => done(JSON.stringify({ error: String(error) })),
+            (results) => JSON.stringify(results),
+            (error) => JSON.stringify({ error: String(error) }),
           );
         },
         manualUrl,
@@ -842,9 +866,10 @@ describe("ROSI downloader and process repairs", () => {
       );
       const after = await processesDuringHold(() => processMatches(marker));
       const queue = await api("getQueue");
+      const starts = JSON.parse(await collectStarts("repairOwnerStarts"));
       record("manual-queue-start-ownership", {
         addToQueue: queued,
-        starts: JSON.parse(starts),
+        starts,
         processesBefore: before,
         processesAfter: after,
         downloadingQueueItems: queue.filter(
@@ -854,12 +879,20 @@ describe("ROSI downloader and process repairs", () => {
           after.length === 0 &&
           queue.every((item) => item.status !== "downloading"),
       });
+    } catch (error) {
+      record("manual-queue-start-ownership", {
+        error: String(error),
+        invariantPassed: false,
+      });
+    } finally {
       killMarkedProcesses(marker);
+    }
 
-      const fanoutMarker = "repair-manual-fanout=1";
-      const concurrent = await browser.executeAsync(
-        (baseUrl, output, done) => {
-          Promise.all(
+    const fanoutMarker = "repair-manual-fanout=1";
+    try {
+      await browser.execute(
+        (baseUrl, output) => {
+          window.repairFanoutStarts = Promise.all(
             Array.from({ length: 10 }, (_, index) =>
               window.__ROSI_E2E__.api.downloadVideo({
                 url: `${baseUrl}/slow.mp4?repair-manual-fanout=1&n=${index}`,
@@ -868,8 +901,8 @@ describe("ROSI downloader and process repairs", () => {
               }),
             ),
           ).then(
-            (results) => done(JSON.stringify(results)),
-            (error) => done(JSON.stringify({ error: String(error) })),
+            (results) => JSON.stringify(results),
+            (error) => JSON.stringify({ error: String(error) }),
           );
         },
         media,
@@ -889,18 +922,22 @@ describe("ROSI downloader and process repairs", () => {
       const fanoutAfter = await processesDuringHold(() =>
         processMatches(fanoutMarker),
       );
+      const concurrentStarts = JSON.parse(
+        await collectStarts("repairFanoutStarts"),
+      );
       record("concurrent-manual-start-cancellation", {
-        starts: JSON.parse(concurrent),
+        starts: concurrentStarts,
         processesBefore: fanoutBefore,
         processesAfter: fanoutAfter,
         invariantPassed: fanoutAfter.length === 0,
       });
-      killMarkedProcesses(fanoutMarker);
     } catch (error) {
-      record("manual-queue-start-ownership", {
+      record("concurrent-manual-start-cancellation", {
         error: String(error),
         invariantPassed: false,
       });
+    } finally {
+      killMarkedProcesses(fanoutMarker);
     }
 
     // F03: after a real cancel/start sequence, stale legacy and structured
@@ -2012,15 +2049,21 @@ describe("ROSI downloader and process repairs", () => {
       // that runs the E2E binary. Other ROSI instances on this machine (and
       // their watchdogs) are ignored.
       const byPid = new Map(table.map((entry) => [entry.pid, entry]));
+      // Exact match on the binary path, optionally followed by arguments. A
+      // bare prefix would also match the sidecars (`rosi-yt-dlp`, `rosi-ffmpeg`).
+      const isRosiCommand = (command) => {
+        const binary = process.env.ROSI_E2E_BINARY;
+        return (
+          Boolean(binary) &&
+          (command === binary || command.startsWith(`${binary} `))
+        );
+      };
       const rosiOwnerPid = (entry) => {
         const seen = new Set();
         let current = entry;
         while (current && !seen.has(current.pid)) {
           seen.add(current.pid);
-          if (
-            process.env.ROSI_E2E_BINARY &&
-            current.command.startsWith(process.env.ROSI_E2E_BINARY)
-          ) {
+          if (isRosiCommand(current.command)) {
             return current.pid;
           }
           current = byPid.get(current.ppid);
@@ -2049,7 +2092,7 @@ describe("ROSI downloader and process repairs", () => {
         ytdlp.length > 0 &&
         watchdog !== null &&
         Boolean(rosi) &&
-        rosi.command.startsWith(process.env.ROSI_E2E_BINARY) &&
+        isRosiCommand(rosi.command) &&
         // Own session and group leader, apart from ROSI's group.
         watchdog.pgid === watchdog.pid &&
         watchdog.pgid !== rosi.pgid &&

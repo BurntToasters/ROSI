@@ -102,15 +102,35 @@ if (fs.existsSync(manifest)) {
     !extractsPin ||
     !assertsPin ||
     yaml.includes(rustToolchain) ||
-    !yaml.includes(
-      "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs",
-    ) ||
     !yaml.includes("RUSTUP_HOME: /run/build/rosi/rustup") ||
     !prependPath?.includes(cargoBin) ||
     yaml.includes("RUSTUP_TOOLCHAIN:")
   ) {
     fail(
       "Flatpak must derive the compiler pin from rust-toolchain.toml with sed, install it via rustup, and fail closed on the exact pin",
+    );
+  }
+  // rustup-init must be fetched from a pinned release URL, verified against a
+  // pinned SHA-256 for each supported architecture, and only then executed.
+  // The moving sh.rustup.rs script and any pipe into a shell are rejected.
+  const rustupDownload =
+    /curl --proto '=https' --tlsv1\.2 -sSf -o rustup-init "https:\/\/static\.rust-lang\.org\/rustup\/archive\/\d+\.\d+\.\d+\/\$\{rustup_triple\}\/rustup-init"/u;
+  const rustupPins = [
+    /rustup_triple=aarch64-unknown-linux-gnu\s*\n\s*rustup_sha256=[0-9a-f]{64}\b/u,
+    /rustup_triple=x86_64-unknown-linux-gnu\s*\n\s*rustup_sha256=[0-9a-f]{64}\b/u,
+  ];
+  const verifiedBeforeRun =
+    yaml.indexOf("sha256sum -c -") !== -1 &&
+    yaml.indexOf("sha256sum -c -") < yaml.indexOf("./rustup-init -y");
+  if (
+    /https?:\/\/sh\.rustup\.rs/u.test(yaml) ||
+    /\|\s*(sudo\s+)?(ba|da|z)?sh\b/u.test(yaml) ||
+    !rustupDownload.test(yaml) ||
+    rustupPins.some((pin) => !pin.test(yaml)) ||
+    !verifiedBeforeRun
+  ) {
+    fail(
+      "Flatpak must install rustup-init from a pinned static.rust-lang.org URL, verify its pinned SHA-256 before running it, and never pipe a downloaded script into a shell",
     );
   }
   if (!yaml.includes("Unsupported FLATPAK_ARCH")) {

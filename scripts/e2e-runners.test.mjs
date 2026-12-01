@@ -651,19 +651,31 @@ function runnerReportFixture(
   fs.rmSync(areaDir, { recursive: true, force: true });
   fs.mkdirSync(path.join(areaDir, "stamp"), { recursive: true });
   const file = path.join(areaDir, "stamp", "report.json");
+  // Objects are written with the self-hash a runner would add, so only the
+  // checks each test names can fail.
   fs.writeFileSync(
     file,
-    typeof body === "string" ? body : JSON.stringify(body),
+    typeof body === "string"
+      ? body
+      : JSON.stringify({ ...body, reportSha256: runnerReportSelfHash(body) }),
   );
   setMtime(file, secondsAgo, now);
   return file;
 }
 
-const GATE_BINARY = { binarySha256: HASH_A, platform: "linux" };
+const GATE_COMMIT = "a".repeat(40);
+const GATE_IDENTITY = {
+  commit: GATE_COMMIT,
+  version: "5.1.0",
+  platform: "linux",
+  arch: "x64",
+};
+const GATE_BINARY = { binarySha256: HASH_A, ...GATE_IDENTITY };
 
 function freshBody(now, extra = {}) {
   return {
     passed: true,
+    ...GATE_IDENTITY,
     binarySha256: HASH_A,
     startedAt: new Date(now - 30_000).toISOString(),
     finishedAt: new Date(now - 10_000).toISOString(),
@@ -744,9 +756,18 @@ test("findRunnerReport fails a skipped case unless it has an allowance for this 
     const now = Date.now();
     const gateStartedMs = now - 60_000;
     const run = (areaName, extra, platform) => {
-      runnerReportFixture(root, areaName, freshBody(now, extra), { now });
+      runnerReportFixture(
+        root,
+        areaName,
+        freshBody(now, { platform, ...extra }),
+        {
+          now,
+        },
+      );
       return findRunnerReport({ area: areaName }, root, gateStartedMs, {
         binarySha256: HASH_A,
+        commit: GATE_COMMIT,
+        version: GATE_IDENTITY.version,
         platform,
       });
     };
@@ -954,13 +975,19 @@ test("v5AreaScenario reads skip records from a spec-only pass and needs an allow
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-v5-skip-"));
   try {
     const resultsPath = path.join(dir, "results.json");
+    // The WebdriverIO pass writes one line per finished test to this file.
+    const executedPath = path.join(dir, "executed-tests.jsonl");
+    fs.writeFileSync(
+      executedPath,
+      `${JSON.stringify({ title: "t", passed: true })}\n`,
+    );
     const area = {
       area: "media-dispatch",
       specs: ["launcher-reuse.spec.js"],
       skipFiles: [],
       runner: null,
     };
-    const pass = { status: "passed", resultsPath };
+    const pass = { status: "passed", resultsPath, executedPath };
     const writeRecords = (records) =>
       fs.writeFileSync(resultsPath, JSON.stringify(records));
 

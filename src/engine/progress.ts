@@ -131,6 +131,11 @@ export function setProgressIndeterminate(status = 'Processing...') {
 }
 
 export function applyJobProgress(event: RosiJobProgressEvent) {
+  // The session's own flags plan the phases, so presets, queue items, and
+  // replays are not planned from the settings currently on screen.
+  if (typeof event.expectMerge === 'boolean' && typeof event.expectConvert === 'boolean') {
+    configureProgressPhases(event.expectMerge, event.expectConvert);
+  }
   if (event.phase && event.phase !== 'idle') {
     setProgressPhase(event.phase);
   }

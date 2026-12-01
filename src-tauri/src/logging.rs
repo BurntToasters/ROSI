@@ -240,8 +240,13 @@ pub fn warn_deferred(message: &str) {
     defer_line("warn", message);
 }
 
-#[tauri::command(async)]
-pub fn log_error(message: crate::ipc::FalliblePayload<String>) {
+#[tauri::command]
+pub async fn log_error(message: crate::ipc::FalliblePayload<String>) {
+    // The log lock and the file IO block; keep them off the async workers.
+    let _ = tauri::async_runtime::spawn_blocking(move || log_renderer_error(message)).await;
+}
+
+fn log_renderer_error(message: crate::ipc::FalliblePayload<String>) {
     // A non-string message is dropped, as the untyped version did.
     let crate::ipc::FalliblePayload::Typed(text) = message else {
         return;

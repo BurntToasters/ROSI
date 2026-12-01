@@ -115,6 +115,23 @@
     background: HighlightText;
   }
 
+  /* The Light theme sets an unchecked track and thumb at specificity (0,4,2) to
+     (0,5,2). Its thumb is a gradient, which forced colors drops, so the thumb
+     vanished. These rules repeat those selectors, so they match or beat that
+     specificity, and this file loads last (main.css), so the system colors win. */
+  :root[data-theme] .toggle-switch input:not(:checked) + .toggle-slider,
+  :root[data-theme] .wizard-toggle input:not(:checked) + .toggle-slider,
+  :root[data-theme] .flat-ui-toggle-wrap input:not(:checked) + .flat-ui-toggle-slider {
+    background: Canvas;
+    border-color: ButtonText;
+  }
+
+  :root[data-theme] .toggle-switch input:not(:checked) + .toggle-slider::after,
+  :root[data-theme] .wizard-toggle input:not(:checked) + .toggle-slider::after,
+  :root[data-theme] .flat-ui-toggle-wrap input:not(:checked) + .flat-ui-toggle-slider::after {
+    background: ButtonText;
+  }
+
   .check input {
     background: Canvas;
     border-color: ButtonText;

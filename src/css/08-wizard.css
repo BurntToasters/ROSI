@@ -252,7 +252,7 @@
 
 .wizard-toggle input:checked + .toggle-slider::after {
   transform: translateX(20px);
-  background: #ffffff;
+  background: var(--accent-contrast);
 }
 
 .wizard-toggle-text {
@@ -473,7 +473,7 @@
 }
 
 .wizard-status[data-state='missing'] .wizard-status-icon {
-  color: var(--warning);
+  color: var(--warning-text);
 }
 
 .wizard-status[data-state='error'] .wizard-status-icon {

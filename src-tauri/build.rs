@@ -2,6 +2,8 @@ use std::path::Path;
 
 const SIDECARS: &[&str] = &["rosi-yt-dlp", "rosi-ffmpeg", "rosi-ffprobe"];
 const STUB_MARKER: &str = "ROSI-SIDECAR-STUB";
+// Stub scripts are a few hundred bytes. Larger files are never read for the marker.
+const STUB_MAX_BYTES: u64 = 4096;
 
 const COMMANDS: &[&str] = &[
     "get_settings",
@@ -296,6 +298,96 @@ fn manifest_entry(contents: &str, file_name: &str) -> Option<(String, bool)> {
     Some((sha, stub))
 }
 
+/// Checksum files a real sidecar's hash must agree with, read as text.
+struct SourceChecksums {
+    ffmpeg: String,
+    ytdlp: String,
+}
+
+/// The checksum entries behind one Cargo target's sidecars. This mirrors
+/// TARGETS in scripts/prepare-sidecars.js. Universal macOS sidecars are never
+/// a Cargo TARGET, so they have no entry here.
+struct TripleSources {
+    ffmpeg: &'static str,
+    ytdlp: &'static str,
+}
+
+fn triple_sources(target: &str) -> Option<TripleSources> {
+    let (ffmpeg, ytdlp) = match target {
+        "x86_64-pc-windows-msvc" => ("win:x64", "yt-dlp.exe"),
+        "aarch64-pc-windows-msvc" => ("win:arm64", "yt-dlp_arm64.exe"),
+        "x86_64-apple-darwin" => ("mac:x64", "yt-dlp_macos"),
+        "aarch64-apple-darwin" => ("mac:arm64", "yt-dlp_macos"),
+        "x86_64-unknown-linux-gnu" => ("linux:x64", "yt-dlp_linux"),
+        "aarch64-unknown-linux-gnu" => ("linux:arm64", "yt-dlp_linux_aarch64"),
+        _ => return None,
+    };
+    Some(TripleSources { ffmpeg, ytdlp })
+}
+
+/// Reads a SHA-256 string at a path of object keys from a checksum file that
+/// scripts write with string leaves. Each key is searched for after the
+/// previous one, so the first match is the entry under that parent. Returns
+/// None when the path is absent or the leaf is not a 64-digit hex digest.
+fn checksum_at(contents: &str, keys: &[&str]) -> Option<String> {
+    let mut rest = contents;
+    for key in keys {
+        let needle = format!("\"{key}\"");
+        let after_key = rest[rest.find(&needle)? + needle.len()..].trim_start();
+        rest = after_key.strip_prefix(':')?.trim_start();
+    }
+    let value = rest.strip_prefix('"')?.split('"').next()?;
+    let well_formed = value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    well_formed.then(|| value.to_ascii_lowercase())
+}
+
+fn read_source_checksums(manifest_dir: &str) -> SourceChecksums {
+    let read = |relative: &str| {
+        let path = Path::new(manifest_dir).join(relative);
+        println!("cargo:rerun-if-changed={}", path.display());
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("Missing checksum file {} ({error}).", path.display()))
+    };
+    SourceChecksums {
+        ffmpeg: read("../resources/ffmpeg/checksums.json"),
+        ytdlp: read("../assets/ytdlp-checksums.json"),
+    }
+}
+
+/// Cross-checks a real sidecar's hash against the checksum entry for the file
+/// it was copied from. The .sidecar-manifest.json entry only proves the file
+/// has not changed since preparation, not that preparation used verified input.
+fn verify_against_sources(sidecar: &str, target: &str, actual: &str, sources: &SourceChecksums) {
+    let Some(triple) = triple_sources(target) else {
+        panic!(
+            "No checksum source is known for target {target}. Add it to triple_sources in src-tauri/build.rs."
+        );
+    };
+    let (source, expected) = if sidecar == "rosi-yt-dlp" {
+        (
+            format!("assets/ytdlp-checksums.json files.{}", triple.ytdlp),
+            checksum_at(&sources.ytdlp, &["files", triple.ytdlp]),
+        )
+    } else {
+        let binary = sidecar.trim_start_matches("rosi-");
+        (
+            format!("resources/ffmpeg/checksums.json {}.{binary}", triple.ffmpeg),
+            checksum_at(
+                &sources.ffmpeg,
+                &[triple.ffmpeg, "binaries", binary, "sha256"],
+            ),
+        )
+    };
+    let expected = expected.unwrap_or_else(|| {
+        panic!("{sidecar} for {target} has no SHA-256 in {source}. Restore the checksum entry before building.")
+    });
+    assert_eq!(
+        actual,
+        expected.as_str(),
+        "Sidecar {sidecar}-{target} does not match {source}. Refetch the binary with `npm run get:ffmpeg` or `npm run ytdlp:fetch:all`, then run `npm run prepare:sidecars`."
+    );
+}
+
 fn verify_sidecars() {
     let manifest_dir =
         std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR should be set by Cargo");
@@ -344,11 +436,20 @@ fn verify_sidecars() {
             actual, expected,
             "Sidecar {file_name} changed after preparation. Re-run `npm run prepare:sidecars`."
         );
-        let contents_are_stub = std::fs::read(&path)
-            .map(|bytes| {
-                bytes.len() < 4096 && String::from_utf8_lossy(&bytes).contains(STUB_MARKER)
-            })
-            .unwrap_or(false);
+        // Only small files are read for the marker, so a sidecar of 100+ MB is
+        // never loaded into memory just to measure its size.
+        let contents_are_stub = std::fs::metadata(&path)
+            .map(|meta| meta.len() < STUB_MAX_BYTES)
+            .unwrap_or(false)
+            && std::fs::read(&path)
+                .map(|bytes| String::from_utf8_lossy(&bytes).contains(STUB_MARKER))
+                .unwrap_or(false);
+        // Stubs are not copies of a verified file, so only real sidecars are
+        // cross-checked against the FFmpeg and yt-dlp checksum files.
+        if !(stub || contents_are_stub) {
+            let sources = read_source_checksums(&manifest_dir);
+            verify_against_sources(name, &target, &actual, &sources);
+        }
         if (stub || contents_are_stub) && profile == "release" && !allow_stub_release {
             panic!(
                 "Release builds must bundle real sidecars, but {file_name} is a development stub.\nFetch FFmpeg with `npm run get:ffmpeg` and run `npm run prepare:sidecars`."

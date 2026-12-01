@@ -597,16 +597,10 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
     await flush();
 
-    expect(api.addToQueue).toHaveBeenCalledWith(
-      ['https://example.com/watch'],
-      expect.objectContaining({
-        presetId: 'p-all',
-        convertEnabled: false,
-      })
-    );
-    const overrides = (api.addToQueue as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] as
-      Record<string, unknown> | undefined;
-    expect(overrides?.playlist).toBeUndefined();
+    // A selected preset that was not applied is authoritative: only its id is sent.
+    expect(api.addToQueue).toHaveBeenCalledWith(['https://example.com/watch'], {
+      presetId: 'p-all',
+    });
   });
 
   it('detects multi-link paste into the download field using spaces', async () => {

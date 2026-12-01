@@ -665,6 +665,11 @@ pub fn move_dir_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
                     .prefix(".rosi-update-staging-")
                     .tempdir_in(parent)?;
                 copy_dir_all(src, staging.path())?;
+                // The tempdir is created 0700. Give the staged root the source
+                // root's mode before it becomes `dst`, or the installed bundle
+                // root keeps 0700. Set after the copy, so a read-only source
+                // mode cannot block the copy itself.
+                std::fs::set_permissions(staging.path(), std::fs::metadata(src)?.permissions())?;
                 std::fs::rename(staging.path(), dst)?;
                 let _ = std::fs::remove_dir_all(src);
                 Ok(())

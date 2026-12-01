@@ -235,12 +235,17 @@ pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), Str
 
 /// Read the raw bytes of a file of at most `max_bytes`. Missing files return
 /// `Ok(None)`.
+/// Oversize is an error, never a truncated read: callers such as
+/// `guard_before_replace` must see "too large", not damaged bytes to overwrite.
 pub fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+    // Open first, then take the metadata from the handle, so the size checked
+    // is the size of the file that is read.
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -252,9 +257,15 @@ pub fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>
         ));
     }
     let mut contents = Vec::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(max_bytes + 1).read_to_end(&mut contents))
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut contents)
         .map_err(|error| error.to_string())?;
+    if contents.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} grew past {max_bytes} bytes while it was read",
+            path.display()
+        ));
+    }
     Ok(Some(contents))
 }
 

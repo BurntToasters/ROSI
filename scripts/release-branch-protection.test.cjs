@@ -173,6 +173,7 @@ test("CI gate aggregates every independent proof check", () => {
     "updater-manifest",
     "smoke-build",
     "security-audit",
+    "native-e2e",
   ]) {
     assert.match(workflow, new RegExp(`^      - ${job}\\r?$`, "m"));
   }
@@ -202,7 +203,7 @@ test("the scheduled path has its own gate and never posts ci-gate", () => {
   assert.doesNotMatch(scheduledJob, /^    name: ci-gate/m);
 });
 
-test("quality-gate timeout exceeds the E2E bound inside test-all", () => {
+test("native-e2e timeout exceeds the E2E bound and runs only on dispatch", () => {
   const workflow = require("node:fs").readFileSync(
     require("node:path").join(
       __dirname,
@@ -213,15 +214,24 @@ test("quality-gate timeout exceeds the E2E bound inside test-all", () => {
     ),
     "utf8",
   );
+  const nativeJob = workflow.match(
+    /^  native-e2e:\r?\n[\s\S]*?(?=^  [a-z][a-z-]+:\r?$)/m,
+  )?.[0];
+  assert.ok(nativeJob);
+  assert.match(
+    nativeJob,
+    /^    if: github\.event_name == 'workflow_dispatch'\r?$/m,
+  );
+  // The E2E bound inside test:e2e is 90 minutes; the job needs at least 15
+  // minutes of headroom above it to write its failure log.
+  const timeout = nativeJob.match(/^    timeout-minutes: (\d+)\r?$/m);
+  assert.ok(timeout, "native-e2e has no timeout-minutes");
+  assert.ok(Number(timeout[1]) >= 90 + 15, `timeout ${timeout[1]} too small`);
   const qualityJob = workflow.match(
     /^  quality-gate:\r?\n[\s\S]*?(?=^  [a-z][a-z-]+:\r?$)/m,
   )?.[0];
   assert.ok(qualityJob);
-  // The E2E bound inside test-all is 90 minutes; the job needs at least 15
-  // minutes of headroom above it to write its failure log.
-  const timeout = qualityJob.match(/^    timeout-minutes: (\d+)\r?$/m);
-  assert.ok(timeout, "quality-gate has no timeout-minutes");
-  assert.ok(Number(timeout[1]) >= 90 + 15, `timeout ${timeout[1]} too small`);
+  assert.doesNotMatch(qualityJob, /test:e2e/);
 });
 
 test("CI avoids duplicate PR branch runs and duplicate Ubuntu checks", () => {

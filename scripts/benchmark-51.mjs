@@ -67,6 +67,7 @@ function gitRaw(args) {
     encoding: "utf8",
     windowsHide: true,
     timeout: 10_000,
+    maxBuffer: 256 * 1024 * 1024,
   });
   if (result.error || result.status !== 0) {
     throw new Error(
@@ -232,6 +233,14 @@ function parseReportReference(file) {
     arch: content?.arch ?? null,
     startedAt: content?.startedAt ?? null,
     finishedAt: content?.finishedAt ?? null,
+    // A stability summary is full-suite evidence only when it says so. Partial
+    // (core, ROSI_E2E_ONLY, group) and legacy summaries without a scope are not.
+    ...(path.basename(file).startsWith("e2e-stability-")
+      ? {
+          fullSuite: content?.fullSuite === true,
+          evidenceScope: content?.scope?.kind ?? "unrecorded",
+        }
+      : {}),
     scenarioCount: Array.isArray(content?.scenarios)
       ? content.scenarios.length
       : null,
@@ -440,18 +449,30 @@ function compareReports(current, baseline) {
           : (delta / baselineMetric.value) * 100,
     };
   }
-  const sizeDelta = (currentValue, baselineValue) =>
-    sameHost
-      ? {
-          status: "compared",
-          baseline: baselineValue,
-          current: currentValue,
-          delta: currentValue - baselineValue,
-        }
-      : {
-          status: "not-comparable",
-          reason: "platform or architecture differs",
-        };
+  // A null size is an unmeasured side. Subtracting it would give null - null === 0
+  // and a false "compared" result, so only two numbers produce a delta.
+  const sizeDelta = (currentValue, baselineValue) => {
+    if (!sameHost) {
+      return {
+        status: "not-comparable",
+        reason: "platform or architecture differs",
+      };
+    }
+    if (!Number.isFinite(currentValue) || !Number.isFinite(baselineValue)) {
+      return {
+        status: "not-measured",
+        baseline: Number.isFinite(baselineValue) ? baselineValue : null,
+        current: Number.isFinite(currentValue) ? currentValue : null,
+        reason: "a side has no measured size, so no delta is reported",
+      };
+    }
+    return {
+      status: "compared",
+      baseline: baselineValue,
+      current: currentValue,
+      delta: currentValue - baselineValue,
+    };
+  };
   const packageSizes = () => {
     const currentPackages = current.sizes.nativePackages;
     const baselinePackages = baseline.sizes.nativePackages;

@@ -42,7 +42,7 @@ export interface RosiRendererApi {
   ) => Promise<RosiIpcResult<RosiDownloadRequestOptions>>;
   resolvePresetOptions: (presetId: string) => Promise<RosiIpcResult<RosiDownloadRequestOptions>>;
   extractQueueUrls: (text: string) => Promise<RosiIpcResult<RosiExtractedQueueUrls>>;
-  cancelDownload: () => void;
+  cancelDownload: (sessionId?: number) => void;
   cancelFormats: () => void;
   getAppVersion: () => Promise<string>;
   getAppPlatform: () => Promise<NodeJS.Platform>;
@@ -167,7 +167,8 @@ export const api: RosiRendererApi = {
   resolveDownloadOptions: (options) => call('resolve_download_options', { options }),
   resolvePresetOptions: (presetId) => call('resolve_preset_options', { options: { presetId } }),
   extractQueueUrls: (text) => call('extract_queue_urls', { input: { text } }),
-  cancelDownload: () => fire('cancel_download'),
+  cancelDownload: (sessionId) =>
+    fire('cancel_download', sessionId === undefined ? undefined : { sessionId }),
   cancelFormats: () => fire('cancel_formats'),
   getAppVersion: () => getVersion(),
   getAppPlatform: () => call('get_app_platform'),

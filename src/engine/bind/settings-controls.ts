@@ -11,12 +11,7 @@ import { isPlaylistScopeVisible, readPlaylistSelectionSilently } from '../playli
 import { buildRequestOverrides, readAdvancedFormatSelections } from '../presets';
 import { formatBytes, formatRelativeTime } from '../progress';
 import { refs } from '../refs';
-import {
-  flushBeforeRestart,
-  loadDefaultSettings,
-  persistSettings,
-  settingsStore,
-} from '../settings-store';
+import { flushBeforeRestart, persistSettings, settingsStore } from '../settings-store';
 import { applyDownloadProfile, bindExternalLink, updateUIFromSettings } from '../settings-view';
 import { applyFlatUi, applyTheme, updateBackgroundAnimation } from '../theme';
 import { notifyUpdateChannelChanged } from '../updater-ui';
@@ -120,15 +115,16 @@ function bindEffectiveOptionsSummary() {
     }
     element.addEventListener('change', () => refreshEffectiveOptionsSummary());
   });
+  // Format dropdowns are set by the user or by a fetch, so each change refreshes the summary.
+  ['videoFormat', 'audioFormat'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', () => refreshEffectiveOptionsSummary());
+  });
   document
     .getElementById('downloadProfilesComposer')
     ?.addEventListener('click', () => refreshEffectiveOptionsSummary());
   document
     .getElementById('playlistScope')
     ?.addEventListener('change', () => refreshEffectiveOptionsSummary());
-  document
-    .getElementById('changeDownloadFolderBtn')
-    ?.addEventListener('click', () => window.setTimeout(refreshEffectiveOptionsSummary, 0));
 }
 
 /**
@@ -227,10 +223,13 @@ function bindDownloadSectionControls() {
   if (changeDownloadFolderBtn) {
     changeDownloadFolderBtn.addEventListener('click', async () => {
       const savePath = await chooseDownloadFolder(!settingsStore.settings.askDownloadLocation);
-      if (!savePath) return;
-      settingsStore.settings.downloadFolder = savePath;
-      updateUIFromSettings();
+      if (savePath) {
+        settingsStore.settings.downloadFolder = savePath;
+        updateUIFromSettings();
+      }
+      // Refreshed once the dialog has closed, so the summary reads the folder as it now stands.
       refreshEffectiveOptionsSummary();
+      if (!savePath) return;
       void persistSettings({ immediate: true });
     });
   }
@@ -488,12 +487,36 @@ function bindApplicationSectionControls() {
 
 /** Settings toggles, selects, and inputs that save on change. */
 export function bindSettingsControls() {
-  bindEffectiveOptionsSummary();
   bindDownloadSectionControls();
   bindEnhancementsSectionControls();
   bindBrowserSectionControls();
   bindInterfaceSectionControls();
   bindApplicationSectionControls();
+  // Last, so its change listeners run after the handlers above have written the settings.
+  bindEffectiveOptionsSummary();
+}
+
+/**
+ * Update-channel saves run one at a time, in the order of the user's changes.
+ * A queued save that a newer change has overtaken is skipped: the newest change
+ * saves the channel it reads when its turn comes.
+ */
+let channelSaveChain: Promise<void> = Promise.resolve();
+let channelChangeSeq = 0;
+
+function queueUpdateChannelSave() {
+  const seq = ++channelChangeSeq;
+  channelSaveChain = channelSaveChain.then(async () => {
+    if (seq !== channelChangeSeq) return;
+    const channel = settingsStore.settings.updateChannel;
+    try {
+      await persistSettings({ immediate: true });
+    } catch (error: unknown) {
+      logError('Could not save the update channel', error);
+    }
+    // Rust saves the channel itself and retires the old update identity first.
+    if (channel && api.getChannel() !== 'msstore') notifyUpdateChannelChanged(channel);
+  });
 }
 
 /** Update channel, reset, export, import, and statistics. */
@@ -530,13 +553,7 @@ export function bindSettingsActions() {
     updateChannelSelect.addEventListener('change', (e) => {
       settingsStore.settings.updateChannel = (e.target as HTMLSelectElement)
         .value as RosiSettings['updateChannel'];
-      persistSettings({ immediate: true }).catch((error: unknown) =>
-        logError('Could not save the update channel', error)
-      );
-      // Rust saves the channel itself and retires the old update identity first.
-      if (api.getChannel() !== 'msstore') {
-        notifyUpdateChannelChanged(settingsStore.settings.updateChannel);
-      }
+      queueUpdateChannelSave();
     });
   }
 
@@ -555,16 +572,13 @@ export function bindSettingsActions() {
               if (!(await flushBeforeRestart('Resetting settings'))) return;
               localStorage.removeItem('rosi-flat-ui');
               localStorage.removeItem('rosi-theme');
-              // The restart discards this renderer, so the channel notice goes first. If
-              // the reset then fails, the previous channel is sent back.
-              const previousChannel = settingsStore.settings.updateChannel;
-              const defaults = await loadDefaultSettings();
-              const defaultChannel = defaults?.updateChannel;
-              const channelNotified = notifyChannelIfChanged(previousChannel, defaultChannel);
+              // A queued channel save must land before the reset writes the defaults.
+              // The updater does not hear about the channel here: Rust writes the default
+              // channel with the reset and restarts, which discards the old updater state.
+              await channelSaveChain;
               try {
                 await api.resetSettings();
               } catch (error) {
-                if (channelNotified) notifyChannelIfChanged(defaultChannel, previousChannel);
                 localStorage.setItem(
                   'rosi-flat-ui',
                   settingsStore.settings.flatUi ? 'true' : 'false'

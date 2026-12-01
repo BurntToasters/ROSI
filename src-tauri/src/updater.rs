@@ -16,12 +16,13 @@ use crate::logging;
 use crate::platform;
 use crate::settings;
 use crate::types::{
-    CheckRefusal, CheckRefusalReason, DownloadOutcome, UpdateChannel, UpdaterErrorKind,
-    UpdaterProgressEvent, UpdaterStatusEvent,
+    CheckOrigin, CheckRefusal, CheckRefusalReason, DownloadOutcome, UpdateChannel,
+    UpdaterErrorKind, UpdaterProgressEvent, UpdaterStatusEvent,
 };
 use serde_json::{json, Map};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
@@ -41,6 +42,12 @@ const MSSTORE_MESSAGE: &str =
 /// The plugin cannot abort a transfer, so a cancelled one holds the engine until it ends.
 const DOWNLOAD_STOPPING_MESSAGE: &str =
     "The previous update download is still stopping. Try again when it finishes.";
+const CHECK_BUSY_MESSAGE: &str = "Another update action is running. Check again when it finishes.";
+/// Ticket source for channel changes. Each call takes the next ticket on arrival.
+static CHANNEL_TICKETS: AtomicU64 = AtomicU64::new(0);
+/// The newest channel ticket that was saved and handed to the state thread.
+/// Held across the save, so an older call can never write after a newer one.
+static CHANNEL_COMMITTED: Mutex<u64> = Mutex::new(0);
 
 /// A feed answer the user may install. `bytes` is set once the download
 /// completed and its target was confirmed; install consumes them.
@@ -65,6 +72,9 @@ struct ActiveDownload {
 struct State {
     /// Bumped by every check, channel change, download start and cancel.
     checks: u64,
+    /// Origin of the newest check. Stale checks never reach an emit, because
+    /// their generation no longer matches `checks`.
+    check_origin: Option<CheckOrigin>,
     /// Bumped by download start and cancel; a download is current only while it matches.
     downloads: u64,
     sequence: u64,
@@ -91,9 +101,8 @@ enum DownloadStart {
 
 enum CheckStart {
     Started(u64),
-    /// Another check or a live download or install holds the engine: nothing to report.
-    Busy,
-    /// Only a cancelled transfer holds the engine: the caller is told why.
+    /// The engine is held: by a live download or install (`Busy`), or only by a
+    /// cancelled transfer (`Message`). The caller is told why.
     Refused(CheckRefusal),
 }
 
@@ -127,6 +136,7 @@ enum Step {
 
 enum Command {
     BeginCheck {
+        origin: CheckOrigin,
         reply: Sender<CheckStart>,
     },
     CheckCurrent {
@@ -225,17 +235,18 @@ fn is_current(generation: u64) -> bool {
     request(|reply| Command::CheckCurrent { generation, reply }).unwrap_or(false)
 }
 
+/// Checks the feed without a caller: startup, channel changes, and rechecks.
 fn spawn_check() {
     std::thread::spawn(|| {
-        let _ = start_check();
+        let _ = start_check(CheckOrigin::Background);
     });
 }
 
 impl State {
     fn handle(&mut self, command: Command) {
         match command {
-            Command::BeginCheck { reply } => {
-                let _ = reply.send(self.begin_check());
+            Command::BeginCheck { origin, reply } => {
+                let _ = reply.send(self.begin_check(origin));
             }
             Command::CheckCurrent { generation, reply } => {
                 let _ = reply.send(self.checks == generation);
@@ -341,8 +352,9 @@ impl State {
         !self.installing && self.active.as_ref().is_some_and(|active| active.cancelled)
     }
 
-    fn begin_check(&mut self) -> CheckStart {
+    fn begin_check(&mut self, origin: CheckOrigin) -> CheckStart {
         self.checks += 1;
+        self.check_origin = Some(origin);
         if self.only_stopping_download() {
             return CheckStart::Refused(CheckRefusal {
                 reason: CheckRefusalReason::Message,
@@ -350,10 +362,18 @@ impl State {
             });
         }
         if self.busy() {
-            return CheckStart::Busy;
+            return CheckStart::Refused(CheckRefusal {
+                reason: CheckRefusalReason::Busy,
+                message: CHECK_BUSY_MESSAGE.into(),
+            });
         }
-        emit_status(UpdaterStatusEvent::Checking);
+        emit_status(UpdaterStatusEvent::Checking { origin });
         CheckStart::Started(self.checks)
+    }
+
+    /// The origin of the check the state thread is currently serving.
+    fn current_origin(&self) -> CheckOrigin {
+        self.check_origin.unwrap_or(CheckOrigin::Background)
     }
 
     /// Returns false when the check must stop. A pending candidate for another
@@ -409,6 +429,7 @@ impl State {
             emit_status(UpdaterStatusEvent::NotAvailable {
                 is_beta: is_beta_version(&current_version),
                 version: current_version,
+                origin: self.current_origin(),
             });
             return false;
         };
@@ -439,6 +460,7 @@ impl State {
             version,
             release_notes,
             manual_install: self.flatpak,
+            origin: self.current_origin(),
         });
         false
     }
@@ -471,6 +493,7 @@ impl State {
         emit_status(UpdaterStatusEvent::Error {
             message,
             kind: UpdaterErrorKind::Feed,
+            origin: Some(self.current_origin()),
         });
         false
     }
@@ -579,6 +602,7 @@ impl State {
                     emit_status(UpdaterStatusEvent::Error {
                         message: message.clone(),
                         kind: UpdaterErrorKind::Download,
+                        origin: None,
                     });
                     DownloadOutcome::error(message)
                 } else {
@@ -609,6 +633,7 @@ impl State {
                     emit_status(UpdaterStatusEvent::Error {
                         message: message.clone(),
                         kind: UpdaterErrorKind::Download,
+                        origin: None,
                     });
                     DownloadOutcome::error(message)
                 }
@@ -679,6 +704,7 @@ impl State {
             emit_status(UpdaterStatusEvent::Error {
                 message: FLATPAK_MANUAL_INSTALL_MESSAGE.into(),
                 kind: UpdaterErrorKind::Install,
+                origin: None,
             });
             return InstallStart::Quiet;
         }
@@ -692,6 +718,7 @@ impl State {
             emit_status(UpdaterStatusEvent::Error {
                 message: "No downloaded update is ready to install.".into(),
                 kind: UpdaterErrorKind::Install,
+                origin: None,
             });
             return InstallStart::Quiet;
         };
@@ -760,6 +787,7 @@ impl State {
                     emit_status(UpdaterStatusEvent::Error {
                         message,
                         kind: UpdaterErrorKind::Install,
+                        origin: None,
                     });
                 }
             }
@@ -1022,14 +1050,28 @@ fn check_once(generation: u64) -> Step {
     }
 }
 
-/// Runs a check to its decision. `None` means nothing to report to the caller.
-fn start_check() -> Option<CheckRefusal> {
+/// Runs a check to its decision. A refusal before `Checking` is returned to
+/// the caller, which is the only report it gets. A refusal of a recheck comes
+/// after `Checking` and after the caller got `null`, so it is reported once,
+/// as an `Error` status that ends the check, and nothing is returned.
+fn start_check(origin: CheckOrigin) -> Option<CheckRefusal> {
+    let mut rechecking = false;
     loop {
-        let generation = match request(|reply| Command::BeginCheck { reply })? {
+        let generation = match request(|reply| Command::BeginCheck { origin, reply })? {
             CheckStart::Started(generation) => generation,
-            CheckStart::Busy => return None,
-            CheckStart::Refused(refusal) => return Some(refusal),
+            CheckStart::Refused(refusal) => {
+                if !rechecking {
+                    return Some(refusal);
+                }
+                emit_status(UpdaterStatusEvent::Error {
+                    message: refusal.message,
+                    kind: UpdaterErrorKind::Feed,
+                    origin: Some(origin),
+                });
+                return None;
+            }
         };
+        rechecking = true;
         match check_once(generation) {
             Step::Finished(refusal) => return refusal,
             Step::Recheck => continue,
@@ -1150,10 +1192,16 @@ fn restart_app(app: &AppHandle) -> Result<(), String> {
 }
 
 /// `updater-status`: checks for updates and reports the result as events.
-/// Returns why a check did not start, or `null` when it started.
+/// Returns why a check did not start, or `null` when it started. `manual` is
+/// `true` only for the user's Check button; startup calls omit it.
 #[tauri::command]
-pub async fn check_for_updates() -> Option<CheckRefusal> {
-    match tauri::async_runtime::spawn_blocking(start_check).await {
+pub async fn check_for_updates(manual: Option<bool>) -> Option<CheckRefusal> {
+    let origin = if manual == Some(true) {
+        CheckOrigin::Manual
+    } else {
+        CheckOrigin::Background
+    };
+    match tauri::async_runtime::spawn_blocking(move || start_check(origin)).await {
         Ok(refusal) => refusal,
         Err(error) => {
             logging::error(&format!("Update check stopped: {error}"));
@@ -1179,6 +1227,7 @@ pub async fn install_update(candidate_id: FalliblePayload<u64>) {
         emit_status(UpdaterStatusEvent::Error {
             message: "The update candidate id is invalid.".into(),
             kind: UpdaterErrorKind::Install,
+            origin: None,
         });
         return;
     };
@@ -1204,13 +1253,27 @@ pub async fn set_update_channel(channel: FalliblePayload<UpdateChannel>) {
         logging::warn("updater: ignored an update channel outside the closed set");
         return;
     };
-    let saved = tauri::async_runtime::spawn_blocking(move || {
-        let mut patch = Map::new();
-        patch.insert("updateChannel".into(), json!(channel.as_str()));
-        settings::save_patch(&patch).map(|_| ())
-    })
-    .await
-    .unwrap_or_else(|error| Err(error.to_string()));
+    let ticket = CHANNEL_TICKETS.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Err(error) =
+        tauri::async_runtime::spawn_blocking(move || commit_channel(ticket, channel)).await
+    {
+        logging::error(&format!("Update channel change stopped: {error}"));
+    }
+}
+
+/// Saves one channel change and hands it to the state thread. A call whose
+/// ticket is older than the newest committed one is superseded and writes nothing.
+fn commit_channel(ticket: u64, channel: UpdateChannel) {
+    let mut committed = CHANNEL_COMMITTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ticket <= *committed {
+        return;
+    }
+    let mut patch = Map::new();
+    patch.insert("updateChannel".into(), json!(channel.as_str()));
+    let saved = settings::save_patch(&patch).map(|_| ());
+    *committed = ticket;
     submit(Command::ChannelChanged { channel, saved });
 }
 

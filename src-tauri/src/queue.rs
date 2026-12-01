@@ -4,7 +4,7 @@
 use crate::constants::{
     MAX_EXTRACT_TEXT_BYTES, MAX_QUEUE_SIZE, MAX_QUEUE_URL_BYTES, MAX_REJECTED_REPORTED,
 };
-use crate::coordinator::{self, Command, QueueCommand};
+use crate::coordinator::{self, Command, QueueCommand, RunTicket};
 use crate::downloader;
 use crate::ipc::{
     self, DownloadRequestOverrides, FalliblePayload, IpcError, IpcResult, JsonObject,
@@ -32,6 +32,12 @@ pub(crate) struct QueueState {
     pub(crate) running: bool,
     pub(crate) cancelled: bool,
     pub(crate) active_item_id: Option<String>,
+    /// The session the runner registered for the active item. Cancels target
+    /// it by id, so a cancel never reaches a session from a later run.
+    pub(crate) active_session: Option<u64>,
+    /// Advances each time a run starts. A cancel is applied only while the
+    /// epoch it was taken in is still current.
+    pub(crate) run_epoch: u64,
     pub(crate) runner_alive: bool,
     /// When the current run started. Progress weighting counts only items
     /// finished during this run, not results kept from earlier runs.
@@ -670,6 +676,21 @@ pub(crate) fn run_queue() {
         else {
             return;
         };
+        if crate::app_state::main_window().is_none() {
+            // Nothing can show this item's outcome, so the run stops here and
+            // the claimed item goes back to pending. Failing it would also fail
+            // every item after it, one claim at a time.
+            crate::logging::warn(
+                "Queue run paused: no main window is open. Pending items stay queued.",
+            );
+            let _ = coordinator::request(|reply| {
+                Command::Queue(QueueCommand::PauseRun {
+                    item_id: item.id.clone(),
+                    reply,
+                })
+            });
+            return;
+        }
         let request = resolve_request(&item);
         let resolved =
             crate::download_options::resolve_validated(&crate::settings::load(), request);
@@ -683,13 +704,6 @@ pub(crate) fn run_queue() {
         }) else {
             return;
         };
-        if crate::app_state::main_window().is_none() {
-            finish_item(
-                &item.id,
-                synthetic_completion(&item, &request, Outcome::Failed, "Window closed"),
-            );
-            continue;
-        }
         let (completion_sink, completions) = std::sync::mpsc::channel::<DownloadCompletion>();
         let started = loop {
             let wanted = coordinator::request(|reply| {
@@ -710,22 +724,23 @@ pub(crate) fn run_queue() {
                 coordinator::await_session_or_cancel(blocking);
                 continue;
             }
+            // Runs once the session is installed and before any process
+            // starts. A cancel that landed while the runner was starting
+            // applies to the session here.
+            let after_install = |session_id: u64| -> Option<bool> {
+                coordinator::request(|reply| {
+                    Command::Queue(QueueCommand::SessionStarted { session_id, reply })
+                })
+                .flatten()
+            };
             match downloader::start_download(
                 resolved.clone(),
                 Owner::Queue,
                 Some(progress.clone()),
                 completion_sink.clone(),
+                after_install,
             ) {
-                Ok(_session_id) => {
-                    // A cancel that landed while the session was starting
-                    // applies to it now, from this thread.
-                    if let Some(Some(notify)) = coordinator::request(|reply| {
-                        Command::Queue(QueueCommand::SessionStarted { reply })
-                    }) {
-                        downloader::cancel_owned_session(Owner::Queue, notify);
-                    }
-                    break true;
-                }
+                Ok(_session_id) => break true,
                 // The conflict names the session holding the slot. This runner
                 // has no session of its own yet, so the wait cannot be on itself.
                 Err(conflict) => coordinator::await_session_or_cancel(conflict.session_id),
@@ -1398,7 +1413,7 @@ pub async fn clear_queue() -> IpcResult<()> {
 }
 
 fn clear_queue_blocking() -> IpcResult<()> {
-    let Some(was_running) =
+    let Some(ticket) =
         coordinator::request(|reply| Command::Queue(QueueCommand::ClearBegin { reply }))
     else {
         return ipc::err(
@@ -1406,10 +1421,10 @@ fn clear_queue_blocking() -> IpcResult<()> {
             "Queue coordinator is not running.",
         );
     };
-    if was_running {
+    if let Some(session) = ticket.session.filter(|_| ticket.running) {
         // Completes the running session synchronously; its result reaches the
         // runner, which records the cancelled outcome.
-        downloader::cancel_owned_session(Owner::Queue, true);
+        downloader::cancel_owned_session_by_id(session, Owner::Queue, true);
     }
     match coordinator::request(|reply| Command::Queue(QueueCommand::ClearItems { reply })) {
         Some(()) => ipc::ok(()),
@@ -1471,18 +1486,23 @@ pub async fn cancel_queue() -> IpcResult<()> {
 }
 
 fn cancel_queue_blocking() -> IpcResult<()> {
-    let Some(active) =
-        coordinator::request(|reply| Command::Queue(QueueCommand::CancelBegin { reply }))
+    let Some(RunTicket {
+        epoch,
+        active_item,
+        session,
+        ..
+    }) = coordinator::request(|reply| Command::Queue(QueueCommand::CancelBegin { reply }))
     else {
         return ipc::err(
             crate::ipc::INTERNAL_ERROR,
             "Queue coordinator is not running.",
         );
     };
-    if active.is_some() {
-        // Completes the running session synchronously; its result reaches the
-        // runner, which records the item's single cancelled outcome.
-        downloader::cancel_owned_session(Owner::Queue, true);
+    if let Some(session) = session {
+        // Completes the session synchronously; its result reaches the runner,
+        // which records the item's single cancelled outcome. Targets the
+        // session by id, so a newer run's session is never cancelled here.
+        downloader::cancel_owned_session_by_id(session, Owner::Queue, true);
     }
     // A pending item belongs to no runner, so the handler records it here.
     let Some((_, items)) =
@@ -1509,25 +1529,22 @@ fn cancel_queue_blocking() -> IpcResult<()> {
             )
         })
         .collect();
-    let records: Vec<DownloadCompletion> = completions
-        .iter()
-        .map(|(_, completion)| completion.clone())
-        .collect();
-    if coordinator::request(|reply| {
+    let Some(applied) = coordinator::request(|reply| {
         Command::Queue(QueueCommand::CancelApply {
+            epoch,
             completions,
-            active,
+            active: active_item,
             reply,
         })
-    })
-    .is_none()
-    {
+    }) else {
         return ipc::err(
             crate::ipc::INTERNAL_ERROR,
             "Queue coordinator is not running.",
         );
-    }
-    crate::activity::record_batch(&records);
+    };
+    // Only the items this cancel transitioned. A concurrent cancel, clear or
+    // remove that got to an item first has recorded it, or removed it.
+    crate::activity::record_batch(&applied);
     ipc::ok(())
 }
 

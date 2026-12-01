@@ -7,13 +7,24 @@ export function setMainContentInert(isInert: boolean) {
     document.getElementById('main-content') || document.querySelector('.main-content');
   if (!(mainContent instanceof HTMLElement)) return;
   const shouldBeInert = isInert || getTopActiveOverlayId() !== null;
-  if ('inert' in mainContent) {
-    (mainContent as HTMLElement & { inert: boolean }).inert = shouldBeInert;
+  // The header and footer sit outside #main-content, so they take the same
+  // inert and aria-hidden state the main region does.
+  const chrome = document.querySelectorAll<HTMLElement>('.top-bar, .main-footer');
+  for (const region of [mainContent, ...chrome]) {
+    if ('inert' in region) {
+      (region as HTMLElement & { inert: boolean }).inert = shouldBeInert;
+    }
+    if (shouldBeInert) {
+      region.setAttribute('aria-hidden', 'true');
+    } else {
+      region.removeAttribute('aria-hidden');
+    }
   }
-  if (shouldBeInert) {
-    mainContent.setAttribute('aria-hidden', 'true');
-  } else {
-    mainContent.removeAttribute('aria-hidden');
+  // The skip link targets the main region, so it must not be reachable while a
+  // modal layer owns focus.
+  const skipLink = document.querySelector<HTMLElement>('.skip-link');
+  if (skipLink && 'inert' in skipLink) {
+    (skipLink as HTMLElement & { inert: boolean }).inert = shouldBeInert;
   }
 }
 

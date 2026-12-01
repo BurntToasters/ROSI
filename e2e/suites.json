@@ -845,6 +845,42 @@
   ],
   "allowedCaseSkips": [
     {
+      "scenario": "v5-fixes/platform",
+      "case": "app-bundle-refusal",
+      "platform": "linux",
+      "reason": "The bundle refusal is compiled for macOS only (src-tauri/src/platform.rs, cfg!(target_os = \"macos\")); Linux opens the folder instead."
+    },
+    {
+      "scenario": "v5-fixes/platform",
+      "case": "app-bundle-refusal",
+      "platform": "win32",
+      "reason": "The bundle refusal is compiled for macOS only (src-tauri/src/platform.rs, cfg!(target_os = \"macos\")); Windows opens the folder instead."
+    },
+    {
+      "scenario": "v5-fixes/media-dispatch",
+      "case": "ffmpeg-path-fallback",
+      "platform": "win32",
+      "reason": "Windows has no execute bit, so the runnable check accepts any file with an ffmpeg name (src-tauri/src/sidecars.rs); the non-executable and symlink cases do not fall back there."
+    },
+    {
+      "scenario": "v5-fixes/downloader",
+      "case": "process-watchdog",
+      "platform": "win32",
+      "reason": "The process watchdog is POSIX only (src-tauri/src/process_watchdog.rs). Windows children use Job Objects, which the downloader case does not cover."
+    },
+    {
+      "scenario": "v5-fixes/downloader",
+      "case": "appimage-sweep",
+      "platform": "darwin",
+      "reason": "The AppImage backup sweep is compiled for Linux only (src-tauri/src/staging.rs, main.rs), so the case cannot run on macOS."
+    },
+    {
+      "scenario": "v5-fixes/downloader",
+      "case": "appimage-sweep",
+      "platform": "win32",
+      "reason": "The AppImage backup sweep is compiled for Linux only (src-tauri/src/staging.rs, main.rs), so the case cannot run on Windows."
+    },
+    {
       "scenario": "v5-fixes/media-dispatch",
       "case": "launcher-reuse",
       "platform": "darwin",

@@ -3,6 +3,7 @@ import { icon } from '../modules/icons';
 import { RosiSettings, isValidSubtitleLangs, logError } from './core';
 import { DENO_INSTALL_DOCS, isLinuxPlatform } from './deno';
 import { UI_MESSAGES } from './messages';
+import { newerVersionOwnsSettings, restoreSettingsWithoutRevision } from './settings-store';
 import { openExternalLink } from './ui-helpers';
 import {
   focusFirstElement,
@@ -205,16 +206,20 @@ function setupLookAndFeelStep(settings: RosiSettings): WizardStep {
   };
 }
 
-/** Preferences step: notifications and update checks have no setup, only a read. */
+/** Preferences step: start from the saved values, and read them back when the wizard finishes. */
 function setupPreferencesStep(settings: RosiSettings): WizardStep {
+  const notifications = wizardCheckbox('wizard-notifications');
+  const autoUpdates = wizardCheckbox('wizard-auto-updates');
+  if (notifications) notifications.checked = settings.notifications ?? true;
+  if (autoUpdates) {
+    autoUpdates.checked = settings.checkUpdatesOnStartup ?? true;
+    // Store builds update through the Store, so the update check is not offered.
+    if (api.getChannel() === 'msstore') {
+      autoUpdates.closest('.wizard-toggle')?.classList.add('hidden');
+    }
+  }
   return {
     gather() {
-      // Download prefs
-      const notifications = document.getElementById(
-        'wizard-notifications'
-      ) as HTMLInputElement | null;
-      const autoUpdates = document.getElementById('wizard-auto-updates') as HTMLInputElement | null;
-
       if (notifications) settings.notifications = notifications.checked;
       if (autoUpdates) settings.checkUpdatesOnStartup = autoUpdates.checked;
     },
@@ -435,6 +440,12 @@ export function launchSetupWizard(
     steps.forEach((step, i) => {
       step.classList.toggle('active', i === currentStep);
     });
+    // Name the dialog after the visible step's heading, not the first step's.
+    const activeHeading = steps[currentStep]?.querySelector<HTMLElement>('h2');
+    if (activeHeading) {
+      if (!activeHeading.id) activeHeading.id = `wizard-step-heading-${currentStep}`;
+      overlayEl.setAttribute('aria-labelledby', activeHeading.id);
+    }
 
     progressBarEl.style.width = ((currentStep + 1) / TOTAL_STEPS) * 100 + '%';
     if (wizardProgress) {
@@ -499,16 +510,18 @@ export function launchSetupWizard(
   async function finalizeWizard(skipped: boolean): Promise<boolean> {
     // A failed save must not leave these values in memory, or the close flush saves them.
     const before = { ...settings } as RosiSettings;
-    if (!skipped) gatherSettings();
-    settings.firstLaunch = false;
-    const saved = await persistSettingsFn(false, true);
-    if (!saved) {
-      Object.assign(settings, before);
+    try {
+      if (!skipped) gatherSettings();
+      settings.firstLaunch = false;
+      // A newer ROSI owns the file, so the wizard finishes with the in-memory values.
+      const saved = (await persistSettingsFn(false, true)) || newerVersionOwnsSettings();
+      if (!saved) restoreSettingsWithoutRevision(before);
+      return saved;
+    } catch (error) {
+      logError('Setup wizard could not save settings', error);
+      restoreSettingsWithoutRevision(before);
       return false;
     }
-
-    // The onComplete handler runs updateUIFromSettings, which syncs these controls.
-    return true;
   }
 
   nextBtn.addEventListener('click', () => {
@@ -548,7 +561,7 @@ export function launchSetupWizard(
 
   /** Puts the in-memory settings and their side effects back to a pre-Skip snapshot. */
   function restoreSettingsSnapshot(snapshot: RosiSettings) {
-    Object.assign(settings, snapshot);
+    restoreSettingsWithoutRevision(snapshot);
     applyThemeFn(settings.theme || 'system');
     applyFlatUi(!!settings.flatUi);
     updateBackgroundAnimation(settings.animateBackground ?? true);
@@ -591,7 +604,13 @@ export function launchSetupWizard(
     if (wizardSkipping && !skipped) return;
     wizardSaving = true;
     setWizardBusy(true);
-    const saved = await finalizeWizard(skipped);
+    // Any failure here, thrown or not, must release wizardSaving and the busy controls.
+    let saved = false;
+    try {
+      saved = await finalizeWizard(skipped);
+    } catch (error) {
+      logError('Setup wizard close failed', error);
+    }
     if (!saved) {
       wizardSaving = false;
       wizardSkipping = false;

@@ -61,7 +61,7 @@
 }
 
 .dock-tab[aria-selected='true'] svg {
-  color: var(--accent-light);
+  color: var(--accent-text);
 }
 
 .dock-tab[aria-selected='true'] .count-badge {
@@ -276,6 +276,13 @@
 .history-status.cancelled {
   color: var(--warning-text);
   background: var(--warning-subtle);
+}
+
+/* Partial: some outputs finished. Solid amber with dark ink (about 8:1 in dark
+   and purple, about 4.9:1 in light), so it reads as a badge, not an error. */
+.history-status.partial {
+  color: var(--warning-contrast);
+  background: var(--warning);
 }
 
 .history-empty,

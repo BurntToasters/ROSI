@@ -11,10 +11,14 @@ use super::{
     read_lines, sanitize_filename, send_progress, wait_for_readers, with_session, CompletionMeta,
     CANCELLED_PROGRESS, CANCELLED_STATUS,
 };
-use crate::command_builders::{build_ffmpeg_args, resolve_video_encoder};
+use crate::command_builders::build_ffmpeg_args;
 use crate::constants::*;
+use crate::gpu;
 use crate::progress;
-use crate::staging::{install_no_replace, sync_staged_file, DownloadStage};
+use crate::staging::{
+    bounded_file_name, create_private_dir, install_no_replace, remove_dir_retrying,
+    remove_file_retrying, sync_staged_file, DownloadStage,
+};
 use crate::types::{Outcome, Phase, Settings};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -96,8 +100,23 @@ struct ConversionTemp {
 
 impl Drop for ConversionTemp {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.output);
-        let _ = std::fs::remove_dir(&self.directory);
+        // Drop cannot report errors. A leftover stays in staging, where the
+        // ownership check skips conversion scratch, so the staging directory
+        // is still cleaned up.
+        let outcomes = [
+            (&self.output, remove_file_retrying(&self.output)),
+            (&self.directory, remove_dir_retrying(&self.directory)),
+        ];
+        for (path, outcome) in outcomes {
+            if let Err(error) = outcome {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    crate::logging::warn(&format!(
+                        "Could not remove conversion scratch {}: {error}",
+                        path.display()
+                    ));
+                }
+            }
+        }
     }
 }
 
@@ -105,7 +124,7 @@ fn reserve_conversion_temp(input: &Path, target: &str) -> Result<ConversionTemp,
     let parent = input.parent().unwrap_or_else(|| Path::new("."));
     for _ in 0..32 {
         let directory = parent.join(format!(".rosi-convert-{}", crate::fs_util::uuid_v4()));
-        match crate::fs_util::private_dir_builder().create(&directory) {
+        match create_private_dir(&directory) {
             Ok(()) => {
                 crate::staging::hide_on_windows(&directory);
                 return Ok(ConversionTemp {
@@ -134,15 +153,6 @@ fn install_conversion_output(
     if stem.trim().is_empty() {
         stem = format!("download_{}", crate::fs_util::uuid_v4());
     }
-    // Leave room for the largest collision suffix (` (9999)`) and the
-    // longest supported extension so every installed component stays within
-    // common 255-byte filesystem limits.
-    let max_stem_bytes = 255usize.saturating_sub(7 + 1 + target.len());
-    let mut end = stem.len().min(max_stem_bytes);
-    while end > 0 && !stem.is_char_boundary(end) {
-        end -= 1;
-    }
-    stem.truncate(end);
     sync_staged_file(temp).map_err(|error| {
         format!(
             "Could not sync converted output {}: {error}",
@@ -150,11 +160,14 @@ fn install_conversion_output(
         )
     })?;
     for suffix in 0..10_000u32 {
-        let name = if suffix == 0 {
-            format!("{stem}.{target}")
+        // The stem is cut so the collision label and extension always fit in
+        // the 255-byte component cap.
+        let label = if suffix == 0 {
+            String::new()
         } else {
-            format!("{stem} ({suffix}).{target}")
+            format!(" ({suffix})")
         };
+        let name = bounded_file_name(&stem, &label, Some(target));
         let candidate = download_dir.join(name);
         match install_no_replace(temp, &candidate) {
             Ok(()) => {
@@ -471,23 +484,34 @@ fn convert_one(
     }
     let preserve_original =
         crate::command_builders::must_preserve_original(target, &codecs, probe_complete);
-    let selected_encoder = resolve_video_encoder(effective);
-    let original_args = build_ffmpeg_args(input, input, target, &selected_encoder, Some(&codecs));
-    let gpu_encoder_used = effective.gpu_acceleration
-        && selected_encoder != "copy"
-        && original_args
-            .windows(2)
-            .any(|pair| pair[0] == "-c:v" && pair[1] == selected_encoder);
-    let encoders = if gpu_encoder_used {
-        vec![selected_encoder.clone(), "libx264".to_string()]
+    // A video encode is planned only when the args carry a `-c:v` encoder
+    // other than copy. The libx264 placeholder reveals this: audio-only
+    // targets and stream copies ignore it. Only a planned encode probes for
+    // a GPU encoder, using this request's FFmpeg.
+    let encode_planned = build_ffmpeg_args(input, input, target, "libx264", Some(&codecs))
+        .windows(2)
+        .any(|pair| pair[0] == "-c:v" && pair[1] == "libx264");
+    let gpu_encoder = if encode_planned && effective.gpu_acceleration {
+        gpu::video_encoder_for(effective, ffmpeg)
     } else {
-        vec![selected_encoder]
+        "libx264"
+    };
+    let encoders: Vec<String> = if gpu_encoder == "libx264" {
+        vec!["libx264".to_string()]
+    } else {
+        vec![gpu_encoder.to_string(), "libx264".to_string()]
     };
     for (attempt, encoder) in encoders.iter().enumerate() {
         let staging = reserve_conversion_temp(input, target).map_err(ConversionFailure::Setup)?;
         let temp = &staging.output;
         let args = build_ffmpeg_args(input, temp, target, encoder, Some(&codecs));
-        if *encoder != "libx264" && *encoder != "copy" {
+        // Log GPU use only when this attempt's args really encode with the GPU
+        // encoder.
+        let gpu_attempt = *encoder != "libx264"
+            && args
+                .windows(2)
+                .any(|pair| pair[0] == "-c:v" && pair[1] == *encoder);
+        if gpu_attempt {
             send_progress(id, format!("🖥️ Using GPU acceleration ({encoder})"));
         } else if attempt > 0 {
             send_progress(
@@ -933,11 +957,21 @@ impl ConversionBatch {
                     push_completed_path(&mut self.completed, path);
                 }
                 Err(error) => {
+                    // The converted output is already installed, so a failed
+                    // cleanup does not fail the conversion. Retire keeps the
+                    // original in staging or at the reported path.
+                    crate::logging::warn(&format!(
+                        "Could not retire original {}: {}",
+                        input.display(),
+                        error.detail
+                    ));
                     send_progress(
                         self.id,
                         format!("⚠️ Could not retire original safely: {}", error.detail),
                     );
-                    self.note_publication_failure(input, error);
+                    if let Some(path) = error.media_path {
+                        push_completed_path(&mut self.completed, path);
+                    }
                 }
             }
         } else if !should_preserve_original

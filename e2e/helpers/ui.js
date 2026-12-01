@@ -358,3 +358,22 @@ export async function waitForQueueRunnerExit(message, timeout = 15_000) {
     }
   }
 }
+
+/**
+ * Starts the queue run. When an earlier runner is still exiting, startQueue
+ * waits RUNNER_EXIT_WAIT_MS and then answers "Queue is still finishing". A busy
+ * machine can take longer than that, so the start is asked again until the
+ * deadline. Every other refusal fails at once.
+ */
+export async function startQueueWhenRunnerExits(message, timeout = 30_000) {
+  const deadline = Date.now() + timeout;
+  for (;;) {
+    const answer = await api("startQueue");
+    if (answer?.ok === true) return answer;
+    const finishing = /still finishing/i.test(answer?.error?.message ?? "");
+    if (!finishing || Date.now() > deadline) {
+      throw new Error(`${message}: ${JSON.stringify(answer)?.slice(0, 300)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+}

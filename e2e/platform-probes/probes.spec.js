@@ -134,6 +134,123 @@ function processes(marker) {
     }));
 }
 
+// Rendered UI invariants. Each is computed from the samples the diagnostics
+// collect, so the observation carries its own verdict (see failure-modes.md,
+// items 15-21).
+const UI_THEMES = ["dark", "light", "purple"];
+const UI_GEOMETRY = [
+  "main-content",
+  "download-section",
+  "download-card",
+  "dock",
+];
+/** Splits a computed box-shadow list into layers with their colour alpha. */
+function shadowLayers(value) {
+  if (value === "none") return [];
+  const layers = [];
+  let depth = 0;
+  let current = "";
+  for (const char of value) {
+    if (char === "(") depth += 1;
+    else if (char === ")") depth -= 1;
+    if (char === "," && depth === 0) {
+      layers.push(current);
+      current = "";
+    } else current += char;
+  }
+  layers.push(current);
+  return layers.map((text) => {
+    const color = text.match(/rgba?\([^)]*\)|transparent/)?.[0] ?? "";
+    const channels = color.match(/[\d.]+/g)?.map(Number) ?? [];
+    const alpha =
+      color === "transparent" ? 0 : channels.length === 4 ? channels[3] : 1;
+    const lengths = [...text.matchAll(/(-?\d*\.?\d+)px/g)].map((match) =>
+      Number(match[1]),
+    );
+    return {
+      layer: text.trim(),
+      alpha,
+      visible: alpha > 0 && lengths.some((length) => length !== 0),
+    };
+  });
+}
+/** Sub-results for one sample. Focus is not gated: see failure-modes.md, item 21. */
+function sampleInvariants(sample) {
+  const flat = sample.flat === "true";
+  const geometry = sample.geometry;
+  // The recorded element is the id or the full class list, so match a token.
+  const named = (node, name) => node.element.split(/\s+/).includes(name);
+  const mainContent = geometry.find((node) => named(node, "main-content"));
+  const visibleLayers = shadowLayers(sample.downloadShadow).filter(
+    (layer) => layer.visible,
+  ).length;
+  return {
+    theme: sample.theme,
+    flat,
+    geometryPresent: UI_GEOMETRY.every((name) =>
+      geometry.some((node) => named(node, name)),
+    ),
+    geometryVisible: geometry.every(
+      (node) =>
+        node.display !== "none" &&
+        node.visibility === "visible" &&
+        Number(node.opacity) > 0 &&
+        node.width > 0 &&
+        node.height > 0,
+    ),
+    geometryWithinViewport: geometry.every(
+      (node) =>
+        node.x >= 0 &&
+        node.y >= 0 &&
+        node.x + node.width <= sample.innerWidth &&
+        node.y + node.height <= sample.innerHeight,
+    ),
+    mainContentWithinViewport:
+      mainContent !== undefined &&
+      mainContent.y + mainContent.height <= sample.innerHeight,
+    downloadEnabled: sample.downloadDisabled === false,
+    downloadVisibleShadowLayers: visibleLayers,
+    ...(flat
+      ? { flatShadowAbsent: visibleLayers === 0 }
+      : { raisedShadowPresent: visibleLayers > 0 }),
+  };
+}
+/** Aggregate verdict over every sample plus the Activity focus state. */
+function renderedUiInvariants(samples, focus) {
+  const results = samples.map(sampleInvariants);
+  const keys = results.map(
+    (result) => `${result.theme}/${result.flat ? "flat" : "raised"}`,
+  );
+  const expectedKeys = UI_THEMES.flatMap((theme) => [
+    `${theme}/raised`,
+    `${theme}/flat`,
+  ]);
+  const every = (name) => results.every((result) => result[name] === true);
+  const invariants = {
+    sampleCoverage:
+      keys.length === expectedKeys.length &&
+      expectedKeys.every((key) => keys.includes(key)),
+    geometryPresent: every("geometryPresent"),
+    geometryVisible: every("geometryVisible"),
+    geometryWithinViewport: every("geometryWithinViewport"),
+    mainContentWithinViewport: every("mainContentWithinViewport"),
+    downloadEnabled: every("downloadEnabled"),
+    flatShadowAbsent: results
+      .filter((result) => result.flat)
+      .every((result) => result.flatShadowAbsent === true),
+    raisedShadowPresent: results
+      .filter((result) => !result.flat)
+      .every((result) => result.raisedShadowPresent === true),
+    activityFocusVisible:
+      focus.buttonFocused === true && Number(focus.opacity) > 0,
+  };
+  return {
+    invariants,
+    sampleResults: results,
+    invariantPassed: Object.values(invariants).every((value) => value === true),
+  };
+}
+
 (securityOnly || uiOnly || terminationOnly ? describe.skip : describe)(
   "V5 beta 2 adversarial native audit",
   () => {
@@ -575,20 +692,32 @@ function processes(marker) {
     for (const theme of ["dark", "light", "purple"]) {
       for (const flat of [false, true]) {
         await browser.execute(
-          (name, enabled) => {
+          (name, enabled, url) => {
             const select = document.getElementById("themeSelect");
             select.value = name;
             select.dispatchEvent(new Event("change", { bubbles: true }));
             const toggle = document.getElementById("flatUiToggle");
             toggle.checked = enabled;
             toggle.dispatchEvent(new Event("change", { bubbles: true }));
-            document.getElementById("url").value = "";
+            // A valid URL enables the Download button. A disabled button has
+            // box-shadow none by design, so the shadow check needs it enabled.
+            document.getElementById("url").value = url;
             document
               .getElementById("url")
               .dispatchEvent(new Event("input", { bubbles: true }));
           },
           theme,
           flat,
+          `${media}/a.mp4`,
+        );
+        // Not gated here: a button that stays disabled fails downloadEnabled.
+        await settles(
+          () =>
+            browser.execute(
+              () => !document.getElementById("downloadBtn").disabled,
+            ),
+          5_000,
+          "download button stayed disabled for a valid URL",
         );
         await waitForSettingsSavesIdle("theme and flat UI saves never settled");
         await waitForTransitionsDone("theme transitions never finished");
@@ -624,6 +753,9 @@ function processes(marker) {
               addShadow: getComputedStyle(
                 document.getElementById("addToQueueBtn"),
               ).boxShadow,
+              downloadShadow: style.boxShadow,
+              innerWidth: window.innerWidth,
+              innerHeight: window.innerHeight,
               downloadDisabled: button.disabled,
               ariaDisabled: button.getAttribute("aria-disabled"),
               classes: button.className,
@@ -656,7 +788,11 @@ function processes(marker) {
         opacity: getComputedStyle(button).opacity,
       };
     });
-    record("rendered-ui-diagnostics", { samples, focus });
+    record("rendered-ui-diagnostics", {
+      samples,
+      focus,
+      ...renderedUiInvariants(samples, focus),
+    });
     await browser.saveScreenshot(
       path.join(directory, "actual-settings-controls.png"),
     );

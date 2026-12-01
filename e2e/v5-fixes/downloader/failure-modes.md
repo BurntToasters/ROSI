@@ -439,3 +439,126 @@ E2E: not added. The local media server fixtures serve plain MP4 files, so yt-dlp
 writes only `.part` there and never `.part-FragN`, `.ytdl`, or `.fNNN` files.
 Observing cases 1 and 2 needs an HLS or DASH fixture that the suite does not
 have. Existing cancel specs (`cancel-ownership.spec.js`) cover the `.part` case.
+
+## Beta.3 backend: A8 process watchdog (POSIX, kill ROSI hard)
+
+Written before the runner case `process-watchdog` and its spec. The watchdog
+is a private `--rosi-process-watchdog` child of ROSI. ROSI writes `+<pgid>`
+when a child process group starts, `-<pgid>` when it ends, and `q` on a clean
+exit. When the pipe closes (ROSI gone), every group still registered gets
+SIGTERM, then SIGKILL after 5 s. The case runs on macOS and Linux only.
+
+Observable proof: the runner SIGKILLs the ROSI process (the parent of the
+watchdog) while a slow download is in flight, then checks the yt-dlp process
+group with `ps`.
+
+1. Watchdog not started (`start()` fails): ROSI logs a warning and runs
+   without protection. Case check "watchdog child of ROSI" fails.
+2. Watchdog started but yt-dlp's group is not registered (`register_group`
+   write fails or is skipped): yt-dlp survives ROSI's death. Case check
+   "registered group ends" fails with the surviving pid.
+3. ROSI dies and the watchdog reads EOF: it must SIGTERM the group. A missing
+   EOF path (watchdog blocked on read) leaves yt-dlp alive. Caught by the
+   group-empty check within 15 s (5 s grace plus margin).
+4. yt-dlp ignores SIGTERM: the watchdog must SIGKILL after the grace period.
+   Not exercised: yt-dlp exits on SIGTERM here. Documented gap.
+5. The watchdog exits before the group is empty (the stop loop returns early):
+   yt-dlp survives. Caught by the group-empty check; the watchdog-exit check
+   records whether it exited.
+6. Clean exit `q` path: not in this case (the case kills ROSI). The normal
+   close flow runs in main.spec.js; the clean-exit marker is not separately
+   proven here.
+7. A finished child's group is unregistered (`-<pgid>`) and not signalled
+   later. NOT PROVABLE from outside: the registered set lives only inside the
+   watchdog process, and a signal to an empty group is invisible. Left as an
+   open item; recorded in the case report as `unproven`, never as a pass.
+8. PGID reuse after a child exits while still registered. Needs a pid reuse
+   that the test cannot force. Not covered.
+9. A child that calls `setsid` leaves its group; it is not in the registered
+   group and is not signalled. Out of scope for this case.
+10. Watchdog and ROSI share a process group (the watchdog did not `setsid`):
+    a signal to ROSI's group would also reach the watchdog. The watchdog calls
+    `setsid` first, so the case expects the watchdog's `ps` pgid to differ
+    from ROSI's. Checked by reading `process_watchdog::run`.
+11. A registered group id of 0, 1 or ROSI's own group is ignored by `apply`.
+    Not exercised by this case; covered by reading.
+12. Windows: the watchdog is `cfg(unix)`. Windows children use Job Objects
+    instead. The case is recorded as skipped on win32 with an allowance; the
+    Job Object path has no case here.
+
+## Beta.3 backend: C6 AppImage update backup sweep (Linux only)
+
+Written before the runner case `appimage-backup-sweep` and its spec. The sweep
+runs on a spawned startup thread on Linux when `APPIMAGE` is set. It scans
+three roots (the AppImage's parent, `$XDG_CACHE_HOME` or `$HOME/.cache`, and
+the temp dir) for `.tauri-appimage-update-<pid>-<seq>` directories. It keeps the
+newest recovery copy across all roots and removes the others.
+
+The case plants fixtures in roots it owns before the app starts (the runner
+sets `APPIMAGE` and `HOME` to its profile), then waits for the sweep.
+
+1. Older stale directory holding only `current_app.AppImage` is removed.
+   Case check "older recovery copy removed".
+2. Newest directory is kept as the recovery copy. Check "newest copy kept".
+3. A directory with any other file (user data) is retained. Check
+   "unexpected contents retained".
+4. A symlink named like an update directory is not followed or removed. Check
+   "symlink retained".
+5. This process's own pid is never removed. Not planted (the app pid is not
+   known before launch); documented.
+6. Another live ROSI updating at the same time loses its staging file (no pid
+   liveness check). Open product risk from the lifecycle inventory (row 27); not
+   tested.
+7. One directory reached through two roots counted once. Not planted; the
+   (device, inode) set is covered by reading only.
+8. A non-digit pid or sequence is not matched. Planted as
+   `.tauri-appimage-update-pid-1`; check "non-numeric name retained".
+9. macOS and Windows never call the sweep. The case is skipped there with an
+   allowance; the Linux-only code path is not executed on the macOS host.
+   THIS SPEC HAS NOT BEEN RUN ON LINUX in this session.
+10. The sweep runs asynchronously after startup. The spec polls with a bounded
+    wait (30 s) and fails if the removal never happens.
+
+## Beta.3 backend: stale session id on cancel_download
+
+Covered in `cancel-ownership.spec.js`, case (c). `cancel_download({sessionId})`
+with an id that is not the live manual session must leave the live session
+running (the Rust side cancels only by id that the owner still holds).
+
+1. A stale id (live id minus one, and an id far outside the range) must not
+   end the manual download. Check: no outcome recorded for 3 s, and the
+   download completes with its own sha256.
+2. The live id cancels that session. Check: the cancelled outcome is recorded
+   for the live session id.
+3. `cancelDownload` returns no reply (`fire`). The spec observes activity, not
+   a return value.
+
+## Audit C-H1: identity fallback on non-persistent volumes (macOS AppleDouble)
+
+Written before the staging.rs change. Covers `DownloadStage::drop` and
+`stage_entries_match` when `persistent_identity` is false.
+
+1. An AppleDouble sidecar `._<name>` in the quarantined stage, where `<name>`
+   is a recorded owned entry, is allowed. Verification passes and the stage is
+   removed with it. Check: "no placeholder left behind".
+2. An AppleDouble sidecar `._<name>` where `<name>` is a ROSI-created
+   (`.rosi-*`) entry present in the same directory is allowed.
+3. An AppleDouble sidecar whose target is neither owned nor a present ROSI name
+   still fails verification. The stage is preserved, not removed.
+4. A non-sidecar unexpected entry (for example `notes.txt`, or `._` on a name
+   that is not `._<name>`) still fails verification and is preserved.
+5. A directory named `._<name>` is not treated as a sidecar.
+6. Off macOS the allowance is off: a `._<name>` entry that is not owned still
+   fails verification on Linux and Windows.
+7. After a verified removal, `._<quarantine name>` in the download folder is
+   removed too (macOS only). A directory `._<quarantine>` is not removed.
+8. The quarantine removal failure path is unchanged: a failed remove keeps the
+   log message and does not delete the sidecar.
+9. Identity mismatch on the root quarantine (persistent identity true) still
+   restores or retains the stage; the sidecar allowance does not change the root
+   check.
+10. The probe writes one byte before the rename. A zero-length probe reported a
+    changing identity on exFAT, which selected the weaker fallback checks. With
+    the byte, the strict identity path runs again. Check: the focused runner
+    passes "no placeholder left behind". Forcing the fallback with the allowance
+    still passes, so the fallback itself is not the failing part.

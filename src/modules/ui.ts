@@ -298,6 +298,37 @@ function focusFirstSidebarElement(sidebar: HTMLElement): boolean {
   return false;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button, input, select, textarea, summary, iframe, [contenteditable="true"], [tabindex]';
+
+/**
+ * Whether an element can take focus now: attached, not hidden or inert (itself or
+ * through an ancestor), not disabled, and focusable by its tag or tabindex.
+ */
+function canTakeFocus(element: HTMLElement | null): element is HTMLElement {
+  if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+  if (element.inert || element.closest('[inert]')) return false;
+  if (element.closest('[hidden]')) return false;
+  if (element.matches(':disabled')) return false;
+  // Where supported, checkVisibility also refuses a control inside a closed <details>.
+  if (typeof element.checkVisibility === 'function' && !element.checkVisibility()) return false;
+  return element.matches(FOCUSABLE_SELECTOR);
+}
+
+/**
+ * Puts focus back after the sidebar closes. The saved element wins only while it can
+ * take focus. Otherwise the Settings button, then #main-content, takes it, so focus
+ * never stays on a control that the sidebar just made inert.
+ */
+function restoreSidebarFocus(saved: HTMLElement | null, settingsBtn: HTMLElement | null) {
+  const mainContent = document.getElementById('main-content');
+  const target = [saved, settingsBtn, mainContent].find(
+    (candidate): candidate is HTMLElement =>
+      canTakeFocus(candidate) && !candidate.closest('#sidebar')
+  );
+  target?.focus();
+}
+
 export function closeSidebar() {
   const sidebar = document.getElementById('sidebar');
   const overlay = document.getElementById('sidebar-overlay');
@@ -321,11 +352,7 @@ export function closeSidebar() {
   const settingsBtn = document.getElementById('settingsBtn');
   if (settingsBtn instanceof HTMLElement) settingsBtn.setAttribute('aria-expanded', 'false');
   if (!getTopActiveOverlayId()) {
-    if (previousSidebarFocus && typeof previousSidebarFocus.focus === 'function') {
-      previousSidebarFocus.focus();
-    } else if (settingsBtn instanceof HTMLElement) {
-      settingsBtn.focus();
-    }
+    restoreSidebarFocus(previousSidebarFocus, settingsBtn);
   }
   previousSidebarFocus = null;
 }

@@ -239,5 +239,15 @@ export const config = {
     // without changing the timeout for the rest of the GUI suite.
     timeout: processRepairRun ? 360_000 : 180_000,
   },
+  // One line per finished test. A pass whose grep or specs match no test exits 0,
+  // so the gate reads this file to require at least one executed test.
+  afterTest: function recordExecutedTest(test, _context, { passed }) {
+    const executedPath = process.env.ROSI_E2E_EXECUTED;
+    if (!executedPath) return;
+    fs.appendFileSync(
+      executedPath,
+      `${JSON.stringify({ title: test.fullTitle ?? test.title, passed: passed === true })}\n`,
+    );
+  },
   after: requestGracefulAppShutdown,
 };

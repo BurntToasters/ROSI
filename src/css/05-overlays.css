@@ -221,7 +221,7 @@
   position: fixed;
   right: var(--spacing-xl);
   bottom: calc(var(--footer-height) + var(--spacing-md));
-  z-index: 1001;
+  z-index: var(--z-toast);
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -256,7 +256,7 @@
     position: fixed;
     top: calc(var(--top-bar-height) + var(--spacing-xs));
     right: var(--spacing-xl);
-    z-index: 1001;
+    z-index: var(--z-toast);
   }
 
   .toast-container-assertive {

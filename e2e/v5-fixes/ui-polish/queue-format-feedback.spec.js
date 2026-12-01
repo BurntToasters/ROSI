@@ -20,7 +20,7 @@ import { REPO_ROOT } from "../../helpers/profile.js";
 
 const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
 const TERMINAL = ["completed", "failed", "cancelled"];
-const IDLE_CONFIRM = "Remove all queued and completed items?";
+const IDLE_CONFIRM = "Remove every item from the queue?";
 const URL_EMPTY = "Please enter a video URL first.";
 const URL_INVALID =
   "Please enter a valid URL starting with http:// or https://";

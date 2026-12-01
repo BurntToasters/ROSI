@@ -134,6 +134,23 @@ function assertDraftAssetsUnchanged({ snapshot, releaseId, currentAssets }) {
   }
 }
 
+// Beta clients read latest-*-beta-*.json from /releases/latest, so the beta
+// manifests move onto the latest stable release only after the publish flip.
+// Delegates to the release:sync-beta-manifests script, which owns that logic.
+function runBetaManifestSync() {
+  const result = spawnSync("npm", ["run", "release:sync-beta-manifests"], {
+    stdio: "inherit",
+    cwd: path.resolve(__dirname, ".."),
+    shell: process.platform === "win32",
+  });
+  if (result.error) throw result.error;
+  if (result.status !== 0) {
+    throw new Error(
+      `${TAG_NAME} is published, but syncing beta manifests to /releases/latest failed. Fix the cause, then run npm run release:sync-beta-manifests.`,
+    );
+  }
+}
+
 function runReleasePreflight() {
   const result = spawnSync(
     process.execPath,
@@ -258,6 +275,9 @@ async function main() {
     headCommit: commit,
     api: githubApi,
   });
+  if (expectedPrerelease) {
+    runBetaManifestSync();
+  }
   console.log(`Published ${TAG_NAME}: ${validated.html_url}`);
   console.log(
     "Next: npm run release:verify:published (live updater feed + signature proof).",

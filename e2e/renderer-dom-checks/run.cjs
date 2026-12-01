@@ -34,6 +34,7 @@ const renderer = runDiagnostic("renderer");
 const updater = runDiagnostic("updater");
 const preview = runDiagnostic("preview");
 const checks = [];
+const guards = [];
 
 function verify(name, condition, details) {
   checks.push({ name, status: condition ? "passed" : "failed", details });
@@ -153,9 +154,41 @@ verify(
     updater.installCalls[0] === updater.currentCandidateId,
   updater,
 );
+// E-H7 guards. They gate the run through the exit status, not the check list,
+// because the gate's renderer check count (scripts/e2e/runners/renderer-dom-checks.js)
+// is fixed at the 15 checks above. A failed guard makes run.cjs exit nonzero.
+// E-H7: a manual check during an update download is refused at once, with no
+// loading state and no modal (the 30 s timeout modal never gets a chance to open).
+guards.push({
+  name: "updater-busy-refusal-immediate",
+  status:
+    updater.busyRefusal.toastShown &&
+    updater.busyRefusal.buttonLoading === false &&
+    updater.busyRefusal.checkInvocationsAdded === 0 &&
+    updater.busyRefusal.modalActiveAfterWindow === false
+      ? "passed"
+      : "failed",
+  details: updater.busyRefusal,
+});
+// E-H7: a background-origin result leaves the manual check's button loading;
+// only the manual-origin result ends it.
+guards.push({
+  name: "updater-background-status-keeps-manual-check",
+  status:
+    updater.backgroundKeepsManualCheck.buttonLoadingAfterBackground === true &&
+    updater.backgroundKeepsManualCheck.buttonLoadingAfterManual === false
+      ? "passed"
+      : "failed",
+  details: updater.backgroundKeepsManualCheck,
+});
+
+// Changing the URL cancels A's lookup (cancelVideoInfo) and previews B without
+// parking it behind A. A's late reply must not overwrite B's preview.
 verify(
   "latest-preview-runs-after-superseded-request",
   preview.previewCalls.includes("https://example.com/b") &&
+    preview.cancelCallsAtBRequest >= 1 &&
+    preview.parkedBehindA === null &&
     preview.input === "https://example.com/b" &&
     preview.previewTitle === "B" &&
     preview.previewVisible &&
@@ -168,8 +201,10 @@ const report = {
   generatedAt: new Date().toISOString(),
   diagnostics: { renderer, updater, preview },
   checks,
+  guards,
 };
 fs.mkdirSync(path.dirname(artifactPath), { recursive: true });
 fs.writeFileSync(artifactPath, `${JSON.stringify(report, null, 2)}\n`);
 process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
 if (checks.some((check) => check.status === "failed")) process.exitCode = 1;
+if (guards.some((guard) => guard.status === "failed")) process.exitCode = 1;

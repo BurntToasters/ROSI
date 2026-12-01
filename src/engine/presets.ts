@@ -142,6 +142,17 @@ const OPTION_KEYS = [
 
 const FORMAT_KEYS = ['videoFormat', 'audioFormat'] as const;
 
+/**
+ * Sent with a selected preset that was not applied. Every other option is left
+ * to the preset, which Rust resolves. Format dropdowns and the playlist scope
+ * describe the URL on screen, so they are per-download choices.
+ */
+const PER_URL_OPTION_KEYS = [
+  'videoFormat',
+  'audioFormat',
+  'playlist',
+] as const satisfies readonly OptionKey[];
+
 type OptionKey = (typeof OPTION_KEYS)[number];
 type OptionValues = Partial<Record<OptionKey, unknown>>;
 
@@ -208,9 +219,11 @@ function sameValue(left: unknown, right: unknown) {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-/** Keys to send. Without an applied preset, every on-screen value is sent. */
-function explicitOptionKeys(current: OptionValues, copied: OptionValues | null): OptionKey[] {
-  if (!copied) return OPTION_KEYS.filter((key) => current[key] !== undefined);
+/**
+ * Keys the user edited after Apply copied the preset into the controls. Values
+ * still equal to the copy are left to the stored preset.
+ */
+function editedOptionKeys(current: OptionValues, copied: OptionValues): OptionKey[] {
   const changed = new Set<OptionKey>(
     OPTION_KEYS.filter((key) => !sameValue(current[key], copied[key]))
   );
@@ -247,33 +260,60 @@ export function buildRequestOverrides(input: {
   }
   overrides.presetId = selected.id;
   const copied = appliedPreset?.id === selected.id ? appliedPreset.values : null;
-  for (const key of explicitOptionKeys(current, copied)) {
-    overrides[key] = current[key];
+  const keys: readonly OptionKey[] = copied
+    ? editedOptionKeys(current, copied)
+    : PER_URL_OPTION_KEYS;
+  for (const key of keys) {
+    if (current[key] !== undefined) overrides[key] = current[key];
   }
   return overrides as Partial<RosiDownloadRequestOptions>;
 }
 
+let presetApplyGeneration = 0;
+
 /**
  * Apply a preset. Rust resolves it over the saved settings, and the controls
- * show that result. Returns false, changing nothing, when the save or the
- * resolution fails.
+ * show that result. The resolved values are saved before the controls change;
+ * if the save fails, the settings go back to their pre-apply values without a
+ * settings revision bump. A newer apply that starts meanwhile wins: this call
+ * then changes nothing further and returns false.
  */
 export async function applyPresetToControls(preset: RosiDownloadPreset): Promise<boolean> {
+  const generation = ++presetApplyGeneration;
+  const isCurrent = () => generation === presetApplyGeneration;
   // Flush first so the resolution reads the controls' current settings from disk.
-  if (!(await persistSettings({ immediate: true }))) return false;
+  if (!(await persistSettings({ immediate: true })) || !isCurrent()) return false;
   let resolved: Awaited<ReturnType<typeof api.resolvePresetOptions>>;
   try {
     resolved = await api.resolvePresetOptions(preset.id);
   } catch {
     return false;
   }
-  if (!resolved || resolved.ok !== true) return false;
+  if (!isCurrent() || !resolved || resolved.ok !== true) return false;
 
   const data = resolved.data as unknown as Record<string, unknown>;
   const settings = settingsStore.settings as unknown as Record<string, unknown>;
+  // The values this apply replaces, kept so a failed save can put them back.
+  const replaced: Record<string, unknown> = {};
   for (const [field, key] of Object.entries(SETTINGS_KEY_FOR_REQUEST_FIELD)) {
-    if (data[field] !== undefined && data[field] !== null) settings[key] = data[field];
+    if (data[field] === undefined || data[field] === null) continue;
+    replaced[key] = settings[key];
+    settings[key] = data[field];
   }
+  const saved = await persistSettings({ immediate: true });
+  if (!isCurrent()) return false;
+  if (!saved) {
+    // Put back only the keys this apply changed, without a revision bump: the
+    // rollback is not a user edit, and unsaved edits elsewhere stay untouched.
+    settingsStore.reconcilingSettings = true;
+    try {
+      for (const [key, value] of Object.entries(replaced)) settings[key] = value;
+    } finally {
+      settingsStore.reconcilingSettings = false;
+    }
+    return false;
+  }
+
   invalidateFormatRequest();
   clearAdvancedFormatSelections();
   updateUIFromSettings();
@@ -294,7 +334,6 @@ export async function applyPresetToControls(preset: RosiDownloadPreset): Promise
       isPlaylistScopeVisible() ? (resolvePlaylistSelection() ?? undefined) : undefined
     ),
   };
-  void persistSettings({ immediate: true });
   return true;
 }
 

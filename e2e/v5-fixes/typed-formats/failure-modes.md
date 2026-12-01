@@ -105,3 +105,33 @@ query stays usable as one current video, cancellation and URL changes retire
 stale results, and a failed/empty response leaves no usable stale selections.
 The existing E2E runner writes the repeatable report and app/source hashes
 under `e2e/artifacts/`.
+
+## Beta.3 wave 2 (A11c): format listing and video info refuse a truncated stdout
+
+Covered by `stdout-truncation.spec.js` (WebdriverIO pass, this area). The
+format listing and the video info read yt-dlp stdout through a 10 MB cap
+(`MAX_OUTPUT_BUFFER * 20`). `process_util` drains past the cap and sets
+`stdout_truncated`. `media_info.rs` returns an error before parsing a cut buffer
+(`Format metadata is larger than 10 MB and could not be read.` and `Video
+information is larger than 10 MB and could not be read.`). The spec serves an
+HLS master with 24 000 variant lines (yt-dlp lists them without fetching the
+variant playlists, as the existing typed-formats master does), so the
+`--dump-single-json` output is well over 10 MB.
+
+1. Output well over the cap (24 000 formats): both commands return the
+   truncation message. A cut JSON buffer must never be parsed. Check: `ok: false`
+   and the message names "larger than 10 MB".
+2. The same master through video info: same message. Check.
+3. A small master (the existing four-variant master) is not affected: the
+   listing parses and returns formats. Control check.
+4. The 2 MB cap before the wave: the same 24 000-format output also failed, but
+   with a parse or generic error. The message check separates the two.
+5. Output exactly at the 10 MB cap: not run. Needs a controlled size near the
+   boundary; the spec only checks well-over and small.
+6. A failing yt-dlp (non-zero exit) with huge stderr: the code-0 gate means the
+   exit message is shown, not the truncation message. NOT run (needs a failing
+   yt-dlp with large output).
+7. A slow listing that hits the 60 s `FORMAT_FETCH_TIMEOUT` returns a timeout,
+   not the truncation message. If yt-dlp is slower than 60 s on the test host,
+   the check fails with the timeout text; that is reported, not retried.
+8. Windows: the same code path; no Windows run here.
