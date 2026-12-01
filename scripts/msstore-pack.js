@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { TARGETS as SIDECAR_TARGETS } from "./prepare-sidecars.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const srcTauriDir = path.join(root, "src-tauri");
@@ -19,6 +20,13 @@ const ASSETS_DIR = path.join(srcTauriDir, "msstore-assets");
 const MANIFEST_TEMPLATE = path.join(ASSETS_DIR, "AppxManifest.xml");
 const BINARIES_DIR = path.join(srcTauriDir, "binaries");
 const MSSTORE_DIR = path.join(root, "msstore");
+const FFMPEG_CHECKSUMS = path.join(
+  root,
+  "resources",
+  "ffmpeg",
+  "checksums.json",
+);
+const YTDLP_CHECKSUMS = path.join(root, "assets", "ytdlp-checksums.json");
 
 // ROSI 4's last Store package version. A Store version must be greater.
 export const STORE_BASELINE_VERSION = "4.4.1.0";
@@ -220,7 +228,49 @@ export function isStubBytes(bytes) {
   return bytes.length < 4096 && bytes.toString("utf8").includes(STUB_MARKER);
 }
 
-export function planSidecars({ binariesDir, rustTarget, manifest }) {
+/**
+ * Checks one sidecar's sha256 against the checksum entry for the file it was
+ * copied from (checksums.json for FFmpeg, ytdlp-checksums.json for yt-dlp).
+ * The manifest match alone only proves the file is unchanged since prepare.
+ * Returns a problem message, or null when the two agree.
+ */
+export function checksumSourceProblem({
+  name,
+  fileName,
+  rustTarget,
+  digest,
+  sourceChecksums,
+}) {
+  const spec = SIDECAR_TARGETS[rustTarget];
+  if (!spec) {
+    return `${fileName}: no checksum source is known for ${rustTarget}`;
+  }
+  let source;
+  let expected;
+  if (name === "rosi-yt-dlp") {
+    source = `assets/ytdlp-checksums.json files.${spec.ytdlp}`;
+    expected = sourceChecksums.ytdlp?.files?.[spec.ytdlp];
+  } else {
+    const binary = name.slice("rosi-".length);
+    source = `resources/ffmpeg/checksums.json ${spec.ffmpeg}.binaries.${binary}`;
+    expected =
+      sourceChecksums.ffmpeg?.[spec.ffmpeg]?.binaries?.[binary]?.sha256;
+  }
+  if (typeof expected !== "string") {
+    return `${fileName}: ${source} has no sha256`;
+  }
+  if (expected.toLowerCase() !== digest) {
+    return `${fileName}: sha256 does not match ${source}`;
+  }
+  return null;
+}
+
+export function planSidecars({
+  binariesDir,
+  rustTarget,
+  manifest,
+  sourceChecksums = null,
+}) {
   const plan = [];
   const problems = [];
   for (const name of SIDECAR_NAMES) {
@@ -257,6 +307,19 @@ export function planSidecars({ binariesDir, rustTarget, manifest }) {
       );
       continue;
     }
+    if (sourceChecksums) {
+      const problem = checksumSourceProblem({
+        name,
+        fileName,
+        rustTarget,
+        digest,
+        sourceChecksums,
+      });
+      if (problem) {
+        problems.push(problem);
+        continue;
+      }
+    }
     plan.push({ name, from, to: `${name}.exe` });
   }
   if (problems.length > 0) {
@@ -265,6 +328,52 @@ export function planSidecars({ binariesDir, rustTarget, manifest }) {
     );
   }
   return plan;
+}
+
+// rustc writes each option_env! value it compiled in to the crate's dep-info
+// file, as "# env-dep:NAME=VALUE", or with no "=VALUE" when the variable was
+// unset. That record is what the exe was built with. A string search is not
+// used: "msstore" also occurs in unrelated strings in the binary.
+export function compiledDistributionChannel(depInfo) {
+  for (const line of depInfo.split(/\r?\n/)) {
+    const match = line.match(/^# env-dep:ROSI_DISTRIBUTION_CHANNEL(=.*)?$/);
+    if (match) return match[1] ? match[1].slice(1) : "";
+  }
+  return null;
+}
+
+/**
+ * Confirms the Cargo build behind `exe` used ROSI_DISTRIBUTION_CHANNEL=msstore.
+ * The newest rosi dep-info under target/<triple>/release/deps that records the
+ * channel is the most recent compile of the crate. Throws otherwise.
+ */
+export function assertStoreChannelBuild({
+  exe,
+  rustTarget,
+  tauriDir = srcTauriDir,
+}) {
+  const depsDir = path.join(tauriDir, "target", rustTarget, "release", "deps");
+  const names = fs.existsSync(depsDir) ? fs.readdirSync(depsDir) : [];
+  let newest = null;
+  for (const name of names) {
+    if (!/^rosi-[0-9a-f]+\.d$/.test(name)) continue;
+    const file = path.join(depsDir, name);
+    const channel = compiledDistributionChannel(fs.readFileSync(file, "utf8"));
+    if (channel === null) continue;
+    const mtime = fs.statSync(file).mtimeMs;
+    if (!newest || mtime > newest.mtime) newest = { mtime, channel };
+  }
+  if (!newest) {
+    throw new Error(
+      `${path.basename(exe)}: no rustc dep-info in ${depsDir} records ROSI_DISTRIBUTION_CHANNEL, so the build channel cannot be confirmed. Run npm run build:msstore:win first.`,
+    );
+  }
+  if (newest.channel !== "msstore") {
+    throw new Error(
+      `${path.basename(exe)} was compiled with ROSI_DISTRIBUTION_CHANNEL=${newest.channel || "(unset)"}, not msstore. Rebuild with npm run build:msstore:win first.`,
+    );
+  }
+  return newest.channel;
 }
 
 // Maps tauri.conf.json bundle.resources (source relative to src-tauri, dest
@@ -414,6 +523,10 @@ export function main(argv = process.argv.slice(2), env = process.env) {
   const exeName = `${cargoPackageName(fs.readFileSync(CARGO_TOML, "utf8"))}.exe`;
   const template = fs.readFileSync(MANIFEST_TEMPLATE, "utf8");
   const sidecarManifest = readSidecarManifest();
+  const sourceChecksums = {
+    ffmpeg: readJson(FFMPEG_CHECKSUMS),
+    ytdlp: readJson(YTDLP_CHECKSUMS),
+  };
   if (allowPrerelease) {
     console.warn(
       `[msstore-pack] LOCAL TEST PACKAGE: ${tauriConf.version} is packed as ${version}. Do not submit it to Partner Center.`,
@@ -435,6 +548,7 @@ export function main(argv = process.argv.slice(2), env = process.env) {
         `Built exe not found: ${exe}. Run npm run build:msstore:win:${name} first.`,
       );
     }
+    assertStoreChannelBuild({ exe, rustTarget });
     const packDir = path.join(MSSTORE_DIR, `pack-${name}`);
     const manifestXml = renderManifest(template, {
       IDENTITY_NAME: identity.identityName,
@@ -454,6 +568,7 @@ export function main(argv = process.argv.slice(2), env = process.env) {
         binariesDir: BINARIES_DIR,
         rustTarget,
         manifest: sidecarManifest,
+        sourceChecksums,
       }),
       resources: planResources({ tauriConf, srcTauriDir, packDir }),
       msix: path.join(MSSTORE_DIR, `ROSI_${version}_${name}.msix`),
@@ -488,7 +603,7 @@ export function main(argv = process.argv.slice(2), env = process.env) {
         "utf8",
       );
       assertManifestAssets(job.manifestXml, job.packDir);
-      run(makeappx, ["pack", "/d", job.packDir, "/p", job.msix, "/nv"]);
+      run(makeappx, ["pack", "/d", job.packDir, "/p", job.msix]);
       if (!fs.existsSync(job.msix))
         throw new Error(`makeappx did not create ${job.msix}`);
       console.log(`Created: ${path.basename(job.msix)}`);

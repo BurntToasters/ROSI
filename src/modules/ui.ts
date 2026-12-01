@@ -1,5 +1,12 @@
 import { icon as lucideIcon, renderStatus } from './icons';
 import { setTabAvailable } from './dock';
+import {
+  focusFirstElement,
+  getFocusableElements,
+  getTopActiveOverlayId,
+  setMainContentInert,
+  syncModalAccessibility,
+} from '../engine/overlays';
 
 type ToastType = 'warning' | 'error' | 'success' | 'info';
 
@@ -27,10 +34,6 @@ const OUTPUT_MAX_LINES = 4000;
 
 export function isMac() {
   return navigator.platform.toLowerCase().includes('mac');
-}
-
-export function getModifierKey(): 'metaKey' | 'ctrlKey' {
-  return isMac() ? 'metaKey' : 'ctrlKey';
 }
 
 export function getModifierKeyName(): 'Cmd' | 'Ctrl' {
@@ -66,8 +69,18 @@ function getToastContainer(type: ToastType) {
   return document.getElementById('toast-container');
 }
 
+const TOAST_DEFAULT_MS = 4000;
+// Errors and warnings carry a reason the user may need to read, so they stay longer.
+const TOAST_ATTENTION_MS = 8000;
+// After a hover or focus pause ends, the toast stays at least this long.
+const TOAST_RESUME_MIN_MS = 2000;
+
+function defaultToastDuration(type: ToastType) {
+  return type === 'error' || type === 'warning' ? TOAST_ATTENTION_MS : TOAST_DEFAULT_MS;
+}
+
 export function showToast(message: unknown, options: ToastOptions = {}) {
-  const { type = 'info', duration = 4000 } = options;
+  const { type = 'info', duration = defaultToastDuration(type) } = options;
   const container = getToastContainer(type);
   if (!container) return;
 
@@ -78,12 +91,10 @@ export function showToast(message: unknown, options: ToastOptions = {}) {
     existing[0]?.remove();
   }
 
+  // The container owns the live region (see index.html), so the toast itself
+  // carries no role or aria-live: each message is announced once.
   const toast = document.createElement('div');
   toast.className = `toast toast-${type}`;
-  if (type === 'error' || type === 'warning') {
-    toast.setAttribute('role', 'alert');
-    toast.setAttribute('aria-live', 'assertive');
-  }
 
   const icon = document.createElement('span');
   icon.className = 'toast-icon';
@@ -107,12 +118,66 @@ export function showToast(message: unknown, options: ToastOptions = {}) {
 
   container.appendChild(toast);
 
+  let dismissed = false;
+  let dismissTimer: ReturnType<typeof setTimeout> | null = null;
+  let remainingMs = duration;
+  let timerStartedAt = 0;
+  let needsResumeFloor = false;
+  let hovered = false;
+  let focusWithin = false;
+  const autoDismiss = duration > 0;
+
   const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    if (dismissTimer !== null) clearTimeout(dismissTimer);
+    dismissTimer = null;
     toast.classList.remove('visible');
     toast.classList.add('hiding');
     toast.addEventListener('transitionend', () => toast.remove(), { once: true });
     setTimeout(() => toast.remove(), 500);
   };
+
+  // Hover or keyboard focus inside the toast pauses the countdown; leaving resumes it.
+  const pauseDismissTimer = () => {
+    if (dismissTimer === null) return;
+    clearTimeout(dismissTimer);
+    dismissTimer = null;
+    remainingMs = Math.max(0, remainingMs - (Date.now() - timerStartedAt));
+    needsResumeFloor = true;
+  };
+  const startDismissTimer = () => {
+    if (dismissed || dismissTimer !== null) return;
+    if (needsResumeFloor) {
+      remainingMs = Math.max(remainingMs, TOAST_RESUME_MIN_MS);
+      needsResumeFloor = false;
+    }
+    timerStartedAt = Date.now();
+    dismissTimer = setTimeout(dismiss, remainingMs);
+  };
+  const syncDismissTimer = () => {
+    if (!autoDismiss) return;
+    if (hovered || focusWithin) pauseDismissTimer();
+    else startDismissTimer();
+  };
+
+  toast.addEventListener('mouseenter', () => {
+    hovered = true;
+    syncDismissTimer();
+  });
+  toast.addEventListener('mouseleave', () => {
+    hovered = false;
+    syncDismissTimer();
+  });
+  toast.addEventListener('focusin', () => {
+    focusWithin = true;
+    syncDismissTimer();
+  });
+  toast.addEventListener('focusout', (e: FocusEvent) => {
+    if (e.relatedTarget instanceof Node && toast.contains(e.relatedTarget)) return;
+    focusWithin = false;
+    syncDismissTimer();
+  });
 
   dismissBtn.addEventListener('click', dismiss);
   dismissBtn.addEventListener('keydown', (e: KeyboardEvent) => {
@@ -128,9 +193,7 @@ export function showToast(message: unknown, options: ToastOptions = {}) {
     });
   });
 
-  if (duration > 0) {
-    setTimeout(dismiss, duration);
-  }
+  if (autoDismiss) startDismissTimer();
 }
 
 /**
@@ -139,6 +202,10 @@ export function showToast(message: unknown, options: ToastOptions = {}) {
  */
 export function appendConsoleOutput(outputEl: HTMLElement | null, text: string) {
   if (!outputEl) return;
+  // Follow new output only while the user is at the bottom (within 24 px). A hidden
+  // console has no height; it counts as at the bottom so it opens on the newest line.
+  const distanceFromBottom = outputEl.scrollHeight - outputEl.scrollTop - outputEl.clientHeight;
+  const wasNearBottom = outputEl.clientHeight === 0 || distanceFromBottom <= 24;
   const lines = String(text).split('\n');
   for (const line of lines) {
     const lineEl = document.createElement('span');
@@ -150,14 +217,29 @@ export function appendConsoleOutput(outputEl: HTMLElement | null, text: string) 
     outputEl.firstChild?.remove();
     if (outputEl.firstChild?.nodeType === Node.TEXT_NODE) outputEl.firstChild.remove();
   }
-  outputEl.scrollTop = outputEl.scrollHeight;
+  if (wasNearBottom) outputEl.scrollTop = outputEl.scrollHeight;
+}
+
+/**
+ * Busy content: a decorative CSS spinner drawn in currentColor, then a visible
+ * label. The label says what the button does while it is busy.
+ */
+function busyContent(label: string): Node[] {
+  const spinner = document.createElement('span');
+  spinner.className = 'btn-spinner';
+  spinner.setAttribute('aria-hidden', 'true');
+  const text = document.createElement('span');
+  text.className = 'btn-busy-label';
+  text.textContent = label;
+  return [spinner, text];
 }
 
 export function setButtonLoading(
   button: UiButtonElement | null,
   isLoading: boolean,
   onCancel?: (() => void) | null,
-  cancelLabel = 'Cancel download'
+  cancelLabel = 'Cancel Download',
+  cancelText = 'Cancel'
 ) {
   if (!button) return;
   if (!button.dataset.defaultHtml) {
@@ -170,8 +252,11 @@ export function setButtonLoading(
     if (button._originalClick === undefined) {
       button._originalClick = button.onclick;
     }
+    const cancellable = typeof onCancel === 'function';
     button.classList.add('loading');
-    button.innerHTML = '<img src="loader.svg" class="loader-icon" alt="Loading...">';
+    button.replaceChildren(
+      ...busyContent(cancellable ? cancelText : button.dataset.defaultText || 'Loading')
+    );
     button.disabled = false;
     button.setAttribute('aria-busy', 'true');
     if (typeof onCancel === 'function') {
@@ -194,40 +279,17 @@ export function setButtonLoading(
 let sidebarTrapHandler: ((event: KeyboardEvent) => void) | null = null;
 let sidebarFocusinHandler: ((event: FocusEvent) => void) | null = null;
 
-function getTopActiveOverlayId() {
-  for (const id of ['app-modal', 'licenses-overlay', 'setup-wizard', 'sidebar']) {
-    const overlay = document.getElementById(id);
-    const active =
-      id === 'sidebar'
-        ? overlay?.classList.contains('open')
-        : overlay?.classList.contains('active');
-    if (active) return id;
+/** A closed sidebar must leave the Tab order, not only the accessibility tree. */
+function setSidebarInert(sidebar: HTMLElement, isInert: boolean) {
+  if ('inert' in sidebar) {
+    (sidebar as HTMLElement & { inert: boolean }).inert = isInert;
   }
-  return null;
 }
+
 let previousSidebarFocus: HTMLElement | null = null;
 
-function getSidebarFocusableElements(sidebar: HTMLElement): HTMLElement[] {
-  return Array.from(
-    sidebar.querySelectorAll<HTMLElement>(
-      'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
-    )
-  ).filter(
-    (element) =>
-      !element.hasAttribute('disabled') &&
-      element.getAttribute('aria-hidden') !== 'true' &&
-      element.tabIndex !== -1 &&
-      element.offsetParent !== null
-  );
-}
-
 function focusFirstSidebarElement(sidebar: HTMLElement): boolean {
-  const focusable = getSidebarFocusableElements(sidebar);
-  const first = focusable[0];
-  if (first) {
-    first.focus();
-    return true;
-  }
+  if (focusFirstElement(sidebar)) return true;
   const closeBtn = sidebar.querySelector<HTMLElement>('#closeSidebar');
   if (closeBtn) {
     closeBtn.focus();
@@ -236,19 +298,35 @@ function focusFirstSidebarElement(sidebar: HTMLElement): boolean {
   return false;
 }
 
-function setMainContentInert(isInert: boolean) {
-  const mainContent =
-    document.getElementById('main-content') || document.querySelector('.main-content');
-  if (!(mainContent instanceof HTMLElement)) return;
-  const shouldBeInert = isInert || getTopActiveOverlayId() !== null;
-  if ('inert' in mainContent) {
-    (mainContent as HTMLElement & { inert: boolean }).inert = shouldBeInert;
-  }
-  if (shouldBeInert) {
-    mainContent.setAttribute('aria-hidden', 'true');
-  } else {
-    mainContent.removeAttribute('aria-hidden');
-  }
+const FOCUSABLE_SELECTOR =
+  'a[href], button, input, select, textarea, summary, iframe, [contenteditable="true"], [tabindex]';
+
+/**
+ * Whether an element can take focus now: attached, not hidden or inert (itself or
+ * through an ancestor), not disabled, and focusable by its tag or tabindex.
+ */
+function canTakeFocus(element: HTMLElement | null): element is HTMLElement {
+  if (!(element instanceof HTMLElement) || !element.isConnected) return false;
+  if (element.inert || element.closest('[inert]')) return false;
+  if (element.closest('[hidden]')) return false;
+  if (element.matches(':disabled')) return false;
+  // Where supported, checkVisibility also refuses a control inside a closed <details>.
+  if (typeof element.checkVisibility === 'function' && !element.checkVisibility()) return false;
+  return element.matches(FOCUSABLE_SELECTOR);
+}
+
+/**
+ * Puts focus back after the sidebar closes. The saved element wins only while it can
+ * take focus. Otherwise the Settings button, then #main-content, takes it, so focus
+ * never stays on a control that the sidebar just made inert.
+ */
+function restoreSidebarFocus(saved: HTMLElement | null, settingsBtn: HTMLElement | null) {
+  const mainContent = document.getElementById('main-content');
+  const target = [saved, settingsBtn, mainContent].find(
+    (candidate): candidate is HTMLElement =>
+      canTakeFocus(candidate) && !candidate.closest('#sidebar')
+  );
+  target?.focus();
 }
 
 export function closeSidebar() {
@@ -257,6 +335,7 @@ export function closeSidebar() {
   if (sidebar instanceof HTMLElement) {
     sidebar.classList.remove('open');
     sidebar.setAttribute('aria-hidden', 'true');
+    setSidebarInert(sidebar, true);
     if (sidebarTrapHandler) {
       sidebar.removeEventListener('keydown', sidebarTrapHandler);
     }
@@ -269,14 +348,11 @@ export function closeSidebar() {
   if (overlay) overlay.classList.remove('active');
   document.body.classList.remove('sidebar-open');
   setMainContentInert(false);
+  syncModalAccessibility();
   const settingsBtn = document.getElementById('settingsBtn');
   if (settingsBtn instanceof HTMLElement) settingsBtn.setAttribute('aria-expanded', 'false');
   if (!getTopActiveOverlayId()) {
-    if (previousSidebarFocus && typeof previousSidebarFocus.focus === 'function') {
-      previousSidebarFocus.focus();
-    } else if (settingsBtn instanceof HTMLElement) {
-      settingsBtn.focus();
-    }
+    restoreSidebarFocus(previousSidebarFocus, settingsBtn);
   }
   previousSidebarFocus = null;
 }
@@ -295,9 +371,11 @@ export function toggleSidebar() {
     document.activeElement instanceof HTMLElement ? document.activeElement : null;
   sidebar.classList.add('open');
   sidebar.setAttribute('aria-hidden', 'false');
+  setSidebarInert(sidebar, false);
   if (overlay) overlay.classList.add('active');
   document.body.classList.add('sidebar-open');
   setMainContentInert(true);
+  syncModalAccessibility();
   const settingsBtn = document.getElementById('settingsBtn');
   if (settingsBtn instanceof HTMLElement) {
     settingsBtn.setAttribute('aria-expanded', 'true');
@@ -319,7 +397,7 @@ export function toggleSidebar() {
     }
     if (event.key !== 'Tab') return;
 
-    const focusable = getSidebarFocusableElements(sidebar);
+    const focusable = getFocusableElements(sidebar);
     if (focusable.length === 0) return;
 
     const first = focusable[0];

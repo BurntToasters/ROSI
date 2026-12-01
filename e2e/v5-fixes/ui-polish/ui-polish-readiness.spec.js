@@ -4,7 +4,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
-import { api, waitForAppReady } from "../../helpers/app-bridge.js";
+import {
+  api,
+  clickById,
+  reloadRenderer,
+  setControl,
+  waitFor,
+  waitForAppReady,
+} from "../../helpers/ui.js";
 import { e2eBinaryPath, REPO_ROOT } from "../../helpers/profile.js";
 
 // Readiness hint next to Download, folder feedback, long content, and the
@@ -103,10 +110,44 @@ function writeReport() {
   );
 }
 
+// Appends a skipped case to this pass's results file (ROSI_E2E_RESULTS). The
+// gate reads skipped records there and fails the area unless a case allowance
+// matches. Records already in the file come from other specs and are kept.
+function recordGateSkip(name, reason) {
+  const resultsPath = process.env.ROSI_E2E_RESULTS;
+  if (!resultsPath) return;
+  const records = fs.existsSync(resultsPath)
+    ? JSON.parse(fs.readFileSync(resultsPath, "utf8"))
+    : [];
+  assert.ok(Array.isArray(records), "pass results file is not a JSON array");
+  records.push({ name, skipped: true, reason });
+  fs.writeFileSync(resultsPath, `${JSON.stringify(records, null, 2)}\n`);
+}
+
+// True when a window size is 900x560 within 4 px, the tolerance the
+// contrast-layout checks use.
+function reachedWindowSize(size) {
+  return Math.abs(size.width - 900) <= 4 && Math.abs(size.height - 560) <= 4;
+}
+
+// A body that returns { notProven: reason } records the row as not proven
+// (invariantPassed null). It is not a pass, and it is written to the results
+// file as a skipped case.
 async function scenario(name, body) {
   try {
-    const details = await body();
-    report.checks.push({ name, status: "passed", ...details });
+    const { notProven, ...details } = (await body()) ?? {};
+    if (notProven) {
+      recordGateSkip(name, notProven);
+      report.checks.push({
+        name,
+        status: "not-proven",
+        invariantPassed: null,
+        reason: notProven,
+        ...details,
+      });
+    } else {
+      report.checks.push({ name, status: "passed", ...details });
+    }
     writeReport();
   } catch (error) {
     report.checks.push({
@@ -119,28 +160,6 @@ async function scenario(name, body) {
   }
 }
 
-async function clickById(id) {
-  await browser.execute((target) => {
-    const element = document.getElementById(target);
-    if (!element) throw new Error(`missing element ${target}`);
-    element.click();
-  }, id);
-}
-
-async function setControl(id, value) {
-  await browser.execute(
-    (target, next) => {
-      const control = document.getElementById(target);
-      if (!control) throw new Error(`missing control ${target}`);
-      if (control.type === "checkbox") control.checked = Boolean(next);
-      else control.value = String(next);
-      control.dispatchEvent(new Event("change", { bubbles: true }));
-    },
-    id,
-    value,
-  );
-}
-
 async function setUrl(value) {
   await browser.execute((next) => {
     const url = document.getElementById("url");
@@ -149,46 +168,18 @@ async function setUrl(value) {
   }, value);
 }
 
-async function waitFor(
-  predicate,
-  message,
-  timeout = 10_000,
-  argument = undefined,
-) {
-  await browser.waitUntil(async () => browser.execute(predicate, argument), {
-    timeout,
-    interval: 100,
-    timeoutMsg: message,
-  });
-}
-
-/**
- * Reload the page and wait until its controls and bridge are installed.
- * Uses a deferred location.reload, like the other reloading specs. WebDriver
- * refresh left the next script waiting for the full 30 s script timeout.
- */
+/** Reload the page and wait until its controls and bridge are installed. */
 async function reloadApp() {
-  await browser.execute(() => {
-    window.__ROSI_E2E__.ready = false;
-    window.setTimeout(() => window.location.reload(), 50);
-  });
-  // Waits for the new document: the old page still has the bridge until it unloads.
-  await waitForAppReady();
-  await browser.waitUntil(
+  await reloadRenderer();
+  await waitFor(
     () =>
-      browser.execute(
-        () =>
-          document.readyState === "complete" &&
-          typeof window.__ROSI_E2E__?.api?.resolveDownloadOptions ===
-            "function" &&
-          typeof window.__ROSI_E2E__?.api?.addToQueue === "function" &&
-          Boolean(document.getElementById("profileCustomBtn")) &&
-          Boolean(document.getElementById("downloadBtn")),
-      ),
-    {
-      timeout: 60_000,
-      timeoutMsg: "reloaded page never rendered the main window controls",
-    },
+      document.readyState === "complete" &&
+      typeof window.__ROSI_E2E__?.api?.resolveDownloadOptions === "function" &&
+      typeof window.__ROSI_E2E__?.api?.addToQueue === "function" &&
+      Boolean(document.getElementById("profileCustomBtn")) &&
+      Boolean(document.getElementById("downloadBtn")),
+    "reloaded page never rendered the main window controls",
+    60_000,
   );
 }
 
@@ -227,7 +218,7 @@ async function waitForSummaryState(state, timeout = 10_000) {
       (want) =>
         document.getElementById("downloadOutputSummary")?.dataset.state ===
         want,
-      `effective options never reached ${state}`,
+      `options summary never reached ${state}`,
       timeout,
       state,
     );
@@ -571,7 +562,16 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
       await stubDownloadVideo();
       try {
         await clickById("downloadBtn");
-        await browser.pause(300);
+        // The refusal ends with this warning toast, after the point where a
+        // request would have been sent.
+        await waitFor(
+          () =>
+            [...document.querySelectorAll(".toast .toast-message")].some(
+              (node) => node.textContent.includes("Check Available Formats"),
+            ),
+          "the blocked download showed no refusal toast",
+          10_000,
+        );
         assert.equal(
           await downloadCalls(),
           0,
@@ -744,7 +744,11 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
           "picker was not called",
           5_000,
         );
-        await browser.pause(200);
+        // The handler continues in microtasks and one 0 ms timer after the
+        // picker answers; two frames cover both.
+        await browser.executeAsync((done) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+        });
         const askOnCancel = await folderFeedback();
         assert.equal(
           askOnCancel.hidden,
@@ -793,6 +797,15 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
       assert.ok(longUrl.length >= 400, `URL is ${longUrl.length} characters`);
 
       await browser.setWindowSize(900, 560);
+      // The outer size is the resize evidence. A platform that ignores the
+      // request never reaches it, so the layout measurements are not judged.
+      await browser
+        .waitUntil(
+          async () => reachedWindowSize(await browser.getWindowSize()),
+          { timeout: 3_000, interval: 100 },
+        )
+        .catch(() => {});
+      const windowSize = await browser.getWindowSize();
       await setFolderSettings({
         askDownloadLocation: false,
         downloadFolder: longFolder,
@@ -813,7 +826,17 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         await restorePicker();
       }
       await setControl("consoleToggle", true);
-      await browser.pause(250);
+      await waitFor(
+        () =>
+          document
+            .getElementById("console-section")
+            ?.classList.contains("visible") &&
+          document
+            .getAnimations({ subtree: true })
+            .every((animation) => !(animation instanceof CSSTransition)),
+        "the console did not finish showing",
+        5_000,
+      );
 
       await clickById("dockTabQueue");
       assert.equal((await api("clearQueue")).ok, true);
@@ -891,6 +914,12 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         });
       }
 
+      if (!reachedWindowSize(windowSize)) {
+        return {
+          notProven: `The window reached ${windowSize.width}x${windowSize.height}, not 900x560, so the layout was not measured. Resize is not proven on this platform.`,
+          windowSize,
+        };
+      }
       // A region is measured only while it is rendered, so the activity panel is
       // measured on its own tab and the queue on its tab.
       const onActivity = await measureRegions([

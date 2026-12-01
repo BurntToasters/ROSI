@@ -17,6 +17,18 @@ pub struct ResolvedDownloadOptions {
     pub effective_settings: Settings,
 }
 
+/// The browser a cookie choice uses on this platform. Windows offers Firefox
+/// alone, so any other per-request value becomes Firefox, as stored and
+/// imported values do in `settings::read_browser_choice`. Keep the two rules in
+/// step. Other platforms keep the value; `build_browser_cookie_args` checks it.
+pub fn browser_choice_for_platform(browser: &str) -> String {
+    if cfg!(windows) {
+        "firefox".to_string()
+    } else {
+        browser.to_string()
+    }
+}
+
 fn to_map(value: &impl serde::Serialize) -> Map<String, Value> {
     match serde_json::to_value(value) {
         Ok(Value::Object(map)) => map,
@@ -69,7 +81,7 @@ fn apply_request_to_settings(settings: &Settings, options: &DownloadRequestOptio
         .as_ref()
         .filter(|value| !value.is_empty())
     {
-        effective.browser_choice = value.clone();
+        effective.browser_choice = browser_choice_for_platform(value);
     }
     if let Some(value) = options.gpu_acceleration {
         effective.gpu_acceleration = value;
@@ -161,6 +173,18 @@ pub fn resolve_validated(
     finish_resolution(options, effective)
 }
 
+/// Preset fields that describe the preset's own profile: its mode flags and
+/// the format IDs it chose for that mode. They stop applying when a request
+/// overrides the profile, so the new profile decides the mode and an audio
+/// format cannot leak into a video profile (or the reverse).
+const PROFILE_BOUND_KEYS: [&str; 5] = [
+    "advancedOptions",
+    "audioOnly",
+    "bestQuality",
+    "videoFormat",
+    "audioFormat",
+];
+
 /// The one precedence chain: settings defaults < preset < explicit overrides
 /// (nulls skipped) < forced URL. Validated requests and the URL-less preview
 /// both build their candidate here.
@@ -173,7 +197,17 @@ fn layer_candidate(
 ) -> Map<String, Value> {
     let mut candidate = to_map(&request_from_settings(url_hint, settings));
     if let Some(preset) = preset {
-        candidate.extend(crate::settings::preset_to_request_options(preset));
+        let mut preset_values = crate::settings::preset_to_request_options(preset);
+        let overrides_profile = overrides
+            .get("profile")
+            .and_then(Value::as_str)
+            .is_some_and(|profile| profile != preset.profile);
+        if overrides_profile {
+            for key in PROFILE_BOUND_KEYS {
+                preset_values.remove(key);
+            }
+        }
+        candidate.extend(preset_values);
     }
     for (key, value) in overrides {
         if !value.is_null() {
@@ -266,9 +300,16 @@ pub fn resolve_queue_request(
 }
 
 #[tauri::command]
-pub fn resolve_download_options(
+pub async fn resolve_download_options(
     options: FalliblePayload<DownloadRequestInput>,
 ) -> IpcResult<DownloadRequestOptions> {
+    crate::queue::run_blocking(move || resolve_download_options_blocking(options)).await
+}
+
+fn resolve_download_options_blocking(
+    options: FalliblePayload<DownloadRequestInput>,
+) -> IpcResult<DownloadRequestOptions> {
+    // Reads the settings file, so it runs off the async runtime.
     let settings = crate::settings::load();
     match resolve_value(&settings, &options.into_value(), None) {
         Ok(resolved) => ipc::ok(resolved.request),
@@ -277,7 +318,13 @@ pub fn resolve_download_options(
 }
 
 #[tauri::command]
-pub fn resolve_preset_options(
+pub async fn resolve_preset_options(
+    options: FalliblePayload<PresetOptionsInput>,
+) -> IpcResult<DownloadRequestOptions> {
+    crate::queue::run_blocking(move || resolve_preset_options_blocking(options)).await
+}
+
+fn resolve_preset_options_blocking(
     options: FalliblePayload<PresetOptionsInput>,
 ) -> IpcResult<DownloadRequestOptions> {
     let input = match options.into_typed(

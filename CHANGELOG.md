@@ -1,9 +1,12 @@
+> [!NOTE]
+> 🅱️ This is a Beta build.
+
 # ⬇️ Downloads
 
 | <img height="20" src="https://github.com/user-attachments/assets/340d360e-79b1-4c70-bfab-d944085f75df" /> Windows                                                                                                  | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS                                                                                                                                                                                                              | <img height="20" src="https://github.com/user-attachments/assets/e0cc4f33-4516-408b-9c5c-be71a3ac316b" /> Linux    |
 | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- |
-| **EXE: [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-Windows-arm64.exe)** | **DMG: [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-MacOS-arm64.dmg) / [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-MacOS-x64.dmg) / [universal](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-MacOS-universal.dmg)** | **AppImage:** [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-Linux-x64.AppImage) |
-| <div align="center"><a href="https://apps.microsoft.com/detail/9p4q134b2jw3?referrer=appbadge&mode=direct"><img src="https://get.microsoft.com/images/en-us%20dark.svg" width="150"/></a></div>                    | **ZIP: [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-MacOS-arm64.zip) / [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-MacOS-x64.zip) / [universal](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-MacOS-universal.zip)** | **Flatpak:** [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.2/ROSI-Linux-x64.flatpak)   |
+| **EXE: [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-Windows-arm64.exe)** | **DMG: [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-arm64.dmg) / [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-x64.dmg) / [universal](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-universal.dmg)** | **AppImage:** [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-Linux-x64.AppImage) |
+| <div align="center"><a href="https://apps.microsoft.com/detail/9p4q134b2jw3?referrer=appbadge&mode=direct"><img src="https://get.microsoft.com/images/en-us%20dark.svg" width="150"/></a></div>                    | **ZIP: [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-arm64.zip) / [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-x64.zip) / [universal](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-universal.zip)** | **Flatpak:** [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-Linux-x64.flatpak)   |
 
 > macOS downloads require macOS 15 or later.
 > Native arm64 builds run on Apple silicon; native x64 builds run on Intel and
@@ -14,9 +17,64 @@
 > The `.asc` files are my normal GPG signatures which you can verify using my GPG Public Key: https://tuxedo.rosie.run/GPG/BurntToasters_0xF2FBC20F_public.asc
 > ⚠️ ROSI 5 Linux downloads are x64-only: AppImage and Flatpak. ARM64 build wiring remains for future development, but ARM64 downloads are not supported in v5.
 
+> [!NOTE]
+> These downloads include FFmpeg (GPL-2.0-or-later) and the official yt-dlp binary (GPL-3.0-or-later as a whole). Where to get the source code for both: [THIRD-PARTY-NOTICES](https://github.com/BurntToasters/ROSI/blob/main/THIRD-PARTY-NOTICES.md).
+
 ### ℹ️ Enjoying ROSI? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 
 ROSI! A cross platform yt-dlp GUI built on Tauri V2!
+
+## Changes in `v5.1.0-beta.3:`
+
+- **Downloads:** On Windows, finishing a download retries briefly when another program (such as an antivirus scanner) holds the file, instead of failing and leaving the file in staging.
+- **Downloads:** Cancelling a fragmented or multi-format download now cleans up its staging files.
+- **Downloads:** Cancelling a download that was writing a thumbnail or subtitles to embed now cleans up those files too, instead of keeping the staging folder and reporting an error.
+- **Queue:** Quitting during a playlist that had already saved some entries no longer runs the whole playlist again on the next launch, which made duplicates such as `name (1).mp4`.
+- **Settings:** On Windows, a download folder on an offline network share or mapped drive no longer stalls ROSI while settings load. Admin shares of the same machine (`\\localhost\C$\Windows`) are refused like the system folders they point to.
+- **Activity:** After going back to an older ROSI, closing the window is no longer refused because the Activity file was written by the newer version.
+- **Activity:** Times such as "5 min ago" now refresh while the Activity panel is open, and a failed Activity load at startup is shown instead of only logged.
+- **Downloads:** Saving to a folder with `%` in its name works; the path is no longer read as a yt-dlp output template.
+- **Queue:** Cancelling the queue while it waits for a manual download to finish now takes effect at once.
+- **Statistics:** A damaged statistics file is no longer replaced with zero totals.
+- **Processes:** On macOS and Linux, helpers still running when ROSI quits normally (such as a Deno install) are now stopped. On macOS, a second Quit or a Dock click during shutdown is ignored.
+- **Accessibility:** In Windows High Contrast the indeterminate progress bar is visible again. Screen readers no longer hear every progress tick, the Activity dock's unseen marker has a text label, and focus no longer falls to the page after closing a dialog or removing a queue row.
+- **Downloads:** Replaying a download from Activity follows the "Ask where to save" setting, saves pending settings first, and no longer starts if another download began while the folder dialog was open.
+- **Downloads:** Long Windows paths and paths written with forward slashes are handled correctly.
+- **Processes:** On macOS and Linux, yt-dlp and FFmpeg now stop when ROSI is killed or crashes, including the FFmpeg that yt-dlp starts itself on Linux.
+- **Processes:** On macOS, closing or quitting the window no longer blocks the interface while active downloads stop.
+- **Performance:** On Windows, ROSI keeps one helper launcher per configuration for each run in local app data, instead of making new copies for every preview, format fetch and download.
+- **Performance:** Download, settings, queue and Activity commands no longer block the network relay that downloads use.
+- **Network:** The download proxy rejects request headers with bare line feeds or control characters, and hosts with more than 32 DNS answers are no longer blocked.
+- **Settings:** The Windows system-folder check compares real paths, so short (8.3) names and trailing dots no longer get past it, and an ordinary folder named "windows" is no longer refused.
+- **Settings:** A settings save that fails while ROSI closes is shown at once. A failed save is no longer reported as saved.
+- **Setup:** Finish and Next are blocked while Skip is saving in the setup wizard.
+- **Dialogs:** A confirmation interrupted by a more urgent dialog comes back afterwards, so restart, update and reset prompts can no longer hang.
+- **Dialogs:** Error and warning toasts stay on screen for 8 seconds again.
+- **Presets:** A failed preset save or delete is undone in the window, and a double click no longer submits twice.
+- **Accessibility:** In Windows High Contrast, toggles, progress bars and the selected wizard card stay visible. With "increase contrast" or "reduce transparency" turned on, panels are opaque.
+- **Accessibility:** Focus stays inside the sidebar and dialogs, skipping hidden and inactive controls.
+- **Formats:** A failed format fetch reports the end of yt-dlp's error output instead of all of its output. Download sizes show consistently across the queue, Activity and statistics.
+- **Downloads:** Pressing Cancel before a download starts now stops it once it starts, instead of letting it run while the window looks idle. Progress that arrives after a cancel no longer reopens the progress bar, and old speed and time remaining text is cleared.
+- **Settings:** The update channel button keeps its label and icon when opened. Reset Stats and preset Delete ask for confirmation first. Resetting the Interface section no longer resets Flat UI, which is set from the top bar. A failed settings import says "Import failed."
+- **Updater:** Cancelling an update download shows a short info message instead of a dialog.
+- **Queue:** Clear Queue says that the current download stops too, and the button is disabled when the queue is empty.
+- **Formats:** A missing or invalid URL in the format picker shows a message instead of a dialog.
+- **Tests:** New end-to-end coverage for cancelling a manual download before it starts, settings and preset confirmations, Clear Queue gating, and format picker messages.
+- **Tests:** Release preflight refuses the green `ci-gate` posted by the weekly scheduled CI run, and E2E proof fails if the source changes during the run.
+- **Tests:** E2E specs wait for the state they need instead of sleeping for a fixed time, and share one set of helpers.
+- **Downloads:** In a playlist, each entry after the first now shows its own download progress instead of reporting a merge, and the overall bar no longer jumps back during indeterminate steps.
+- **Downloads:** A converted file that was saved is no longer reported as failed when the folder sync afterwards fails. A cancel that lands as yt-dlp exits is reported as cancelled, not failed.
+- **Queue:** Cancelling the queue while it waits for another download to release its slot takes effect at once, and a queue item can no longer stay "downloading" forever if its result is lost.
+- **Persistence:** Queue, Activity and statistics files from a newer ROSI are never overwritten, even when their layout changed. Files that are not valid text, and records dropped while loading, are kept in a recovery copy before the file is rewritten.
+- **Settings:** The FFmpeg path can no longer point to a network share, and `\\localhost\ADMIN$` and other local admin-share forms are refused like the system folders they point to. The FFmpeg path and upstream proxy fields save when you leave them, not on every keystroke.
+- **Network:** The download proxy checks request framing before it connects, forwards only well-formed chunked bodies and trailers, and refuses `Transfer-Encoding` on HTTP/1.0.
+- **macOS:** After Quit, choosing "Close Without Saving" in the timeout dialog now quits ROSI instead of leaving it in the Dock. Show in Folder never opens an app bundle.
+- **Updates:** Checking for updates while an update is downloading says so at once instead of timing out after 30 seconds, and restarting during an update download asks first.
+- **Accessibility:** The settings sidebar is no longer announced as a second dialog under a prompt, and menu shortcuts cannot open it over a prompt or the setup wizard. New Activity entries are announced while the dock is collapsed. The keyboard shortcuts list includes Enter and Escape and names the Option key on macOS.
+- **Interface:** Every button, tab, heading and setting label now uses Title Case, and "Clear history" is now "Clear Activity".
+- **Interface:** In the light theme, toggles that are off, inactive progress steps, Activity row buttons and green status borders are easier to see. A valid URL keeps its focus ring, the console shows "No output yet." when empty, long URLs wrap in toasts, and the URL field's busy button says "Cancel Preview".
+- **Interface:** The console stays where you scrolled instead of jumping to the newest line, a failed download says so on the progress card, and sizes just under a unit show as the next unit (1 MB, not 1024 KB).
+- **Setup:** If saving setup fails, your earlier settings are kept instead of being saved later on close.
 
 ## Changes in `v5.1.0-beta.2:`
 
@@ -31,6 +89,7 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 
 ## Changes in `v5.1.0-beta.1:`
 
+- **YT-DLP:** Updated the bundled `yt-dlp` to `2026.10.26`.
 - **Updater:** macOS in-app updates now download compact per-architecture archives (`.app.tar.zst`), reducing update sizes from ~141 MB to ~60 MB using zstd compression.
 - **Updater:** Added seamless fallback to universal updates if per-architecture manifests are missing.
 - **Updater:** Architecture verification ensures downloaded macOS updates match the host machine before installation.

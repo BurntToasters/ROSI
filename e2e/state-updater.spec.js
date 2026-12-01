@@ -2,7 +2,15 @@ import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
-import { api, waitForAppReady } from "./helpers/app-bridge.js";
+import {
+  api,
+  clickModalButton,
+  reloadRenderer,
+  waitFor,
+  waitForAppReady,
+  waitForBackendSetting,
+  waitForModal,
+} from "./helpers/ui.js";
 import { readListFile } from "./helpers/persisted.js";
 import {
   captureUpdaterStatuses,
@@ -15,20 +23,15 @@ const DATA_DIR = process.env.ROSI_E2E_DATA_DIR;
 const RESULT_PATH = process.env.ROSI_STATE_REPAIR_RESULTS;
 const MEDIA_URL = process.env.ROSI_E2E_MEDIA_URL;
 const observations = [];
+// The first download's result button clears itself after 8 s. Nothing in the
+// page shows a timer that was cancelled, so the scenario waits out the window.
+const STALE_RESULT_TIMER_WINDOW_MS = 8_500;
 
 function record(name, details) {
   observations.push({ name, status: "passed", ...details });
   if (RESULT_PATH) {
     fs.writeFileSync(RESULT_PATH, `${JSON.stringify(observations, null, 2)}\n`);
   }
-}
-
-async function reloadRenderer() {
-  await browser.execute(() => {
-    window.__ROSI_E2E__.ready = false;
-    window.setTimeout(() => window.location.reload(), 50);
-  });
-  await waitForAppReady();
 }
 
 async function waitForStoredSetting(key, value, timeoutMsg) {
@@ -56,30 +59,48 @@ async function clickDownload(url) {
   }, url);
 }
 
-async function dismissModal(titleText, buttonText) {
+// A cancelled update download reports itself as an info toast, not a modal.
+async function waitForCancelToast() {
   await browser.waitUntil(
     () =>
-      browser.execute((expectedTitle) => {
-        const modal = document.getElementById("app-modal");
-        return (
-          modal?.classList.contains("active") &&
-          document
-            .getElementById("modal-title")
-            ?.textContent?.includes(expectedTitle)
-        );
-      }, titleText),
+      browser.execute(() =>
+        [...document.querySelectorAll(".toast.toast-info .toast-message")].some(
+          (element) =>
+            element.textContent.includes("The update download was cancelled."),
+        ),
+      ),
     {
-      timeout: 10_000,
-      timeoutMsg: `modal ${titleText} did not appear`,
+      timeout: 20_000,
+      interval: 100,
+      timeoutMsg: "the cancelled update download showed no info toast",
     },
   );
-  await browser.execute((label) => {
-    const button = [...document.querySelectorAll("#modal-buttons button")].find(
-      (candidate) => candidate.textContent.trim() === label,
+}
+
+async function dismissModal(titleText, buttonText) {
+  await waitForModal(titleText, { match: "includes" });
+  await clickModalButton(buttonText);
+}
+
+// The renderer saves settings after a 300 ms debounce. The store is idle when
+// no timer, request or waiter is left.
+async function waitForSettingsSaved(message) {
+  await waitFor(() => {
+    const store = window.__ROSI_E2E__.modules.settings.settingsStore;
+    return (
+      store.persistDebounceTimer === null &&
+      store.settingsSaveInFlight === false &&
+      store.settingsSaveWaiters.length === 0
     );
-    if (!button) throw new Error(`modal button ${label} was not found`);
-    button.click();
-  }, buttonText);
+  }, message);
+}
+
+// A channel change rechecks in the background, before the feed is configured.
+// A check made now goes through the same engine queue, so it ends after that
+// recheck has been handled.
+async function settleChannelRecheck() {
+  const result = await engineInvoke("check_for_updates");
+  assert.ok(result.ok, JSON.stringify(result));
 }
 
 async function engineInvoke(command, args) {
@@ -183,7 +204,17 @@ describe("state and updater repair E2E", () => {
         notifications.checked = settings.notifications;
         notifications.dispatchEvent(new Event("change", { bubbles: true }));
       }, initial);
-      await new Promise((resolve) => setTimeout(resolve, 450));
+      await waitForBackendSetting(
+        "theme",
+        initial.theme,
+        "restored theme did not persist",
+      );
+      await waitForBackendSetting(
+        "notifications",
+        initial.notifications,
+        "restored notifications did not persist",
+      );
+      await waitForSettingsSaved("restored settings were still saving");
     }
   });
 
@@ -394,7 +425,15 @@ describe("state and updater repair E2E", () => {
         control.value = theme;
         control.dispatchEvent(new Event("change", { bubbles: true }));
       }, desiredTheme);
-      await new Promise((resolve) => setTimeout(resolve, 450));
+      // The debounce has fired and save B waits behind save A. Without this,
+      // "no second save yet" would also hold before the edit was queued.
+      await waitFor(() => {
+        const store = window.__ROSI_E2E__.modules.settings.settingsStore;
+        return (
+          store.persistDebounceTimer === null &&
+          store.settingsSaveWaiters.some((waiter) => !waiter.immediate)
+        );
+      }, "save B did not reach the queue behind the held save A");
       assert.equal(
         await browser.execute(() => window.auditLifecycleSaveCalls.length),
         1,
@@ -514,7 +553,7 @@ describe("state and updater repair E2E", () => {
 
       await browser.execute(() => {
         [...document.querySelectorAll("#modal-buttons button")]
-          .find((button) => button.textContent.includes("No, don't remind me"))
+          .find((button) => button.textContent.includes("No, Don't Remind Me"))
           ?.click();
       });
       await waitForStoredSetting(
@@ -703,26 +742,41 @@ describe("state and updater repair E2E", () => {
     assert.equal(added.ok, true, JSON.stringify(added));
     const queued = await api("getQueue");
     assert.equal(queued.length, 3);
+    const queueFile = path.join(DATA_DIR, "download-queue.json");
+    const readQueueFile = () => {
+      try {
+        return readListFile(queueFile);
+      } catch {
+        return null;
+      }
+    };
+    // Wait for the three-item snapshot itself. An empty file left by an
+    // earlier clear must not stand in for it.
+    await browser.waitUntil(() => readQueueFile()?.length === 3, {
+      timeout: 10_000,
+      interval: 100,
+      timeoutMsg: "three-item queue snapshot was not persisted",
+    });
     await api("clearQueue");
 
-    const queueFile = path.join(DATA_DIR, "download-queue.json");
-    await browser.waitUntil(
-      () => {
-        try {
-          return readListFile(queueFile).length === 0;
-        } catch {
-          return false;
-        }
-      },
-      {
-        timeout: 10_000,
-        interval: 100,
-        timeoutMsg: "latest empty queue was not persisted",
-      },
+    await browser.waitUntil(() => readQueueFile()?.length === 0, {
+      timeout: 10_000,
+      interval: 100,
+      timeoutMsg: "latest empty queue was not persisted",
+    });
+    // Queue writes are debounced by 300 ms. Re-read after that window so the
+    // empty file is the last write, not a copy that a later write replaces.
+    await browser.pause(1_000);
+    const settled = readQueueFile();
+    assert.ok(settled, "queue file was unreadable after the debounce");
+    assert.equal(
+      settled.length,
+      0,
+      `persisted queue grew back to ${settled.length} item(s) after the clear`,
     );
     record("queue-latest-snapshot", {
       itemCountBeforeClear: queued.length,
-      persistedCount: readListFile(queueFile).length,
+      persistedCount: settled.length,
     });
   });
 
@@ -788,7 +842,7 @@ describe("state and updater repair E2E", () => {
             const button = document.getElementById("downloadBtn");
             return (
               !button.classList.contains("loading") &&
-              /Open File Location|Download complete/.test(button.textContent)
+              /Open File Location|Download Complete/.test(button.textContent)
             );
           }),
         {
@@ -851,11 +905,13 @@ describe("state and updater repair E2E", () => {
         window.__TAURI__.core
           .invoke("e2e_emit_stale_download_events", { currentSessionId })
           .then(
-            () => setTimeout(done, 100),
+            () => done(null),
             (error) => done(String(error)),
           );
       }, secondSessionId);
-      await new Promise((resolve) => setTimeout(resolve, 8500));
+      await new Promise((resolve) =>
+        setTimeout(resolve, STALE_RESULT_TIMER_WINDOW_MS),
+      );
 
       const activeUi = await browser.execute(() => ({
         loading: document
@@ -941,7 +997,8 @@ describe("state and updater repair E2E", () => {
           ? "linux"
           : "windows";
     const betaTarget = "darwin-beta-aarch64-app";
-    const stableTarget = `${platformOs}-aarch64`;
+    const platformArch = { arm64: "aarch64", x64: "x86_64" }[process.arch];
+    const stableTarget = `${platformOs}-${platformArch}`;
     let priorBackup = null;
     // Released in finally too, so a failed step never leaves the held B
     // response open (the server could not close and the engine stays busy).
@@ -949,7 +1006,7 @@ describe("state and updater repair E2E", () => {
     await reloadRenderer();
     // The channel change rechecks in the background; set it before the feed.
     await setUpdateChannel("beta");
-    await browser.pause(1_500);
+    await settleChannelRecheck();
     const fixture = await startUpdaterFixture({
       betaTarget,
       disableCompact: true,
@@ -1048,7 +1105,17 @@ describe("state and updater repair E2E", () => {
         JSON.stringify(second),
       );
       const blockedCheck = await engineInvoke("check_for_updates");
-      assert.equal(blockedCheck.data, null, JSON.stringify(blockedCheck));
+      // A check during an active download is refused with a busy reason, not null.
+      assert.equal(
+        blockedCheck.data?.reason,
+        "busy",
+        JSON.stringify(blockedCheck),
+      );
+      assert.equal(
+        typeof blockedCheck.data?.message,
+        "string",
+        JSON.stringify(blockedCheck),
+      );
       assert.equal(
         feedRequests(),
         feedBeforeBlocked,
@@ -1065,7 +1132,7 @@ describe("state and updater repair E2E", () => {
       });
       await setUpdateChannel("stable");
       await engineInvoke("cancel_update_download");
-      await dismissModal("Download Cancelled", "OK");
+      await waitForCancelToast();
       // Compared in the page: WebDriver returns an undefined value as null.
       assert.equal(
         await browser.execute(() => window.auditDownloadBResult === undefined),
@@ -1170,7 +1237,14 @@ describe("state and updater repair E2E", () => {
         candidateId: candidateC.candidateId,
       });
       assert.ok(retry.ok, JSON.stringify(retry));
-      await browser.pause(800);
+      await browser.waitUntil(
+        async () => (await engineProbe()).restarts - afterRefusal.restarts >= 1,
+        {
+          timeout: 10_000,
+          interval: 100,
+          timeoutMsg: "the retried install did not restart",
+        },
+      );
       const afterRetry = await engineProbe();
       // Measured from the refusal: the refused flush recorded no install.
       assert.equal(afterRetry.installs - afterRefusal.installs, 1);
@@ -1230,7 +1304,7 @@ describe("state and updater repair E2E", () => {
     // configured and let that recheck finish, so the manual check is the only
     // feed attempt that is asserted.
     await setUpdateChannel("beta");
-    await browser.pause(1_500);
+    await settleChannelRecheck();
     const fixture = await startUpdaterFixture({
       compactTarget: "darwin-beta-aarch64-app-zst",
       betaTarget: "darwin-beta-aarch64-app",
@@ -1424,12 +1498,26 @@ describe("state and updater repair E2E", () => {
     const logFile = path.join(DATA_DIR, "logs", "rosi.log");
     await browser.execute(() => {
       window.auditOriginalSaveSettings = window.__ROSI_E2E__.api.saveSettings;
+      window.auditOriginalNotifySettingsFlushed =
+        window.__ROSI_E2E__.api.notifySettingsFlushed;
       window.auditSaveRelease = null;
+      // The expired acknowledgement is rejected by Rust. Record the rejection
+      // here: the renderer's close handler must swallow it without a modal.
+      window.auditStaleAckRejection = null;
       window.__ROSI_E2E__.api.saveSettings = async (settings) => {
         await new Promise((resolve) => {
           window.auditSaveRelease = resolve;
         });
         return window.auditOriginalSaveSettings(settings);
+      };
+      window.__ROSI_E2E__.api.notifySettingsFlushed = async (generation) => {
+        try {
+          return await window.auditOriginalNotifySettingsFlushed(generation);
+        } catch (error) {
+          window.auditStaleAckRejection =
+            error instanceof Error ? error.message : String(error);
+          throw error;
+        }
       };
       void window.__TAURI__.window.getCurrentWindow().close();
     });
@@ -1460,20 +1548,42 @@ describe("state and updater repair E2E", () => {
       );
 
       await browser.execute(() => window.auditSaveRelease?.());
+      // The renderer's close handler records the rejection on the bridge
+      // wrapper. Wait for it, then check the modal state: the expired-close
+      // rejection must not open the "ROSI Could Not Close Safely" modal.
       await browser.waitUntil(
         () =>
-          browser.execute(() => {
-            const modal = document.getElementById("app-modal");
-            return (
-              modal?.classList.contains("active") &&
-              document.getElementById("modal-title")?.textContent ===
-                "ROSI Could Not Close Safely"
-            );
-          }),
+          browser.execute(
+            () =>
+              typeof window.auditStaleAckRejection === "string" &&
+              window.auditStaleAckRejection.length > 0,
+          ),
         {
           timeout: 10_000,
           timeoutMsg: "expired close acknowledgement was not rejected",
         },
+      );
+      const rejection = await browser.execute(
+        () => window.auditStaleAckRejection,
+      );
+      assert.match(
+        rejection,
+        /The close request expired before its state flush completed\./,
+        `stale acknowledgement was rejected for another reason: ${rejection}`,
+      );
+      // The handler's catch runs after the wrapper records the rejection, and
+      // this probe runs in a later task, so a modal the handler opened is in the DOM.
+      const modal = await browser.execute(() => {
+        const element = document.getElementById("app-modal");
+        return {
+          active: element?.classList.contains("active") === true,
+          title: document.getElementById("modal-title")?.textContent ?? "",
+        };
+      });
+      assert.equal(
+        modal.title === "ROSI Could Not Close Safely" && modal.active,
+        false,
+        "the expired close rejection opened the webview modal",
       );
       await api("getSettings");
       const log = fs.readFileSync(logFile, "utf8");
@@ -1484,10 +1594,16 @@ describe("state and updater repair E2E", () => {
       record("close-pending-timeout", {
         appRemainedOpen: true,
         staleAckRejected: true,
+        staleAckRejection: rejection,
+        closeModalActive: modal.active,
+        closeModalTitle: modal.title,
       });
     } finally {
       await browser.execute(() => {
         window.__ROSI_E2E__.api.saveSettings = window.auditOriginalSaveSettings;
+        window.__ROSI_E2E__.api.notifySettingsFlushed =
+          window.auditOriginalNotifySettingsFlushed;
+        // Only a regression leaves a modal open; dismiss it so later cases start clean.
         const ok = [...document.querySelectorAll("#modal-buttons button")].find(
           (button) => button.textContent.trim() === "OK",
         );

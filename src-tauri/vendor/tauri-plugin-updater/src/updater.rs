@@ -1204,7 +1204,8 @@ impl Update {
 
     fn updater_parameters(&self, updater_type: &WindowsUpdaterType) -> OsString {
         let install_mode = self.context.config.install_mode();
-        let current_args = &self.context.current_exe_args[1..];
+        // ROSI: `.get(1..)` instead of `[1..]`, so empty args cannot panic.
+        let current_args = self.context.current_exe_args.get(1..).unwrap_or_default();
 
         match updater_type {
             WindowsUpdaterType::Nsis { .. } => {
@@ -1832,7 +1833,8 @@ impl Update {
             Err(err) => return Err(err.into()),
         }
 
-        let _ = std::process::Command::new("touch")
+        // ROSI: absolute path, so a PATH lookup cannot pick another `touch`.
+        let _ = std::process::Command::new("/usr/bin/touch")
             .arg(&self.extract_path)
             .status();
 

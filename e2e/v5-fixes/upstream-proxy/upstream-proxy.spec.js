@@ -422,6 +422,7 @@ describe("V5 optional upstream HTTP proxy", () => {
     }
     const diff = spawnSync("git", ["diff", "--binary", "HEAD"], {
       cwd: REPO_ROOT,
+      maxBuffer: 256 * 1024 * 1024,
       encoding: "buffer",
     });
     if (diff.status === 0) {

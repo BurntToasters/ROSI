@@ -5,7 +5,7 @@
 use std::{
     fs::{self, Metadata, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -561,14 +561,10 @@ fn create_private_work_directory(root: &Path) -> io::Result<PathBuf> {
             ".tauri-appimage-update-{}-{sequence}",
             std::process::id()
         ));
-        match fs::create_dir(&path) {
-            Ok(()) => {
-                if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
-                    let _ = fs::remove_dir(&path);
-                    return Err(error);
-                }
-                return Ok(path);
-            }
+        // Created with mode 0o700 in the mkdir call itself, so the directory is
+        // never visible with a wider mode (no chmod after create).
+        match fs::DirBuilder::new().mode(0o700).create(&path) {
+            Ok(()) => return Ok(path),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }

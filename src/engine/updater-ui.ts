@@ -3,14 +3,19 @@
 // and calls the updater commands. Failure modes: e2e/v5-fixes/updater-engine/failure-modes.md.
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { call, fire } from '../commands';
-import type { UpdaterProgressEvent, UpdaterStatusEvent } from '../generated/ipc-types';
+import type { CheckOrigin, UpdaterProgressEvent, UpdaterStatusEvent } from '../generated/ipc-types';
 import { logError } from './core';
 import { formatUpdateProgressInfo } from '../modules/updates';
-import { retireModal, showModal } from './overlays';
+import { currentModalData, modalQueue, retireModal, showModal } from './overlays';
 import { formatBytes } from './progress';
-import { setButtonLoading } from './ui-helpers';
+import { openExternalLink, setButtonLoading, showToast } from './ui-helpers';
 import { api } from '../api';
 
+// The public ROSI website, the same host as the website and support links.
+const ROSI_WEBSITE_URL = 'https://rosie.run';
+
+// True while the user's Check button waits for its result. Only the Check
+// button sets it, and only a manual-origin event from Rust clears it.
 export let isManualUpdateCheck = false;
 export let updateCheckTimeout: ReturnType<typeof setTimeout> | null = null;
 export let updateCheckBtnRef: HTMLButtonElement | null = null;
@@ -39,11 +44,23 @@ export async function checkForUpdates() {
         {
           label: 'Open Store',
           primary: true,
-          action: () => api.openExternal('ms-windows-store://pdp/?ProductId=9P4Q134B2JW3'),
+          action: () => {
+            void openExternalLink(
+              'ms-windows-store://pdp/?ProductId=9P4Q134B2JW3',
+              'the Microsoft Store'
+            );
+          },
         },
         { label: 'OK' },
       ],
     });
+    return;
+  }
+
+  // The updater refuses a check during a download with no status event, so the
+  // user is told here instead of waiting for the timeout below.
+  if (isUpdateDownloadActive()) {
+    showToast('An update is already downloading.', { type: 'info' });
     return;
   }
 
@@ -68,8 +85,16 @@ export async function checkForUpdates() {
   }, 30000);
 
   try {
-    // Null means the check started; its result arrives as updater-status events.
-    const refusal = await call('check_for_updates');
+    // Null means the check started; its result arrives as a manual-origin
+    // updater-status event. A refusal is returned, never silently dropped.
+    const refusal = await call('check_for_updates', { manual: true });
+
+    if (refusal?.reason === 'busy') {
+      // Installing or downloading: the check is refused at once, so no spinner or timeout.
+      finishManualUpdateCheck();
+      showToast(refusal.message, { type: 'info' });
+      return;
+    }
 
     if (refusal?.reason === 'dev-mode') {
       finishManualUpdateCheck();
@@ -108,6 +133,11 @@ export async function checkForUpdatesOnStartup(): Promise<void> {
   await call('check_for_updates');
 }
 
+/** The origin Rust attaches to an event; downloads and cancels carry none. */
+function eventOrigin(data: UpdaterStatusEvent): CheckOrigin | null {
+  return 'origin' in data ? (data.origin ?? null) : null;
+}
+
 /** The channel changed; Rust saves it and revalidates the update identity. */
 export function notifyUpdateChannelChanged(channel: 'auto' | 'stable' | 'beta'): void {
   fire('set_update_channel', { channel });
@@ -116,12 +146,29 @@ export function notifyUpdateChannelChanged(channel: 'auto' | 'stable' | 'beta'):
 export let updaterCleanupFunctions: Array<() => void> = [];
 export let updaterCandidateId: number | null = null;
 
+/** A hidden banner is off screen, so its controls must leave the Tab order too. */
+function setBannerInert(banner: HTMLElement, isInert: boolean) {
+  if ('inert' in banner) {
+    (banner as HTMLElement & { inert: boolean }).inert = isInert;
+  }
+}
+
+// True from the Download & Install click until the banner hides, the same window
+// the banner shows. The Rust updater is busy for this span.
+let updateDownloadActive = false;
+
+/** Whether an update download is running, so checks and restarts must wait or ask. */
+export function isUpdateDownloadActive(): boolean {
+  return updateDownloadActive;
+}
+
 export function showUpdateBanner() {
   const banner = document.getElementById('update-banner');
   const bar = document.getElementById('update-banner-bar') as HTMLElement | null;
   const progressWrapper = document.getElementById('update-banner-progress');
   const info = document.getElementById('update-banner-info');
   const text = document.getElementById('update-banner-text');
+  updateDownloadActive = true;
   if (bar) bar.style.width = '0%';
   if (progressWrapper) {
     progressWrapper.setAttribute('aria-valuenow', '0');
@@ -130,17 +177,52 @@ export function showUpdateBanner() {
   if (info) info.textContent = '';
   if (text) text.textContent = 'Downloading update…';
   if (banner) {
+    setBannerInert(banner, false);
     banner.classList.add('active');
     banner.setAttribute('aria-busy', 'true');
   }
 }
 
 export function hideUpdateBanner() {
+  updateDownloadActive = false;
   const banner = document.getElementById('update-banner');
   if (banner) {
     banner.classList.remove('active');
     banner.setAttribute('aria-busy', 'false');
+    setBannerInert(banner, true);
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Shows the "Update Error" prompt. A failed download arrives twice, as an error
+ * status event and as the command result, so an identical prompt that is
+ * already shown or queued is not repeated.
+ */
+function showUpdateError(message: string) {
+  const text = `An error occurred while checking or installing the update:\n${message}\n\nYou can download the latest version from ${ROSI_WEBSITE_URL}.`;
+  const alreadyShown = [currentModalData, ...modalQueue].some(
+    (data) => data?.title === 'Update Error' && data.message === text
+  );
+  if (alreadyShown) return;
+  showModal({
+    title: 'Update Error',
+    message: text,
+    // OK stays first: the dismiss helpers in the tests click the first button.
+    buttons: [
+      { label: 'OK', primary: true },
+      {
+        label: 'Get Latest Version',
+        action: () => {
+          void openExternalLink(ROSI_WEBSITE_URL, 'the ROSI website');
+        },
+      },
+    ],
+    priority: true,
+  });
 }
 
 export function showRestartFailure(error: unknown) {
@@ -186,10 +268,48 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
     });
   }
 
+  // Built in one place so a failed restart flush can offer the same prompt again.
+  function showUpdateReadyPrompt(candidateId: number, version: string) {
+    showModal({
+      title: 'Update Ready!',
+      key: 'updater-downloaded',
+      message: `Version ${version} has been downloaded.\n\nSelect Restart Now to install it. If you quit instead, ROSI downloads it again next time.`,
+      buttons: [
+        {
+          label: 'Restart Now',
+          primary: true,
+          action: async () => {
+            if (updaterCandidateId !== candidateId) return;
+            try {
+              if (await flushSettingsBeforeRestart()) {
+                await call('install_update', { candidateId });
+              } else if (updaterCandidateId === candidateId) {
+                // Keep Downloading or a failed save closed the prompt. Offer it
+                // again, unless a newer status replaced this candidate meanwhile.
+                showUpdateReadyPrompt(candidateId, version);
+              }
+            } catch (error) {
+              hideUpdateBanner();
+              showUpdateError(errorMessage(error));
+            }
+          },
+        },
+        { label: 'Later' },
+      ],
+      priority: true,
+    });
+  }
+
   updaterCleanupFunctions.push(
     subscribe<UpdaterStatusEvent>('updater-status', (data) => {
-      const wasManualCheck = isManualUpdateCheck;
-      if (isManualUpdateCheck && data.status !== 'checking') {
+      // Only a manual-origin result settles the user's Check button. A background
+      // or startup result never consumes it. A downloaded event has no origin:
+      // Rust emits it when a check finds a kept candidate, and a check cannot start
+      // while a download runs, so while a manual check waits it is that check's result.
+      const isManualEvent = eventOrigin(data) === 'manual';
+      const settlesManualCheck =
+        isManualEvent || (data.status === 'downloaded' && isManualUpdateCheck);
+      if (settlesManualCheck && data.status !== 'checking') {
         finishManualUpdateCheck();
       }
 
@@ -213,18 +333,14 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
               title: isBetaUpdate ? 'Beta Update Available!' : 'Update Available!',
               key: 'updater-candidate',
               message: `${isBetaUpdate ? 'A new beta version' : 'A new version'} (v${version}) of ROSI is available!\n\nFlatpak builds cannot be updated inside the app. Open the release page to download and reinstall it.`,
-              priority: wasManualCheck,
+              priority: isManualEvent,
               buttons: [
                 {
                   label: 'Open Release Page',
                   primary: true,
                   action: () => {
                     if (updaterCandidateId !== candidateId) return;
-                    void api
-                      .openExternal(releasePageUrl(version))
-                      .catch((error: unknown) =>
-                        logError('Could not open the release page', error)
-                      );
+                    void openExternalLink(releasePageUrl(version), 'the release page');
                   },
                 },
                 { label: 'Later' },
@@ -238,7 +354,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
             message: isBetaUpdate
               ? `A new beta version (v${version}) of ROSI is available!\n\nWould you like to download and install it?`
               : `A new version (v${version}) of ROSI is available!\n\nWould you like to download and install it?`,
-            priority: wasManualCheck,
+            priority: isManualEvent,
             buttons: [
               {
                 label: 'Download & Install',
@@ -246,8 +362,25 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
                 action: async () => {
                   if (updaterCandidateId !== candidateId) return;
                   showUpdateBanner();
-                  const result = await call('download_update', { candidateId });
-                  if (result.cancelled || result.error) hideUpdateBanner();
+                  try {
+                    const result = await call('download_update', { candidateId });
+                    // A status event for a newer candidate, a check, or a cancel already
+                    // changed the UI; a late settlement for this candidate must not add to it.
+                    if (updaterCandidateId !== candidateId) return;
+                    if (result.cancelled) {
+                      // The cancelled status event owns the message.
+                      hideUpdateBanner();
+                    } else if (!result.success) {
+                      // Covers a refusal while a cancelled download is still stopping,
+                      // which arrives without a status event.
+                      hideUpdateBanner();
+                      showUpdateError(result.error ?? 'The update could not be downloaded.');
+                    }
+                  } catch (error) {
+                    if (updaterCandidateId !== candidateId) return;
+                    hideUpdateBanner();
+                    showUpdateError(errorMessage(error));
+                  }
                 },
               },
               { label: 'Later' },
@@ -261,9 +394,9 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
           hideUpdateBanner();
-          if (wasManualCheck) {
+          if (isManualEvent) {
             showModal({
-              title: 'ROSI is up to date!',
+              title: 'ROSI Is Up to Date!',
               message: `You are running the latest version (v${data.version}).`,
               buttons: [{ label: 'OK', primary: true }],
               priority: true,
@@ -276,13 +409,8 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
           hideUpdateBanner();
-          if (data.kind === 'feed' && !wasManualCheck) break;
-          showModal({
-            title: 'Update Error',
-            message: `An error occurred while checking or installing the update:\n${data.message}`,
-            buttons: [{ label: 'OK', primary: true }],
-            priority: true,
-          });
+          if (data.kind === 'feed' && !isManualEvent) break;
+          showUpdateError(data.message);
           break;
 
         case 'cancelled':
@@ -290,12 +418,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
           hideUpdateBanner();
-          showModal({
-            title: 'Download Cancelled',
-            message: 'The update download was cancelled.',
-            buttons: [{ label: 'OK', primary: true }],
-            priority: true,
-          });
+          showToast('The update download was cancelled.', { type: 'info' });
           break;
 
         case 'downloaded': {
@@ -304,25 +427,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
           hideUpdateBanner();
-          showModal({
-            title: 'Update Ready!',
-            key: 'updater-downloaded',
-            message: `Version ${data.version} has been downloaded.\n\nSelect Restart Now to install it. If you quit instead, ROSI downloads it again next time.`,
-            buttons: [
-              {
-                label: 'Restart Now',
-                primary: true,
-                action: async () => {
-                  if (updaterCandidateId !== candidateId) return;
-                  if (await flushSettingsBeforeRestart()) {
-                    await call('install_update', { candidateId });
-                  }
-                },
-              },
-              { label: 'Later' },
-            ],
-            priority: true,
-          });
+          showUpdateReadyPrompt(candidateId, data.version);
           break;
         }
       }

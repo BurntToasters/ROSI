@@ -1,16 +1,17 @@
 [package]
 name = "rosi"
-version = "5.1.0-beta.2"
+version = "5.1.0-beta.3"
 description = "Cross-platform yt-dlp GUI built with Tauri."
 license = "MPL-2.0"
 authors = ["BurntToasters <code@rosie.run>"]
 edition = "2021"
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+tauri-build = { version = "=2.7.6", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = [] }
+# Keep this on 2.12 until tauri-plugin-wdio-webdriver supports GTK 0.19 on Linux.
+tauri = { version = "=2.12.7", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri-plugin-dialog = "2"
@@ -37,8 +38,11 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Foundation",
   "Win32_Security",
   "Win32_Storage_FileSystem",
+  "Win32_System_Com",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
+  "Win32_UI_Shell",
+  "Win32_UI_WindowsAndMessaging",
 ] }
 
 [features]

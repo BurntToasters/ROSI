@@ -46,6 +46,9 @@ const version = JSON.parse(
   fs.readFileSync(path.join(root, "package.json"), "utf8"),
 ).version;
 const scenarios = [];
+// Checks that ran as a logged skip rather than a pass or fail. Each one is
+// written to the report so a skipped probe cannot disappear silently.
+const skippedChecks = [];
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -561,7 +564,10 @@ async function main() {
         // the parts that need real archives and hardware.
         assert.equal(archMatrix["ROSI-aarch64.app.tar.zst"]?.rosetta, true);
         let rosettaSysctl = "skipped";
-        if (os.arch() === "arm64") {
+        let rosettaSkipReason = null;
+        if (os.arch() !== "arm64") {
+          rosettaSkipReason = `host arch is ${os.arch()}; the Rosetta process probe runs only on arm64`;
+        } else {
           const probe = spawnSync(
             "arch",
             ["-x86_64", "/usr/sbin/sysctl", "-n", "sysctl.proc_translated"],
@@ -570,11 +576,27 @@ async function main() {
           if (probe.status === 0) {
             rosettaSysctl = probe.stdout.trim();
             assert.equal(rosettaSysctl, "1");
+          } else {
+            rosettaSkipReason = `arch -x86_64 exited ${probe.status ?? probe.signal}; Rosetta did not run the probe`;
           }
+        }
+        if (rosettaSkipReason !== null) {
+          // Never silent: the skip is logged loudly here and kept in the report.
+          skippedChecks.push({
+            scenario: "Z03.2",
+            check: "rosetta-sysctl",
+            reason: rosettaSkipReason,
+          });
+          console.warn(
+            `\n!!! SKIPPED Z03.2 rosetta-sysctl: ${rosettaSkipReason}. The Rosetta process check did NOT run.\n`,
+          );
         }
         return {
           rosettaMachOAccepted: archMatrix["ROSI-aarch64.app.tar.zst"]?.rosetta,
           rosettaSysctl,
+          ...(rosettaSkipReason !== null
+            ? { skipped: true, skipReason: rosettaSkipReason }
+            : {}),
         };
       },
     );
@@ -636,8 +658,14 @@ async function main() {
     host: `${os.platform()}-${os.arch()}`,
     universalGzipBytes: fs.statSync(universalArchive).size,
     ok: scenarios.every((s) => s.ok),
+    skippedChecks,
     scenarios,
   };
+  if (skippedChecks.length > 0) {
+    console.warn(
+      `e2e-updater-zst: ${skippedChecks.length} check(s) were skipped; see skippedChecks in the report`,
+    );
+  }
   fs.mkdirSync(path.dirname(reportPath), { recursive: true });
   fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
   console.log(`report: ${path.relative(root, reportPath)}`);

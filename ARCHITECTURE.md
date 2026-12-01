@@ -14,41 +14,50 @@ frontend (src/, TS)  ──invoke()──▶  Rust commands (src-tauri/src/)  �
 `main.rs` is glue only (plugins, command registry, run-loop events). Logic is
 split into focused modules:
 
-| Module                | Responsibility                                                                     |
-| --------------------- | ---------------------------------------------------------------------------------- |
-| `validation.rs`       | Security boundary: URL safety (no private/loopback hosts), path allow-lists, IPC payloads |
-| `settings.rs`         | Settings model, lenient migration/sanitization, import/export                      |
-| `legacy.rs`           | First-launch import of ROSI 4 data from `<config dir>/rosi`                        |
-| `downloader.rs`       | Single active download session: yt-dlp, optional FFmpeg conversion, cancellation. The session is owned by one thread (`downloader/session_owner.rs`) that runs its tasks in order; callers wait on replies, and the owner never waits on processes or the coordinator. Child modules `downloader/conversion.rs` (FFmpeg runs) and `downloader/publication.rs` (output installs, captions) |
-| `queue.rs`            | Persistent queue (`download-queue.json` + backup), its writer, and its sequential runner. The queue state is owned by the coordinator thread, not held in a global lock |
-| `coordinator.rs`      | Single owner of queue state, queue transitions, and session results: one thread applies each change in arrival order, publishes revisioned queue snapshots, and answers reads over reply channels |
-| `command_builders.rs` | yt-dlp / FFmpeg argument builders and codec probing                                |
-| `progress.rs`         | yt-dlp JSON / FFmpeg `-progress` parsing, phase and queue weighting, throttling    |
-| `media_info.rs`       | Format listing (`-F`) and metadata previews                                        |
-| `activity.rs`, `stats.rs` | Persisted download activity and lifetime statistics                             |
-| `sidecars.rs`         | Sidecar location and effective FFmpeg resolution                                   |
-| `process_util.rs`     | Scrubbed environment, process groups, tree termination, bounded output capture     |
-| `platform.rs`         | Platform queries, beta updater target, OS handoffs (open URL, reveal, notify)      |
-| `updater.rs`          | Update engine: one state thread owns channel and target selection (per-arch zstd feeds with a universal fallback, Rosetta to native `aarch64`), check/download/install generations, single-flight download and install, and the Flatpak feed-only rule; emits `updater-status` and `updater-progress` |
-| `window.rs`           | Splash, deferred main-window reveal, close flow (confirm, settings flush), restart |
-| `app_menu.rs`         | Native macOS menu                                                                  |
-| `app_state.rs`        | Process-wide handles: app handle, resolved user directories, background event sink |
-| `constants.rs`        | Limits and allow-lists shared by validation, settings, and the downloader          |
-| `deno.rs`             | Deno runtime detection and optional install for yt-dlp's JavaScript extractors     |
-| `download_options.rs` | Shared option precedence, validation, and snapshots for manual and queued downloads and the effective-options preview |
-| `ffmpeg_guard.rs`     | Per-operation FFmpeg/ffprobe launchers that restrict yt-dlp to local inputs        |
-| `fs_util.rs`          | Atomic, private file writes and bounded reads for persisted JSON state             |
-| `gpu.rs`              | Hardware encoder detection by probing FFmpeg (cached for five minutes)             |
-| `ip_policy.rs`        | Shared destination rules for IP literals, used by URL pre-checks and the outbound proxy |
-| `ipc.rs`              | `{ ok, data } \| { ok: false, error }` envelopes shared with the frontend           |
-| `logging.rs`          | Rolling local diagnostics log (`logs/rosi.log`)                                    |
-| `network_security.rs` | Per-operation outbound proxy that pins each destination to a vetted IP, optionally reached through the user's upstream HTTP proxy |
-| `network_security_async.rs` | Tokio implementation of the proxy's listener and client tasks (256 active, 128 pending); DNS stays in `network_security.rs`'s resolver pool |
-| `staging.rs`          | Startup sweep of stale ROSI scratch entries in the download folder (no symlink following) |
-| `types.rs`            | Shared data model, serialized as camelCase to match the v4 bridge shapes          |
+| Module                      | Responsibility                                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `validation.rs`             | Security boundary: URL safety (no private/loopback hosts), path allow-lists, IPC payloads                                                                                                                                                                                                                                                                                                 |
+| `settings.rs`               | Settings model, lenient migration/sanitization, import/export                                                                                                                                                                                                                                                                                                                             |
+| `legacy.rs`                 | First-launch import of ROSI 4 data from `<config dir>/rosi`                                                                                                                                                                                                                                                                                                                               |
+| `downloader.rs`             | Single active download session: yt-dlp, optional FFmpeg conversion, cancellation. The session is owned by one thread (`downloader/session_owner.rs`) that runs its tasks in order; callers wait on replies, and the owner never waits on processes or the coordinator. Child modules `downloader/conversion.rs` (FFmpeg runs) and `downloader/publication.rs` (output installs, captions) |
+| `queue.rs`                  | Persistent queue (`download-queue.json` + backup), its writer, and its sequential runner. The queue state is owned by the coordinator thread, not held in a global lock                                                                                                                                                                                                                   |
+| `coordinator.rs`            | Single owner of queue state, queue transitions, and session results: one thread applies each change in arrival order, publishes revisioned queue snapshots, and answers reads over reply channels                                                                                                                                                                                         |
+| `command_builders.rs`       | yt-dlp / FFmpeg argument builders and codec probing                                                                                                                                                                                                                                                                                                                                       |
+| `progress.rs`               | yt-dlp JSON / FFmpeg `-progress` parsing, phase and queue weighting, throttling                                                                                                                                                                                                                                                                                                           |
+| `media_info.rs`             | Format listing (`-F`) and metadata previews                                                                                                                                                                                                                                                                                                                                               |
+| `activity.rs`, `stats.rs`   | Persisted download activity and lifetime statistics                                                                                                                                                                                                                                                                                                                                       |
+| `sidecars.rs`               | Sidecar location and effective FFmpeg resolution                                                                                                                                                                                                                                                                                                                                          |
+| `process_util.rs`           | Scrubbed environment, process groups, tree termination, bounded output capture                                                                                                                                                                                                                                                                                                            |
+| `process_watchdog.rs`       | POSIX only: a re-executed ROSI helper that ends registered child process groups (SIGTERM, then SIGKILL) if ROSI dies or exits with leftovers                                                                                                                                                                                                                                              |
+| `platform.rs`               | Platform queries, beta updater target, OS handoffs (open URL, reveal, notify)                                                                                                                                                                                                                                                                                                             |
+| `updater.rs`                | Update engine: one state thread owns channel and target selection (per-arch zstd feeds with a universal fallback, Rosetta to native `aarch64`), check/download/install generations, single-flight download and install, and the Flatpak feed-only rule; emits `updater-status` and `updater-progress`                                                                                     |
+| `window.rs`                 | Splash, deferred main-window reveal, close flow (confirm, settings flush), restart                                                                                                                                                                                                                                                                                                        |
+| `app_menu.rs`               | Native macOS menu                                                                                                                                                                                                                                                                                                                                                                         |
+| `app_state.rs`              | Process-wide handles: app handle, resolved user directories, background event sink                                                                                                                                                                                                                                                                                                        |
+| `constants.rs`              | Limits and allow-lists shared by validation, settings, and the downloader                                                                                                                                                                                                                                                                                                                 |
+| `deno.rs`                   | Deno runtime detection and optional install for yt-dlp's JavaScript extractors                                                                                                                                                                                                                                                                                                            |
+| `download_options.rs`       | Shared option precedence, validation, and snapshots for manual and queued downloads and the effective-options preview                                                                                                                                                                                                                                                                     |
+| `ffmpeg_guard.rs`           | Per-operation FFmpeg/ffprobe launchers that restrict yt-dlp to local inputs                                                                                                                                                                                                                                                                                                               |
+| `fs_util.rs`                | Atomic, private file writes and bounded reads for persisted JSON state                                                                                                                                                                                                                                                                                                                    |
+| `gpu.rs`                    | Hardware encoder detection by probing FFmpeg (cached for five minutes)                                                                                                                                                                                                                                                                                                                    |
+| `ip_policy.rs`              | Shared destination rules for IP literals, used by URL pre-checks and the outbound proxy                                                                                                                                                                                                                                                                                                   |
+| `ipc.rs`                    | `{ ok, data } \| { ok: false, error }` envelopes shared with the frontend                                                                                                                                                                                                                                                                                                                 |
+| `logging.rs`                | Rolling local diagnostics log (`logs/rosi.log`)                                                                                                                                                                                                                                                                                                                                           |
+| `network_security.rs`       | Per-operation outbound proxy that pins each destination to a vetted IP, optionally reached through the user's upstream HTTP proxy                                                                                                                                                                                                                                                         |
+| `network_security_async.rs` | Tokio implementation of the proxy's listener and client tasks (256 active, 128 pending); DNS stays in `network_security.rs`'s resolver pool                                                                                                                                                                                                                                               |
+| `notices.rs`                | Informational native alerts (title, message, OK). Production builds show them; E2E builds record them, since WebDriver cannot dismiss native dialogs                                                                                                                                                                                                                                      |
+| `staging.rs`                | Startup sweep of stale ROSI scratch entries in the download folder (no symlink following)                                                                                                                                                                                                                                                                                                 |
+| `types.rs`                  | Shared data model, serialized as camelCase to match the v4 bridge shapes                                                                                                                                                                                                                                                                                                                  |
 
 Commands return the same `{ ok, data } | { ok: false, error }` envelopes the v4
 Electron IPC used, so the renderer contract is unchanged.
+
+Three 5.1 command changes are typed in the generated IPC types. `cancel_download`
+takes an optional `sessionId`, so a stale cancel cannot stop a newer session.
+`check_for_updates` takes `{ manual? }`, and a refused check returns a
+`CheckRefusal` whose reason is `busy`, `dev-mode`, or `message`. `updater-status`
+events carry the check origin (`manual` or `background`). Details are in
+[IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md).
 
 Persisted state lives in the Tauri app data directory for `run.rosie.rosi`
 (`settings.json`, `download-queue.json`, `download-activity.json`,
@@ -75,9 +84,10 @@ normal loaders validate everything, and the result is recorded in
 - `engine/updater-ui.ts` draws update state. It calls the updater commands in
   `commands.ts` and renders the `updater-status` and `updater-progress` events;
   it makes no update decisions. The webview has no updater plugin permissions.
-- `main.ts` is the entry point. It imports `api.ts` first, then the renderer
-  modules, then `rosiEngine.ts`. After the renderer reports startup readiness it
-  calls `mark_main_window_ready`, which lets the backend close the splash.
+- Vite bundles `src/` (`vite.config.ts`). `main.ts` is the entry point. It
+  imports `api.ts` first, then `modules/icons.ts` for its side effect, then
+  `rosiEngine.ts`. After the renderer reports startup readiness it calls
+  `mark_main_window_ready`, which lets the backend close the splash.
 - `rosiEngine.ts` is the renderer controller's startup: it loads settings,
   looks up the DOM, and calls the `engine/bind/*` functions in order, which bind
   each feature's controls and the backend events. It uses the same API contract
@@ -94,12 +104,14 @@ normal loaders validate everything, and the result is recorded in
   completions, progress events). The `ts_bindings` test in
   `src-tauri/src/types.rs` renders it from the Rust types and fails when it is
   stale; refresh it with `ROSI_UPDATE_IPC_TYPES=1 cargo test ts_bindings`.
-- `modules/*` are self-contained IIFE modules that attach to `window` and
-  are loaded by `main.ts`. `ui.ts` holds toasts and shared UI helpers, `queue.ts`
-  renders the queue, `dock.ts` the queue, activity, and console tabs,
-  `downloads.ts` parses yt-dlp progress lines, `updates.ts` shows updater
-  progress, `settings.ts` binds external links, and `icons.ts` swaps Lucide
-  icon placeholders for SVG markup.
+- `modules/*` are ES modules with named exports, imported by `engine/*` and
+  `rosiEngine.ts`; they are not IIFEs. `ui.ts` holds toasts and shared UI
+  helpers, `queue.ts` renders the queue, `activity.ts` renders the activity
+  list, `dock.ts` tracks the queue, activity, and console tabs, `clipboard.ts`
+  copies text, `format.ts` formats byte counts (`downloads.ts` re-exports it), `updates.ts` formats updater
+  progress, `settings.ts` binds external links, and `icons.ts` swaps Lucide icon
+  placeholders for SVG markup when it loads (`main.ts` imports it for that side
+  effect).
 - `e2e-hook.ts` is compiled only into unpackaged E2E builds. Production
   bundles drop it.
 - `public/` holds files served as-is: theme/splash init scripts, the licenses
@@ -112,6 +124,10 @@ normal loaders validate everything, and the result is recorded in
 builds. The release pipeline (`scripts/run-release.js`, `release-session.js`,
 `gpg-sign.js`, `ensure-draft-release.cjs`, `verify-release-draft.js`,
 `publish-release.cjs`) is shared with Zinnia; see [build-setup.md](build-setup.md).
+The local release commands check the source (branch, clean tree, pushed
+upstream) strictly, and only warn about hosted CI. Hosted CI runs fast checks on
+pushes and pull requests and the native E2E matrix only on manual dispatch
+(`.github/workflows/ci.yml`).
 
 The vendored `src-tauri/vendor/tauri-plugin-updater` carries install-safety
 patches, documented in `src-tauri/vendor/tauri-plugin-updater/PATCHES.md`.
@@ -122,7 +138,7 @@ Fresh installs use the universal DMG/ZIP. In-app updates on macOS download a
 per-arch `ROSI-{aarch64,x86_64}.app.tar.zst` instead of the universal
 `ROSI.app.tar.gz` (141.5 MB to about 60 MB):
 
-- `release:mac:continue` also runs `tauri build --target {aarch64,x86_64}-apple-darwin --bundles app`.
+- `release:mac:continue` also runs `npm run build:mac:updater-arches:prepared`, which builds each arch with `tauri build --target {aarch64,x86_64}-apple-darwin --bundles dmg,app`.
   `scripts/pack-macos-updater-zst.js` then repacks each per-arch `.app.tar.gz` with
   `zstd --long=27` and signs the result (`tauri signer sign --app-version`). The long
   window dedupes `rosi-ffmpeg` against `rosi-ffprobe`. The tar bytes are unchanged, so
@@ -195,8 +211,9 @@ expected to shut down around October 2027 after its acquisition, and yt-dlp
 has not chosen a replacement yet; follow
 [yt-dlp#17799](https://github.com/yt-dlp/yt-dlp/issues/17799). ROSI's Deno
 code is `src-tauri/src/deno.rs` (detection and winget/Homebrew install), the
-Deno entries in `process_util::enhanced_path`, the startup reminder and the
-setup wizard step in `rosiEngine.ts`. Keep new runtime work generic until
+Deno entries in `process_util::enhanced_path`, the startup check
+(`checkDenoInstallation` in `engine/deno.ts`, called from `rosiEngine.ts`), and
+the setup wizard step in `engine/wizard.ts`. Keep new runtime work generic until
 yt-dlp decides, and replace these pieces when it does.
 
 The Flatpak sandbox cannot use a host Deno, so the Flatpak installs the

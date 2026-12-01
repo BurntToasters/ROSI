@@ -96,8 +96,35 @@ test("unprotected release branches fail closed", () => {
   };
   assert.throws(
     () => assertReleaseBranchProtection("main", { api, env: {} }),
-    /main is not protected/,
+    /main returned HTTP 404: either not protected/,
   );
+});
+
+test("a 404 names both causes: no protection, or a token without admin rights", () => {
+  const api = () => {
+    const error = new Error("HTTP 404");
+    error.statusCode = 404;
+    throw error;
+  };
+  assert.throws(
+    () => assertReleaseBranchProtection("main", { api, env: {} }),
+    (error) => {
+      assert.match(error.message, /either not protected/);
+      assert.match(error.message, /token lacks repository admin access/);
+      assert.match(error.message, /npm run repo:protect-release-branches/);
+      return true;
+    },
+  );
+});
+
+test("the stable runbook explains that a 404 from the protection check has two causes", () => {
+  const runbook = require("node:fs").readFileSync(
+    require("node:path").join(__dirname, "..", "docs", "RELEASE-STABLE.md"),
+    "utf8",
+  );
+  assert.match(runbook, /404/);
+  assert.match(runbook, /not protected/);
+  assert.match(runbook, /token[^.]*admin/);
 });
 
 test("configure protects main without changing mutable beta", () => {
@@ -130,7 +157,15 @@ test("CI gate aggregates every independent proof check", () => {
     "utf8",
   );
   assert.match(workflow, /^  ci-gate:\r?$/m);
-  assert.match(workflow, /^    if: \$\{\{ always\(\) \}\}\r?$/m);
+  const gateJob = workflow.match(
+    /^  ci-gate:\r?\n[\s\S]*?(?=^  [a-z][a-z-]+:\r?$|(?![\s\S]))/m,
+  )?.[0];
+  assert.ok(gateJob);
+  assert.match(
+    gateJob,
+    /^    if: \$\{\{ always\(\) && github\.event_name != 'schedule' \}\}\r?$/m,
+  );
+  assert.doesNotMatch(gateJob, /EVENT_NAME" = schedule/);
   for (const job of [
     "commit-message-policy",
     "quality-gate",
@@ -138,9 +173,65 @@ test("CI gate aggregates every independent proof check", () => {
     "updater-manifest",
     "smoke-build",
     "security-audit",
+    "native-e2e",
   ]) {
     assert.match(workflow, new RegExp(`^      - ${job}\\r?$`, "m"));
   }
+});
+
+test("the scheduled path has its own gate and never posts ci-gate", () => {
+  const workflow = require("node:fs").readFileSync(
+    require("node:path").join(
+      __dirname,
+      "..",
+      ".github",
+      "workflows",
+      "ci.yml",
+    ),
+    "utf8",
+  );
+  const scheduledJob = workflow.match(
+    /^  scheduled-gate:\r?\n[\s\S]*?(?=^  [a-z][a-z-]+:\r?$|(?![\s\S]))/m,
+  )?.[0];
+  assert.ok(scheduledJob);
+  assert.match(
+    scheduledJob,
+    /^    if: \$\{\{ always\(\) && github\.event_name == 'schedule' \}\}\r?$/m,
+  );
+  assert.match(scheduledJob, /^      - updater-manifest\r?$/m);
+  assert.match(scheduledJob, /^      - security-audit\r?$/m);
+  assert.doesNotMatch(scheduledJob, /^    name: ci-gate/m);
+});
+
+test("native-e2e timeout exceeds the E2E bound and runs only on dispatch", () => {
+  const workflow = require("node:fs").readFileSync(
+    require("node:path").join(
+      __dirname,
+      "..",
+      ".github",
+      "workflows",
+      "ci.yml",
+    ),
+    "utf8",
+  );
+  const nativeJob = workflow.match(
+    /^  native-e2e:\r?\n[\s\S]*?(?=^  [a-z][a-z-]+:\r?$)/m,
+  )?.[0];
+  assert.ok(nativeJob);
+  assert.match(
+    nativeJob,
+    /^    if: github\.event_name == 'workflow_dispatch'\r?$/m,
+  );
+  // The E2E bound inside test:e2e is 90 minutes; the job needs at least 15
+  // minutes of headroom above it to write its failure log.
+  const timeout = nativeJob.match(/^    timeout-minutes: (\d+)\r?$/m);
+  assert.ok(timeout, "native-e2e has no timeout-minutes");
+  assert.ok(Number(timeout[1]) >= 90 + 15, `timeout ${timeout[1]} too small`);
+  const qualityJob = workflow.match(
+    /^  quality-gate:\r?\n[\s\S]*?(?=^  [a-z][a-z-]+:\r?$)/m,
+  )?.[0];
+  assert.ok(qualityJob);
+  assert.doesNotMatch(qualityJob, /test:e2e/);
 });
 
 test("CI avoids duplicate PR branch runs and duplicate Ubuntu checks", () => {

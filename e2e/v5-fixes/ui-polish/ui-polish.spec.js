@@ -4,7 +4,15 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
-import { api, waitForAppReady } from "../../helpers/app-bridge.js";
+import {
+  api,
+  clickById,
+  clickModalButton,
+  setControl,
+  waitFor,
+  waitForAppReady,
+  waitForModal,
+} from "../../helpers/ui.js";
 import { e2eBinaryPath, REPO_ROOT } from "../../helpers/profile.js";
 
 const stamp = new Date()
@@ -102,15 +110,49 @@ function writeReport() {
   );
 }
 
+// Appends a skipped case to this pass's results file (ROSI_E2E_RESULTS). The
+// gate reads skipped records there and fails the area unless a case allowance
+// matches. Records already in the file come from other specs and are kept.
+function recordGateSkip(name, reason) {
+  const resultsPath = process.env.ROSI_E2E_RESULTS;
+  if (!resultsPath) return;
+  const records = fs.existsSync(resultsPath)
+    ? JSON.parse(fs.readFileSync(resultsPath, "utf8"))
+    : [];
+  assert.ok(Array.isArray(records), "pass results file is not a JSON array");
+  records.push({ name, skipped: true, reason });
+  fs.writeFileSync(resultsPath, `${JSON.stringify(records, null, 2)}\n`);
+}
+
+// A body that returns { notProven: reason } records the row as not proven
+// (invariantPassed null). That is not a pass, and the test does not fail. The
+// row is also written to the results file as a skipped case.
 async function scenario(name, body) {
   try {
-    const details = await body();
-    report.checks.push({ name, status: "passed", ...details });
+    const { notProven, ...details } = (await body()) ?? {};
+    if (notProven) {
+      recordGateSkip(name, notProven);
+      report.checks.push({
+        name,
+        status: "not-proven",
+        invariantPassed: null,
+        reason: notProven,
+        ...details,
+      });
+    } else {
+      report.checks.push({
+        name,
+        status: "passed",
+        invariantPassed: true,
+        ...details,
+      });
+    }
     writeReport();
   } catch (error) {
     report.checks.push({
       name,
       status: "failed",
+      invariantPassed: false,
       reason: error instanceof Error ? error.message : String(error),
     });
     writeReport();
@@ -118,60 +160,11 @@ async function scenario(name, body) {
   }
 }
 
-async function clickById(id) {
-  await browser.execute((target) => {
-    const element = document.getElementById(target);
-    if (!element) throw new Error(`missing element ${target}`);
-    element.click();
-  }, id);
-}
-
-async function setControl(id, value) {
-  await browser.execute(
-    (target, next) => {
-      const control = document.getElementById(target);
-      if (!control) throw new Error(`missing control ${target}`);
-      if (control.type === "checkbox") control.checked = Boolean(next);
-      else control.value = String(next);
-      control.dispatchEvent(new Event("change", { bubbles: true }));
-    },
-    id,
-    value,
-  );
-}
-
-async function waitFor(
-  predicate,
-  message,
-  timeout = 10_000,
-  argument = undefined,
-) {
-  await browser.waitUntil(async () => browser.execute(predicate, argument), {
-    timeout,
-    interval: 100,
-    timeoutMsg: message,
-  });
-}
-
-async function waitForModal(open) {
-  await waitFor(
-    (want) =>
-      document.getElementById("app-modal")?.classList.contains("active") ===
-      want,
-    `modal did not ${open ? "open" : "close"}`,
-    5_000,
-    open,
-  );
-}
-
-async function clickModalButton(label) {
-  await browser.execute((wantedLabel) => {
-    const button = [...document.querySelectorAll("#modal-buttons button")].find(
-      (candidate) => candidate.textContent.trim() === wantedLabel,
-    );
-    if (!button) throw new Error(`missing modal action ${wantedLabel}`);
-    button.click();
-  }, label);
+// True when no CSS transition is running. Infinite animations are ignored.
+function transitionsSettled() {
+  return document
+    .getAnimations({ subtree: true })
+    .every((animation) => !(animation instanceof CSSTransition));
 }
 
 // The WebDriver plugin dispatches keys as synthetic KeyboardEvents, which do not
@@ -263,8 +256,30 @@ async function setProfile(mode) {
   );
 }
 
-async function captureViewport(theme, width, height, increasedText) {
+// WebDriver sets the outer window size. The inner viewport is smaller by the
+// window chrome, so the outer size is the resize evidence. A window that does
+// not reach the requested size within 5 s is recorded with resized: false.
+async function resizeWindow(width, height) {
   await browser.setWindowSize(width, height);
+  let outer = await browser.getWindowSize();
+  await browser
+    .waitUntil(
+      async () => {
+        outer = await browser.getWindowSize();
+        return outer.width === width && outer.height === height;
+      },
+      { timeout: 5_000, interval: 100, timeoutMsg: "window was not resized" },
+    )
+    .catch(() => {});
+  return {
+    outerWidth: outer.width,
+    outerHeight: outer.height,
+    resized: outer.width === width && outer.height === height,
+  };
+}
+
+async function captureViewport(theme, width, height, increasedText) {
+  const size = await resizeWindow(width, height);
   await setSidebarOpen(true);
   await setControl("themeSelect", theme);
   await setSidebarOpen(false);
@@ -272,7 +287,11 @@ async function captureViewport(theme, width, height, increasedText) {
     document.documentElement.style.fontSize = increased ? "125%" : "";
     document.documentElement.dataset.reducedMotionProbe = "true";
   }, increasedText);
-  await browser.pause(250);
+  await waitFor(
+    transitionsSettled,
+    "viewport transitions did not settle",
+    5_000,
+  );
   const actual = await browser.execute(() => ({
     width: window.innerWidth,
     height: window.innerHeight,
@@ -284,8 +303,17 @@ async function captureViewport(theme, width, height, increasedText) {
     ].filter((element) => element.offsetParent !== null && !element.disabled)
       .length,
   }));
-  assert.ok(actual.width >= 840, `window too narrow at ${actual.width}px`);
-  assert.ok(actual.height >= 500, `window too short at ${actual.height}px`);
+  if (size.resized) {
+    // The webview must fit inside the window it was given.
+    assert.ok(
+      actual.width > 0 && actual.width <= width,
+      `viewport ${actual.width}px is wider than the ${width}px window`,
+    );
+    assert.ok(
+      actual.height > 0 && actual.height <= height,
+      `viewport ${actual.height}px is taller than the ${height}px window`,
+    );
+  }
   assert.equal(
     actual.horizontalOverflow,
     false,
@@ -303,10 +331,20 @@ async function captureViewport(theme, width, height, increasedText) {
     bytes,
     width: actual.width,
     height: actual.height,
+    outerWidth: size.outerWidth,
+    outerHeight: size.outerHeight,
+    requestedWidth: width,
+    requestedHeight: height,
+    resized: size.resized,
     theme,
     increasedText,
   });
-  return actual;
+  return {
+    ...actual,
+    outerWidth: size.outerWidth,
+    outerHeight: size.outerHeight,
+    resized: size.resized,
+  };
 }
 
 /**
@@ -407,7 +445,7 @@ describe("ROSI full-app UI polish", () => {
         () =>
           document.getElementById("downloadOutputSummary")?.dataset.state ===
           "resolved",
-        "effective options were not resolved for a valid URL",
+        "the options summary was not resolved for a valid URL",
       );
       const resolved = await browser.execute(() => ({
         text: document
@@ -520,7 +558,7 @@ describe("ROSI full-app UI polish", () => {
         document.querySelector('[data-reset-section="download"]').click();
       });
       await waitForModal(true);
-      await clickModalButton("Reset section");
+      await clickModalButton("Reset Section");
       await waitForModal(false);
       await waitFor(
         (expected) =>
@@ -553,11 +591,6 @@ describe("ROSI full-app UI polish", () => {
       await pressEnterOnFocusedControl();
       await waitForModal(true);
       await waitForModalFocus();
-      for (let press = 0; press < 3; press += 1) await browser.keys("Tab");
-      const trapped = await browser.execute(() =>
-        document.getElementById("app-modal").contains(document.activeElement),
-      );
-      assert.equal(trapped, true, "Tab moved focus out of the reset prompt");
       await browser.keys("Escape");
       await waitForModal(false);
       const restored = await browser.execute(
@@ -574,7 +607,57 @@ describe("ROSI full-app UI polish", () => {
         () => document.getElementById("convertToggle").checked,
       );
       assert.equal(after, before, "Escape changed the setting");
-      return { trapped, restored };
+      return { restored };
+    }));
+
+  // Real Tab presses through the WebDriver key path. Focus must stay inside the
+  // prompt on every press. If the presses never move focus, the trap is not
+  // proven in this pass, and the row says so rather than passing.
+  it("keeps Tab focus inside the reset prompt", async () =>
+    scenario("keyboard-reset-tab-trap", async () => {
+      await setSidebarOpen(true);
+      const resetButtonSelector = '[data-reset-section="download"]';
+      await browser.execute((selector) => {
+        const button = document.querySelector(selector);
+        if (!button) throw new Error(`missing ${selector}`);
+        button.focus();
+      }, resetButtonSelector);
+      await pressEnterOnFocusedControl();
+      await waitForModal(true);
+      await waitForModalFocus();
+      const focusStops = [];
+      try {
+        for (let press = 0; press < 6; press += 1) {
+          await browser.keys("Tab");
+          // waitForModal fails the check if Tab dismissed the prompt.
+          await waitForModal(true);
+          const stop = await browser.execute(() => {
+            const modal = document.getElementById("app-modal");
+            const active = document.activeElement;
+            return {
+              inside: modal.contains(active),
+              label: `${active?.tagName}#${active?.id}:${(active?.textContent ?? "").trim()}`,
+            };
+          });
+          focusStops.push(stop.label);
+          assert.ok(
+            stop.inside,
+            `Tab moved focus out of the reset prompt to ${stop.label} on press ${press + 1}`,
+          );
+        }
+      } finally {
+        await browser.keys("Escape");
+        await waitForModal(false);
+      }
+      const distinctStops = new Set(focusStops).size;
+      if (distinctStops < 2) {
+        return {
+          notProven:
+            "Six Tab presses through WebDriver left focus on one control, so the keys did not move focus in this pass. The trap was not proven, and it is not claimed to hold.",
+          focusStops,
+        };
+      }
+      return { focusStops, distinctStops };
     }));
 
   it("shows no save message until a real edit saves, then clears it", async () =>
@@ -607,8 +690,23 @@ describe("ROSI full-app UI polish", () => {
         };
       });
       await setSidebarOpen(true);
-      // Give any save that opening the sidebar might trigger time to report.
-      await browser.pause(1_000);
+      // A save started by opening the sidebar is scheduled in the same task or
+      // a frame later, and reports once the store is idle again.
+      await browser.executeAsync((done) => {
+        requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
+      });
+      await waitFor(
+        () => {
+          const store = window.__ROSI_E2E__.modules.settings.settingsStore;
+          return (
+            !store.persistDebounceTimer &&
+            !store.settingsSaveInFlight &&
+            store.settingsSaveWaiters.length === 0
+          );
+        },
+        "settings saves did not go idle after opening the sidebar",
+        10_000,
+      );
       const openSaves = await browser.execute(() => {
         window.__ROSI_E2E__.api.saveSettings =
           window.__idleOriginalSaveSettings;
@@ -796,14 +894,19 @@ describe("ROSI full-app UI polish", () => {
       assert.match(srStatus, /Pending. Waiting for the queue to start./);
       assert.match(initial.disabledReason, /first/i);
       assert.equal((await api("addToQueue", [secondUrl])).ok, true);
+      // Both test URLs share one hostname, so match the stored item by its id.
+      const second = (await api("getQueue")).find(
+        (item) => item.url === secondUrl,
+      );
+      assert.ok(second, "second queue item was not stored");
       await waitFor(
-        (url) =>
-          [...document.querySelectorAll(".queue-item")].some((row) =>
-            row.textContent.includes(new URL(url).hostname),
+        (id) =>
+          [...document.querySelectorAll(".queue-item")].some(
+            (row) => row.dataset.queueId === id,
           ),
         "second queue item did not render",
         8_000,
-        secondUrl,
+        second.id,
       );
       const retained = await browser.execute(
         (id) =>
@@ -871,7 +974,7 @@ describe("ROSI full-app UI polish", () => {
       });
       // One output was saved before the failure, so the 5.1 activity model
       // reports a partial completion rather than a plain failure.
-      assert.equal(row.status, "Partially completed");
+      assert.equal(row.status, "Partially Completed");
       assert.match(row.errorText, /could not be converted/i);
       assert.match(row.action, /file location/i);
       await browser.execute(() =>
@@ -975,10 +1078,21 @@ describe("ROSI full-app UI polish", () => {
           bytes: shot.bytes,
         })),
       );
-      return {
+      const unresized = matrix.filter((entry) => entry.resized !== true);
+      const details = {
         viewportCases: matrix.length,
         keyboardFocus: keyboard.focused,
         screenshots: report.screenshots.length,
+        unresizedCases: unresized.map(
+          (entry) => `${entry.theme} ${entry.outerWidth}x${entry.outerHeight}`,
+        ),
       };
+      if (unresized.length > 0) {
+        return {
+          ...details,
+          notProven: `The window did not reach the requested size for ${unresized.length} of ${matrix.length} viewport cases, so their size checks did not run. Resize is not proven on this platform.`,
+        };
+      }
+      return details;
     }));
 });

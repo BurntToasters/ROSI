@@ -7,6 +7,7 @@ use crate::constants::{
 use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -238,6 +239,16 @@ fn install(app: tauri::AppHandle) -> InstallResult {
             ..InstallResult::default()
         };
     }
+    // From here until the package manager exits, shutdown waits. The flag is
+    // set before the shutdown check: either shutdown sees the flag and waits,
+    // or this sees the shutdown and never starts the package manager.
+    let _installer = InstallerProcess::begin();
+    if crate::window::shutdown_started() {
+        return InstallResult {
+            cancelled: Some(true),
+            ..InstallResult::default()
+        };
+    }
     // Homebrew's automatic `brew update` can take minutes on its own; skip it
     // so the install is not killed part way through.
     let mut command =
@@ -278,13 +289,78 @@ fn install(app: tauri::AppHandle) -> InstallResult {
     }
 }
 
+/// Set while an install runs. A second request is refused, so two package
+/// manager processes never install Deno at the same time.
+static INSTALL_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// Holds the install slot until the install ends, however it ends.
+struct InstallSlot;
+
+impl InstallSlot {
+    fn acquire() -> Option<Self> {
+        INSTALL_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for InstallSlot {
+    fn drop(&mut self) {
+        INSTALL_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// True while an install holds the slot, from the request until it ends. That
+/// includes the confirm dialog, so the window close flow sees it too.
+pub fn install_running() -> bool {
+    INSTALL_RUNNING.load(Ordering::SeqCst)
+}
+
+/// Set from the confirmed dialog until the package manager process exits.
+static INSTALLER_PROCESS: AtomicBool = AtomicBool::new(false);
+
+struct InstallerProcess;
+
+impl InstallerProcess {
+    fn begin() -> Self {
+        INSTALLER_PROCESS.store(true, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for InstallerProcess {
+    fn drop(&mut self) {
+        INSTALLER_PROCESS.store(false, Ordering::SeqCst);
+    }
+}
+
+/// True only while the package manager may be running. Unlike
+/// `install_running`, this excludes the confirm dialog, which has no timeout,
+/// so a wait on it is bounded by the install timeout.
+pub fn installer_process_running() -> bool {
+    INSTALLER_PROCESS.load(Ordering::SeqCst)
+}
+
 #[tauri::command]
 pub async fn install_deno(app: tauri::AppHandle) -> InstallResult {
-    tauri::async_runtime::spawn_blocking(move || install(app))
-        .await
-        .unwrap_or_else(|error| InstallResult {
+    // Taken before the confirm dialog, so a second request cannot open a second
+    // dialog or start a second installer.
+    let Some(slot) = InstallSlot::acquire() else {
+        return InstallResult {
             success: Some(false),
-            error: Some(error.to_string()),
+            error: Some("A Deno install is already running.".to_string()),
             ..InstallResult::default()
-        })
+        };
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _slot = slot;
+        install(app)
+    })
+    .await
+    .unwrap_or_else(|error| InstallResult {
+        success: Some(false),
+        error: Some(error.to_string()),
+        ..InstallResult::default()
+    })
 }

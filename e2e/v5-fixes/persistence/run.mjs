@@ -1,31 +1,36 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
   e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
+import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
+import { spawnSyncTree } from "../../../scripts/e2e/process-tree.js";
 
+// The gate sets ROSI_E2E_ARTIFACT_DIR and ROSI_E2E_BINARY; standalone runs use
+// the defaults.
+const ownedRoot = path.resolve(
+  REPO_ROOT,
+  process.env.ROSI_E2E_ARTIFACT_DIR ??
+    path.join("e2e", "artifacts", "v5-fixes-persistence"),
+);
 const artifactRoot = path.resolve(
   REPO_ROOT,
   process.env.ROSI_PERSISTENCE_ARTIFACT_ROOT ||
-    `e2e/artifacts/v5-fixes-persistence/${new Date().toISOString().replaceAll(":", "-")}-${process.pid}`,
-);
-const ownedRoot = path.join(
-  REPO_ROOT,
-  "e2e",
-  "artifacts",
-  "v5-fixes-persistence",
+    path.join(
+      ownedRoot,
+      `${new Date().toISOString().replaceAll(":", "-")}-${process.pid}`,
+    ),
 );
 if (!artifactRoot.startsWith(`${ownedRoot}${path.sep}`)) {
   throw new Error(
-    "Persistence artifacts must use a new child directory under e2e/artifacts/v5-fixes-persistence.",
+    "Persistence artifacts must use a new child directory under the v5-fixes persistence artifact directory.",
   );
 }
-const binary = e2eBinaryPath();
+const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
 const stamp = e2eStampPath();
 if (
   !fs.existsSync(stamp) ||
@@ -35,24 +40,12 @@ if (
     "Build a fresh E2E binary with npm run test:e2e before running these probes.",
   );
 }
+const binarySha256 = crypto
+  .createHash("sha256")
+  .update(fs.readFileSync(binary))
+  .digest("hex");
+const startedAt = new Date().toISOString();
 fs.mkdirSync(artifactRoot, { recursive: true });
-
-// Windows keeps app handles open briefly after exit, so a profile removal can
-// hit EPERM. The profile is a temp directory; a leftover is logged, not fatal.
-const removeTemporaryDirectory = (directory) => {
-  try {
-    fs.rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 200,
-    });
-  } catch (error) {
-    console.warn(
-      `Could not remove temporary profile ${directory}: ${error.message}`,
-    );
-  }
-};
 
 const sha256 = (file) => {
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return null;
@@ -157,7 +150,7 @@ for (const mode of Object.keys(seeds)) {
   const profile = createE2eProfile();
   seeds[mode](profile.dataDir, profile);
   const before = hashProfile(profile.dataDir);
-  const result = spawnSync(
+  const result = spawnSyncTree(
     process.execPath,
     [
       path.join(REPO_ROOT, "node_modules/@wdio/cli/bin/wdio.js"),
@@ -197,7 +190,7 @@ for (const mode of Object.keys(seeds)) {
     dataBefore: before,
     dataAfter: hashProfile(profile.dataDir),
   });
-  removeTemporaryDirectory(profile.profileDir);
+  cleanupProfile(profile.profileDir);
   console.log(
     JSON.stringify({
       mode,
@@ -207,12 +200,29 @@ for (const mode of Object.keys(seeds)) {
   );
 }
 
-const report = {
+const unsigned = {
+  commit: gitCommit(),
+  version: JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  ).version,
+  platform: process.platform,
+  arch: process.arch,
+  binarySha256,
+  startedAt,
   finishedAt: new Date().toISOString(),
   allPassed: observations.every(
     (entry) => entry.invariantPassed === true && entry.runnerExitCode === 0,
   ),
   observations,
+};
+// The self-hash is embedded like the other runners' reports; the sidecar hashes
+// the final file.
+const report = {
+  ...unsigned,
+  reportSha256: crypto
+    .createHash("sha256")
+    .update(JSON.stringify(unsigned, null, 2))
+    .digest("hex"),
 };
 const reportText = `${JSON.stringify(report, null, 2)}\n`;
 fs.writeFileSync(path.join(artifactRoot, "report.json"), reportText);

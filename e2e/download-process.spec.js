@@ -17,6 +17,56 @@ const observations = [];
 const failures = [];
 const hash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// The cancel path escalates to a kill; survivors after this long are a defect.
+// Waits for "no process left" end early and never run longer.
+const TERMINATION_GRACE_MS = 6500;
+// Gap between liveness checks while waiting for helpers to die.
+const LIVENESS_POLL_MS = 100;
+// No renderer signal marks "stale events were handled and ignored", so the
+// absence check keeps a fixed window after the events are emitted.
+const STALE_EVENT_WINDOW_MS = 3000;
+// The Rust E2E DNS stand-in (E2E_DNS_DELAY) holds a lookup for 2 s; a leaked
+// continuation would show up in the trace shortly after. No signal marks the
+// end of that lookup.
+const DNS_DRAIN_WINDOW_MS = 2500;
+const HTTP_NOT_WHITELISTED = /protocol ['"]?http['"]? not on whitelist/i;
+
+/** Wait for a condition; false on timeout so the case's own invariant records it. */
+async function settles(check, timeout, message) {
+  try {
+    await browser.waitUntil(check, {
+      timeout,
+      interval: 50,
+      timeoutMsg: message,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A start admitted before the cancel can still spawn yt-dlp after the first
+// empty listing, and nothing marks the last possible spawn. So "none left"
+// means the listing stays empty this long. Returns every process seen in it.
+const ABSENCE_HOLD_MS = 2_000;
+async function processesDuringHold(list) {
+  const seen = new Map();
+  const end = Date.now() + ABSENCE_HOLD_MS;
+  do {
+    for (const entry of list()) seen.set(entry.pid, entry);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < end);
+  return [...seen.values()];
+}
+
+/** Wait until a marked process exists, so a later "none left" check means something. */
+function waitForMarkedProcess(marker, message) {
+  return browser.waitUntil(() => processMatches(marker).length > 0, {
+    timeout: 15_000,
+    interval: 50,
+    timeoutMsg: message,
+  });
+}
 
 function record(name, details) {
   const observation = { name, ...details };
@@ -244,6 +294,26 @@ function probeMediaStreams(filePath) {
   return JSON.parse(result.stdout).streams ?? [];
 }
 
+// Reads the JSON result of a start issued with browser.execute and parked on
+// window[key]. The read is bounded, so a start that never settles becomes a
+// recorded error instead of a 30 s executeAsync timeout.
+async function collectStarts(key) {
+  return browser.executeAsync((name, done) => {
+    const pending = Promise.resolve(
+      window[name] ?? JSON.stringify({ error: "start was never issued" }),
+    );
+    const bound = new Promise((resolve) =>
+      setTimeout(
+        () => resolve(JSON.stringify({ error: "start did not settle" })),
+        15_000,
+      ),
+    );
+    Promise.race([pending, bound]).then(done, (error) =>
+      done(JSON.stringify({ error: String(error) })),
+    );
+  }, key);
+}
+
 function killMarkedProcesses(marker) {
   for (const child of processMatches(marker)) {
     try {
@@ -277,7 +347,11 @@ async function metadataCancellation(method, marker) {
     method,
     marker,
   );
-  await pause(1500);
+  await settles(
+    () => processMatches(marker).length > 0,
+    15_000,
+    `no yt-dlp process appeared for ${method}`,
+  );
   const before = processMatches(marker);
   await api(method === "getFormats" ? "cancelFormats" : "cancelVideoInfo");
   await browser.waitUntil(
@@ -752,14 +826,18 @@ describe("ROSI downloader and process repairs", () => {
 
     // F03: overlapping manual starts and a queue start must leave no helper
     // tree after both cancellation paths have acknowledged the operation.
+    // The starts are issued without waiting for them: each one settles only
+    // after the cancels below, so awaiting them inside one executeAsync always
+    // ran into its 30 s limit. Each case records its own failure and always
+    // kills its marked helpers.
+    const marker = "repair-owner-race=1";
     try {
-      const marker = "repair-owner-race=1";
       const queueUrl = `${media}/slow.mp4?${marker}&owner=queue`;
       const queued = await api("addToQueue", [queueUrl]);
       const manualUrl = `${media}/slow.mp4?${marker}&owner=manual`;
-      const starts = await browser.executeAsync(
-        (url, output, done) => {
-          Promise.all([
+      await browser.execute(
+        (url, output) => {
+          window.repairOwnerStarts = Promise.all([
             window.__ROSI_E2E__.api.downloadVideo({
               url,
               outputPath: output,
@@ -767,23 +845,31 @@ describe("ROSI downloader and process repairs", () => {
             }),
             window.__ROSI_E2E__.api.startQueue(),
           ]).then(
-            (results) => done(JSON.stringify(results)),
-            (error) => done(JSON.stringify({ error: String(error) })),
+            (results) => JSON.stringify(results),
+            (error) => JSON.stringify({ error: String(error) }),
           );
         },
         manualUrl,
         downloads,
       );
-      await pause(1000);
+      await waitForMarkedProcess(
+        marker,
+        "no yt-dlp process appeared for the manual and queue starts",
+      );
       const before = processMatches(marker);
       await api("cancelDownload");
       await api("cancelQueue");
-      await pause(6500);
-      const after = processMatches(marker);
+      await settles(
+        () => processMatches(marker).length === 0,
+        TERMINATION_GRACE_MS,
+        "helpers survived both cancels",
+      );
+      const after = await processesDuringHold(() => processMatches(marker));
       const queue = await api("getQueue");
+      const starts = JSON.parse(await collectStarts("repairOwnerStarts"));
       record("manual-queue-start-ownership", {
         addToQueue: queued,
-        starts: JSON.parse(starts),
+        starts,
         processesBefore: before,
         processesAfter: after,
         downloadingQueueItems: queue.filter(
@@ -793,12 +879,20 @@ describe("ROSI downloader and process repairs", () => {
           after.length === 0 &&
           queue.every((item) => item.status !== "downloading"),
       });
+    } catch (error) {
+      record("manual-queue-start-ownership", {
+        error: String(error),
+        invariantPassed: false,
+      });
+    } finally {
       killMarkedProcesses(marker);
+    }
 
-      const fanoutMarker = "repair-manual-fanout=1";
-      const concurrent = await browser.executeAsync(
-        (baseUrl, output, done) => {
-          Promise.all(
+    const fanoutMarker = "repair-manual-fanout=1";
+    try {
+      await browser.execute(
+        (baseUrl, output) => {
+          window.repairFanoutStarts = Promise.all(
             Array.from({ length: 10 }, (_, index) =>
               window.__ROSI_E2E__.api.downloadVideo({
                 url: `${baseUrl}/slow.mp4?repair-manual-fanout=1&n=${index}`,
@@ -807,30 +901,43 @@ describe("ROSI downloader and process repairs", () => {
               }),
             ),
           ).then(
-            (results) => done(JSON.stringify(results)),
-            (error) => done(JSON.stringify({ error: String(error) })),
+            (results) => JSON.stringify(results),
+            (error) => JSON.stringify({ error: String(error) }),
           );
         },
         media,
         downloads,
       );
-      await pause(1000);
+      await waitForMarkedProcess(
+        fanoutMarker,
+        "no yt-dlp process appeared for the manual fan-out",
+      );
       const fanoutBefore = processMatches(fanoutMarker);
       await api("cancelDownload");
-      await pause(6500);
-      const fanoutAfter = processMatches(fanoutMarker);
+      await settles(
+        () => processMatches(fanoutMarker).length === 0,
+        TERMINATION_GRACE_MS,
+        "helpers survived the fan-out cancel",
+      );
+      const fanoutAfter = await processesDuringHold(() =>
+        processMatches(fanoutMarker),
+      );
+      const concurrentStarts = JSON.parse(
+        await collectStarts("repairFanoutStarts"),
+      );
       record("concurrent-manual-start-cancellation", {
-        starts: JSON.parse(concurrent),
+        starts: concurrentStarts,
         processesBefore: fanoutBefore,
         processesAfter: fanoutAfter,
         invariantPassed: fanoutAfter.length === 0,
       });
-      killMarkedProcesses(fanoutMarker);
     } catch (error) {
-      record("manual-queue-start-ownership", {
+      record("concurrent-manual-start-cancellation", {
         error: String(error),
         invariantPassed: false,
       });
+    } finally {
+      killMarkedProcesses(fanoutMarker);
     }
 
     // F03: after a real cancel/start sequence, stale legacy and structured
@@ -896,7 +1003,7 @@ describe("ROSI downloader and process repairs", () => {
           }),
         secondSessionId,
       );
-      await pause(3000);
+      await pause(STALE_EVENT_WINDOW_MS);
       const ui = await browser.execute(() => ({
         loading: document
           .getElementById("downloadBtn")
@@ -994,7 +1101,7 @@ describe("ROSI downloader and process repairs", () => {
         () => window.repairDelayedFormats,
       );
       const processesAfter = processMatches("repair-formats-dns=1", host);
-      await pause(2_500);
+      await pause(DNS_DRAIN_WINDOW_MS);
       const eventsAfterDrain = readTrace().filter(
         (event) => event.host === host,
       );
@@ -1147,7 +1254,26 @@ describe("ROSI downloader and process repairs", () => {
       const localSegmentSha256 = hash(fs.readFileSync(localSegmentPath));
       const url = `${media}/fallback-escape.m3u8?repair-fallback-protocol=1`;
       const completion = await download(url, { convertEnabled: false });
-      await pause(250);
+      // The diagnostic reaches the console and the helper's trace records the
+      // rejection before the request file is judged empty.
+      await settles(
+        async () =>
+          readToolInvocations().some(
+            (entry) =>
+              entry.toolKind === "ffmpeg" &&
+              entry.inputArguments?.some((input) =>
+                input.includes("fallback-escape"),
+              ) &&
+              HTTP_NOT_WHITELISTED.test(entry.stderrTail ?? ""),
+          ) &&
+          (await browser.execute(() =>
+            /delegated to ffmpeg/i.test(
+              document.getElementById("output")?.textContent ?? "",
+            ),
+          )),
+        5_000,
+        "fallback rejection never reached the trace and console",
+      );
       const consoleLines = await browser.execute(() =>
         [...document.querySelectorAll("#output .console-line")].map(
           (node) => node.textContent ?? "",
@@ -1216,7 +1342,18 @@ describe("ROSI downloader and process repairs", () => {
         },
       );
       const blocked = blockedAttempt.completion;
-      await pause(250);
+      // The rejected probe is traced before the request file is judged empty.
+      await settles(
+        () =>
+          readToolInvocations().some(
+            (entry) =>
+              entry.toolKind === "ffprobe" &&
+              entry.input?.includes("ffprobe-escape") &&
+              HTTP_NOT_WHITELISTED.test(entry.stderrTail ?? ""),
+          ),
+        5_000,
+        "ffprobe rejection never reached the trace",
+      );
       const requests = JSON.parse(fs.readFileSync(requestPath, "utf8"));
       const maliciousProbeCalls = readToolInvocations().filter(
         (entry) =>
@@ -1300,7 +1437,20 @@ describe("ROSI downloader and process repairs", () => {
         },
       );
       const blocked = blockedAttempt.completion;
-      await pause(250);
+      // The rejected probe is traced before the request file is judged empty.
+      await settles(
+        () =>
+          readToolInvocations()
+            .slice(traceStart)
+            .some(
+              (entry) =>
+                entry.toolKind === "ffprobe" &&
+                entry.input?.includes("ffprobe-escape") &&
+                HTTP_NOT_WHITELISTED.test(entry.stderrTail ?? ""),
+            ),
+        5_000,
+        "ffprobe rejection never reached the trace",
+      );
       const requests = JSON.parse(fs.readFileSync(requestPath, "utf8"));
       const probeCalls = readToolInvocations()
         .slice(traceStart)
@@ -1743,6 +1893,8 @@ describe("ROSI downloader and process repairs", () => {
         invariantPassed:
           direct.outcome === "success" &&
           converted.outcome === "success" &&
+          (direct.outputPaths ?? []).length > 0 &&
+          (converted.outputPaths ?? []).length > 0 &&
           (direct.outputPaths ?? []).every((outputPath) =>
             fs.existsSync(outputPath),
           ) &&
@@ -1833,5 +1985,166 @@ describe("ROSI downloader and process repairs", () => {
       [],
       `Repair invariants failed: ${failures.join(", ")}`,
     );
+  });
+
+  // Runs last: it kills the app under test, so the session ends here. See
+  // "Orphaned helpers after a ROSI crash or kill" in download-process.failures.md.
+  it("stops yt-dlp and its FFmpeg when ROSI is killed", async function () {
+    this.timeout(120_000);
+    if (process.platform === "win32") this.skip();
+
+    const readyPath = process.env.ROSI_REPAIRS_KILL_PARENT_READY;
+    const marker = "kill-parent-hold";
+    const processTable = () => {
+      const result = spawnSync("ps", ["-Ao", "pid=,ppid=,pgid=,command="], {
+        encoding: "utf8",
+      });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout
+        .split("\n")
+        .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/))
+        .filter(Boolean)
+        .map((match) => ({
+          pid: Number(match[1]),
+          ppid: Number(match[2]),
+          pgid: Number(match[3]),
+          command: match[4],
+        }));
+    };
+    // A zombie waiting for its reaper is already gone for our purposes.
+    const alive = (pid) => {
+      const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], {
+        encoding: "utf8",
+      });
+      const state = result.stdout.trim();
+      return state !== "" && !state.startsWith("Z");
+    };
+    let groupToClean = null;
+    let rosiPid = null;
+    try {
+      const url = `${media}/${marker}.m3u8?repair-kill-parent=1`;
+      const started = await api("downloadVideo", {
+        url,
+        outputPath: downloads,
+        convertEnabled: false,
+        hookBrowser: false,
+        gpuAcceleration: false,
+      });
+      assert.equal(started.ok, true, JSON.stringify(started));
+      await browser.waitUntil(() => fs.existsSync(readyPath), {
+        timeout: 30_000,
+        interval: 50,
+        timeoutMsg: "yt-dlp never started the held FFmpeg",
+      });
+      const held = JSON.parse(fs.readFileSync(readyPath, "utf8"));
+      groupToClean = held.pgid;
+
+      const table = processTable();
+      const ytdlp = table.filter(
+        (entry) =>
+          entry.command.includes("rosi-yt-dlp") &&
+          entry.command.includes(marker),
+      );
+      // Find the ROSI process under test: the ancestor of the held yt-dlp
+      // that runs the E2E binary. Other ROSI instances on this machine (and
+      // their watchdogs) are ignored.
+      const byPid = new Map(table.map((entry) => [entry.pid, entry]));
+      // Exact match on the binary path, optionally followed by arguments. A
+      // bare prefix would also match the sidecars (`rosi-yt-dlp`, `rosi-ffmpeg`).
+      const isRosiCommand = (command) => {
+        const binary = process.env.ROSI_E2E_BINARY;
+        return (
+          Boolean(binary) &&
+          (command === binary || command.startsWith(`${binary} `))
+        );
+      };
+      const rosiOwnerPid = (entry) => {
+        const seen = new Set();
+        let current = entry;
+        while (current && !seen.has(current.pid)) {
+          seen.add(current.pid);
+          if (isRosiCommand(current.command)) {
+            return current.pid;
+          }
+          current = byPid.get(current.ppid);
+        }
+        return null;
+      };
+      const owners = [...new Set(ytdlp.map(rosiOwnerPid))];
+      const rosi =
+        owners.length === 1 && owners[0] !== null ? byPid.get(owners[0]) : null;
+      // The watchdog that belongs to this ROSI is its direct child.
+      const watchdogs = table.filter(
+        (entry) =>
+          entry.command.includes("--rosi-process-watchdog") &&
+          rosi !== null &&
+          entry.ppid === rosi.pid,
+      );
+      const watchdog = watchdogs.length === 1 ? watchdogs[0] : null;
+      rosiPid = rosi?.pid ?? null;
+      const before = {
+        heldFfmpeg: held,
+        ytdlp,
+        watchdog,
+        rosi: rosi ? { pid: rosi.pid, pgid: rosi.pgid } : null,
+      };
+      const setupPassed =
+        ytdlp.length > 0 &&
+        watchdog !== null &&
+        Boolean(rosi) &&
+        isRosiCommand(rosi.command) &&
+        // Own session and group leader, apart from ROSI's group.
+        watchdog.pgid === watchdog.pid &&
+        watchdog.pgid !== rosi.pgid &&
+        // The FFmpeg that yt-dlp started sits in yt-dlp's group.
+        ytdlp.every((entry) => entry.pgid === held.pgid) &&
+        held.pgid !== rosi.pgid;
+      if (!setupPassed) {
+        record("rosi-kill-orphans-helpers", {
+          ...before,
+          invariantPassed: false,
+        });
+      }
+      assert.equal(
+        setupPassed,
+        true,
+        `Process tree was not as expected: ${JSON.stringify(before)}`,
+      );
+
+      // The session dies with the app; keep wdio from tearing it down.
+      globalThis.rosiMainWindowClosed = true;
+      const killedAt = performance.now();
+      process.kill(rosiPid, "SIGKILL");
+      const watched = [
+        ...ytdlp.map((entry) => entry.pid),
+        held.pid,
+        watchdog.pid,
+      ];
+      let remaining = watched;
+      while (remaining.length > 0 && performance.now() - killedAt < 20_000) {
+        await pause(LIVENESS_POLL_MS);
+        remaining = remaining.filter(alive);
+      }
+      const elapsedMs = Math.round(performance.now() - killedAt);
+      globalThis.browser.sessionId = undefined;
+      record("rosi-kill-orphans-helpers", {
+        ...before,
+        elapsedMs,
+        survivors: remaining,
+        invariantPassed: remaining.length === 0 && rosiPid !== null,
+      });
+      assert.deepEqual(
+        remaining,
+        [],
+        `Helpers outlived ROSI by ${elapsedMs} ms: ${remaining.join(", ")}`,
+      );
+    } finally {
+      // Never leave a held helper behind when the case failed.
+      if (groupToClean) {
+        try {
+          process.kill(-groupToClean, "SIGKILL");
+        } catch {}
+      }
+    }
   });
 });

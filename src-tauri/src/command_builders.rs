@@ -2,7 +2,7 @@
 //! stream copy vs re-encode during conversion.
 
 use crate::constants::*;
-use crate::types::{DownloadRequestOptions, GpuType, Settings};
+use crate::types::{DownloadRequestOptions, Settings};
 use std::path::Path;
 
 #[derive(Clone, Debug, Default)]
@@ -99,40 +99,6 @@ pub fn must_preserve_original(target: &str, source: &SourceCodecs, probe_complet
     !probe_complete
         || source.has_attached_pictures
         || (!source.subtitles.is_empty() && target_subtitle_codec(target, source).is_none())
-}
-
-fn resolve_gpu_video_encoder(settings: &Settings) -> &'static str {
-    if cfg!(target_os = "macos") && settings.gpu_type == GpuType::Auto {
-        // Every supported Mac has a VideoToolbox H.264 encoder. A failed
-        // attempt still falls back to libx264.
-        return "h264_videotoolbox";
-    }
-    match settings.gpu_type {
-        GpuType::Nvidia => return "h264_nvenc",
-        GpuType::Amd => return "h264_amf",
-        GpuType::Intel => return "h264_qsv",
-        GpuType::Auto => {}
-    }
-    let detected = crate::gpu::detect();
-    if detected.nvidia {
-        "h264_nvenc"
-    } else if detected.amd {
-        "h264_amf"
-    } else if detected.intel {
-        "h264_qsv"
-    } else {
-        "libx264"
-    }
-}
-
-pub fn resolve_video_encoder(settings: &Settings) -> String {
-    if !settings.gpu_acceleration {
-        return "libx264".to_string();
-    }
-    match resolve_gpu_video_encoder(settings) {
-        "libx264" => "libx264".to_string(),
-        encoder => encoder.to_string(),
-    }
 }
 
 /// Validated browser-cookie arguments shared by downloads and read-only
@@ -457,9 +423,11 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
             "--progress-delta",
             "1",
             "--progress-template",
-            "download:%(progress)j",
+            // Without `|null` a missing `info.playlist_index` prints a bare `NA`,
+            // which is not JSON; `null` keeps the line parseable outside a playlist.
+            r#"download:{"progress": %(progress)j, "playlist_index": %(info.playlist_index|null)j}"#,
             "--progress-template",
-            "postprocess:%(progress)j",
+            r#"postprocess:{"progress": %(progress)j, "playlist_index": %(info.playlist_index|null)j}"#,
             "-f",
             "",
             "--",
@@ -474,7 +442,9 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
     let mut status = Vec::new();
 
     if let Some(path) = path_output_file {
-        let path = path.to_string_lossy().into_owned();
+        // yt-dlp treats this file argument as an output template, so a literal
+        // `%` (for example in a folder named `100%`) must be escaped.
+        let path = path.to_string_lossy().replace('%', "%%");
         insert_before_url(
             &mut args,
             &["--print-to-file", "after_move:filepath", &path],
@@ -513,16 +483,19 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         (None, None) => {}
     }
 
-    if audio_only && video.is_none() && audio.is_none() {
-        // Some direct media URLs expose a single combined format instead of
-        // a separate `bestaudio` entry. Prefer the audio-only stream when it
+    if audio_only && video.is_none() {
+        // An explicit audio format ID already set the selector above. Otherwise
+        // some direct media URLs expose a single combined format instead of a
+        // separate `bestaudio` entry: prefer the audio-only stream when it
         // exists, then fall back to the guarded combined stream so FFmpeg can
-        // extract audio from either shape.
-        args[format_index + 1] = format!(
-            "{}/{}",
-            protocol_guarded_format("bestaudio"),
-            protocol_guarded_format("best")
-        );
+        // extract audio from either shape. Extraction runs in both cases.
+        if audio.is_none() {
+            args[format_index + 1] = format!(
+                "{}/{}",
+                protocol_guarded_format("bestaudio"),
+                protocol_guarded_format("best")
+            );
+        }
         let requested = options
             .audio_output_format
             .as_deref()

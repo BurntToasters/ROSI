@@ -5,9 +5,13 @@ use crate::ipc::{self, IpcResult, INTERNAL_ERROR};
 use crate::types::{DownloadCompletion, DownloadRequestOptions, Outcome, Owner};
 use crate::validation::{normalize_queue_url, validate_download_request, validate_file_location};
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static ACTIVITY: OnceLock<Mutex<Vec<DownloadCompletion>>> = OnceLock::new();
+/// True while the in-memory list is newer than the file because a save failed.
+/// Written only under the `ACTIVITY` lock, so `flush_pending` sees it exactly.
+static PENDING: AtomicBool = AtomicBool::new(false);
 const ACTIVITY_READ_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ACTIVITY_DETAIL_PATHS: usize = 16;
 
@@ -158,13 +162,32 @@ pub fn normalize_record(value: &Value) -> Option<DownloadCompletion> {
 }
 
 fn load() -> Vec<DownloadCompletion> {
-    crate::fs_util::read_json(&activity_path(), ACTIVITY_READ_LIMIT_BYTES as u64)
+    let path = activity_path();
+    crate::fs_util::read_json(&path, ACTIVITY_READ_LIMIT_BYTES as u64)
         .and_then(crate::fs_util::list_items)
         .map(|list| {
-            list.iter()
-                .filter_map(normalize_record)
-                .take(MAX_DOWNLOAD_ACTIVITY)
-                .collect()
+            let records: Vec<DownloadCompletion> =
+                list.iter().filter_map(normalize_record).collect();
+            let dropped = list.len() - records.len();
+            if dropped > 0 {
+                crate::logging::warn(&format!(
+                    "Dropped {dropped} download activity record(s) that failed validation on load."
+                ));
+                // The next save rewrites this file without the dropped records,
+                // so keep the original bytes first.
+                match crate::fs_util::copy_to_recovery(&path, ACTIVITY_READ_LIMIT_BYTES as u64) {
+                    Ok(recovery) => crate::logging::warn(&format!(
+                        "Download activity file {} preserved at {} before it was rewritten.",
+                        path.display(),
+                        recovery.display()
+                    )),
+                    Err(error) => crate::logging::error(&format!(
+                        "Could not preserve the original download activity file {}: {error}",
+                        path.display()
+                    )),
+                }
+            }
+            records.into_iter().take(MAX_DOWNLOAD_ACTIVITY).collect()
         })
         .unwrap_or_default()
 }
@@ -332,15 +355,50 @@ pub fn record_batch(completions: &[DownloadCompletion]) {
         next.extend(entries.drain(..));
         next.truncate(MAX_DOWNLOAD_ACTIVITY);
         match persist(&next) {
-            Ok(persisted) => *entries = persisted,
+            Ok(persisted) => {
+                *entries = persisted;
+                PENDING.store(false, Ordering::SeqCst);
+            }
             Err(error) => {
                 crate::logging::error(&format!("Failed to persist download activity: {error}"));
                 *entries = next;
+                PENDING.store(true, Ordering::SeqCst);
             }
         }
         entries.clone()
     };
     crate::app_state::emit("download-activity-update", snapshot);
+}
+
+/// Saves activity that a failed write left only in memory. Shutdown calls this
+/// once more so a transient failure does not lose the newest records. The lock
+/// is held for one write, as the queue flush holds its own. Does nothing when
+/// nothing is pending. A file written by a newer ROSI is kept, and close goes
+/// ahead, as the queue flush does: this session's records are not saved.
+pub fn flush_pending() -> Result<(), String> {
+    let mut entries = state().lock().unwrap_or_else(|p| p.into_inner());
+    if !PENDING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    match persist(&entries) {
+        Ok(persisted) => {
+            *entries = persisted;
+            PENDING.store(false, Ordering::SeqCst);
+            Ok(())
+        }
+        Err(_)
+            if crate::fs_util::is_newer_schema_file(
+                &activity_path(),
+                ACTIVITY_READ_LIMIT_BYTES as u64,
+            ) =>
+        {
+            crate::logging::warn(
+                "Kept the download activity written by a newer ROSI version; this session's activity was not saved.",
+            );
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Folders that recorded downloads wrote to or targeted, for the startup
@@ -364,19 +422,28 @@ pub fn recorded_output_folders() -> Vec<std::path::PathBuf> {
     folders
 }
 
-#[tauri::command(async)]
-pub fn get_download_activity() -> IpcResult<Vec<DownloadCompletion>> {
-    ipc::ok(state().lock().unwrap_or_else(|p| p.into_inner()).clone())
+#[tauri::command]
+pub async fn get_download_activity() -> IpcResult<Vec<DownloadCompletion>> {
+    // The lock is held across disk writes elsewhere.
+    crate::queue::run_blocking(|| {
+        ipc::ok(state().lock().unwrap_or_else(|p| p.into_inner()).clone())
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn clear_download_activity() -> IpcResult<()> {
+#[tauri::command]
+pub async fn clear_download_activity() -> IpcResult<()> {
+    crate::queue::run_blocking(clear_download_activity_blocking).await
+}
+
+fn clear_download_activity_blocking() -> IpcResult<()> {
     let mut entries = state().lock().unwrap_or_else(|p| p.into_inner());
     if let Err(error) = persist(&[]) {
         crate::logging::error(&format!("Failed to clear download activity: {error}"));
         return ipc::err(INTERNAL_ERROR, "Failed to clear download activity.");
     }
     entries.clear();
+    PENDING.store(false, Ordering::SeqCst);
     drop(entries);
     crate::app_state::emit("download-activity-update", Vec::<DownloadCompletion>::new());
     ipc::ok(())

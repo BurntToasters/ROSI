@@ -29,10 +29,14 @@
 macOS builds can produce the universal package or native arm64 and x64
 packages. `npm run build:mac:universal` builds the universal DMG/app, then
 `npm run build:mac:zip` verifies the signed app and creates its ZIP.
-`npm run build:mac:native` builds each native app once with its DMG and
-updater archive, then creates architecture-matched ZIPs. Individual prepared
-targets are `build:mac:arm64:prepared` and `build:mac:x64:prepared`; run the
-matching `build:mac:zip:arm64` or `build:mac:zip:x64` after those builds.
+`npm run build:mac:native` builds each native app with its DMG and app bundle,
+then creates architecture-matched ZIPs. The per-architecture updater archives
+come from `npm run build:mac:updater-arches:prepared` and
+`npm run build:mac:updater-zst`. `release:mac:continue` runs those steps and also
+converts each DMG to ULMO (`build:mac:dmg:ulmo`) and runs the native package and
+updater checks. Individual prepared targets are `build:mac:arm64:prepared` and
+`build:mac:x64:prepared`; run the matching `build:mac:zip:arm64` or
+`build:mac:zip:x64` after those builds.
 Native app and FFmpeg/ffprobe binaries must be thin for their target. The
 upstream universal2 yt-dlp binary may remain universal when it contains the
 requested slice. Every public installer is named
@@ -84,13 +88,16 @@ Tauri ships three `externalBin` sidecars next to the ROSI executable:
 - FFmpeg: never committed. `npm run get:ffmpeg` downloads them from
   `FFMPEG_DL_SERVER` (see `.env.example`) into `resources/ffmpeg/`; they are
   verified against `resources/ffmpeg/checksums.json`. The universal macOS
-  sidecar is merged with `lipo`. `workspace:bootstrap` (and therefore every
-  `release:*` command) runs `npm run ffmpeg:ensure`, which fetches only the
-  missing host targets, so each release VM needs `FFMPEG_DL_SERVER` in `.env`
-  and 7-Zip (`7zz`/`7z` on PATH, or the default 7-Zip install on Windows).
-  When the FFmpeg builder publishes new binaries, run `npm run get:ffmpeg:all`
-  (which regenerates the checksums), review, and commit
-  `resources/ffmpeg/checksums.json`.
+  sidecar is merged with `lipo`. `workspace:bootstrap` (run by
+  `workspace:prepare` and `release:prepare`) runs `npm run ffmpeg:ensure`, which
+  fetches only the missing host targets, so each release VM that bootstraps
+  needs `FFMPEG_DL_SERVER` in `.env` and 7-Zip (`7zz`/`7z` on PATH, or the
+  default 7-Zip install on Windows).
+  When the FFmpeg builder publishes new binaries, run
+  `npm run get:ffmpeg:update`: it backs up `resources/ffmpeg/`, downloads all
+  six targets, regenerates and re-verifies the checksums, prints the hash diff,
+  and restores the backup on any failure or Ctrl+C. Cross-check a few hashes,
+  then commit `resources/ffmpeg/checksums.json`.
 
 `npm run prepare:rust-tests` (development and CI) writes non-functional FFmpeg
 stubs when FFmpeg is absent. `build.rs` re-hashes the prepared sidecars and
@@ -123,8 +130,15 @@ from `assets/ytdlp-checksums.json`, so a bump needs no script edit.
 A PR opened with the default `GITHUB_TOKEN` gets no CI on its own: GitHub does
 not start push or pull_request workflows for events that token creates. The
 watch job therefore runs `gh workflow run ci.yml --ref <branch>` after it opens
-the PR. `workflow_dispatch` is the one event such a token may trigger, and the
-job holds `actions: write` only for that step.
+the PR. `workflow_dispatch` is the one event such a token may trigger. A manual
+run also runs the native E2E matrix (`native-e2e`), and its `ci-gate` requires
+that job to pass, so the run takes much longer than a push or pull-request run.
+The
+`contents: write`, `pull-requests: write`, `issues: write`, and `actions: write`
+grants are set at job level, so every step of the job holds them, not only the
+dispatch step. `actions/checkout` also persists its token in `.git/config`,
+because the workflow does not set `persist-credentials: false`, and the push
+step relies on it.
 
 Maintainers must check that the required checks for the PR come from a CI run
 on the bump commit. If the dispatch failed (the job logs a `::warning::`), or
@@ -136,13 +150,10 @@ around this.
 
 ## yt-dlp binary history
 
-Earlier v5 builds committed the yt-dlp binaries (about 155 MB per bump), so
-`.git` is about 1.4 GB. The binaries are now untracked and gitignored, but the
-old blobs remain in history. History was not rewritten here. A maintainer can
-prune them later on a fresh mirror clone with
-`git filter-repo --invert-paths --path assets/yt-dlp.exe --path assets/yt-dlp_arm64.exe --path assets/yt-dlp_macos --path assets/yt-dlp_linux --path assets/yt-dlp_linux_aarch64`.
-That rewrites every commit SHA and tag, so do it only after release tags are
-archived, coordinate a force push with forks, and have every clone re-clone.
+Earlier v5 builds committed the yt-dlp binaries. They are now untracked and
+gitignored. The history was rewritten to remove them on 2026-10-08. See
+[docs/HISTORY-PRUNE.md](docs/HISTORY-PRUNE.md) for what was removed, the effect
+on commit IDs, and how to re-sync an existing clone.
 
 ## Updater signing key
 
@@ -167,6 +178,19 @@ unresolved-package report. Every prerelease and stable release runs
 `npm run release:licenses`, which uses `licenses:cargo:strict` and fails until
 every dependency has a verified license notice.
 
+## Local git hooks
+
+`.githooks/` holds the pre-commit hook. The `prepare` script
+(`scripts/install-git-hooks.js`) sets `core.hooksPath` to `.githooks`. The repo's
+`.npmrc` sets `ignore-scripts=true`, so `npm ci` does not run `prepare`, and
+neither does `npm install`. Run the script by hand once per clone:
+
+```sh
+npm run prepare
+```
+
+The script does nothing when `CI` is set or outside a git checkout.
+
 ## Verify the toolchain
 
 ```sh
@@ -175,6 +199,9 @@ npm run prepare:rust-tests
 npm run test:all
 npx tauri build --no-bundle
 ```
+
+Use npm 12.2.1 or later (`engines.npm` and `packageManager` in `package.json`).
+`npm ci` does not install the git hooks; see [Local git hooks](#local-git-hooks).
 
 CI runs tests and checks only. It must never invoke `release:*` scripts or build
 release binaries; signed bundles are produced on isolated platform build VMs.
@@ -185,7 +212,12 @@ The normal `npm run release:win`, `release:mac`, and `release:linux:x64` entry
 points prepare locked dependencies, run the release-VM gate with GUI E2E
 skipped, remove old bundles, and create a commit- and environment-bound build
 session. The exact release commit must already have passed the complete
-`test:all` gate with E2E enabled in protected CI or in a clean proving checkout.
+`npm run test:all -- --require-clean-proof` gate with E2E enabled, on a clean
+proving checkout. Hosted CI runs the fast checks on push and pull request and
+the native E2E matrix only from a manual `workflow_dispatch`. Hosted `ci-gate`
+results do not block `release:*`: `release:[os]` runs `release:preflight`, which
+prints an "UNVERIFIED CI" warning when the ci-gate for the commit is missing or
+not green and then continues.
 
 If `npm run release:prepare` was run separately and completed successfully, use
 the matching `release:win:resume`, `release:mac:resume`, or
@@ -263,15 +295,17 @@ Commands:
 - `npm run build:msstore:win:x64` (or `:arm64`, `:win`): only the Store exe, no
   packaging.
 
-The top-level `build:msstore*` commands run `sync-version`, `licenses` and
-`prepare:sidecars` first. The exe is built with `tauri build --no-bundle` and `ROSI_DISTRIBUTION_CHANNEL=msstore`,
-which hides the in-app updater and "check for updates" menu item. The
-packaging script (`scripts/msstore-pack.js`) copies the exe, the three sidecars
-(`rosi-yt-dlp.exe`, `rosi-ffmpeg.exe`, `rosi-ffprobe.exe`) and the
-`bundle.resources` notices into a pack folder, renders
-`src-tauri/msstore-assets/AppxManifest.xml`, and runs `makeappx`. It refuses to
-pack when a sidecar is missing, is a development stub, or does not match the
-prepared sidecar manifest.
+The top-level `build:msstore*` commands run `sync-version`, `release:licenses`
+(the strict notice step) and `prepare:sidecars` first. The exe is built with
+`ROSI_DISTRIBUTION_CHANNEL=msstore` and no bundle, which hides the in-app updater
+and "check for updates" menu item. The packaging script (`scripts/msstore-pack.js`)
+copies the exe, the three sidecars (`rosi-yt-dlp.exe`, `rosi-ffmpeg.exe`,
+`rosi-ffprobe.exe`) and the `bundle.resources` notices into a pack folder,
+renders `src-tauri/msstore-assets/AppxManifest.xml`, and runs `makeappx`. It
+refuses to pack when a sidecar is missing, is a development stub, or does not
+match the prepared sidecar manifest. It also refuses an exe whose Cargo build
+records a channel other than `msstore` in rustc's dep-info, so the exe must be
+built by `npm run build:msstore:win`.
 
 Version rules:
 

@@ -4,7 +4,7 @@
 use crate::constants::{
     MAX_EXTRACT_TEXT_BYTES, MAX_QUEUE_SIZE, MAX_QUEUE_URL_BYTES, MAX_REJECTED_REPORTED,
 };
-use crate::coordinator::{self, Command, QueueCommand};
+use crate::coordinator::{self, Command, QueueCommand, RunTicket};
 use crate::downloader;
 use crate::ipc::{
     self, DownloadRequestOverrides, FalliblePayload, IpcError, IpcResult, JsonObject,
@@ -32,6 +32,12 @@ pub(crate) struct QueueState {
     pub(crate) running: bool,
     pub(crate) cancelled: bool,
     pub(crate) active_item_id: Option<String>,
+    /// The session the runner registered for the active item. Cancels target
+    /// it by id, so a cancel never reaches a session from a later run.
+    pub(crate) active_session: Option<u64>,
+    /// Advances each time a run starts. A cancel is applied only while the
+    /// epoch it was taken in is still current.
+    pub(crate) run_epoch: u64,
     pub(crate) runner_alive: bool,
     /// When the current run started. Progress weighting counts only items
     /// finished during this run, not results kept from earlier runs.
@@ -142,7 +148,7 @@ fn persist_queue_files(
     )
     .map_err(|error| format!("Queue file {} was not replaced: {error}", primary.display()))?;
     // The previous good generation is read before the primary is replaced.
-    let previous = previous_generation(primary, backup)?;
+    let previous = previous_generation(primary, backup);
     crate::fs_util::atomic_write(primary, &encoded).map_err(|error| {
         format!(
             "Could not atomically write queue file {}: {error}",
@@ -162,14 +168,19 @@ fn parses_as_list(raw: &str) -> bool {
 /// The newest good bytes on disk before this flush: the primary when it
 /// parses, else the existing backup when it parses. A blocked or unreadable
 /// backup is not a good generation.
-fn previous_generation(primary: &Path, backup: &Path) -> Result<Option<Vec<u8>>, String> {
-    let good_primary = crate::fs_util::read_bounded(primary, MAX_QUEUE_FILE_BYTES as u64)?
+fn previous_generation(primary: &Path, backup: &Path) -> Option<Vec<u8>> {
+    // The guard already refused unreadable or oversized files. Undecodable
+    // bytes in the primary are damaged and get replaced, so they are not a
+    // good generation here either.
+    let good_primary = crate::fs_util::read_bounded(primary, MAX_QUEUE_FILE_BYTES as u64)
+        .ok()
+        .flatten()
         .filter(|raw| parses_as_list(raw));
     let good_backup = crate::fs_util::read_bounded(backup, MAX_QUEUE_FILE_BYTES as u64)
         .ok()
         .flatten()
         .filter(|raw| parses_as_list(raw));
-    Ok(good_primary.or(good_backup).map(String::into_bytes))
+    good_primary.or(good_backup).map(String::into_bytes)
 }
 
 /// Every flush writes the backup, and a failed backup write fails the flush.
@@ -286,14 +297,35 @@ fn read_queue(path: &std::path::Path) -> Option<Vec<QueueItem>> {
     let mut used_ids = HashSet::new();
     let mut nonterminal = HashSet::new();
     let mut items = Vec::new();
+    let mut dropped = 0usize;
     for raw in list.iter().take(MAX_QUEUE_SIZE) {
         let Some(item) = normalize_item(raw, &mut used_ids) else {
+            dropped += 1;
             continue;
         };
         if item.status == QueueStatus::Pending && !nonterminal.insert(item.url.clone()) {
+            dropped += 1;
             continue;
         }
         items.push(item);
+    }
+    if dropped > 0 {
+        crate::logging::warn(&format!(
+            "Dropped {dropped} queue item(s) that failed validation on load."
+        ));
+        // The next save rewrites this file without the dropped records, so
+        // keep the original bytes first.
+        match crate::fs_util::copy_to_recovery(path, MAX_QUEUE_FILE_BYTES as u64) {
+            Ok(recovery) => crate::logging::warn(&format!(
+                "Queue file {} preserved at {} before it was rewritten.",
+                path.display(),
+                recovery.display()
+            )),
+            Err(error) => crate::logging::error(&format!(
+                "Could not preserve the original queue file {}: {error}",
+                path.display()
+            )),
+        }
     }
     Some(items)
 }
@@ -404,6 +436,7 @@ pub fn flush() -> Result<(), String> {
             .unwrap_or_else(|_| Err("Queue writer stopped before saving.".into())),
         Err(_) => Err("Queue writer is not running.".into()),
     };
+    crate::logging::flush();
     match result {
         Err(_)
             if crate::fs_util::is_newer_schema_file(&queue_path(), MAX_QUEUE_FILE_BYTES as u64) =>
@@ -537,8 +570,8 @@ pub(crate) fn apply_completion_in_state(
     end_run_if_drained(queue)
 }
 
-/// Ends a live run once no item is left pending or downloading. Called under
-/// the same lock as the completion, so a retry after this point sees the run
+/// Ends a live run once no item is left pending or downloading. Called in the
+/// same coordinator turn as the completion, so a retry after this point sees the run
 /// as over and leaves its item pending. The runner thread exits on its own.
 /// Returns true when this call ended the run.
 pub(crate) fn end_run_if_drained(queue: &mut QueueState) -> bool {
@@ -643,6 +676,21 @@ pub(crate) fn run_queue() {
         else {
             return;
         };
+        if crate::app_state::main_window().is_none() {
+            // Nothing can show this item's outcome, so the run stops here and
+            // the claimed item goes back to pending. Failing it would also fail
+            // every item after it, one claim at a time.
+            crate::logging::warn(
+                "Queue run paused: no main window is open. Pending items stay queued.",
+            );
+            let _ = coordinator::request(|reply| {
+                Command::Queue(QueueCommand::PauseRun {
+                    item_id: item.id.clone(),
+                    reply,
+                })
+            });
+            return;
+        }
         let request = resolve_request(&item);
         let resolved =
             crate::download_options::resolve_validated(&crate::settings::load(), request);
@@ -656,13 +704,6 @@ pub(crate) fn run_queue() {
         }) else {
             return;
         };
-        if crate::app_state::main_window().is_none() {
-            finish_item(
-                &item.id,
-                synthetic_completion(&item, &request, Outcome::Failed, "Window closed"),
-            );
-            continue;
-        }
         let (completion_sink, completions) = std::sync::mpsc::channel::<DownloadCompletion>();
         let started = loop {
             let wanted = coordinator::request(|reply| {
@@ -679,26 +720,30 @@ pub(crate) fn run_queue() {
                 // A manual download that was accepted just before the queue
                 // started still holds the slot. Wait for its finalization ack
                 // instead of failing this and every later item.
-                coordinator::await_finalized(Some(blocking));
+                // A queue cancel or stop ends this wait without the download.
+                coordinator::await_session_or_cancel(blocking);
                 continue;
             }
+            // Runs once the session is installed and before any process
+            // starts. A cancel that landed while the runner was starting
+            // applies to the session here.
+            let after_install = |session_id: u64| -> Option<bool> {
+                coordinator::request(|reply| {
+                    Command::Queue(QueueCommand::SessionStarted { session_id, reply })
+                })
+                .flatten()
+            };
             match downloader::start_download(
                 resolved.clone(),
                 Owner::Queue,
                 Some(progress.clone()),
                 completion_sink.clone(),
+                after_install,
             ) {
-                Ok(_session_id) => {
-                    // A cancel that landed while the session was starting
-                    // applies to it now, from this thread.
-                    if let Some(Some(notify)) = coordinator::request(|reply| {
-                        Command::Queue(QueueCommand::SessionStarted { reply })
-                    }) {
-                        downloader::cancel_active_session(notify);
-                    }
-                    break true;
-                }
-                Err(conflict) => coordinator::await_finalized(Some(conflict.session_id)),
+                Ok(_session_id) => break true,
+                // The conflict names the session holding the slot. This runner
+                // has no session of its own yet, so the wait cannot be on itself.
+                Err(conflict) => coordinator::await_session_or_cancel(conflict.session_id),
             }
         };
         // Once started, the coordinator holds the only remaining sender, so
@@ -707,8 +752,12 @@ pub(crate) fn run_queue() {
         if !started {
             // Cancelled or cleared before the download started: the runner owns
             // this item, so it records exactly one outcome for it.
-            let completion =
-                synthetic_completion(&item, &request, Outcome::Cancelled, "⏹️ Cancelled.");
+            let completion = synthetic_completion(
+                &item,
+                &request,
+                Outcome::Cancelled,
+                downloader::CANCELLED_STATUS,
+            );
             let recorded = coordinator::request(|reply| {
                 Command::Queue(QueueCommand::ItemUnstarted {
                     item_id: item.id.clone(),
@@ -722,8 +771,17 @@ pub(crate) fn run_queue() {
             }
             continue;
         }
-        if let Ok(completion) = completions.recv() {
-            finish_item(&item.id, completion);
+        match completions.recv() {
+            Ok(completion) => finish_item(&item.id, completion),
+            Err(_) => finish_item(
+                &item.id,
+                synthetic_completion(
+                    &item,
+                    &request,
+                    Outcome::Failed,
+                    "Download ended without a result.",
+                ),
+            ),
         }
     }
 }
@@ -1204,8 +1262,28 @@ pub fn extract_queue_urls(input: FalliblePayload<QueueTextInput>) -> IpcResult<E
     })
 }
 
-#[tauri::command(async)]
-pub fn add_to_queue(
+/// Runs a command body that reads settings, takes locks, or waits on the
+/// coordinator on the blocking pool, so the async runtime (which also drives
+/// the download proxy) never stalls on it.
+pub(crate) async fn run_blocking<T, F>(work: F) -> IpcResult<T>
+where
+    T: serde::Serialize + Send + 'static,
+    F: FnOnce() -> IpcResult<T> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|error| ipc::err(crate::ipc::INTERNAL_ERROR, error.to_string()))
+}
+
+#[tauri::command]
+pub async fn add_to_queue(
+    urls: FalliblePayload<QueueUrlsInput>,
+    options: Option<FalliblePayload<DownloadRequestOverrides>>,
+) -> IpcResult<AddResult> {
+    run_blocking(move || add_to_queue_blocking(urls, options)).await
+}
+
+fn add_to_queue_blocking(
     urls: FalliblePayload<QueueUrlsInput>,
     options: Option<FalliblePayload<DownloadRequestOverrides>>,
 ) -> IpcResult<AddResult> {
@@ -1213,6 +1291,12 @@ pub fn add_to_queue(
         FalliblePayload::Typed(urls) => urls.0,
         FalliblePayload::Invalid(_) => return ipc::err(VALIDATION_ERROR, "URLs must be an array."),
     };
+    if urls.len() > MAX_QUEUE_SIZE {
+        return ipc::err(
+            VALIDATION_ERROR,
+            format!("Queue limit reached (max {MAX_QUEUE_SIZE} items)."),
+        );
+    }
     let options = options
         .map(FalliblePayload::into_value)
         .unwrap_or(Value::Null);
@@ -1292,30 +1376,33 @@ fn typed_queue_item_id(id: FalliblePayload<String>) -> Result<String, IpcError> 
     validate_queue_item_id(&raw)
 }
 
-#[tauri::command(async)]
-pub fn remove_from_queue(id: FalliblePayload<String>) -> IpcResult<()> {
-    match typed_queue_item_id(id) {
+#[tauri::command]
+pub async fn remove_from_queue(id: FalliblePayload<String>) -> IpcResult<()> {
+    run_blocking(move || match typed_queue_item_id(id) {
         Ok(id) => coordinator::remove_item(id),
         Err(error) => ipc::from_error(error),
-    }
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn retry_queue_item(id: FalliblePayload<String>) -> IpcResult<()> {
-    match typed_queue_item_id(id) {
+#[tauri::command]
+pub async fn retry_queue_item(id: FalliblePayload<String>) -> IpcResult<()> {
+    run_blocking(move || match typed_queue_item_id(id) {
         Ok(id) => coordinator::retry_item(id),
         Err(error) => ipc::from_error(error),
-    }
+    })
+    .await
 }
 
-#[tauri::command(async)]
-pub fn reorder_queue_item(
+#[tauri::command]
+pub async fn reorder_queue_item(
     request: FalliblePayload<JsonObject<QueueReorderInput>>,
 ) -> IpcResult<()> {
-    match validate_queue_reorder(request) {
+    run_blocking(move || match validate_queue_reorder(request) {
         Ok((id, up)) => coordinator::reorder_item(id, up),
         Err(error) => ipc::from_error(error),
-    }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1326,7 +1413,7 @@ pub async fn clear_queue() -> IpcResult<()> {
 }
 
 fn clear_queue_blocking() -> IpcResult<()> {
-    let Some(was_running) =
+    let Some(ticket) =
         coordinator::request(|reply| Command::Queue(QueueCommand::ClearBegin { reply }))
     else {
         return ipc::err(
@@ -1334,10 +1421,10 @@ fn clear_queue_blocking() -> IpcResult<()> {
             "Queue coordinator is not running.",
         );
     };
-    if was_running {
+    if let Some(session) = ticket.session.filter(|_| ticket.running) {
         // Completes the running session synchronously; its result reaches the
         // runner, which records the cancelled outcome.
-        downloader::cancel_active_session(true);
+        downloader::cancel_owned_session_by_id(session, Owner::Queue, true);
     }
     match coordinator::request(|reply| Command::Queue(QueueCommand::ClearItems { reply })) {
         Some(()) => ipc::ok(()),
@@ -1350,15 +1437,16 @@ fn clear_queue_blocking() -> IpcResult<()> {
 
 /// Remove every completed, failed or cancelled item. Pending and active items
 /// stay, so this never interrupts a run.
-#[tauri::command(async)]
-pub fn clear_finished_queue() -> IpcResult<RemovedCount> {
-    match coordinator::clear_finished_items() {
+#[tauri::command]
+pub async fn clear_finished_queue() -> IpcResult<RemovedCount> {
+    run_blocking(|| match coordinator::clear_finished_items() {
         Some(removed) => ipc::ok(RemovedCount { removed }),
         None => ipc::err(
             crate::ipc::INTERNAL_ERROR,
             "Queue coordinator is not running.",
         ),
-    }
+    })
+    .await
 }
 
 #[derive(serde::Serialize)]
@@ -1367,14 +1455,20 @@ pub struct RemovedCount {
     pub(crate) removed: usize,
 }
 
-#[tauri::command(async)]
-pub fn get_queue() -> Vec<QueueItem> {
-    coordinator::items()
+#[tauri::command]
+pub async fn get_queue() -> Vec<QueueItem> {
+    match tauri::async_runtime::spawn_blocking(coordinator::items).await {
+        Ok(items) => items,
+        Err(error) => {
+            crate::logging::error(&format!("Failed to read the download queue: {error}"));
+            Vec::new()
+        }
+    }
 }
 
-#[tauri::command(async)]
-pub fn start_queue() -> IpcResult<Started> {
-    coordinator::start()
+#[tauri::command]
+pub async fn start_queue() -> IpcResult<Started> {
+    run_blocking(coordinator::start).await
 }
 
 #[derive(serde::Serialize)]
@@ -1392,18 +1486,23 @@ pub async fn cancel_queue() -> IpcResult<()> {
 }
 
 fn cancel_queue_blocking() -> IpcResult<()> {
-    let Some(active) =
-        coordinator::request(|reply| Command::Queue(QueueCommand::CancelBegin { reply }))
+    let Some(RunTicket {
+        epoch,
+        active_item,
+        session,
+        ..
+    }) = coordinator::request(|reply| Command::Queue(QueueCommand::CancelBegin { reply }))
     else {
         return ipc::err(
             crate::ipc::INTERNAL_ERROR,
             "Queue coordinator is not running.",
         );
     };
-    if active {
-        // Completes the running session synchronously; its result reaches the
-        // runner, which records the item's single cancelled outcome.
-        downloader::cancel_active_session(true);
+    if let Some(session) = session {
+        // Completes the session synchronously; its result reaches the runner,
+        // which records the item's single cancelled outcome. Targets the
+        // session by id, so a newer run's session is never cancelled here.
+        downloader::cancel_owned_session_by_id(session, Owner::Queue, true);
     }
     // A pending item belongs to no runner, so the handler records it here.
     let Some((_, items)) =
@@ -1421,25 +1520,31 @@ fn cancel_queue_blocking() -> IpcResult<()> {
             let request = resolve_request(item);
             (
                 item.id.clone(),
-                synthetic_completion(item, &request, Outcome::Cancelled, "⏹️ Cancelled."),
+                synthetic_completion(
+                    item,
+                    &request,
+                    Outcome::Cancelled,
+                    downloader::CANCELLED_STATUS,
+                ),
             )
         })
         .collect();
-    let records: Vec<DownloadCompletion> = completions
-        .iter()
-        .map(|(_, completion)| completion.clone())
-        .collect();
-    if coordinator::request(|reply| {
-        Command::Queue(QueueCommand::CancelApply { completions, reply })
-    })
-    .is_none()
-    {
+    let Some(applied) = coordinator::request(|reply| {
+        Command::Queue(QueueCommand::CancelApply {
+            epoch,
+            completions,
+            active: active_item,
+            reply,
+        })
+    }) else {
         return ipc::err(
             crate::ipc::INTERNAL_ERROR,
             "Queue coordinator is not running.",
         );
-    }
-    crate::activity::record_batch(&records);
+    };
+    // Only the items this cancel transitioned. A concurrent cancel, clear or
+    // remove that got to an item first has recorded it, or removed it.
+    crate::activity::record_batch(&applied);
     ipc::ok(())
 }
 

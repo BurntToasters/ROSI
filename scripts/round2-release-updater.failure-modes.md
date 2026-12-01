@@ -114,3 +114,35 @@ vendored updater install entry point and platform-safe cleanup ordering.
 30. A legitimate SquashFS image stores its root as an extended directory inode
     (SQUASHFS_LDIR_TYPE, value 8). Accept both standard and extended directory
     inode types after checking the root inode's file-backed metadata bounds.
+
+## Hosted CI gate and build-commit binding (release-safety repairs)
+
+31. `release:preflight` finds no `ci-gate` check run for HEAD, or the newest
+    run is queued, in progress, failed, cancelled, skipped, or from another
+    app. Warn with "UNVERIFIED CI" and continue. The hosted gate is advisory
+    for `release:[os]`; the source checks (branch, clean tree, pushed upstream,
+    `gh` auth, `zstd`) still stop the release.
+32. A GitHub API error while reading check runs also warns and continues. The
+    warning includes the error. Nothing in this path throws.
+33. `ROSI_RELEASE_ALLOW_UNVERIFIED_CI` is still read. When it is truthy,
+    preflight logs that it is no longer needed and changes nothing. A stable
+    release does not refuse it, because it has no effect. The variable is not
+    in `STABLE_FORBIDDEN_ENV`.
+34. A re-run of `ci-gate` fails after an earlier success on the same SHA. The
+    newest run decides. A later successful re-run passes.
+35. A build-record asset name does not map from a `SHA256SUMS-<key>.txt`
+    checksum name, or the key is not `[a-z0-9_-]+`. Reject it before writing.
+36. `gpg-sign` records a commit that is not a 40-character hex SHA. Reject it.
+    The record must hold the real build commit even when FORCE_UPLOAD bypasses
+    the draft target check.
+37. A build record is staged outside the release directory, is passed as an
+    artifact, or has a signature whose signed file is not vetted. Reject it in
+    `buildUploadList`.
+38. The draft is missing a `build-commit-<key>.json` or its `.asc` for any
+    required platform key. Fail the draft shape gate and name the asset.
+39. A build record is malformed JSON, lacks `commit`, names a platform that
+    does not match its file name, or records a commit other than the draft's
+    `target_commitish`. This includes records that are not required. Fail
+    and name the asset.
+40. The draft `target_commitish` is a branch name or otherwise not a 40-hex
+    SHA. Refuse the check instead of comparing loosely.

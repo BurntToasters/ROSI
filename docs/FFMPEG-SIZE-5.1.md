@@ -1,19 +1,26 @@
 # FFmpeg and package size for 5.1 (plan workstream C)
 
-## Decision (C0)
+## Decision (C0; plan decision 2)
 
-Pre-compressing ffmpeg and ffprobe on the release machines and unpacking them
-at first launch (plan items C1 to C5) is not done. Every package format ROSI
+Pre-compressing ffmpeg and ffprobe inside the bundle, and unpacking them at
+first launch (plan items C1 to C5), is not done. Every package format ROSI
 ships already compresses its payload, so a compressed sidecar archive leaves
 the DMG, AppImage, and Flatpak about the same size and makes the Windows NSIS
-installer and the macOS `.app.tar.zst` update larger. ROSI does the plan's
-alternative levers (C6) instead.
+installer and the macOS `.app.tar.zst` update larger. ROSI keeps the current
+packaging levers (C6): the ULMO DMG, the zstd long-window macOS updater, and the
+zstd AppImage payload. A trimmed or shared-library FFmpeg rebuild is deferred to
+5.1.x / 5.2.
 
-Measured 2026-11-06 with FFmpeg 9.0.2: Windows x64 `ffmpeg.exe` is 143.9 MB
-raw, 55 MB with gzip -6, and 43.8 MB with zstd -19, while the whole 5.0.2 NSIS
-installer is 63.7 MB because NSIS already compresses its full payload (about
-320 MB) as one solid LZMA stream. Published 5.0.2 sizes: universal DMG
-146.9 MB, AppImage 175.9 MB, Flatpak 99.3 MB.
+Measured 2026-11-30 on the checksum-pinned Windows x64 `ffmpeg.exe` (the file
+in `resources/ffmpeg/checksums.json`, 86,300,160 bytes): 30,559,970 bytes with
+gzip -6 and 23,379,830 bytes with zstd -19. The whole 5.0.2 NSIS installer is
+63.7 MB because NSIS already compresses its full payload (about 320 MB) as one
+solid LZMA stream. Published 5.0.2 sizes: universal DMG 146.9 MB, AppImage
+175.9 MB, Flatpak 99.3 MB.
+
+Earlier figures from 2026-11-06 (143.9 MB raw, 55 MB gzip, 43.8 MB zstd) came
+from a Windows x64 build that is not the checksum-pinned one. They are
+superseded by the measurement above.
 
 ## C6.1 AppImage zstd SquashFS
 
@@ -39,19 +46,36 @@ on a local build (report `e2e/artifacts/dmg-ulmo-report.json`). ULFO (LZFSE)
 saved under 1 MB, so ULMO is used. Signed and notarized release DMGs are proven
 by `release:mac:continue`.
 
+## C6.4 macOS updater archive (zstd long window)
+
+`scripts/pack-macos-updater-zst.js` repacks the macOS updater archive as zstd
+at level 19 with a 2^27-byte window (`ZSTD_WINDOW_LOG = 27`). The window must
+match `MACOS_ZSTD_WINDOW_LOG_MAX` in the vendored updater plugin. Size effect:
+not measured in this document.
+
 ## C6.3 Dropping ffprobe: not viable
 
 ffprobe is as large as ffmpeg on every platform (both are static builds of the
-same libraries), so removing it would halve the FFmpeg payload:
+same libraries), so removing it would halve the FFmpeg payload. Sizes are the
+checksum-pinned binaries in `resources/ffmpeg/checksums.json`, checked on
+2026-11-30:
 
 | Platform      | ffmpeg (bytes) | ffprobe (bytes) |
 | ------------- | -------------- | --------------- |
-| Windows x64   | 143,919,616    | 143,712,768     |
-| Windows arm64 | 77,086,208     | 76,920,320      |
-| macOS arm64   | 50,232,552     | 50,041,096      |
-| macOS x64     | 75,667,112     | 75,481,112      |
-| Linux x64     | 144,906,888    | 144,689,672     |
-| Linux arm64   | 106,962,112    | 106,765,504     |
+| Windows x64   | 86,300,160     | 86,099,456      |
+| Windows arm64 | 45,816,832     | 45,658,112      |
+| macOS arm64   | 50,514,776     | 50,306,776      |
+| macOS x64     | 76,536,536     | 76,350,544      |
+| Linux x64     | 78,073,184     | 77,860,128      |
+| Linux arm64   | 53,342,352     | 53,080,208      |
+
+The copies under `resources/ffmpeg/` on the 5.1.0 checkout do not match
+`checksums.json` for Windows x64, Windows arm64, and Linux x64 (their SHA-256
+values differ), and their sizes differ from the table. Only the macOS arm64
+copies match the pinned hashes. Re-fetch those targets from `FFMPEG_DL_SERVER`
+and verify them against `checksums.json` (see [build-setup.md](build-setup.md)),
+then re-measure before citing those rows. Do not regenerate `checksums.json` to
+match local files.
 
 Study method: E2E builds accept `ROSI_E2E_FFPROBE=log:<path>` (record every
 ffprobe call yt-dlp makes through ROSI's media-tool launcher) and
@@ -84,5 +108,7 @@ yt-dlp reads, which is fragile. ROSI keeps ffprobe.
 A lever that would shrink both tools without changing behavior is a shared
 library FFmpeg build (ffmpeg and ffprobe linking one copy of the libav
 libraries). It changes how the sidecars are built, signed, notarized, and
-located at runtime on all three platforms, so it is a separate decision and is
-not part of 5.1.0 unless chosen.
+located at runtime on all three platforms. It is deferred, together with a
+trimmed rebuild of `BurntToasters/ffmpeg-static-builds`, to 5.1.x / 5.2.
+Neither is part of 5.1.0. The 5.1.x / 5.2 scope is listed in
+[ROADMAP-5.1.md](ROADMAP-5.1.md), under "Deferred to 5.1.x".

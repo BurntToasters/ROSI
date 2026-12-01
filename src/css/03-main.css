@@ -1,7 +1,7 @@
 /* ── App shell: header / stage / footer, sized to the window ── */
 .main-content {
   width: 100%;
-  height: 100vh;
+  min-height: 0;
 }
 
 .app-shell {
@@ -11,7 +11,7 @@
 }
 
 .main-stage {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -21,6 +21,23 @@
   overflow-y: auto;
   overflow-x: hidden;
   overscroll-behavior: none;
+}
+
+.main-stage::-webkit-scrollbar {
+  width: var(--scrollbar-width);
+}
+
+.main-stage::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.main-stage::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 3px;
+}
+
+.main-stage::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
 }
 
 /* ── Top bar ── */
@@ -36,7 +53,6 @@
   backdrop-filter: blur(var(--blur-sm));
   border-bottom: 1px solid color-mix(in srgb, var(--border-default) 70%, transparent);
   box-shadow: 0 4px 16px var(--topbar-shadow-color);
-  -webkit-app-region: drag;
 }
 
 .top-bar > :first-child {
@@ -81,7 +97,6 @@
   display: flex;
   align-items: center;
   gap: var(--spacing-sm);
-  -webkit-app-region: no-drag;
 }
 
 .top-bar-links .btn {
@@ -102,7 +117,6 @@
   cursor: pointer;
   user-select: none;
   transition: var(--transition-fast);
-  -webkit-app-region: no-drag;
 }
 
 .flat-ui-toggle-wrap:hover {
@@ -147,6 +161,16 @@
     width var(--transition-fast);
 }
 
+/* Same light off track as the sidebar toggle, so the header toggle reaches 3:1. */
+:root[data-theme='light'] .flat-ui-toggle-wrap input:not(:checked) + .flat-ui-toggle-slider {
+  background: #7a8497;
+  border-color: #5b6578;
+}
+
+:root[data-theme='light'] .flat-ui-toggle-wrap input:not(:checked) + .flat-ui-toggle-slider::after {
+  background: linear-gradient(to bottom, #ffffff, #f4f6f9);
+}
+
 .flat-ui-toggle-wrap input:checked + .flat-ui-toggle-slider {
   background: var(--accent);
   border-color: var(--accent-dark);
@@ -155,7 +179,7 @@
 
 .flat-ui-toggle-wrap input:checked + .flat-ui-toggle-slider::after {
   transform: translateX(16px);
-  background: #ffffff;
+  background: var(--accent-contrast);
   box-shadow: none;
 }
 
@@ -267,6 +291,15 @@
   display: flex;
   align-items: center;
   min-height: var(--control-height);
+  /* Width of the in-field buttons, so long URLs stop before them. Preview is
+     about 5.5rem at the small text size; paste and clear are 26px squares
+     (--btn-h of btn--xs); two 0.3rem gaps; the 0.55rem inset from the right edge. */
+  --url-preview-width: 5.5rem;
+  --url-icon-btn-size: 26px;
+  --url-actions-width: calc(
+    var(--url-preview-width) + 2 * var(--url-icon-btn-size) + 2 * 0.3rem + 0.55rem +
+      var(--spacing-xs)
+  );
 }
 
 .url-icon {
@@ -295,7 +328,9 @@
 }
 
 .url-input-container input:focus {
-  outline: none;
+  /* Forced-colors mode drops box-shadow, so the transparent outline becomes visible there. */
+  outline: 2px solid transparent;
+  outline-offset: 4px;
   border-color: var(--accent);
   box-shadow:
     var(--well-shadow),
@@ -307,6 +342,17 @@
   box-shadow:
     var(--well-shadow),
     0 0 0 2px color-mix(in srgb, var(--url-valid-border) 20%, transparent);
+}
+
+/* The valid rule above has the same specificity as the focus rule and comes
+   after it, so the focus ring is restored here. */
+.url-input-container.is-valid input:focus {
+  outline: 2px solid transparent;
+  outline-offset: 4px;
+  border-color: var(--accent);
+  box-shadow:
+    var(--well-shadow),
+    0 0 0 4px var(--accent-subtle);
 }
 
 .url-input-container.is-invalid input {
@@ -333,11 +379,6 @@
   color: var(--text-secondary);
 }
 
-.preview-btn .loader-icon {
-  width: 14px;
-  height: 14px;
-}
-
 .download-btn {
   min-width: 168px;
 }
@@ -357,7 +398,7 @@
 .url-validation-message {
   margin-top: var(--spacing-xs);
   font-size: var(--text-sm);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .url-validation-message:empty {
@@ -365,16 +406,7 @@
 }
 
 .download-card.is-batch .url-validation-message {
-  color: var(--accent-light);
-}
-
-.loader-icon {
-  display: block;
-  flex-shrink: 0;
-  width: 20px;
-  height: 20px;
-  object-fit: contain;
-  animation: spin 1s linear infinite;
+  color: var(--accent-text);
 }
 
 @keyframes spin {
@@ -436,7 +468,7 @@
 
 .download-output-summary[data-state='error'],
 .download-output-summary[data-state='invalid-url'] {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 /* Download readiness hint: the reason and next action beside the Download button. */
@@ -450,14 +482,18 @@
 
 .download-readiness[data-tone='blocked'],
 .download-readiness[data-tone='error'] {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .download-readiness[data-tone='warning'] {
-  color: var(--warning);
+  color: var(--warning-text);
 }
 
-.download-readiness[hidden],
+/* The live region stays in the accessibility tree. Empty, it takes no space. */
+.download-readiness:empty {
+  margin: 0;
+}
+
 .download-folder-feedback[hidden] {
   display: none;
 }
@@ -509,6 +545,10 @@
   margin: 0.15rem 0 0;
   font-size: var(--text-xs);
   color: var(--text-muted);
+}
+
+.preset-status:empty {
+  display: none;
 }
 
 /* ── Custom formats (expands under the profile row) ── */
@@ -574,7 +614,7 @@
   margin: 0.4rem 0 0 0.8rem;
   font-size: var(--text-sm);
   line-height: 1.4;
-  color: var(--danger);
+  color: var(--danger-text);
   overflow-wrap: anywhere;
 }
 
@@ -798,7 +838,7 @@
   min-height: 1rem;
   margin: var(--spacing-xs) 0 0;
   font-size: var(--text-xs);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .playlist-scope-error:empty {
@@ -833,7 +873,8 @@
   display: flex;
   align-items: center;
   gap: var(--spacing-xs);
-  opacity: 0.3;
+  /* 0.3 left the inactive labels near 2:1; 0.65 keeps them at 4.5:1 or better. */
+  opacity: 0.65;
   transition: opacity var(--transition-normal);
 }
 
@@ -889,7 +930,7 @@
   font-size: var(--text-base);
   font-weight: var(--weight-semibold);
   font-variant-numeric: tabular-nums;
-  color: var(--accent-light);
+  color: var(--accent-text);
 }
 
 .progress-bar-wrapper {

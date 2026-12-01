@@ -3,8 +3,17 @@ import { api } from '../api';
 
 export const UI_MESSAGES = {
   options: {
-    profilePreview: (description: string) =>
-      `${description}. Enter a valid URL and choose a save location to check effective options.`,
+    // Names only the inputs still missing. The URL is always missing in this
+    // state; the location is missing when "Ask every time" is on.
+    profilePreview: (description: string, missingUrl: boolean, missingLocation: boolean) => {
+      const missing =
+        missingUrl && missingLocation
+          ? 'Enter a valid URL and choose a save location'
+          : missingLocation
+            ? 'Choose a save location'
+            : 'Enter a valid URL';
+      return `${description}. ${missing} to see what this download will use.`;
+    },
     // What each profile produces, shown before a URL exists to resolve it.
     profileDescriptions: {
       compatible:
@@ -16,35 +25,37 @@ export const UI_MESSAGES = {
       DownloadRequestOptions['profile'] & string,
       string | ((format: string) => string)
     >,
-    invalidUrl: 'Enter a valid http or https URL to check effective options.',
-    destination: 'Choose a save location before effective options can be checked.',
+    // Empty on purpose: the URL field message already explains the error.
+    invalidUrl: '',
+    destination: 'Choose a save location to see what this download will use.',
     formats: 'Select a video or audio format before checking custom options.',
-    playlist: 'Fix the playlist selection before checking effective options.',
-    resolving: 'Checking effective options…',
-    settingsSaving: 'Saving settings before checking effective options…',
+    playlist: 'Fix the playlist selection to see what this download will use.',
+    resolving: 'Checking what this download will use…',
+    settingsSaving: 'Saving settings before checking what this download will use…',
     settingsUnsaved:
-      'Settings are not saved. Retry the settings save before trusting the effective options preview.',
+      'Settings are not saved. Retry the settings save before trusting this preview.',
     unavailable:
-      'Effective options are unavailable. ROSI will validate them when the download starts.',
-    failed: (reason: string) => `Could not check effective options. ${reason}`,
-    result: (details: string) => `Effective options: ${details}`,
+      'What this download will use is unavailable. ROSI will check it when the download starts.',
+    failed: (reason: string) => `Could not check what this download will use. ${reason}`,
+    result: (details: string) => `This download will use: ${details}`,
     profiles: {
       compatible: 'Compatible',
-      'best-video': 'Best video',
-      audio: 'Audio only',
-      custom: 'Custom formats',
+      'best-video': 'Best Video',
+      audio: 'Audio Only',
+      custom: 'Custom Formats',
     } satisfies Record<DownloadRequestOptions['profile'] & string, string>,
   },
   settings: {
     saving: 'Saving settings…',
     saved: 'Settings saved.',
     saveFailed: 'Settings did not save. Your choices are still here; retry the save.',
-    conflict: 'Settings changed outside ROSI. Close ROSI and resolve that file before retrying.',
-    retry: 'Retry save',
-    resetTitle: (section: string) => `Reset ${section.toLowerCase()} settings?`,
+    // NEWER_VERSION case: a newer ROSI wrote the file, so no outside edit is implied.
+    newerVersion: 'A newer ROSI version saved these settings. Changes made here are not kept.',
+    retry: 'Retry Save',
+    resetTitle: (section: string) => `Reset ${section} Settings?`,
     resetMessage: (section: string) =>
       `${section} settings will return to their defaults. You can cancel without changing them.`,
-    resetConfirm: 'Reset section',
+    resetConfirm: 'Reset Section',
     resetCancel: 'Cancel',
     defaultsFailed: 'Could not load default settings. Nothing was reset.',
     resetSaved: 'Section restored to defaults.',
@@ -64,7 +75,7 @@ export const UI_MESSAGES = {
   },
   activity: {
     completed: 'Completed',
-    partial: 'Partially completed',
+    partial: 'Partially Completed',
     failed: 'Failed',
     cancelled: 'Cancelled',
     partialCount: (successes: number, total: number) =>
@@ -81,25 +92,25 @@ export const UI_MESSAGES = {
     resolveFailed: (reason: string) =>
       `${UI_MESSAGES.options.failed(reason)} Download still checks these options when it starts.`,
     runtimeCheckFailed:
-      "Couldn't check for Deno, so some YouTube downloads may fail. Open the install instructions, then restart ROSI to check again.",
+      'Could not check for Deno, so some YouTube downloads may fail. Open the install instructions, then restart ROSI to check again.',
   },
   wizard: {
     folderCancelled: 'No folder was chosen. Choose a folder or ask ROSI before each download.',
     folderFailed: 'ROSI could not open the folder picker. Try again or ask before each download.',
-    saveFailed: 'ROSI could not save setup. Your choices are still here; try Finish or Skip again.',
+    saveFailed: 'ROSI could not save setup. Your choices are still here; try Finish again.',
     defaultsFailed: 'ROSI could not load default settings, so setup was not skipped. Try again.',
     denoMissing: "Deno isn't installed. Some YouTube videos may not download until it is.",
     denoChecking: 'Checking for Deno…',
     denoInstalling: 'Installing Deno. This may take a moment…',
     denoInstalled: 'Deno is installed. YouTube downloads are fully supported.',
     denoInstalledRestart: 'Deno is installed. Restart ROSI after setup to use it.',
-    denoCheckFailed: "Couldn't check for Deno. Open the official install instructions for help.",
+    denoCheckFailed: 'Could not check for Deno. Open the official install instructions for help.',
     denoInstallFailed: (reason: string) => `Automatic install failed: ${reason}`,
     flatpakRuntime:
       'This Flatpak build includes its own JavaScript runtime. YouTube downloads are fully supported.',
-    installInstructions: 'Open install instructions',
+    installInstructions: 'Open Install Instructions',
     installDeno: 'Install Deno',
-    denoCheckUnavailableTitle: 'Deno check unavailable',
+    denoCheckUnavailableTitle: 'Deno Check Unavailable',
     later: 'Later',
   },
 } as const;
@@ -162,8 +173,8 @@ function renderReadinessHint() {
   const hint = document.getElementById('downloadReadiness');
   if (!(hint instanceof HTMLElement)) return;
   const next = currentReadinessHint();
+  // The region stays rendered so that text set later is announced. Empty text collapses it.
   hint.textContent = next?.text ?? '';
-  hint.hidden = !next;
   if (next) hint.dataset.tone = next.tone;
   else delete hint.dataset.tone;
 }
@@ -181,7 +192,9 @@ function formatResolvedOptions(options: DownloadRequestOptions) {
   if (options.presetName) details.push(`Preset: ${options.presetName}`);
   if (options.videoFormat) details.push(`Video ${options.videoFormat}`);
   if (options.audioFormat) details.push(`Audio ${options.audioFormat}`);
-  if (options.audioOutputFormat) details.push(options.audioOutputFormat.toUpperCase());
+  if (profile === 'audio' && options.audioOutputFormat) {
+    details.push(options.audioOutputFormat.toUpperCase());
+  }
   if (options.convertEnabled && options.convertFormat) {
     details.push(`Convert to ${options.convertFormat.toUpperCase()}`);
   }
@@ -205,12 +218,25 @@ export function configureEffectiveOptionsRequestBuilder(builder: EffectiveOption
   refreshEffectiveOptionsSummary();
 }
 
+/**
+ * Whether a save location must be chosen before a download. The profile preview
+ * is built before a URL exists, so it reads the "Ask every time" control, which
+ * mirrors settings.askDownloadLocation.
+ */
+function locationAskedFor(): boolean {
+  const toggle = document.getElementById('askDownloadLocationToggle');
+  return toggle instanceof HTMLInputElement && toggle.checked;
+}
+
 export function refreshEffectiveOptionsSummary(force = false) {
   const summary = document.getElementById('downloadOutputSummary');
   if (!(summary instanceof HTMLElement)) return;
 
   const readiness = requestBuilder();
-  const key = JSON.stringify(readiness);
+  // The location flag is not part of the readiness object, so it joins the key here.
+  const key =
+    JSON.stringify(readiness) +
+    (readiness.state === 'profile-preview' ? `|location:${locationAskedFor()}` : '');
   if (!force && key === lastRequestKey) return;
   lastRequestKey = key;
   requestGeneration += 1;
@@ -237,7 +263,9 @@ export function refreshEffectiveOptionsSummary(force = false) {
     const text =
       readiness.state === 'profile-preview'
         ? UI_MESSAGES.options.profilePreview(
-            describeProfileOutput(readiness.profile, readiness.audioFormat)
+            describeProfileOutput(readiness.profile, readiness.audioFormat),
+            true,
+            locationAskedFor()
           )
         : messages[readiness.state];
     setSummaryState(summary, readiness.state, text);
@@ -250,12 +278,6 @@ export function refreshEffectiveOptionsSummary(force = false) {
     if (JSON.stringify(requestBuilder()) !== key) {
       lastRequestKey = null;
       refreshEffectiveOptionsSummary();
-      return;
-    }
-    if (typeof api.resolveDownloadOptions !== 'function') {
-      if (generation === requestGeneration) {
-        setSummaryState(summary, 'unavailable', UI_MESSAGES.options.unavailable);
-      }
       return;
     }
     void api.resolveDownloadOptions(readiness.request).then(

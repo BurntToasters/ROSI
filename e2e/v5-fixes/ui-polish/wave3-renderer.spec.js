@@ -1,0 +1,1508 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { browser } from "@wdio/globals";
+import {
+  activityFor,
+  api,
+  clickById,
+  clickModalButton,
+  reloadRenderer,
+  restoreBridge,
+  setControl,
+  waitFor,
+  waitForAppReady,
+  waitForBackendSetting,
+  waitForModal,
+} from "../../helpers/ui.js";
+import { processesMatching, waitForNoProcess } from "../../helpers/host.js";
+import { REPO_ROOT } from "../../helpers/profile.js";
+
+// Failure modes are numbered in wave3-renderer.failure-modes.md. Each check
+// lists the rows it covers. Every wait polls a state the renderer or the
+// backend sets. A fixed pause appears only where a negative must hold for a
+// window, and the case that uses it says so.
+
+const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
+const DOWNLOADS = process.env.ROSI_E2E_DOWNLOADS;
+const TERMINAL = ["completed", "failed", "cancelled"];
+const REQUEST_BASE_KEYS = ["url", "outputPath"];
+const PRESET_PER_URL_KEYS = ["videoFormat", "audioFormat", "playlist"];
+const NOTICE_BODY = /^(\d+) completed, (\d+) failed\.$/;
+
+const stamp = new Date()
+  .toISOString()
+  .replaceAll(":", "-")
+  .replaceAll(".", "-");
+const artifactDir = path.join(
+  REPO_ROOT,
+  "e2e",
+  "artifacts",
+  "v5-fixes-ui-polish",
+  `${stamp}-wave3-renderer-${process.pid}`,
+);
+const reportPath = path.join(artifactDir, "report.json");
+const report = {
+  suite: "v5-fixes-ui-polish-wave3-renderer",
+  startedAt: new Date().toISOString(),
+  platform: process.platform,
+  arch: process.arch,
+  runtime: { node: process.version },
+  source: null,
+  checks: [],
+};
+
+let originalSettings = null;
+
+const sha256 = (value) =>
+  crypto.createHash("sha256").update(value).digest("hex");
+
+// Source identity for this report: HEAD, a hash of the tracked diff, and the
+// hash of each untracked file. Enough to tell which working tree produced it.
+function sourceIdentity() {
+  const head = execFileSync("git", ["rev-parse", "HEAD"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+  }).trim();
+  const diff = execFileSync("git", ["diff", "HEAD", "--binary"], {
+    cwd: REPO_ROOT,
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  const untracked = execFileSync(
+    "git",
+    ["ls-files", "--others", "--exclude-standard"],
+    { cwd: REPO_ROOT, encoding: "utf8" },
+  )
+    .split("\n")
+    .filter(Boolean)
+    .sort();
+  return {
+    head,
+    workingTree:
+      diff.length === 0 && untracked.length === 0 ? "clean" : "dirty",
+    dirtyPatchSha256: sha256(diff),
+    untrackedFiles: untracked.map((file) => ({
+      path: file,
+      sha256: sha256(fs.readFileSync(path.join(REPO_ROOT, file))),
+    })),
+  };
+}
+
+function writeReport() {
+  fs.mkdirSync(artifactDir, { recursive: true });
+  const contents = `${JSON.stringify(report, null, 2)}\n`;
+  const temporaryPath = `${reportPath}.tmp`;
+  fs.writeFileSync(temporaryPath, contents);
+  fs.renameSync(temporaryPath, reportPath);
+  fs.writeFileSync(
+    `${reportPath}.sha256`,
+    `${sha256(contents)}  report.json\n`,
+  );
+}
+
+// One check per E2E case. `failureModes` names the rows of
+// wave3-renderer.failure-modes.md that the case exercises.
+async function scenario(name, failureModes, body) {
+  try {
+    const details = await body();
+    report.checks.push({
+      name,
+      failureModes,
+      status: "passed",
+      invariantPassed: true,
+      ...details,
+    });
+    writeReport();
+  } catch (error) {
+    report.checks.push({
+      name,
+      failureModes,
+      status: "failed",
+      invariantPassed: false,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+    writeReport();
+    throw error;
+  }
+}
+
+// ── Settings, page state, and bridge wrappers ───────────────────────────────
+
+// Saves a settings patch through the real backend, then reloads the renderer
+// so its controls show the saved values.
+// The download profile decides advancedOptions (only "custom" enables the format
+// pickers), so every scenario sets the profile and the flag together.
+async function applySettings(patch) {
+  const current = await api("getSettings");
+  const saved = await api("saveSettings", {
+    ...current,
+    downloadMode: "compatible",
+    bestQuality: false,
+    audioOnly: false,
+    advancedOptions: false,
+    ...patch,
+  });
+  assert.equal(saved.ok, true, `saveSettings failed: ${JSON.stringify(saved)}`);
+  await reloadRenderer();
+}
+
+// A folder under the E2E downloads directory. The backend only accepts folders
+// inside the profile's home or an allowed volume, and this one always is.
+function scratchFolder() {
+  assert.ok(DOWNLOADS, "ROSI_E2E_DOWNLOADS is not set");
+  const folder = path.join(DOWNLOADS, "wave3-renderer");
+  fs.mkdirSync(folder, { recursive: true });
+  return folder;
+}
+
+// Sets the URL field the way typing does: value, then an input event.
+async function setUrl(value) {
+  await browser.execute((next) => {
+    const input = document.getElementById("url");
+    input.value = next;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, value);
+}
+
+async function waitForButtonReady(message) {
+  await waitFor(
+    () => {
+      const button = document.getElementById("downloadBtn");
+      return (
+        Boolean(button) &&
+        !button.disabled &&
+        !button.classList.contains("loading")
+      );
+    },
+    message,
+    15_000,
+  );
+}
+
+// Types the URL and presses Download, as a user does.
+async function startDownloadUi(url) {
+  await setUrl(url);
+  await waitForButtonReady("Download button was not ready for the URL");
+  await clickById("downloadBtn");
+}
+
+// Replaces one bridge method in the page. With `value` (even null) the call is
+// answered with it and never reaches the backend. Without it, the real method
+// runs. Every call's arguments are recorded under `window.__wave3.calls`.
+async function wrapBridge(name, ...answer) {
+  await browser.execute(
+    (method, answering, fake) => {
+      const bridge = window.__ROSI_E2E__.api;
+      const state = (window.__wave3 ??= { originals: {}, calls: {} });
+      if (!(method in state.originals))
+        state.originals[method] = bridge[method];
+      state.calls[method] = [];
+      const original = state.originals[method];
+      bridge[method] = (...args) => {
+        state.calls[method].push(JSON.parse(JSON.stringify(args)));
+        if (!answering) return original.apply(bridge, args);
+        return Promise.resolve(fake);
+      };
+    },
+    name,
+    answer.length > 0,
+    answer.length > 0 ? answer[0] : null,
+  );
+}
+
+// Arguments of each recorded call of one wrapped method, oldest first.
+async function bridgeCalls(name) {
+  return browser.execute(
+    (method) => window.__wave3?.calls?.[method] ?? [],
+    name,
+  );
+}
+
+// Puts every wrapped bridge method back and drops the page state. A held
+// reply is released first, so no renderer promise waits forever.
+async function restoreWrappers() {
+  await browser.execute(() => {
+    const state = window.__wave3;
+    if (state?.held) state.held.release();
+    if (state) {
+      for (const [method, original] of Object.entries(state.originals)) {
+        window.__ROSI_E2E__.api[method] = original;
+      }
+    }
+    delete window.__wave3;
+  });
+  await restoreBridge();
+}
+
+async function waitForToast(text, message) {
+  await waitFor(
+    (wanted) =>
+      [...document.querySelectorAll(".toast-message")].some((element) =>
+        element.textContent.includes(wanted),
+      ),
+    message,
+    15_000,
+    text,
+  );
+}
+
+// ── Preset helpers ──────────────────────────────────────────────────────────
+
+async function presetPopoverState() {
+  return browser.execute(() => {
+    const popover = document.getElementById("presetPopover");
+    return {
+      open: popover ? !popover.hidden : false,
+      status: document.getElementById("presetStatus")?.textContent ?? "",
+      focusInside: popover?.contains(document.activeElement) === true,
+      focusedId: document.activeElement?.id ?? null,
+    };
+  });
+}
+
+async function openPresetPopover() {
+  const state = await presetPopoverState();
+  if (!state.open) await clickById("presetMenuBtn");
+  await waitFor(
+    () => !document.getElementById("presetPopover")?.hidden,
+    "the preset popover did not open",
+    5_000,
+  );
+}
+
+// Saves the current controls as a preset and returns its id.
+async function saveCurrentPreset(name) {
+  await openPresetPopover();
+  await browser.execute((value) => {
+    const input = document.getElementById("presetNameInput");
+    input.value = value;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, name);
+  await clickById("savePresetBtn");
+  await waitFor(
+    (wanted) => document.getElementById("presetStatus")?.textContent === wanted,
+    `preset "${name}" was not saved`,
+    15_000,
+    `Saved ${name}.`,
+  );
+  const settings = await api("getSettings");
+  const preset = settings.downloadPresets.find((entry) => entry.name === name);
+  assert.ok(preset, `saved preset "${name}" is missing from settings`);
+  return preset.id;
+}
+
+// ── Queue helpers ───────────────────────────────────────────────────────────
+
+async function resetQueue() {
+  await browser.waitUntil(
+    async () => {
+      if ((await api("getQueue")).length === 0) return true;
+      await api("cancelQueue");
+      await api("clearQueue");
+      return (await api("getQueue")).length === 0;
+    },
+    {
+      timeout: 90_000,
+      interval: 300,
+      timeoutMsg: "the queue did not reset to empty",
+    },
+  );
+}
+
+async function addAndStartQueue(urls) {
+  const added = await api("addToQueue", urls);
+  assert.equal(added.ok, true, `addToQueue failed: ${JSON.stringify(added)}`);
+  assert.equal(added.data.added, urls.length, "not every URL was queued");
+  const started = await api("startQueue");
+  assert.equal(
+    started.ok,
+    true,
+    `startQueue failed: ${JSON.stringify(started)}`,
+  );
+}
+
+// ── Shortcut helpers ────────────────────────────────────────────────────────
+
+// Dispatches the keydown a platform modifier with Caps Lock would produce:
+// the letter arrives upper case and the modifier is the platform one.
+async function pressShortcut(letter) {
+  await browser.execute((key) => {
+    const mac = navigator.platform.toLowerCase().includes("mac");
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", {
+        key,
+        metaKey: mac,
+        ctrlKey: !mac,
+        bubbles: true,
+        cancelable: true,
+      }),
+    );
+  }, letter);
+}
+
+async function sidebarOpen() {
+  return browser.execute(
+    () =>
+      document.getElementById("sidebar")?.classList.contains("open") === true,
+  );
+}
+
+async function setSidebar(open) {
+  if ((await sidebarOpen()) === open) return;
+  await clickById(open ? "settingsBtn" : "closeSidebar");
+  await waitFor(
+    (want) =>
+      (document.getElementById("sidebar")?.classList.contains("open") ===
+        true) ===
+      want,
+    `the settings sidebar did not ${open ? "open" : "close"}`,
+    10_000,
+    open,
+  );
+}
+
+// ── Spec ────────────────────────────────────────────────────────────────────
+
+describe("ROSI Wave 3 renderer and UI fixes", () => {
+  before(async () => {
+    assert.ok(DOWNLOADS, "ROSI_E2E_DOWNLOADS is not set");
+    await waitForAppReady();
+    report.source = sourceIdentity();
+    originalSettings = await api("getSettings");
+    writeReport();
+  });
+
+  after(async () => {
+    await restoreWrappers().catch(() => {});
+    if (originalSettings) {
+      const restored = await api("saveSettings", originalSettings).catch(
+        (error) => ({ ok: false, error: { message: String(error) } }),
+      );
+      report.settingsRestored = restored.ok === true;
+    }
+    await reloadRenderer().catch(() => {});
+    report.completedAt = new Date().toISOString();
+    report.passed = report.checks.filter(
+      (check) => check.status === "passed",
+    ).length;
+    report.failed = report.checks.filter(
+      (check) => check.status === "failed",
+    ).length;
+    report.result =
+      report.failed === 0 && report.checks.length > 0 ? "passed" : "failed";
+    writeReport();
+  });
+
+  // E-H1: the stale start's stop names that start's session and no other.
+  it("stops only the stale cancelled start's session while a newer download runs", async () =>
+    scenario("wave3-stale-stop-is-scoped", [1, 2, 3, 4], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      await resetQueue();
+      await applySettings({
+        advancedOptions: false,
+        askDownloadLocation: false,
+        downloadFolder: scratchFolder(),
+      });
+
+      const firstNeedle = "wave3-stale-first";
+      const secondNeedle = "wave3-stale-second";
+      const firstUrl = `${MEDIA}/slow.mp4?ui=${firstNeedle}`;
+      const secondUrl = `${MEDIA}/slow.mp4?ui=${secondNeedle}`;
+
+      // The first start's reply is held. The backend starts that session when
+      // the call goes through, so the session exists while the reply waits.
+      await browser.execute(() => {
+        const bridge = window.__ROSI_E2E__.api;
+        const state = (window.__wave3 ??= { originals: {}, calls: {} });
+        state.originals.downloadVideo = bridge.downloadVideo;
+        state.originals.cancelDownload = bridge.cancelDownload;
+        state.calls.cancelDownload = [];
+        state.replies = [];
+        state.holdNext = true;
+        state.held = null;
+        bridge.downloadVideo = (request) => {
+          const started = state.originals.downloadVideo.call(bridge, request);
+          if (!state.holdNext) return started;
+          state.holdNext = false;
+          return new Promise((resolve, reject) => {
+            state.held = {
+              release: () => {
+                state.held = null;
+                started.then((reply) => {
+                  state.replies.push(reply);
+                  resolve(reply);
+                }, reject);
+              },
+            };
+          });
+        };
+        bridge.cancelDownload = (...args) => {
+          state.calls.cancelDownload.push([args[0] ?? null]);
+          return state.originals.cancelDownload.apply(bridge, args);
+        };
+      });
+
+      await startDownloadUi(firstUrl);
+      await waitFor(
+        () => Boolean(window.__wave3?.held),
+        "the first start never reached the held reply",
+        30_000,
+      );
+      // Cancel while the first start's reply is still pending. No session id
+      // is known yet, so no stop may be sent.
+      await clickById("downloadBtn");
+      await waitFor(
+        () =>
+          !document
+            .getElementById("downloadBtn")
+            ?.classList.contains("loading"),
+        "cancelling the pending start left the Download button loading",
+        10_000,
+      );
+      assert.equal(
+        (await bridgeCalls("cancelDownload")).length,
+        0,
+        "a stop was sent while the start reply was still pending",
+      );
+
+      // The newer download starts while the first start is still held.
+      await startDownloadUi(secondUrl);
+      await browser.waitUntil(
+        async () => processesMatching(secondNeedle).length > 0,
+        {
+          timeout: 60_000,
+          interval: 250,
+          timeoutMsg: "the newer download never started",
+        },
+      );
+
+      // Release the stale reply. The renderer stops only that reply's session.
+      await browser.execute(() => window.__wave3.held.release());
+      await waitFor(
+        () => window.__wave3.replies.length === 1,
+        "the held start reply never arrived",
+        30_000,
+      );
+      const staleReply = await browser.execute(() => window.__wave3.replies[0]);
+      assert.equal(staleReply.ok, true, "the held start was refused");
+      assert.equal(
+        staleReply.data.started,
+        true,
+        "the held start did not start",
+      );
+      const staleSession = staleReply.data.sessionId;
+      assert.equal(
+        typeof staleSession,
+        "number",
+        "the held start replied without a session id",
+      );
+
+      await browser.waitUntil(
+        async () => (await bridgeCalls("cancelDownload")).length === 1,
+        {
+          timeout: 30_000,
+          interval: 100,
+          timeoutMsg: "the stale start's stop was never sent",
+        },
+      );
+      const stops = await bridgeCalls("cancelDownload");
+      assert.deepEqual(
+        stops,
+        [[staleSession]],
+        "the stale stop did not name the stale start's own session",
+      );
+
+      await browser.waitUntil(
+        async () =>
+          (await activityFor(firstUrl)).some(
+            (entry) => entry.outcome === "cancelled",
+          ),
+        {
+          timeout: 60_000,
+          interval: 250,
+          timeoutMsg: "the stale session never ended as cancelled",
+        },
+      );
+      await waitForNoProcess(
+        firstNeedle,
+        "the stale session's yt-dlp survived",
+        {
+          timeout: 30_000,
+          interval: 250,
+        },
+      );
+
+      // The newer download must still be live and still shown as in progress.
+      assert.ok(
+        processesMatching(secondNeedle).length > 0,
+        "the newer download stopped when the stale start was cancelled",
+      );
+      assert.equal(
+        await browser.execute(() =>
+          document
+            .getElementById("progress-container")
+            ?.classList.contains("visible"),
+        ),
+        true,
+        "the newer download's progress bar closed",
+      );
+      assert.equal(
+        (await activityFor(secondUrl)).some(
+          (entry) => entry.outcome === "cancelled",
+        ),
+        false,
+        "the newer download was recorded as cancelled",
+      );
+
+      // Stop the newer download the way a user would, then wait for it to end.
+      await clickById("downloadBtn");
+      await waitForNoProcess(
+        secondNeedle,
+        "the newer download survived cleanup",
+        {
+          timeout: 60_000,
+          interval: 250,
+        },
+      );
+      await restoreWrappers();
+      return {
+        staleSession,
+        stopsSent: stops.length,
+        newerLiveAfterStaleStop: true,
+      };
+    }));
+
+  // E-H2: the request carries the preset id and the keys the user chose.
+  it("sends a preset id with only the keys the user chose", async () =>
+    scenario("wave3-preset-request-shape", [5, 6, 7], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      await resetQueue();
+      await applySettings({
+        advancedOptions: false,
+        askDownloadLocation: false,
+        downloadFolder: scratchFolder(),
+        embedMetadata: false,
+      });
+      const presetId = await saveCurrentPreset("Wave3 Request Shape");
+      await setControl("downloadPresetSelect", presetId);
+      await waitFor(
+        () =>
+          document
+            .getElementById("presetStatus")
+            ?.textContent.includes("selected for the next download"),
+        "selecting the preset did not confirm the selection",
+        5_000,
+      );
+
+      const refusal = {
+        ok: false,
+        error: { code: "STUB", message: "wave3 stub start refusal" },
+      };
+      const url = `${MEDIA}/clip-one.mp4?ui=wave3-preset-shape`;
+
+      // Selected but not applied: the preset id and the per-URL keys only.
+      await wrapBridge("downloadVideo", refusal);
+      await startDownloadUi(url);
+      await browser.waitUntil(
+        async () => (await bridgeCalls("downloadVideo")).length === 1,
+        {
+          timeout: 15_000,
+          interval: 100,
+          timeoutMsg: "the unapplied preset download never reached the bridge",
+        },
+      );
+      const [[unapplied]] = await bridgeCalls("downloadVideo");
+      const unappliedExtra = Object.keys(unapplied).filter(
+        (key) =>
+          ![...REQUEST_BASE_KEYS, "presetId", ...PRESET_PER_URL_KEYS].includes(
+            key,
+          ),
+      );
+      assert.deepEqual(
+        unappliedExtra,
+        [],
+        `unapplied preset sent option keys: ${unappliedExtra.join(", ")}`,
+      );
+      assert.equal(unapplied.presetId, presetId, "presetId was not sent");
+      await waitForToast(
+        "wave3 stub start refusal",
+        "the refusal was not shown",
+      );
+      await waitForButtonReady("Download did not settle after the refusal");
+
+      // Applied and not edited: the preset id and the URL fields, nothing else.
+      await clickById("applyPresetBtn");
+      await waitFor(
+        () =>
+          document
+            .getElementById("presetStatus")
+            ?.textContent.startsWith("Applied "),
+        "Apply did not confirm the preset",
+        20_000,
+      );
+      await wrapBridge("downloadVideo", refusal);
+      await startDownloadUi(url);
+      await browser.waitUntil(
+        async () => (await bridgeCalls("downloadVideo")).length === 1,
+        {
+          timeout: 15_000,
+          interval: 100,
+          timeoutMsg: "the applied preset download never reached the bridge",
+        },
+      );
+      const [[applied]] = await bridgeCalls("downloadVideo");
+      const appliedKeys = Object.keys(applied).sort();
+      assert.deepEqual(
+        appliedKeys.filter((key) => !REQUEST_BASE_KEYS.includes(key)),
+        ["presetId"],
+        `applied preset sent more than its id: ${appliedKeys.join(", ")}`,
+      );
+      await waitForToast(
+        "wave3 stub start refusal",
+        "the applied refusal was not shown",
+      );
+      await waitForButtonReady(
+        "Download did not settle after the applied refusal",
+      );
+
+      // Applied, then one control edited: the preset id and that key only.
+      const embedBefore = (await api("getSettings")).embedMetadata === true;
+      await setControl("embedMetadataToggle", !embedBefore);
+      await wrapBridge("downloadVideo", refusal);
+      await startDownloadUi(url);
+      await browser.waitUntil(
+        async () => (await bridgeCalls("downloadVideo")).length === 1,
+        {
+          timeout: 15_000,
+          interval: 100,
+          timeoutMsg: "the edited preset download never reached the bridge",
+        },
+      );
+      const [[edited]] = await bridgeCalls("downloadVideo");
+      const editedKeys = Object.keys(edited)
+        .filter((key) => !REQUEST_BASE_KEYS.includes(key))
+        .sort();
+      assert.deepEqual(
+        editedKeys,
+        ["embedMetadata", "presetId"],
+        `edited preset sent ${editedKeys.join(", ")}`,
+      );
+      await restoreWrappers();
+      return {
+        unappliedKeys: Object.keys(unapplied).sort(),
+        appliedKeys,
+        editedKeys,
+      };
+    }));
+
+  // E-H2: deleting a preset keeps the popover open with its status and focus.
+  it("keeps the preset popover open with its status and focus after a delete", async () =>
+    scenario("wave3-preset-delete-keeps-popover", [8, 9], async () => {
+      await applySettings({ advancedOptions: false });
+      const name = "Wave3 Delete Target";
+      const presetId = await saveCurrentPreset(name);
+      await setControl("downloadPresetSelect", presetId);
+      await clickById("deletePresetBtn");
+      await waitForModal("Delete Preset?", { timeout: 10_000 });
+      await clickModalButton("Delete");
+      await waitFor(
+        () =>
+          document
+            .getElementById("presetStatus")
+            ?.textContent.startsWith("Deleted "),
+        "the delete did not confirm in the popover status",
+        15_000,
+      );
+      const after = await presetPopoverState();
+      assert.equal(after.open, true, "the delete closed the preset popover");
+      assert.equal(
+        after.status,
+        `Deleted ${name}.`,
+        "the delete status changed",
+      );
+      // The confirm dialog restores focus to the Delete button after it closes,
+      // so the focus check waits for the renderer's fallback to move it.
+      await waitFor(
+        () => {
+          const popover = document.getElementById("presetPopover");
+          return (
+            Boolean(popover) &&
+            !popover.hidden &&
+            popover.contains(document.activeElement)
+          );
+        },
+        "focus did not stay inside the preset popover after the delete",
+        5_000,
+      );
+      const focused = await presetPopoverState();
+      assert.notEqual(
+        focused.focusedId,
+        "deletePresetBtn",
+        "focus stayed on the disabled Delete button",
+      );
+      const settings = await api("getSettings");
+      assert.equal(
+        settings.downloadPresets.some((entry) => entry.id === presetId),
+        false,
+        "the deleted preset is still saved",
+      );
+      return { presetStatus: after.status, focusedId: focused.focusedId };
+    }));
+
+  // E-H4: the saved folder survives toggling Ask Every Time.
+  it("leaves the saved download folder alone when Ask Every Time is toggled", async () =>
+    scenario("wave3-ask-every-time-keeps-folder", [10], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      const folder = scratchFolder();
+      await applySettings({
+        advancedOptions: false,
+        askDownloadLocation: false,
+        downloadFolder: folder,
+      });
+      await setUrl(`${MEDIA}/clip-one.mp4?ui=wave3-ask-folder`);
+
+      await setControl("askDownloadLocationToggle", true);
+      await waitForBackendSetting(
+        "askDownloadLocation",
+        true,
+        "Ask Every Time did not save",
+      );
+      assert.equal(
+        (await api("getSettings")).downloadFolder,
+        folder,
+        "turning Ask Every Time on changed the saved folder",
+      );
+
+      await setControl("askDownloadLocationToggle", false);
+      await waitForBackendSetting(
+        "askDownloadLocation",
+        false,
+        "Ask Every Time did not switch off",
+      );
+      const finalSettings = await api("getSettings");
+      assert.equal(
+        finalSettings.downloadFolder,
+        folder,
+        "turning Ask Every Time off changed the saved folder",
+      );
+      return { savedFolderUnchanged: finalSettings.downloadFolder === folder };
+    }));
+
+  // E-H5: the summary follows a format choice and a cleared URL.
+  it("refreshes the effective-options summary on a format change and a cleared URL", async () =>
+    scenario("wave3-summary-refreshes", [11, 12], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      await applySettings({
+        downloadMode: "custom",
+        advancedOptions: true,
+        askDownloadLocation: false,
+        downloadFolder: scratchFolder(),
+      });
+      await wrapBridge("resolveDownloadOptions");
+      const url = `${MEDIA}/clip-one.mp4?ui=wave3-summary`;
+      await setUrl(url);
+      await clickById("fetchFormatsBtn");
+      // The lookup first adds a placeholder and then the real entries, so wait
+      // for a real entry and for the lookup button to go idle.
+      await waitFor(
+        () =>
+          !document
+            .getElementById("fetchFormatsBtn")
+            ?.classList.contains("loading") &&
+          [...document.querySelectorAll("#videoFormat option")].some(
+            (option) => option.value !== "",
+          ),
+        "the format lookup did not fill the video list",
+        90_000,
+      );
+      // With the custom profile and no format chosen, the summary waits in
+      // "formats". It must leave "resolving" once the lookup has filled the lists.
+      await waitFor(
+        () =>
+          !["resolving", ""].includes(
+            document.getElementById("downloadOutputSummary")?.dataset.state ??
+              "",
+          ),
+        "the summary never settled on the URL",
+        60_000,
+      );
+
+      // Choose an entry that differs from the current one, so the change
+      // alters the readiness key. A synthetic entry covers a one-option list.
+      const chosen = await browser.execute(() => {
+        const select = document.getElementById("videoFormat");
+        let option = [...select.options].find(
+          (candidate) =>
+            candidate.value !== "" && candidate.value !== select.value,
+        );
+        if (!option) {
+          option = new Option("ID: wave3-probe", "wave3-probe");
+          select.add(option);
+        }
+        select.value = option.value;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        return option.value;
+      });
+      try {
+        await browser.waitUntil(
+          async () =>
+            (await bridgeCalls("resolveDownloadOptions")).some(
+              ([request]) => request.videoFormat === chosen,
+            ),
+          {
+            timeout: 20_000,
+            interval: 100,
+            timeoutMsg: "the format change did not request a refreshed summary",
+          },
+        );
+      } catch (error) {
+        // Record what the summary saw, so a missing request can be told apart
+        // from a request that carried another format.
+        const seen = await browser.execute(() => ({
+          chosen: document.getElementById("videoFormat").value,
+          state: document.getElementById("downloadOutputSummary")?.dataset
+            .state,
+          summary: document.getElementById("downloadOutputSummary")
+            ?.textContent,
+          readiness: document.getElementById("downloadReadiness")?.textContent,
+          url: document.getElementById("url").value,
+        }));
+        const calls = await bridgeCalls("resolveDownloadOptions");
+        throw new Error(
+          `${error.message}; seen=${JSON.stringify(seen)}; resolveCalls=${JSON.stringify(calls.slice(-3))}`,
+        );
+      }
+      await waitFor(
+        () =>
+          ["resolved", "error"].includes(
+            document.getElementById("downloadOutputSummary")?.dataset.state ??
+              "",
+          ),
+        "the summary did not settle after the format change",
+        30_000,
+      );
+      const beforeClear = await browser.execute(
+        () => document.getElementById("downloadOutputSummary")?.dataset.state,
+      );
+      const resolvesBeforeClear = (await bridgeCalls("resolveDownloadOptions"))
+        .length;
+
+      await clickById("clearUrl");
+      await waitFor(
+        () =>
+          document.getElementById("downloadOutputSummary")?.dataset.state ===
+            "profile-preview" && document.getElementById("url").value === "",
+        "clearing the URL left the resolved summary on screen",
+        10_000,
+      );
+      assert.equal(
+        (await bridgeCalls("resolveDownloadOptions")).length,
+        resolvesBeforeClear,
+        "clearing the URL requested options for an empty URL",
+      );
+      await restoreWrappers();
+      return { chosenFormat: chosen, stateBeforeClear: beforeClear };
+    }));
+
+  // E-H8: a failed wizard skip releases the wizard, and a retry can finish it.
+  it("releases the setup wizard after a failed skip so a retry can close it", async () =>
+    scenario("wave3-wizard-save-failure-recovers", [15], async () => {
+      await applySettings({ firstLaunch: true, denoReminderDismissed: false });
+      await waitFor(
+        () =>
+          document.getElementById("setup-wizard")?.classList.contains("active"),
+        "setup wizard did not open",
+        20_000,
+      );
+      await wrapBridge("saveSettings", {
+        ok: false,
+        error: { code: "STUB", message: "wave3 stub save failure" },
+      });
+      await clickById("wizard-skip");
+      await waitFor(
+        () => {
+          const error = document.getElementById("wizard-error");
+          return Boolean(error) && !error.hidden;
+        },
+        "a failed skip did not show the wizard error",
+        15_000,
+      );
+      const during = await browser.execute(() => ({
+        active: document
+          .getElementById("setup-wizard")
+          .classList.contains("active"),
+        nextEnabled: !document.getElementById("wizard-next").disabled,
+        skipEnabled: !document.getElementById("wizard-skip").disabled,
+      }));
+      assert.equal(
+        during.active,
+        true,
+        "the wizard closed after a failed save",
+      );
+      assert.equal(
+        during.nextEnabled,
+        true,
+        "Next stayed disabled after a failed skip",
+      );
+      assert.equal(
+        during.skipEnabled,
+        true,
+        "Skip stayed disabled after a failed skip",
+      );
+
+      await restoreWrappers();
+      await clickById("wizard-skip");
+      await waitFor(
+        () =>
+          !document
+            .getElementById("setup-wizard")
+            ?.classList.contains("active"),
+        "a retried skip did not close the wizard",
+        20_000,
+      );
+      return { wizardOpenAfterFailure: during.active, retryClosed: true };
+    }));
+
+  // E-H8: a newer settings file refuses a download that would read stale settings.
+  it("refuses a download while a newer ROSI owns the settings file", async () =>
+    scenario("wave3-newer-version-refuses-download", [16], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      await applySettings({
+        advancedOptions: false,
+        askDownloadLocation: false,
+        downloadFolder: scratchFolder(),
+      });
+      const url = `${MEDIA}/clip-one.mp4?ui=wave3-newer-version`;
+      await setUrl(url);
+      await wrapBridge("saveSettings", {
+        ok: false,
+        error: {
+          code: "NEWER_VERSION",
+          message: "A newer ROSI version saved this file.",
+        },
+      });
+      await wrapBridge("downloadVideo", {
+        ok: false,
+        error: { code: "STUB", message: "download reached the backend" },
+      });
+      // A change makes the next download flush settings, which the stub refuses.
+      const embedNow = (await api("getSettings")).embedMetadata === true;
+      await setControl("embedMetadataToggle", !embedNow);
+      await browser.waitUntil(
+        async () => (await bridgeCalls("saveSettings")).length >= 1,
+        {
+          timeout: 15_000,
+          interval: 100,
+          timeoutMsg: "the changed setting was never saved",
+        },
+      );
+      await startDownloadUi(url);
+      await waitForToast(
+        "Could not save download settings.",
+        "the refused download did not explain why it stopped",
+      );
+      const downloadCalls = (await bridgeCalls("downloadVideo")).length;
+      assert.equal(
+        downloadCalls,
+        0,
+        "a download reached the backend while a newer ROSI owned settings",
+      );
+      await restoreWrappers();
+      await applySettings({});
+      return { downloadCalls };
+    }));
+
+  // Queue: a refused Clear leaves the running queue to drain into one notice
+  // with real counts, never "0 completed, 0 failed.".
+  it("reports real counts when a refused Clear is followed by a drained queue", async () =>
+    scenario("wave3-queue-complete-after-failed-clear", [17], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      await resetQueue();
+      await applySettings({
+        notifications: true,
+        advancedOptions: false,
+        askDownloadLocation: false,
+        downloadFolder: scratchFolder(),
+      });
+      await wrapBridge("showNotification", null);
+      await wrapBridge("clearQueue", {
+        ok: false,
+        error: { code: "STUB", message: "wave3 stub clear refusal" },
+      });
+
+      // Press Clear and confirm it the moment an item shows progress, so the
+      // confirm is the running-queue one. Both steps run in the page.
+      await browser.execute(() => {
+        window.__wave3.clearArmed = false;
+        window.__wave3.clearClicked = undefined;
+        const observer = new MutationObserver(() => {
+          if (window.__wave3.clearArmed) return;
+          if (!document.querySelector(".queue-item-progress")) return;
+          window.__wave3.clearArmed = true;
+          observer.disconnect();
+          document.getElementById("clearQueueBtn").click();
+          window.__wave3.clearMessage =
+            document.getElementById("modal-message")?.textContent ?? "";
+          const confirm = [
+            ...document.querySelectorAll("#modal-buttons button"),
+          ].find((button) => button.textContent.trim() === "Clear");
+          window.__wave3.clearClicked = Boolean(confirm);
+          confirm?.click();
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+      });
+
+      const urls = [
+        `${MEDIA}/clip-one.mp4?ui=wave3-drain-a`,
+        `${MEDIA}/clip-two.mp4?ui=wave3-drain-b`,
+      ];
+      await addAndStartQueue(urls);
+      await waitFor(
+        () => window.__wave3.clearClicked !== undefined,
+        "the Clear confirm was never reached while an item downloaded",
+        60_000,
+      );
+      const clearClicked = await browser.execute(
+        () => window.__wave3.clearClicked,
+      );
+      const clearMessage = await browser.execute(
+        () => window.__wave3.clearMessage,
+      );
+      assert.equal(clearClicked, true, "the Clear confirm did not open");
+      assert.match(
+        clearMessage,
+        /current download will be stopped too/,
+        "the Clear confirm was not the running-queue confirm",
+      );
+      await waitForToast(
+        "wave3 stub clear refusal",
+        "the refused Clear was not reported",
+      );
+
+      // Put the real Clear back. The queue keeps running either way.
+      await wrapBridge("clearQueue");
+      await browser.waitUntil(
+        async () =>
+          (await bridgeCalls("showNotification")).some(
+            ([notice]) => notice?.title === "Queue Complete",
+          ),
+        {
+          timeout: 180_000,
+          interval: 250,
+          timeoutMsg: "the drained queue never sent Queue Complete",
+        },
+      );
+      await browser.waitUntil(
+        async () =>
+          (await api("getQueue")).every((item) =>
+            TERMINAL.includes(item.status),
+          ),
+        {
+          timeout: 60_000,
+          interval: 250,
+          timeoutMsg: "the drained queue still had unfinished items",
+        },
+      );
+      const notices = (await bridgeCalls("showNotification"))
+        .map(([notice]) => notice)
+        .filter((notice) => notice?.title === "Queue Complete");
+      assert.equal(
+        notices.length,
+        1,
+        "Queue Complete was not sent exactly once",
+      );
+      const match = NOTICE_BODY.exec(notices[0].body ?? "");
+      assert.ok(
+        match,
+        `Queue Complete body is not counted: ${notices[0].body}`,
+      );
+      assert.notEqual(
+        notices[0].body,
+        "0 completed, 0 failed.",
+        "Queue Complete reported zero outcomes for a drained run",
+      );
+      const completed = Number(match[1]);
+      const failed = Number(match[2]);
+      assert.equal(
+        completed + failed,
+        urls.length,
+        "the counts do not cover both items",
+      );
+      await restoreWrappers();
+      return { body: notices[0].body, completed, failed };
+    }));
+
+  // Shortcuts: Caps Lock delivers upper-case letters, and the sidebar blocks Cmd/Ctrl+F.
+  it("runs Cmd/Ctrl+D and Cmd/Ctrl+F with Caps Lock, and ignores Cmd/Ctrl+F with the sidebar open", async () =>
+    scenario("wave3-shortcuts-caps-lock", [18, 19], async () => {
+      await applySettings({});
+      await browser.execute(() => document.activeElement?.blur?.());
+      await pressShortcut("D");
+      await waitForModal("Restart Application", { timeout: 10_000 });
+      await clickModalButton("Cancel");
+      await waitForModal(false, { timeout: 10_000 });
+
+      await browser.execute(() =>
+        document.getElementById("downloadBtn").focus(),
+      );
+      await pressShortcut("F");
+      await waitFor(
+        () => document.activeElement?.id === "url",
+        "Cmd/Ctrl+F with Caps Lock did not focus the URL field",
+        5_000,
+      );
+      const selected = await browser.execute(() => {
+        const input = document.getElementById("url");
+        return (
+          input.selectionStart === 0 &&
+          input.selectionEnd === input.value.length
+        );
+      });
+      assert.equal(
+        selected,
+        true,
+        "Cmd/Ctrl+F did not select the URL field's text",
+      );
+
+      await setSidebar(true);
+      await browser.execute(() =>
+        document.getElementById("settingsSearch").focus(),
+      );
+      await pressShortcut("F");
+      const focusWithSidebar = await browser.execute(
+        () => document.activeElement?.id ?? null,
+      );
+      assert.notEqual(
+        focusWithSidebar,
+        "url",
+        "Cmd/Ctrl+F moved focus to the URL field while the sidebar was open",
+      );
+      await setSidebar(false);
+      return { capsLockDelivered: true, focusWithSidebar };
+    }));
+
+  // A11y: the header and footer sit outside main, and every chrome region goes
+  // inert under a modal, including the skip link.
+  it("keeps the header, footer, and skip link inert under a modal", async () =>
+    scenario("wave3-a11y-regions", [20, 21], async () => {
+      const layout = await browser.execute(() => ({
+        topBarOutsideMain:
+          document.querySelector(".top-bar") !== null &&
+          document.querySelector(".top-bar").closest("#main-content") === null,
+        footerOutsideMain:
+          document.querySelector(".main-footer") !== null &&
+          document.querySelector(".main-footer").closest("#main-content") ===
+            null,
+      }));
+      assert.equal(
+        layout.topBarOutsideMain,
+        true,
+        "the header sits inside main",
+      );
+      assert.equal(
+        layout.footerOutsideMain,
+        true,
+        "the footer sits inside main",
+      );
+
+      const regions = [".skip-link", ".top-bar", ".main-footer"];
+      const readRegions = () =>
+        browser.execute(
+          (selectors) =>
+            selectors.map((selector) => {
+              const element = document.querySelector(selector);
+              return {
+                selector,
+                present: element !== null,
+                inert: element?.inert === true,
+                ariaHidden: element?.getAttribute("aria-hidden") ?? null,
+              };
+            }),
+          regions,
+        );
+
+      await pressShortcut("D");
+      await waitForModal("Restart Application", { timeout: 10_000 });
+      const underModal = await readRegions();
+      for (const region of underModal) {
+        assert.equal(region.present, true, `${region.selector} is missing`);
+        assert.equal(
+          region.inert,
+          true,
+          `${region.selector} is not inert under a modal`,
+        );
+        // The skip link is only made inert; the header and footer also hide from AT.
+        if (region.selector !== ".skip-link") {
+          assert.equal(
+            region.ariaHidden,
+            "true",
+            `${region.selector} is not aria-hidden under a modal`,
+          );
+        }
+      }
+      await clickModalButton("Cancel");
+      await waitForModal(false, { timeout: 10_000 });
+      const afterModal = await readRegions();
+      for (const region of afterModal) {
+        assert.equal(
+          region.inert,
+          false,
+          `${region.selector} stayed inert after the modal`,
+        );
+      }
+      return { underModal, afterModal };
+    }));
+
+  // A11y: the download readiness line is one persistent status region.
+  it("keeps #downloadReadiness as one status region whose text changes", async () =>
+    scenario("wave3-a11y-readiness-status", [22], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      await applySettings({
+        advancedOptions: false,
+        askDownloadLocation: false,
+        downloadFolder: scratchFolder(),
+      });
+      await setUrl(`${MEDIA}/clip-one.mp4?ui=wave3-readiness`);
+      await browser.execute(() => {
+        window.__wave3Readiness = document.getElementById("downloadReadiness");
+      });
+
+      await setControl("askDownloadLocationToggle", true);
+      await waitFor(
+        () =>
+          document
+            .getElementById("downloadReadiness")
+            ?.textContent.includes("will ask where to save"),
+        "readiness did not say ROSI will ask where to save",
+        15_000,
+      );
+      await setControl("askDownloadLocationToggle", false);
+      await waitFor(
+        () => document.getElementById("downloadReadiness")?.textContent === "",
+        "readiness text did not clear once a folder was set",
+        15_000,
+      );
+      const region = await browser.execute(() => {
+        const element = document.getElementById("downloadReadiness");
+        return {
+          sameNode: element === window.__wave3Readiness,
+          role: element?.getAttribute("role") ?? null,
+          connected: element?.isConnected === true,
+        };
+      });
+      assert.equal(region.sameNode, true, "#downloadReadiness was replaced");
+      assert.equal(
+        region.role,
+        "status",
+        "#downloadReadiness lost role=status",
+      );
+      assert.equal(region.connected, true, "#downloadReadiness left the page");
+      return region;
+    }));
+
+  // A11y: every settings section keeps one inner wrapper for the grid accordion.
+  it("gives every settings section one inner wrapper", async () =>
+    scenario("wave3-a11y-section-inner", [24], async () => {
+      const sections = await browser.execute(() =>
+        [...document.querySelectorAll(".settings-section")].map(
+          (section) =>
+            section.querySelectorAll(".settings-section-inner").length,
+        ),
+      );
+      assert.equal(
+        sections.length,
+        5,
+        `expected 5 settings sections, found ${sections.length}`,
+      );
+      assert.deepEqual(
+        sections,
+        [1, 1, 1, 1, 1],
+        `each section needs one .settings-section-inner: ${sections.join(",")}`,
+      );
+      return { sectionInnerCounts: sections };
+    }));
+
+  // A11y: a control the platform hides is not searchable. Expected to fail on
+  // macOS until the search ignores hidden descendants (see Unfinished).
+  it("does not match platform-hidden settings rows in search", async () =>
+    scenario("wave3-a11y-settings-search", [23], async () => {
+      const platform = await api("getAppPlatform");
+      await setSidebar(true);
+      let status = "";
+      try {
+        await browser.execute(() => {
+          const input = document.getElementById("settingsSearch");
+          input.value = "NVENC";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        status = await browser.execute(
+          () =>
+            document.getElementById("settingsSearchStatus")?.textContent ?? "",
+        );
+        // Which searchable rows still contain the hidden option's label.
+        const matchedRows = await browser.execute(() => ({
+          gpuTypeHidden: document
+            .getElementById("gpuTypeContainer")
+            ?.classList.contains("hidden"),
+          visibleRowsWithLabel: [...document.querySelectorAll(".setting-row")]
+            .filter(
+              (row) =>
+                !row.classList.contains("search-hidden") &&
+                row.textContent.toLowerCase().includes("nvenc"),
+            )
+            .map(
+              (row) =>
+                row
+                  .closest(".settings-section")
+                  ?.querySelector(".settings-section-title")?.textContent ??
+                "?",
+            ),
+        }));
+        report.observations = {
+          ...(report.observations ?? {}),
+          settingsSearchNvenc: { platform, status, ...matchedRows },
+        };
+        writeReport();
+        if (platform === "darwin") {
+          assert.equal(
+            status,
+            "No settings match your search.",
+            `a platform-hidden GPU row matched on macOS: "${status}"`,
+          );
+        } else {
+          assert.match(
+            status,
+            /section matches? your search/,
+            `search reported "${status}"`,
+          );
+        }
+      } finally {
+        await browser.execute(() => {
+          const input = document.getElementById("settingsSearch");
+          input.value = "";
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+        await setSidebar(false);
+      }
+      return { platform, searchStatus: status };
+    }));
+
+  // A11y: the Flat UI state reaches the licenses frame without reopening it.
+  it("mirrors Flat UI into the licenses frame as it changes", async () =>
+    scenario("wave3-a11y-licenses-flat-ui", [26], async () => {
+      const original = await browser.execute(
+        () => document.getElementById("flatUiToggle").checked,
+      );
+      const frameFlat = () =>
+        browser.execute(() => {
+          const root =
+            document.getElementById("licenses-frame")?.contentDocument
+              ?.documentElement;
+          return root ? root.dataset.flatUi === "true" : null;
+        });
+      await setControl("flatUiToggle", !original);
+      await waitFor(
+        (wanted) => {
+          const root =
+            document.getElementById("licenses-frame")?.contentDocument
+              ?.documentElement;
+          return root ? (root.dataset.flatUi === "true") === wanted : false;
+        },
+        "the licenses frame did not follow Flat UI on",
+        10_000,
+        !original,
+      );
+      const changed = await frameFlat();
+      await setControl("flatUiToggle", original);
+      await waitFor(
+        (wanted) => {
+          const root =
+            document.getElementById("licenses-frame")?.contentDocument
+              ?.documentElement;
+          return root ? (root.dataset.flatUi === "true") === wanted : false;
+        },
+        "the licenses frame did not follow Flat UI back",
+        10_000,
+        original,
+      );
+      return { flatWhenToggledOn: changed, flatRestored: original };
+    }));
+
+  // A11y: queue progress updates in place, one node per row.
+  it("updates a queue progress row in place across progress ticks", async () =>
+    scenario("wave3-queue-progress-node", [25], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      await resetQueue();
+      const slow = `${MEDIA}/slow.mp4?ui=wave3-progress-node`;
+      await addAndStartQueue([slow]);
+      await browser.waitUntil(
+        async () =>
+          (await api("getQueue")).some(
+            (item) => item.url === slow && item.status === "downloading",
+          ),
+        {
+          timeout: 60_000,
+          interval: 250,
+          timeoutMsg: "the queued item never started downloading",
+        },
+      );
+      await waitFor(
+        () => Boolean(document.querySelector(".queue-item-progress")),
+        "the queue row never showed progress",
+        30_000,
+      );
+      const snapshot = () =>
+        browser.execute(() => {
+          const row = document.querySelector(".queue-item-progress");
+          return [
+            row?.querySelector(".queue-item-progress-percent")?.textContent ??
+              "",
+            row?.querySelector(".queue-item-progress-details")?.textContent ??
+              "",
+          ].join("|");
+        });
+      await browser.execute(() => {
+        document.querySelector(".queue-item-progress").dataset.wave3Probe = "1";
+      });
+      const first = await snapshot();
+      await browser.waitUntil(async () => (await snapshot()) !== first, {
+        timeout: 60_000,
+        interval: 250,
+        timeoutMsg: "the queue row never received a progress tick",
+      });
+      const sameNode = await browser.execute(() => {
+        const rows = document.querySelectorAll(".queue-item-progress");
+        return {
+          count: rows.length,
+          tagged: rows[0]?.dataset.wave3Probe === "1",
+        };
+      });
+      assert.equal(
+        sameNode.count,
+        1,
+        "the progress row was rebuilt as a new element",
+      );
+      assert.equal(
+        sameNode.tagged,
+        true,
+        "the progress row node changed across ticks",
+      );
+
+      await api("cancelQueue");
+      await browser.waitUntil(
+        async () =>
+          (await api("getQueue")).every((item) =>
+            TERMINAL.includes(item.status),
+          ),
+        {
+          timeout: 60_000,
+          interval: 250,
+          timeoutMsg: "the cancelled queue did not reach a terminal state",
+        },
+      );
+      await resetQueue();
+      return { progressTickObserved: true, rowsAfterTicks: sameNode.count };
+    }));
+});

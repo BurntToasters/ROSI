@@ -23,6 +23,17 @@ const ROOT = path.resolve(__dirname, "..");
 const ASSETS_DIR = path.join(ROOT, "assets");
 const MANIFEST_PATH = path.join(ASSETS_DIR, "ytdlp-checksums.json");
 const TAURI_CONF_PATH = path.join(ROOT, "src-tauri", "tauri.conf.json");
+const FLATPAK_MANIFEST_PATH = path.join(ROOT, "run.rosie.rosi.yml");
+
+// Lines the Flatpak manifest must contain (compared after trimming) so the
+// yt-dlp notice and the manifest's bundled license both reach
+// /app/share/rosi/licenses/yt-dlp/. The license name is read from the manifest
+// at build time, so these lines do not change on a yt-dlp bump.
+const FLATPAK_LICENSE_LINES = [
+  "install -Dm644 assets/YT-DLP-NOTICES.txt /app/share/rosi/licenses/yt-dlp/YT-DLP-NOTICES.txt",
+  `ytdlp_license="$(node -p 'require("./assets/ytdlp-checksums.json").license.file')"`,
+  'install -Dm644 "assets/$ytdlp_license" "/app/share/rosi/licenses/yt-dlp/$ytdlp_license"',
+];
 
 // All per-platform yt-dlp binaries ROSI can ship (mirrors fetch-ytdlp.cjs).
 const BINARY_NAMES = [
@@ -43,13 +54,38 @@ function sha256(filePath) {
 }
 
 /**
- * @param {{assetsDir?: string, manifestPath?: string, tauriConfPath?: string}} [paths]
+ * @param {string} flatpakPath
+ * @param {string[]} errors
+ */
+function verifyFlatpakLicenseInstall(flatpakPath, errors) {
+  if (!fs.existsSync(flatpakPath)) {
+    errors.push(`Flatpak manifest not found: ${flatpakPath}`);
+    return;
+  }
+  const lines = fs
+    .readFileSync(flatpakPath, "utf8")
+    .split(/\r?\n/u)
+    // Drop indentation and a YAML list marker ("- ") before comparing.
+    .map((line) => line.trim().replace(/^- /u, ""));
+  for (const expected of FLATPAK_LICENSE_LINES) {
+    if (!lines.includes(expected)) {
+      errors.push(
+        `run.rosie.rosi.yml does not install the yt-dlp licenses: missing line "${expected}"`,
+      );
+    }
+  }
+}
+
+/**
+ * @param {{assetsDir?: string, manifestPath?: string, tauriConfPath?: string, flatpakManifestPath?: string}} [paths]
  * @returns {{errors: string[], warnings: string[], verified: string[]}}
  */
 function verifyAssets(paths = {}) {
   const assetsDir = paths.assetsDir || ASSETS_DIR;
   const manifestPath = paths.manifestPath || MANIFEST_PATH;
   const tauriConfPath = paths.tauriConfPath || TAURI_CONF_PATH;
+  const flatpakManifestPath =
+    paths.flatpakManifestPath || FLATPAK_MANIFEST_PATH;
   const errors = [];
   const warnings = [];
   const verified = [];
@@ -136,6 +172,8 @@ function verifyAssets(paths = {}) {
       );
     }
   }
+
+  verifyFlatpakLicenseInstall(flatpakManifestPath, errors);
 
   return { errors, warnings, verified };
 }

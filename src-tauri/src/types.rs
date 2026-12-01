@@ -335,6 +335,11 @@ pub struct JobProgressEvent {
     pub speed_bytes_per_second: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<f64>,
+    /// Whether this session's effective settings add a merge phase. The
+    /// renderer plans its phase display from these, not from global settings.
+    pub expect_merge: bool,
+    /// Whether this session's effective settings add a convert phase.
+    pub expect_convert: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -583,12 +588,28 @@ pub struct QueueProgress {
     pub queue_item_id: Option<String>,
 }
 
+/// Who started an update check. A manual check comes from the user's Check
+/// button; a background check is the startup check or one the updater started
+/// itself (a channel change, or a recheck after a download or install).
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum CheckOrigin {
+    Manual,
+    Background,
+}
+
 /// Pushed on `updater-status`. Every variant is produced by `updater.rs`.
+/// `origin` tags the events of a feed check; `Error` carries it only when the
+/// error came from a check, and is `null` for download and install errors.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "status", rename_all = "kebab-case")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub enum UpdaterStatusEvent {
-    Checking,
+    #[serde(rename_all = "camelCase")]
+    Checking {
+        origin: CheckOrigin,
+    },
     #[serde(rename_all = "camelCase")]
     Available {
         candidate_id: u64,
@@ -597,15 +618,19 @@ pub enum UpdaterStatusEvent {
         is_beta: bool,
         /// Flatpak builds read the feed; the update is taken from the release page.
         manual_install: bool,
+        origin: CheckOrigin,
     },
     #[serde(rename_all = "camelCase")]
     NotAvailable {
         version: String,
         is_beta: bool,
+        origin: CheckOrigin,
     },
+    #[serde(rename_all = "camelCase")]
     Error {
         message: String,
         kind: UpdaterErrorKind,
+        origin: Option<CheckOrigin>,
     },
     Cancelled,
     #[serde(rename_all = "camelCase")]
@@ -640,6 +665,8 @@ pub struct UpdaterProgressEvent {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub enum CheckRefusalReason {
     DevMode,
+    /// Another update action (a download, an install) holds the updater.
+    Busy,
     Message,
 }
 
@@ -769,6 +796,7 @@ mod ts_bindings {
             NotificationInput::decl(&cfg),
             QueueReorderInput::decl(&cfg),
             UpdaterStatusEvent::decl(&cfg),
+            CheckOrigin::decl(&cfg),
             UpdaterErrorKind::decl(&cfg),
             UpdaterProgressEvent::decl(&cfg),
             CheckRefusalReason::decl(&cfg),

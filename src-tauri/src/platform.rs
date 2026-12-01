@@ -29,11 +29,6 @@ pub fn distribution_channel() -> &'static str {
     }
 }
 
-#[tauri::command]
-pub fn get_distribution_channel() -> &'static str {
-    distribution_channel()
-}
-
 #[cfg(target_os = "macos")]
 fn is_rosetta_translated() -> bool {
     let mut ret: libc::c_int = 0;
@@ -56,7 +51,6 @@ fn is_rosetta_translated() -> bool {
     false
 }
 
-#[tauri::command]
 pub fn get_beta_updater_target() -> String {
     use tauri::utils::config::BundleType;
 
@@ -92,7 +86,6 @@ pub fn get_beta_updater_target() -> String {
 /// Packaged macOS apps update from per-arch `.app.tar.zst` archives
 /// (`scripts/pack-macos-updater-zst.js`). `None` everywhere else, so those
 /// builds keep the default or beta target.
-#[tauri::command]
 pub fn get_compact_updater_target(beta: bool) -> Option<String> {
     use tauri::utils::config::BundleType;
 
@@ -211,9 +204,47 @@ fn open_external_blocking(
     }
 }
 
-#[tauri::command(async)]
-pub fn open_file_location(
+/// True when any component of `dir` names a macOS bundle (`.app`, `.bundle`,
+/// `.framework`, `.plugin`, `.pkg`, `.workflow` or `.scptd`). Opening such a
+/// directory launches it.
+fn is_inside_app_bundle(dir: &std::path::Path) -> bool {
+    const BUNDLE_EXTENSIONS: [&str; 7] = [
+        ".app",
+        ".bundle",
+        ".framework",
+        ".plugin",
+        ".pkg",
+        ".workflow",
+        ".scptd",
+    ];
+    dir.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        BUNDLE_EXTENSIONS
+            .iter()
+            .any(|extension| name.ends_with(extension))
+    })
+}
+
+/// Why a containing folder was not opened. A bundle refusal is not an opener
+/// failure, so it keeps its own message.
+enum ParentOpenError {
+    InsideBundle,
+    Failed(String),
+}
+
+#[tauri::command]
+pub async fn open_file_location(
     app: tauri::AppHandle,
+    file_path: FalliblePayload<String>,
+) -> IpcResult<Opened> {
+    // Path checks and the file-manager handoff block; keep them off the async workers.
+    tauri::async_runtime::spawn_blocking(move || open_file_location_blocking(&app, file_path))
+        .await
+        .unwrap_or_else(|error| ipc::err(INTERNAL_ERROR, error.to_string()))
+}
+
+fn open_file_location_blocking(
+    app: &tauri::AppHandle,
     file_path: FalliblePayload<String>,
 ) -> IpcResult<Opened> {
     let path = match file_path
@@ -223,41 +254,65 @@ pub fn open_file_location(
         Ok(path) => std::path::PathBuf::from(path),
         Err(error) => return ipc::from_error(error),
     };
-    let open_parent = |dir: &std::path::Path| {
+    // Every folder opened here passes the bundle check, including the fallback
+    // after a failed reveal. The check uses the canonical folder, so a link
+    // cannot hide a bundle behind a name without one.
+    let open_parent = |dir: &std::path::Path| -> Result<(), ParentOpenError> {
+        let real = dir
+            .canonicalize()
+            .map_err(|error| ParentOpenError::Failed(error.to_string()))?;
+        if cfg!(target_os = "macos") && is_inside_app_bundle(&real) {
+            return Err(ParentOpenError::InsideBundle);
+        }
         app.opener()
             .open_path(dir.to_string_lossy().into_owned(), None::<&str>)
+            .map_err(|error| ParentOpenError::Failed(error.to_string()))
     };
     let result = if path.exists() {
         // Linux reveal needs org.freedesktop.FileManager1; the plugin's portal
         // fallback does not work, so open the containing folder instead.
-        app.opener().reveal_item_in_dir(&path).or_else(|error| {
-            match path.parent().filter(|dir| dir.exists()) {
+        match app.opener().reveal_item_in_dir(&path) {
+            Ok(()) => Ok(()),
+            Err(error) => match path.parent().filter(|dir| dir.is_dir()) {
                 Some(dir) => {
                     crate::logging::warn(&format!(
                         "Reveal in file manager failed ({error}); opening the folder instead."
                     ));
                     open_parent(dir)
                 }
-                None => Err(error),
-            }
-        })
-    } else if let Some(dir) = path.parent().filter(|dir| dir.exists()) {
+                None => Err(ParentOpenError::Failed(error.to_string())),
+            },
+        }
+    } else if let Some(dir) = path.parent().filter(|dir| dir.is_dir()) {
         open_parent(dir)
     } else {
         return ipc::err(INVALID_PATH, "Path and containing directory do not exist.");
     };
     match result {
         Ok(()) => ipc::ok(Opened { opened: true }),
-        Err(error) => {
+        Err(ParentOpenError::InsideBundle) => {
+            ipc::err(INVALID_PATH, "Path is inside an application bundle.")
+        }
+        Err(ParentOpenError::Failed(error)) => {
             crate::logging::error(&format!("Error in open-file-location handler: {error}"));
             ipc::err(INTERNAL_ERROR, "Failed to open file location.")
         }
     }
 }
 
-#[tauri::command(async)]
-pub fn show_notification(
+#[tauri::command]
+pub async fn show_notification(
     app: tauri::AppHandle,
+    options: FalliblePayload<JsonObject<NotificationInput>>,
+) -> IpcResult<Shown> {
+    // The OS notification IPC is a blocking call.
+    tauri::async_runtime::spawn_blocking(move || show_notification_blocking(&app, options))
+        .await
+        .unwrap_or_else(|error| ipc::err(INTERNAL_ERROR, error.to_string()))
+}
+
+fn show_notification_blocking(
+    app: &tauri::AppHandle,
     options: FalliblePayload<JsonObject<NotificationInput>>,
 ) -> IpcResult<Shown> {
     let request = match crate::validation::validate_notification(options) {

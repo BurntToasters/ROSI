@@ -36,8 +36,11 @@ const {
   githubApiRaw,
   assertGitHubCliAuthenticated,
   githubCliEnvironment,
+  fetchWithTimeout,
 } = require("./github-cli.cjs");
 const { isExplicitTruthy } = require("./release-policy.cjs");
+const { gpgFlavor, gpgPath, resolveGpg } = require("./fetch-ytdlp.cjs");
+
 const {
   assertExpectedRelease,
   assertNoMisnamedVersionDrafts,
@@ -248,6 +251,25 @@ function sha256Contents(contents) {
   return hash.digest("hex");
 }
 
+let cachedGpgTools = null;
+
+// Real runs find gpg on PATH or in Git for Windows. An injected spawn is a
+// test double, so it never probes the machine.
+function gpgToolsFor({ spawn, gpg, platform }) {
+  const real = spawn === spawnSync && gpg === undefined;
+  if (real && cachedGpgTools?.platform === platform) {
+    return cachedGpgTools.tools;
+  }
+  const command = gpg ?? (spawn === spawnSync ? resolveGpg() : "gpg");
+  const flavor = gpgFlavor(command, { platform });
+  const tools = {
+    command,
+    toGpg: (filePath) => gpgPath(filePath, platform, flavor),
+  };
+  if (real) cachedGpgTools = { platform, tools };
+  return tools;
+}
+
 function keyIdentifierMatches(identifier, keyId) {
   const normalized = String(identifier || "").toUpperCase();
   return normalized === keyId || normalized.endsWith(keyId);
@@ -256,6 +278,8 @@ function keyIdentifierMatches(identifier, keyId) {
 export function resolveExpectedGpgSigner({
   keyId = process.env.GPG_KEY_ID,
   spawn = spawnSync,
+  gpg,
+  platform = process.platform,
 } = {}) {
   const normalizedKeyId = String(keyId || "")
     .trim()
@@ -268,8 +292,9 @@ export function resolveExpectedGpgSigner({
       "GPG_KEY_ID must identify the trusted release signer; verification fails closed.",
     );
   }
+  const { command } = gpgToolsFor({ spawn, gpg, platform });
   const result = spawn(
-    "gpg",
+    command,
     [
       "--batch",
       "--with-colons",
@@ -324,6 +349,11 @@ export function resolveExpectedGpgSigner({
   return [...matches][0];
 }
 
+// gpg status lines that make a detached signature unacceptable even when a
+// VALIDSIG line is also present: expired or revoked key, expired signature,
+// or a bad signature.
+const GPG_REJECTED_STATUSES = ["EXPKEYSIG", "REVKEYSIG", "EXPSIG", "BADSIG"];
+
 export function assertGpgValidSignature({ statusOutput, expectedFingerprint }) {
   const expected = String(expectedFingerprint || "").toUpperCase();
   if (!/^(?:[0-9A-F]{40}|[0-9A-F]{64})$/u.test(expected)) {
@@ -331,9 +361,18 @@ export function assertGpgValidSignature({ statusOutput, expectedFingerprint }) {
       "Expected trusted GPG signer fingerprint is missing or invalid.",
     );
   }
-  const signatures = String(statusOutput || "")
-    .split(/\r?\n/u)
-    .filter((line) => line.startsWith("[GNUPG:] VALIDSIG "));
+  const statusLines = String(statusOutput || "").split(/\r?\n/u);
+  for (const line of statusLines) {
+    const keyword = line.match(/^\[GNUPG:\] (\S+)/u)?.[1];
+    if (GPG_REJECTED_STATUSES.includes(keyword)) {
+      throw new Error(
+        `GPG reported ${keyword} for the detached signature; it is not accepted.`,
+      );
+    }
+  }
+  const signatures = statusLines.filter((line) =>
+    line.startsWith("[GNUPG:] VALIDSIG "),
+  );
   if (signatures.length !== 1) {
     throw new Error(
       "GPG did not report exactly one cryptographically valid detached signature.",
@@ -356,16 +395,19 @@ export function verifyGpgDetachedSignature({
   signedPath,
   expectedFingerprint,
   spawn = spawnSync,
+  gpg,
+  platform = process.platform,
 }) {
+  const { command, toGpg } = gpgToolsFor({ spawn, gpg, platform });
   const result = spawn(
-    "gpg",
+    command,
     [
       "--batch",
       "--no-auto-key-retrieve",
       "--status-fd=1",
       "--verify",
-      signaturePath,
-      signedPath,
+      toGpg(signaturePath),
+      toGpg(signedPath),
     ],
     { encoding: "utf8", timeout: 120_000, maxBuffer: 1024 * 1024 },
   );
@@ -381,22 +423,87 @@ export function verifyGpgDetachedSignature({
   });
 }
 
+// One build record per platform checksum key, written by gpg-sign.js. It is
+// GPG-signed and records the commit that platform built from.
+export function requiredDraftBuildCommitNames({
+  requireLinuxAarch64 = false,
+} = {}) {
+  return requiredDraftChecksumNames({ requireLinuxAarch64 })
+    .filter((name) => name.endsWith(".txt"))
+    .map(
+      (name) =>
+        `build-commit-${name.slice("SHA256SUMS-".length, -".txt".length)}.json`,
+    )
+    .sort();
+}
+
 export function requiredDraftAssetNames(options = {}) {
   const requireLinuxAarch64 = Boolean(options.requireLinuxAarch64);
   const installers = requiredDraftInstallerNames({ requireLinuxAarch64 });
   const updaterArchives = requiredDraftUpdaterArchiveNames();
+  const buildCommits = requiredDraftBuildCommitNames({ requireLinuxAarch64 });
   return Array.from(
     new Set([
       ...installers,
       ...updaterArchives,
       ...requiredDraftSidecarNames([...installers, ...updaterArchives]),
       ...requiredDraftChecksumNames({ requireLinuxAarch64 }),
+      ...buildCommits,
+      ...buildCommits.map((name) => `${name}.asc`),
       ...requiredDraftStableManifestNames({ requireLinuxAarch64 }),
       ...requiredDraftBetaManifestNames({ requireLinuxAarch64 }),
       // ROSI 4 reads these from the newest release (npm run release:legacy-v4-feed).
       ...LEGACY_FEED_FILES,
     ]),
   ).sort();
+}
+
+/**
+ * `records` maps each build-record asset name to its JSON text. Every required
+ * platform record must exist, and every record present (required or not) must
+ * name the draft's target commit and the platform its file name encodes.
+ */
+export function assertBuildCommitRecords({
+  targetCommitish,
+  records,
+  requireLinuxAarch64 = false,
+}) {
+  if (!/^[0-9a-f]{40}$/i.test(String(targetCommitish || ""))) {
+    throw new Error(
+      "Draft target commit must be a 40-character hexadecimal SHA before build records can be checked.",
+    );
+  }
+  const present = records instanceof Map ? records : new Map(records);
+  const missing = requiredDraftBuildCommitNames({ requireLinuxAarch64 }).filter(
+    (name) => !present.has(name),
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `Draft is missing build commit record(s): ${missing.join(", ")}.`,
+    );
+  }
+  for (const [name, text] of present) {
+    let record;
+    try {
+      record = JSON.parse(text);
+    } catch (error) {
+      throw new Error(
+        `${name} is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const commit = String(record?.commit || "");
+    if (commit.toLowerCase() !== String(targetCommitish).toLowerCase()) {
+      throw new Error(
+        `${name} records commit ${commit || "(none)"}, not the draft target ${targetCommitish}.`,
+      );
+    }
+    const platform = name.slice("build-commit-".length, -".json".length);
+    if (record?.platform !== platform) {
+      throw new Error(
+        `${name} names platform ${JSON.stringify(record?.platform)}, expected ${platform}.`,
+      );
+    }
+  }
 }
 
 export function assertDraftReleaseShape({
@@ -623,6 +730,28 @@ async function listDraftReleaseAssets(repoOwner, repoName, releaseId) {
   );
 }
 
+// The asset set that verification checked. publish-release.cjs re-lists the
+// draft right before it flips the release public and refuses any difference.
+export function buildDraftAssetSnapshot(releaseId, listedAssets) {
+  const assets = (listedAssets || [])
+    .map((asset) => {
+      if (typeof asset?.id !== "number") {
+        throw new Error(`Draft asset ${asset?.name || "(unknown)"} has no id.`);
+      }
+      if (typeof asset.name !== "string") {
+        throw new Error(`Draft asset ${asset.id} has no name.`);
+      }
+      return {
+        id: asset.id,
+        name: asset.name,
+        size: asset.size,
+        updated_at: asset.updated_at,
+      };
+    })
+    .sort((left, right) => left.id - right.id);
+  return { releaseId, assets };
+}
+
 function currentHeadCommit() {
   const commit = execSync("git rev-parse HEAD", {
     cwd: root,
@@ -655,15 +784,19 @@ async function downloadDraftAsset(
     throw new Error(`Draft asset ${asset?.name || "(unknown)"} has no id.`);
   }
   const url = `https://api.github.com/repos/${repoOwner}/${repoName}/releases/assets/${asset.id}`;
-  const response = await fetch(url, {
-    headers: {
-      Accept: "application/octet-stream",
-      Authorization: `Bearer ${token}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "ROSI-Release",
+  const response = await fetchWithTimeout(
+    url,
+    {
+      headers: {
+        Accept: "application/octet-stream",
+        Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "ROSI-Release",
+      },
+      redirect: "follow",
     },
-    redirect: "follow",
-  });
+    { timeoutMs: 10 * 60 * 1000 },
+  );
   if (!response.ok) {
     throw new Error(
       `Download ${asset.name} failed with HTTP ${response.status}.`,
@@ -686,6 +819,7 @@ async function verifyDraftGpgAndChecksums({
   repoName,
   listedAssets,
   requireLinuxAarch64 = false,
+  targetCommitish,
 }) {
   const expectedFingerprint = resolveExpectedGpgSigner({
     keyId: process.env.GPG_KEY_ID,
@@ -725,11 +859,15 @@ async function verifyDraftGpgAndChecksums({
         ".",
     );
   }
+  const buildCommitNames = requiredDraftBuildCommitNames({
+    requireLinuxAarch64,
+  });
   const expectedSignatureNames = [
     ...requiredDraftSidecarNames(signedNames).filter((name) =>
       name.endsWith(".asc"),
     ),
     ...checksumNames.map((name) => `${name}.asc`),
+    ...buildCommitNames.map((name) => `${name}.asc`),
   ];
   const signatureNames = listedAssets
     .map((asset) => asset?.name)
@@ -817,6 +955,27 @@ async function verifyDraftGpgAndChecksums({
         expectedFingerprint,
       });
     }
+
+    // Check the same bytes whose GPG signature was just verified.
+    const buildCommitRecords = new Map();
+    for (const name of listedAssets
+      .map((asset) => asset?.name)
+      .filter(
+        (name) =>
+          typeof name === "string" &&
+          /^build-commit-[a-z0-9_-]+\.json$/i.test(name),
+      )
+      .sort()) {
+      buildCommitRecords.set(
+        name,
+        fs.readFileSync(await downloadByName(name), "utf8"),
+      );
+    }
+    assertBuildCommitRecords({
+      targetCommitish,
+      records: buildCommitRecords,
+      requireLinuxAarch64,
+    });
   } finally {
     fs.rmSync(temporaryDirectory, { recursive: true, force: true });
   }
@@ -935,6 +1094,7 @@ async function main() {
     repoName,
     release.id,
   );
+  const snapshot = buildDraftAssetSnapshot(release.id, listedAssets);
   const assets = listedAssets.map((asset) => asset?.name).filter(Boolean);
   assertDraftReleaseShape({
     release,
@@ -1009,10 +1169,12 @@ async function main() {
     repoName,
     listedAssets,
     requireLinuxAarch64,
+    targetCommitish: release.target_commitish,
   });
   console.log(
     `verify-draft: ok (${tag}, draft, HEAD ${headCommit.slice(0, 12)}, ${assets.length} assets, prerelease=${isPrereleaseVersion(version)}, ROSI 4 feed -> ${sourceTag})`,
   );
+  return snapshot;
 }
 
 function isDirectExecution() {
@@ -1022,9 +1184,28 @@ function isDirectExecution() {
   );
 }
 
+// publish-release.cjs passes --snapshot-file so the verified asset set crosses
+// the process boundary as JSON.
+function snapshotFileArgument(argv) {
+  const index = argv.indexOf("--snapshot-file");
+  if (index === -1) return null;
+  const file = argv[index + 1];
+  if (!file || file.startsWith("--")) {
+    throw new Error("--snapshot-file requires a file path.");
+  }
+  return file;
+}
+
 if (isDirectExecution()) {
-  main().catch((error) => {
-    console.error(error instanceof Error ? error.message : String(error));
-    process.exit(1);
-  });
+  main()
+    .then((snapshot) => {
+      const snapshotFile = snapshotFileArgument(process.argv.slice(2));
+      if (snapshotFile) {
+        fs.writeFileSync(snapshotFile, `${JSON.stringify(snapshot)}\n`);
+      }
+    })
+    .catch((error) => {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exit(1);
+    });
 }

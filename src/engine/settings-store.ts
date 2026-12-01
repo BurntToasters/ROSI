@@ -4,7 +4,7 @@ import { refreshEffectiveOptionsSummary, UI_MESSAGES } from './messages';
 import { showModal } from './overlays';
 import { downloadState } from './progress';
 import { queueController } from './queue-controller';
-import { checkForUpdatesOnStartup, showRestartFailure } from './updater-ui';
+import { checkForUpdatesOnStartup, isUpdateDownloadActive, showRestartFailure } from './updater-ui';
 import { api } from '../api';
 
 // Copy used as the backend-confirmed baseline. Plain JSON, like saved snapshots.
@@ -49,6 +49,57 @@ export const reconcileSettingsInPlace = (value: RosiSettings) => {
     settingsStore.reconcilingSettings = false;
   }
 };
+
+/**
+ * Writes a value the renderer derived itself, such as a localStorage fallback. It is
+ * not a user edit, so no revision is bumped; the next save sends it as a change.
+ */
+export function applyDerivedSetting<K extends keyof RosiSettings>(key: K, value: RosiSettings[K]) {
+  const previous = settingsStore.reconcilingSettings;
+  settingsStore.reconcilingSettings = true;
+  try {
+    settingsStore.settings[key] = value;
+  } finally {
+    settingsStore.reconcilingSettings = previous;
+  }
+}
+
+/**
+ * Puts a snapshot back after a wizard or skip rollback. A rollback is not a user edit,
+ * so it bumps no revision. When the restored values equal the backend-confirmed state
+ * and no save is pending, nothing is unsaved, so the saved revision catches up.
+ */
+export function restoreSettingsWithoutRevision(snapshot: RosiSettings) {
+  const current = settingsStore.settings as unknown as Record<string, unknown>;
+  const source = snapshot as unknown as Record<string, unknown>;
+  const previous = settingsStore.reconcilingSettings;
+  settingsStore.reconcilingSettings = true;
+  try {
+    Object.keys(current).forEach((key) => {
+      if (!Object.prototype.hasOwnProperty.call(source, key)) delete current[key];
+    });
+    Object.assign(current, source);
+  } finally {
+    settingsStore.reconcilingSettings = previous;
+  }
+  const idle =
+    !settingsStore.settingsSaveInFlight &&
+    settingsStore.settingsSaveWaiters.length === 0 &&
+    !settingsStore.persistDebounceTimer;
+  if (idle && settingsStore.backendSettings) {
+    if (settingsValuesMatch(settingsStore.settings, settingsStore.backendSettings)) {
+      settingsStore.settingsSavedRevision = settingsStore.settingsRevision;
+    }
+  }
+}
+
+/**
+ * A newer ROSI owns settings.json, so this renderer's saves never reach disk. Lifecycle
+ * actions (close, restart, wizard finish) may proceed; saved-state actions are refused.
+ */
+export function newerVersionOwnsSettings(): boolean {
+  return settingsStore.lastSettingsSaveErrorCode === 'NEWER_VERSION';
+}
 
 const SAVED_FEEDBACK_MS = 4_000;
 let savedFeedbackTimer: ReturnType<typeof setTimeout> | null = null;
@@ -155,6 +206,9 @@ export async function drainSettingsSaves() {
   const patch = changedSettingsPatch(snapshot);
   let saved = false;
   let errorMessage = 'Could not save settings due to an unexpected error.';
+  // The code and message below describe this save only, never an earlier one.
+  settingsStore.lastSettingsSaveErrorCode = null;
+  settingsStore.lastSettingsSaveErrorMessage = null;
 
   let rejectedMessage: string | null = null;
   try {
@@ -201,22 +255,26 @@ export async function drainSettingsSaves() {
       settingsStore.lastSettingsSaveErrorCode = result?.error?.code ?? null;
       errorMessage = result?.error?.message || 'Could not save settings.';
     }
-  } catch {
+  } catch (error) {
     // Keep the latest renderer state available for a later retry.
+    logError('Settings save failed', error);
   }
+  if (!saved) settingsStore.lastSettingsSaveErrorMessage = errorMessage;
 
   const latestRevision = settingsStore.settingsRevision;
   // A newer ROSI owns settings.json: the file is preserved and the user was
   // told once. Callers proceed with the in-memory values.
-  const preserved = !saved && settingsStore.lastSettingsSaveErrorCode === 'NEWER_VERSION';
-  settleSettingsSaveWaiters(snapshotRevision, saved || preserved, latestRevision);
+  // Waiters get only the real result. Downloads and queue starts must not proceed on
+  // a save that never reached disk, because Rust would read the newer file.
+  const preserved = !saved && newerVersionOwnsSettings();
+  settleSettingsSaveWaiters(snapshotRevision, saved, latestRevision);
   if (rejectedMessage) {
     showSettingsSaveError(
       `This setting was not changed. ${rejectedMessage} Other settings were saved.`,
       false
     );
   } else if (preserved && snapshotRevision === latestRevision) {
-    showSettingsSaveError(UI_MESSAGES.settings.conflict, false);
+    showSettingsSaveError(UI_MESSAGES.settings.newerVersion, false);
   } else if (saved && snapshotRevision === latestRevision) {
     setSettingsSaveFeedback('saved', UI_MESSAGES.settings.saved);
   } else if (!saved && snapshotRevision === latestRevision) {
@@ -239,7 +297,9 @@ export async function drainSettingsSaves() {
   }
 }
 
-export async function persistSettings(silent = false, immediate = false): Promise<boolean> {
+// `immediate` skips the debounce and drains the save queue now.
+export async function persistSettings(options: { immediate?: boolean } = {}): Promise<boolean> {
+  const immediate = options.immediate === true;
   setSettingsSaveFeedback('saving', UI_MESSAGES.settings.saving);
   if (settingsStore.persistDebounceTimer) {
     clearTimeout(settingsStore.persistDebounceTimer);
@@ -249,7 +309,6 @@ export async function persistSettings(silent = false, immediate = false): Promis
     settingsStore.settingsSaveWaiters.push({
       revision: settingsStore.settingsRevision,
       immediate,
-      silent,
       resolve,
     });
   });
@@ -270,11 +329,19 @@ export async function persistSettings(silent = false, immediate = false): Promis
  */
 export function confirmInterruptActiveWork(action: string): Promise<boolean> {
   const queueActive = queueController.currentQueue.some((item) => item.status === 'downloading');
-  if (!downloadState.isDownloading && !queueActive) return Promise.resolve(true);
+  const downloadActive = !!downloadState.isDownloading || queueActive;
+  const updateActive = isUpdateDownloadActive();
+  if (!downloadActive && !updateActive) return Promise.resolve(true);
+  const stopped = [
+    downloadActive ? 'the active download' : null,
+    updateActive ? 'the active update download' : null,
+  ]
+    .filter(Boolean)
+    .join(' and ');
   return new Promise((resolve) => {
     showModal({
       title: 'Download in Progress',
-      message: `${action} stops the active download.${
+      message: `${action} stops ${stopped}.${
         queueActive ? ' The interrupted queue item goes back to the queue.' : ''
       }`,
       priority: true,
@@ -282,13 +349,17 @@ export function confirmInterruptActiveWork(action: string): Promise<boolean> {
         { label: 'Keep Downloading', primary: true, action: () => resolve(false) },
         { label: 'Stop and Continue', danger: true, action: () => resolve(true) },
       ],
+      // Escape keeps the current work, the same as the Keep Downloading button.
+      onDismiss: () => resolve(false),
     });
   });
 }
 
 export async function flushBeforeRestart(action: string) {
   if (!(await confirmInterruptActiveWork(action))) return false;
-  return persistSettings(false, true);
+  const saved = await persistSettings({ immediate: true });
+  // Restart and update install keep going when a newer ROSI owns the file, as close does.
+  return saved || newerVersionOwnsSettings();
 }
 
 export async function restartAfterSettingsFlush() {
@@ -308,7 +379,6 @@ export function getPresets(): RosiDownloadPreset[] {
 
 export async function loadDefaultSettings(): Promise<RosiSettings | null> {
   if (settingsStore.defaultSettingsCache) return settingsStore.defaultSettingsCache;
-  if (typeof api.getDefaultSettings !== 'function') return null;
   try {
     const result = await api.getDefaultSettings();
     if (result && result.ok) {
@@ -344,17 +414,17 @@ export const settingsStore: {
   settingsSavedRevision: number;
   settings: RosiSettings;
   reconcilingSettings: boolean;
-  settingsSaveErrorShownAt: number;
   persistDebounceTimer: ReturnType<typeof setTimeout> | null;
   settingsSaveInFlight: boolean;
   lastSettingsSaveErrorCode: string | null;
+  // Backend message of the latest failed save, for lifecycle callers.
+  lastSettingsSaveErrorMessage: string | null;
   refreshSettingsControls: (() => void) | null;
   // Settings as the backend last confirmed them. Null until the load records them.
   backendSettings: RosiSettings | null;
   settingsSaveWaiters: Array<{
     revision: number;
     immediate: boolean;
-    silent: boolean;
     resolve: (saved: boolean) => void;
   }>;
   defaultSettingsCache: RosiSettings | null;
@@ -364,10 +434,10 @@ export const settingsStore: {
   settingsSavedRevision: 0,
   settings: undefined as unknown as RosiSettings,
   reconcilingSettings: false,
-  settingsSaveErrorShownAt: 0,
   persistDebounceTimer: null,
   settingsSaveInFlight: false,
   lastSettingsSaveErrorCode: null,
+  lastSettingsSaveErrorMessage: null,
   refreshSettingsControls: null,
   backendSettings: null,
   settingsSaveWaiters: [],

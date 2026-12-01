@@ -8,15 +8,19 @@ import {
   e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
+import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
+import { spawnSyncTree } from "../../../scripts/e2e/process-tree.js";
 
-const relative = path.join(
-  "e2e",
-  "artifacts",
-  "v5-fixes-network",
+// The gate sets ROSI_E2E_ARTIFACT_DIR and ROSI_E2E_BINARY; standalone runs use
+// the defaults.
+const artifactDirectory =
+  process.env.ROSI_E2E_ARTIFACT_DIR ??
+  path.join(REPO_ROOT, "e2e", "artifacts", "v5-fixes-network");
+const artifactRoot = path.join(
+  path.resolve(REPO_ROOT, artifactDirectory),
   `${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`,
 );
-const artifactRoot = path.join(REPO_ROOT, relative);
-const binary = e2eBinaryPath();
+const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
 const stamp = e2eStampPath();
 if (
   !fs.existsSync(binary) ||
@@ -32,6 +36,8 @@ const sourceFiles = [
   "e2e/v5-fixes/network/run.mjs",
   "e2e/v5-fixes/network/network-policy.spec.js",
   "e2e/v5-fixes/network/network-policy.failure-modes.md",
+  "e2e/v5-fixes/network/preview-cookies.spec.js",
+  "e2e/v5-fixes/network/failure-modes.md",
   "src-tauri/src/ip_policy.rs",
   "src-tauri/src/validation.rs",
   "src-tauri/src/network_security.rs",
@@ -47,12 +53,16 @@ for (const source of sourceFiles) {
 }
 fs.writeFileSync(
   path.join(artifactRoot, "working-tree.patch"),
-  spawnSync("git", ["diff", "--binary", "HEAD"], { cwd: REPO_ROOT }).stdout,
+  spawnSync("git", ["diff", "--binary", "HEAD"], {
+    cwd: REPO_ROOT,
+    maxBuffer: 256 * 1024 * 1024,
+  }).stdout,
 );
 
+const startedAt = new Date().toISOString();
 const profile = createE2eProfile();
 const resultsDirectory = path.join(artifactRoot, "app");
-const result = spawnSync(
+const result = spawnSyncTree(
   process.execPath,
   [
     path.join(REPO_ROOT, "node_modules", "@wdio", "cli", "bin", "wdio.js"),
@@ -68,8 +78,12 @@ const result = spawnSync(
       ROSI_E2E_DOWNLOADS: profile.downloads,
       ROSI_E2E_XDG_DOWNLOADS: profile.xdgDownloads,
       ROSI_E2E_PROFILE: profile.profileDir,
-      ROSI_E2E_SPECS: "./v5-fixes/network/network-policy.spec.js",
+      ROSI_E2E_SPECS: [
+        "./v5-fixes/network/network-policy.spec.js",
+        "./v5-fixes/network/preview-cookies.spec.js",
+      ].join(","),
       ROSI_V5_NETWORK_RESULTS_DIR: resultsDirectory,
+      ROSI_E2E_YTDLP_ARGS_LOG: path.join(artifactRoot, "ytdlp-args.jsonl"),
     },
     encoding: "utf8",
     windowsHide: true,
@@ -77,6 +91,9 @@ const result = spawnSync(
     maxBuffer: 8 * 1024 * 1024,
   },
 );
+// Removal retries on Windows and never throws, so a locked profile cannot stop
+// the report from being written.
+cleanupProfile(profile.profileDir);
 const launchError = result.error
   ? {
       message: result.error.message,
@@ -94,9 +111,26 @@ try {
     fs.readFileSync(path.join(resultsDirectory, "observations.json"), "utf8"),
   );
 } catch {}
+// preview-cookies.spec.js writes its own observations next to the policy ones.
+let previewCookieObservations = [];
+try {
+  previewCookieObservations = JSON.parse(
+    fs.readFileSync(
+      path.join(resultsDirectory, "preview-cookies.observations.json"),
+      "utf8",
+    ),
+  );
+} catch {}
 const body = {
   suite: "v5-fixes-network-policy",
-  startedAt: new Date().toISOString(),
+  commit: gitCommit(),
+  version: JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  ).version,
+  platform: process.platform,
+  arch: process.arch,
+  startedAt,
+  finishedAt: new Date().toISOString(),
   exitStatus: result.status,
   signal: result.signal ?? null,
   launchError,
@@ -113,15 +147,19 @@ const body = {
       sha256: hash(fs.readFileSync(path.join(artifactRoot, "sources", source))),
     })),
   observations,
+  previewCookieObservations,
 };
 const passed =
   result.status === 0 &&
-  observations.length === 3 &&
-  observations.every((entry) => entry.invariantPassed === true);
+  observations.length === 4 &&
+  observations.every((entry) => entry.invariantPassed === true) &&
+  previewCookieObservations.length === 7 &&
+  previewCookieObservations.every((entry) => entry.invariantPassed === true);
+// The self-hash covers `passed`, so the verdict cannot be edited after the run.
+const unsigned = { ...body, passed };
 const report = {
-  ...body,
-  passed,
-  reportSha256: hash(JSON.stringify(body, null, 2)),
+  ...unsigned,
+  reportSha256: hash(JSON.stringify(unsigned, null, 2)),
 };
 fs.writeFileSync(
   path.join(artifactRoot, "report.json"),

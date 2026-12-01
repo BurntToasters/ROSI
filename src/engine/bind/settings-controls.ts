@@ -7,13 +7,13 @@ import {
 } from '../messages';
 import type { EffectiveOptionsReadiness } from '../messages';
 import { showModal } from '../overlays';
-import { isPlaylistScopeVisible, resolvePlaylistSelection } from '../playlist';
+import { isPlaylistScopeVisible, readPlaylistSelectionSilently } from '../playlist';
 import { buildRequestOverrides, readAdvancedFormatSelections } from '../presets';
 import { formatBytes, formatRelativeTime } from '../progress';
 import { refs } from '../refs';
 import { flushBeforeRestart, persistSettings, settingsStore } from '../settings-store';
 import { applyDownloadProfile, bindExternalLink, updateUIFromSettings } from '../settings-view';
-import { applyTheme, updateBackgroundAnimation } from '../theme';
+import { applyFlatUi, applyTheme, updateBackgroundAnimation } from '../theme';
 import { notifyUpdateChannelChanged } from '../updater-ui';
 import { showToast, updateConsoleVisibility } from '../ui-helpers';
 import { api } from '../../api';
@@ -48,7 +48,8 @@ function buildEffectiveOptionsReadiness(): EffectiveOptionsReadiness {
     return { state: 'formats' };
   }
 
-  const playlist = resolvePlaylistSelection();
+  // Passive refresh: validate without a toast. Download and Add to queue report.
+  const playlist = readPlaylistSelectionSilently();
   const playlistVisible = isPlaylistScopeVisible();
   if (playlistVisible && !playlist) return { state: 'playlist' };
 
@@ -114,93 +115,90 @@ function bindEffectiveOptionsSummary() {
     }
     element.addEventListener('change', () => refreshEffectiveOptionsSummary());
   });
+  // Format dropdowns are set by the user or by a fetch, so each change refreshes the summary.
+  ['videoFormat', 'audioFormat'].forEach((id) => {
+    document.getElementById(id)?.addEventListener('change', () => refreshEffectiveOptionsSummary());
+  });
   document
     .getElementById('downloadProfilesComposer')
     ?.addEventListener('click', () => refreshEffectiveOptionsSummary());
   document
     .getElementById('playlistScope')
     ?.addEventListener('change', () => refreshEffectiveOptionsSummary());
-  document
-    .getElementById('changeDownloadFolderBtn')
-    ?.addEventListener('click', () => window.setTimeout(refreshEffectiveOptionsSummary, 0));
+}
+
+/**
+ * Windows allows only Firefox for browser cookies. Coerces the in-memory choice
+ * and the select; returns true when the stored choice changed and needs saving.
+ * Startup binding and section reset both call this, so the rule lives in one place.
+ */
+export function enforceWindowsBrowserChoice(): boolean {
+  const { browserChoiceSelect } = refs;
+  const isWindows = navigator.userAgent.includes('Windows');
+  if (!isWindows || !browserChoiceSelect) return false;
+  Array.from(browserChoiceSelect.options).forEach((opt) => {
+    if (opt.value !== 'firefox') {
+      browserChoiceSelect.removeChild(opt);
+    }
+  });
+  browserChoiceSelect.value = 'firefox';
+  const changed = settingsStore.settings.browserChoice?.toLowerCase() !== 'firefox';
+  if (changed) settingsStore.settings.browserChoice = 'firefox';
+  const browserWindowsHint = document.getElementById('browserWindowsHint');
+  if (browserWindowsHint) browserWindowsHint.classList.remove('hidden');
+  return changed;
 }
 
 /** Windows-only browser cookie choices. */
 export function bindWindowsBrowserChoice() {
-  const { browserChoiceSelect } = refs;
-  const isWindows = navigator.userAgent.includes('Windows');
-  if (isWindows && browserChoiceSelect) {
-    Array.from(browserChoiceSelect.options).forEach((opt) => {
-      if (opt.value !== 'firefox') {
-        browserChoiceSelect.removeChild(opt);
-      }
-    });
-    browserChoiceSelect.value = 'firefox';
-    if (settingsStore.settings.browserChoice?.toLowerCase() !== 'firefox') {
-      settingsStore.settings.browserChoice = 'firefox';
-      void persistSettings();
-    }
-    const browserWindowsHint = document.getElementById('browserWindowsHint');
-    if (browserWindowsHint) browserWindowsHint.classList.remove('hidden');
-  }
+  if (enforceWindowsBrowserChoice()) void persistSettings();
 }
 
-/** Settings toggles, selects, and inputs that save on change. */
-export function bindSettingsControls() {
-  bindEffectiveOptionsSummary();
+/**
+ * Tells the updater about a channel change so a candidate from the old channel is
+ * retired. Microsoft Store builds have no channel setting, so they are skipped.
+ * Returns true when the updater was notified.
+ */
+export function notifyChannelIfChanged(
+  previous: RosiSettings['updateChannel'] | undefined,
+  next: RosiSettings['updateChannel'] | undefined
+): boolean {
+  if (!next || previous === next) return false;
+  if (api.getChannel() === 'msstore') return false;
+  notifyUpdateChannelChanged(next);
+  return true;
+}
+
+/** Download section: profile, destination, conversion, and GPU controls. */
+function bindDownloadSectionControls() {
   const {
-    animateBackgroundToggle,
     askDownloadLocationToggle,
-    browserChoiceContainer,
-    browserChoiceSelect,
     changeDownloadFolderBtn,
-    checkUpdatesOnStartupToggle,
-    consoleToggle,
     convertFormatContainer,
     convertFormatSelect,
     convertToggle,
-    embedMetadataToggle,
-    embedThumbnailToggle,
     ffmpegPathInput,
-    flatUiToggle,
     gpuAccelerationLabel,
     gpuAccelerationToggle,
     gpuTypeContainer,
     gpuTypeSelect,
-    hookBrowserToggle,
     keepOriginalLabel,
     keepOriginalToggle,
-    notificationsToggle,
     profileAudioFormatSelect,
     profileButtons,
-    sponsorblockHelp,
-    sponsorblockToggle,
-    subtitleLangsContainer,
-    subtitleLangsInput,
-    taskbarProgressToggle,
-    themeSelect,
-    upstreamProxyInput,
-    writeSubtitlesToggle,
   } = refs;
-  if (consoleToggle)
-    consoleToggle.addEventListener('change', (e) => {
-      settingsStore.settings.showConsoleOutput = (e.target as HTMLInputElement).checked;
-      void persistSettings();
-      updateConsoleVisibility(settingsStore.settings.showConsoleOutput);
-    });
-
   profileButtons.forEach(([mode, button]) => {
     button?.addEventListener('click', () => {
       applyDownloadProfile(mode);
       updateUIFromSettings();
-      void persistSettings(true, true);
+      void persistSettings({ immediate: true });
     });
   });
   if (profileAudioFormatSelect) {
     profileAudioFormatSelect.addEventListener('change', (e) => {
       settingsStore.settings.audioFormat = (e.target as HTMLSelectElement).value;
       updateUIFromSettings();
-      void persistSettings(true, true);
+      void persistSettings({ immediate: true });
     });
   }
   if (askDownloadLocationToggle) {
@@ -217,7 +215,7 @@ export function bindSettingsControls() {
           settingsStore.settings.downloadFolder = savePath;
           updateUIFromSettings();
           refreshEffectiveOptionsSummary();
-          void persistSettings(true, true);
+          void persistSettings({ immediate: true });
         });
       }
     });
@@ -225,11 +223,14 @@ export function bindSettingsControls() {
   if (changeDownloadFolderBtn) {
     changeDownloadFolderBtn.addEventListener('click', async () => {
       const savePath = await chooseDownloadFolder(!settingsStore.settings.askDownloadLocation);
-      if (!savePath) return;
-      settingsStore.settings.downloadFolder = savePath;
-      updateUIFromSettings();
+      if (savePath) {
+        settingsStore.settings.downloadFolder = savePath;
+        updateUIFromSettings();
+      }
+      // Refreshed once the dialog has closed, so the summary reads the folder as it now stands.
       refreshEffectiveOptionsSummary();
-      void persistSettings(true, true);
+      if (!savePath) return;
+      void persistSettings({ immediate: true });
     });
   }
   if (keepOriginalToggle)
@@ -241,25 +242,6 @@ export function bindSettingsControls() {
         e.preventDefault();
       }
     });
-  if (hookBrowserToggle)
-    hookBrowserToggle.addEventListener('change', (e) => {
-      settingsStore.settings.hookBrowser = (e.target as HTMLInputElement).checked;
-      if (browserChoiceContainer) {
-        if ((e.target as HTMLInputElement).checked) {
-          browserChoiceContainer.classList.add('visible');
-        } else {
-          browserChoiceContainer.classList.remove('visible');
-        }
-      }
-      void persistSettings();
-    });
-  if (browserChoiceSelect)
-    browserChoiceSelect.addEventListener('change', (e) => {
-      settingsStore.settings.browserChoice = (
-        e.target as HTMLInputElement | HTMLSelectElement
-      ).value;
-      void persistSettings();
-    });
   if (convertToggle)
     convertToggle.addEventListener('change', (e) => {
       settingsStore.settings.convertEnabled = (e.target as HTMLInputElement).checked;
@@ -267,6 +249,13 @@ export function bindSettingsControls() {
         convertFormatContainer?.classList.add('visible');
         keepOriginalLabel?.classList.add('visible');
         if (gpuAccelerationLabel) gpuAccelerationLabel.classList.add('visible');
+        // The GPU select was hidden when Convert went off. Show it again only when
+        // GPU acceleration is still on.
+        if (gpuTypeContainer)
+          gpuTypeContainer.classList.toggle(
+            'visible',
+            Boolean(settingsStore.settings.gpuAcceleration)
+          );
       } else {
         convertFormatContainer?.classList.remove('visible');
         keepOriginalLabel?.classList.remove('visible');
@@ -287,20 +276,9 @@ export function bindSettingsControls() {
       void persistSettings();
     });
   if (ffmpegPathInput) {
-    ffmpegPathInput.addEventListener('input', (e) => {
-      settingsStore.settings.ffmpegPath = (e.target as HTMLInputElement | HTMLSelectElement).value;
-    });
+    // Commit on change only: a save per keystroke would validate partial paths.
     ffmpegPathInput.addEventListener('change', (e) => {
       settingsStore.settings.ffmpegPath = (e.target as HTMLInputElement | HTMLSelectElement).value;
-      void persistSettings();
-    });
-  }
-  if (upstreamProxyInput) {
-    upstreamProxyInput.addEventListener('input', (e) => {
-      settingsStore.settings.upstreamProxy = (e.target as HTMLInputElement).value;
-    });
-    upstreamProxyInput.addEventListener('change', (e) => {
-      settingsStore.settings.upstreamProxy = (e.target as HTMLInputElement).value;
       void persistSettings();
     });
   }
@@ -325,51 +303,19 @@ export function bindSettingsControls() {
       void persistSettings();
     });
   }
-  // Animate Background toggle
-  if (animateBackgroundToggle) {
-    animateBackgroundToggle.addEventListener('change', (e) => {
-      settingsStore.settings.animateBackground = (e.target as HTMLInputElement).checked;
-      updateBackgroundAnimation((e.target as HTMLInputElement).checked);
-      void persistSettings();
-    });
-  }
-  if (themeSelect) {
-    themeSelect.addEventListener('change', (e) => {
-      settingsStore.settings.theme = (e.target as HTMLSelectElement).value as RosiSettings['theme'];
-      applyTheme(settingsStore.settings.theme);
-      void persistSettings();
-    });
-  }
-  if (flatUiToggle) {
-    flatUiToggle.addEventListener('change', (e) => {
-      const checked = (e.target as HTMLInputElement).checked;
-      settingsStore.settings.flatUi = checked;
-      if (checked) {
-        document.documentElement.dataset.flatUi = 'true';
-        localStorage.setItem('rosi-flat-ui', 'true');
-      } else {
-        delete document.documentElement.dataset.flatUi;
-        localStorage.setItem('rosi-flat-ui', 'false');
-      }
-      void persistSettings();
-    });
-  }
+}
 
-  // Notifications toggle
-  if (notificationsToggle) {
-    notificationsToggle.addEventListener('change', (e) => {
-      settingsStore.settings.notifications = (e.target as HTMLInputElement).checked;
-      void persistSettings();
-    });
-  }
-
-  if (taskbarProgressToggle) {
-    taskbarProgressToggle.addEventListener('change', (e) => {
-      settingsStore.settings.showTaskbarProgress = (e.target as HTMLInputElement).checked;
-      void persistSettings();
-    });
-  }
-
+/** Enhancements section: metadata, thumbnail, SponsorBlock, and subtitles. */
+function bindEnhancementsSectionControls() {
+  const {
+    embedMetadataToggle,
+    embedThumbnailToggle,
+    sponsorblockHelp,
+    sponsorblockToggle,
+    subtitleLangsContainer,
+    subtitleLangsInput,
+    writeSubtitlesToggle,
+  } = refs;
   if (embedMetadataToggle) {
     embedMetadataToggle.addEventListener('change', (e) => {
       settingsStore.settings.embedMetadata = (e.target as HTMLInputElement).checked;
@@ -437,6 +383,98 @@ export function bindSettingsControls() {
       }
     });
   }
+}
+
+/** Browser section: cookie browser hook and choice. */
+function bindBrowserSectionControls() {
+  const { browserChoiceContainer, browserChoiceSelect, hookBrowserToggle } = refs;
+  if (hookBrowserToggle)
+    hookBrowserToggle.addEventListener('change', (e) => {
+      settingsStore.settings.hookBrowser = (e.target as HTMLInputElement).checked;
+      if (browserChoiceContainer) {
+        if ((e.target as HTMLInputElement).checked) {
+          browserChoiceContainer.classList.add('visible');
+        } else {
+          browserChoiceContainer.classList.remove('visible');
+        }
+      }
+      void persistSettings();
+    });
+  if (browserChoiceSelect)
+    browserChoiceSelect.addEventListener('change', (e) => {
+      settingsStore.settings.browserChoice = (
+        e.target as HTMLInputElement | HTMLSelectElement
+      ).value;
+      void persistSettings();
+    });
+}
+
+/** Interface section: console, appearance, notifications, and taskbar progress. */
+function bindInterfaceSectionControls() {
+  const {
+    animateBackgroundToggle,
+    consoleToggle,
+    flatUiToggle,
+    notificationsToggle,
+    taskbarProgressToggle,
+    themeSelect,
+  } = refs;
+  if (consoleToggle)
+    consoleToggle.addEventListener('change', (e) => {
+      settingsStore.settings.showConsoleOutput = (e.target as HTMLInputElement).checked;
+      void persistSettings();
+      updateConsoleVisibility(settingsStore.settings.showConsoleOutput);
+    });
+  // Animate Background toggle
+  if (animateBackgroundToggle) {
+    animateBackgroundToggle.addEventListener('change', (e) => {
+      settingsStore.settings.animateBackground = (e.target as HTMLInputElement).checked;
+      updateBackgroundAnimation((e.target as HTMLInputElement).checked);
+      void persistSettings();
+    });
+  }
+  if (themeSelect) {
+    themeSelect.addEventListener('change', (e) => {
+      settingsStore.settings.theme = (e.target as HTMLSelectElement).value as RosiSettings['theme'];
+      applyTheme(settingsStore.settings.theme);
+      void persistSettings();
+    });
+  }
+  if (flatUiToggle) {
+    flatUiToggle.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      settingsStore.settings.flatUi = checked;
+      applyFlatUi(checked);
+      void persistSettings();
+    });
+  }
+
+  // Notifications toggle
+  if (notificationsToggle) {
+    notificationsToggle.addEventListener('change', (e) => {
+      settingsStore.settings.notifications = (e.target as HTMLInputElement).checked;
+      void persistSettings();
+    });
+  }
+
+  if (taskbarProgressToggle) {
+    taskbarProgressToggle.addEventListener('change', (e) => {
+      settingsStore.settings.showTaskbarProgress = (e.target as HTMLInputElement).checked;
+      void persistSettings();
+    });
+  }
+}
+
+/** Application section: proxy and update check on startup. */
+function bindApplicationSectionControls() {
+  const { checkUpdatesOnStartupToggle, upstreamProxyInput } = refs;
+  if (upstreamProxyInput) {
+    // Commit on change only: a save per keystroke would validate partial proxy URLs.
+    upstreamProxyInput.addEventListener('change', (e) => {
+      settingsStore.settings.upstreamProxy = (e.target as HTMLInputElement).value;
+      void persistSettings();
+    });
+  }
 
   // Check updates on startup
   if (checkUpdatesOnStartupToggle) {
@@ -447,11 +485,45 @@ export function bindSettingsControls() {
   }
 }
 
+/** Settings toggles, selects, and inputs that save on change. */
+export function bindSettingsControls() {
+  bindDownloadSectionControls();
+  bindEnhancementsSectionControls();
+  bindBrowserSectionControls();
+  bindInterfaceSectionControls();
+  bindApplicationSectionControls();
+  // Last, so its change listeners run after the handlers above have written the settings.
+  bindEffectiveOptionsSummary();
+}
+
+/**
+ * Update-channel saves run one at a time, in the order of the user's changes.
+ * A queued save that a newer change has overtaken is skipped: the newest change
+ * saves the channel it reads when its turn comes.
+ */
+let channelSaveChain: Promise<void> = Promise.resolve();
+let channelChangeSeq = 0;
+
+function queueUpdateChannelSave() {
+  const seq = ++channelChangeSeq;
+  channelSaveChain = channelSaveChain.then(async () => {
+    if (seq !== channelChangeSeq) return;
+    const channel = settingsStore.settings.updateChannel;
+    try {
+      await persistSettings({ immediate: true });
+    } catch (error: unknown) {
+      logError('Could not save the update channel', error);
+    }
+    // Rust saves the channel itself and retires the old update identity first.
+    if (channel && api.getChannel() !== 'msstore') notifyUpdateChannelChanged(channel);
+  });
+}
+
 /** Update channel, reset, export, import, and statistics. */
 export function bindSettingsActions() {
   const retrySettingsSave = document.getElementById('retrySettingsSave');
   retrySettingsSave?.addEventListener('click', () => {
-    void persistSettings(false, true);
+    void persistSettings({ immediate: true });
   });
   const {
     exportSettingsBtn,
@@ -472,10 +544,8 @@ export function bindSettingsActions() {
     showUpdateChannelBtn.addEventListener('click', () => {
       const isVisible = updateChannelContainer.classList.contains('visible');
       updateChannelContainer.classList.toggle('visible', !isVisible);
+      // The label and chevron stay in the markup; CSS rotates the chevron from aria-expanded.
       syncUpdateChannelAria();
-      showUpdateChannelBtn.textContent = isVisible
-        ? '▸ Update channel settings'
-        : '▾ Hide update channel';
     });
   }
 
@@ -483,13 +553,7 @@ export function bindSettingsActions() {
     updateChannelSelect.addEventListener('change', (e) => {
       settingsStore.settings.updateChannel = (e.target as HTMLSelectElement)
         .value as RosiSettings['updateChannel'];
-      persistSettings(false, true).catch((error: unknown) =>
-        logError('Could not save the update channel', error)
-      );
-      // Rust saves the channel itself and retires the old update identity first.
-      if (api.getChannel() !== 'msstore') {
-        notifyUpdateChannelChanged(settingsStore.settings.updateChannel);
-      }
+      queueUpdateChannelSave();
     });
   }
 
@@ -497,16 +561,21 @@ export function bindSettingsActions() {
     resetSettingsBtn.addEventListener('click', () => {
       showModal({
         title: 'Confirm Reset',
-        message: 'Are you sure you want to reset all settings to default? Rosi will restart.',
+        message: 'Are you sure you want to reset all settings to default? ROSI will restart.',
         buttons: [
           { label: 'Cancel' },
           {
-            label: '⟳ Reset & Restart',
+            label: 'Reset & Restart',
+            icon: 'refresh-cw',
             danger: true,
             action: async () => {
               if (!(await flushBeforeRestart('Resetting settings'))) return;
               localStorage.removeItem('rosi-flat-ui');
               localStorage.removeItem('rosi-theme');
+              // A queued channel save must land before the reset writes the defaults.
+              // The updater does not hear about the channel here: Rust writes the default
+              // channel with the reset and restarts, which discards the old updater state.
+              await channelSaveChain;
               try {
                 await api.resetSettings();
               } catch (error) {
@@ -533,10 +602,13 @@ export function bindSettingsActions() {
   if (exportSettingsBtn) {
     exportSettingsBtn.addEventListener('click', async () => {
       try {
-        if (!(await persistSettings(false, true))) return;
+        if (!(await persistSettings({ immediate: true }))) return;
         const result = await api.exportSettings();
+        // A cancelled save dialog returns ok with exported: false; it is not an error.
         if (result && result.ok) {
-          showToast('Settings exported successfully.', { type: 'success' });
+          if (result.data.exported) {
+            showToast('Settings exported successfully.', { type: 'success' });
+          }
         } else if (result && !result.ok) {
           showToast(result.error?.message || 'Export failed.', { type: 'error' });
         }
@@ -558,12 +630,15 @@ export function bindSettingsActions() {
             primary: true,
             action: async () => {
               try {
-                if (!(await persistSettings(false, true))) return;
+                if (!(await persistSettings({ immediate: true }))) return;
                 const result = await api.importSettings();
+                // A cancelled open dialog returns ok with imported: false; no toast.
                 if (result && result.ok) {
-                  showToast('Settings imported successfully.', { type: 'success' });
+                  if (result.data.imported) {
+                    showToast('Settings imported successfully.', { type: 'success' });
+                  }
                 } else {
-                  showToast(result?.error?.message || 'Import failed or was cancelled.', {
+                  showToast(result?.error?.message || 'Import failed.', {
                     type: 'error',
                   });
                 }
@@ -604,17 +679,35 @@ export function bindSettingsActions() {
           buttons: [
             {
               label: 'Reset Stats',
-              action: async () => {
-                try {
-                  const result = await api.resetStats();
-                  if (!result.ok) {
-                    showToast('Could not reset statistics. Please try again.', { type: 'error' });
-                    return;
-                  }
-                  showToast('Statistics reset.', { type: 'info' });
-                } catch {
-                  showToast('Could not reset statistics. Please try again.', { type: 'error' });
-                }
+              action: () => {
+                // Cancel leaves the statistics as they are.
+                showModal({
+                  title: 'Reset Statistics?',
+                  message: 'Reset all download statistics to zero? This cannot be undone.',
+                  buttons: [
+                    { label: 'Cancel' },
+                    {
+                      label: 'Reset Stats',
+                      danger: true,
+                      action: async () => {
+                        try {
+                          const result = await api.resetStats();
+                          if (!result.ok) {
+                            showToast('Could not reset statistics. Please try again.', {
+                              type: 'error',
+                            });
+                            return;
+                          }
+                          showToast('Statistics reset.', { type: 'info' });
+                        } catch {
+                          showToast('Could not reset statistics. Please try again.', {
+                            type: 'error',
+                          });
+                        }
+                      },
+                    },
+                  ],
+                });
               },
             },
             { label: 'Close', primary: true },

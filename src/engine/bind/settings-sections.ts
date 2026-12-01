@@ -11,6 +11,7 @@ import {
 } from '../settings-view';
 import { applyTheme } from '../theme';
 import { showToast } from '../ui-helpers';
+import { enforceWindowsBrowserChoice, notifyChannelIfChanged } from './settings-controls';
 
 /** Settings search and per-section reset. */
 export function initSettingsSearch() {
@@ -55,7 +56,6 @@ export function initSettingsSearch() {
       'gpuAcceleration',
       'gpuType',
       'ffmpegPath',
-      'upstreamProxy',
     ],
     enhancements: [
       'embedMetadata',
@@ -69,11 +69,10 @@ export function initSettingsSearch() {
       'showConsoleOutput',
       'animateBackground',
       'theme',
-      'flatUi',
       'notifications',
       'showTaskbarProgress',
     ],
-    application: ['checkUpdatesOnStartup', 'updateChannel'],
+    application: ['checkUpdatesOnStartup', 'updateChannel', 'upstreamProxy'],
   };
 
   document.querySelectorAll<HTMLButtonElement>('.settings-section-reset').forEach((button) => {
@@ -115,12 +114,28 @@ async function applySectionReset(keys: string[]) {
   }
   const settingsRecord = settingsStore.settings as unknown as Record<string, unknown>;
   const defaultsRecord = defaults as unknown as Record<string, unknown>;
+  const previousChannel = settingsStore.settings.updateChannel;
   keys.forEach((key) => {
     settingsRecord[key] = defaultsRecord[key];
   });
+  // Windows allows only Firefox for cookies. Re-apply the rule so a default of
+  // chrome never reaches the select, which would show blank.
+  enforceWindowsBrowserChoice();
   updateUIFromSettings();
+  // The default language list is valid, so an earlier validation error no longer applies.
+  if (keys.includes('subtitleLangs')) {
+    refs.subtitleLangsInput?.removeAttribute('aria-invalid');
+    const subtitleLangsError = document.getElementById('subtitleLangsError');
+    if (subtitleLangsError) subtitleLangsError.textContent = '';
+  }
   applyTheme(settingsStore.settings.theme ?? 'system');
-  const saved = await persistSettings(true, true);
+  // The updater learns the new channel only after the reset is saved. Rust writes the
+  // channel to disk on this notice, so a failed reset must not change it.
+  const saved = await persistSettings({ immediate: true });
+  if (saved) {
+    // Same notice as the channel select, so the updater retires a candidate from the old channel.
+    notifyChannelIfChanged(previousChannel, settingsStore.settings.updateChannel);
+  }
   showToast(saved ? UI_MESSAGES.settings.resetSaved : UI_MESSAGES.settings.resetFailed, {
     type: saved ? 'success' : 'error',
   });

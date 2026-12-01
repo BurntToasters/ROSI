@@ -7,18 +7,39 @@ import {
   manualDownload,
   prepareManualDownloadStart,
   receiveManualDownloadStart,
+  showManualDownloadRunning,
 } from '../manual-download';
 import { isPlaylistScopeVisible, resolvePlaylistSelection } from '../playlist';
 import { buildRequestOverrides, readAdvancedFormatSelections } from '../presets';
 import { downloadState, hideProgressBar } from '../progress';
-import { addUrlsToQueue, extractQueueLinks } from '../queue-controller';
+import { addUrlsToQueue, extractQueueLinks, queueController } from '../queue-controller';
 import { refs } from '../refs';
 import { persistSettings, settingsStore } from '../settings-store';
-import { updateUIFromSettings } from '../settings-view';
 import { appendConsoleOutput, setButtonLoading, showToast } from '../ui-helpers';
 import { checkForUpdates } from '../updater-ui';
-import { syncPrimaryActionState, updateUrlButtons, urlActionState } from '../url-actions';
+import {
+  refuseDuringQueueRun,
+  syncPrimaryActionState,
+  updateUrlButtons,
+  urlActionState,
+} from '../url-actions';
 import { api } from '../../api';
+
+/**
+ * True while a queue item owns the download slot. Unlike refuseDuringQueueRun,
+ * this only reads state, so it never changes the readiness hint.
+ */
+function queueDownloadRunning(): boolean {
+  return queueController.currentQueue.some((item) => item.status === 'downloading');
+}
+
+/**
+ * Hides the progress bar only when no queue download is using it. A manual start
+ * rejected after a queue began must not hide the queue's bar.
+ */
+function hideManualProgressBar() {
+  if (!queueDownloadRunning()) hideProgressBar();
+}
 
 /** Format fetching, the download button, and manual update checks. */
 export function bindDownloadControls() {
@@ -33,6 +54,10 @@ export function bindDownloadControls() {
       let operation = -1;
       try {
         if (downloadState.isDownloading) return;
+        // A running queue item owns the download slot. Refuse before the console,
+        // progress bar, or button are touched. A multi-link paste is a queue add,
+        // so it is still allowed; the extraction below decides that.
+        if (urlActionState.pendingBatchUrls.length <= 1 && refuseDuringQueueRun()) return;
 
         operation = beginManualDownloadOperation();
         downloadState.isDownloading = true;
@@ -65,6 +90,14 @@ export function bindDownloadControls() {
           return;
         }
 
+        // The queue may have started while the link was being read.
+        if (refuseDuringQueueRun()) {
+          failManualDownloadStart(operation);
+          downloadState.isDownloading = false;
+          syncPrimaryActionState();
+          return;
+        }
+
         // Validate URL format
         if (!isValidUrl(url.trim())) {
           failManualDownloadStart(operation);
@@ -85,9 +118,12 @@ export function bindDownloadControls() {
           failManualDownloadStart(operation);
           downloadState.isDownloading = false;
           syncPrimaryActionState();
-          showToast('Check resolutions and select a video or audio format first.', {
-            type: 'warning',
-          });
+          showToast(
+            'Choose a video or audio quality first. Use Check Available Formats, then select one.',
+            {
+              type: 'warning',
+            }
+          );
           return;
         }
 
@@ -123,6 +159,13 @@ export function bindDownloadControls() {
             });
             return;
           }
+          // A queue may have started while the folder dialog was open.
+          if (refuseDuringQueueRun()) {
+            failManualDownloadStart(operation);
+            downloadState.isDownloading = false;
+            syncPrimaryActionState();
+            return;
+          }
         }
 
         if (!savePath && !usesDefaultFolder) {
@@ -135,13 +178,17 @@ export function bindDownloadControls() {
           }
           return;
         }
-        if (savePath) {
-          settingsStore.settings.downloadFolder = savePath;
-          updateUIFromSettings();
-        }
         // Rust reads settings from disk when the download starts, so flush the
-        // 300ms debounce on every path, not only when a folder was chosen.
-        const saved = await persistSettings(true, true);
+        // 300ms debounce on every path. A folder chosen in "Ask every time" is for
+        // this download only and is not saved as the download folder.
+        const saved = await persistSettings({ immediate: true });
+        // A queue may have started while the settings were saving.
+        if (refuseDuringQueueRun()) {
+          failManualDownloadStart(operation);
+          downloadState.isDownloading = false;
+          syncPrimaryActionState();
+          return;
+        }
         if (!saved) {
           failManualDownloadStart(operation);
           downloadState.isDownloading = false;
@@ -150,17 +197,7 @@ export function bindDownloadControls() {
           return;
         }
         if (outputEl) outputEl.textContent = '';
-        downloadState.downloadAbort = () => {
-          if (operation !== manualDownload.manualDownloadOperation) return;
-          downloadState.isDownloading = false;
-          setButtonLoading(downloadBtn, false);
-          syncPrimaryActionState();
-        };
-        setButtonLoading(downloadBtn, true, () => {
-          api.cancelDownload();
-          downloadState.downloadAbort?.();
-          hideProgressBar();
-        });
+        showManualDownloadRunning(operation);
 
         const { videoFormat, audioFormat } = formatSelections;
 
@@ -175,13 +212,18 @@ export function bindDownloadControls() {
           ...(savePath ? { outputPath: savePath } : {}),
           ...requestOverrides,
         });
-        if (operation !== manualDownload.manualDownloadOperation) return;
+        if (operation !== manualDownload.manualDownloadOperation) {
+          // A stale reply still settles its own start (see receiveManualDownloadStart).
+          if (startResult?.ok === true) receiveManualDownloadStart(startResult.data, operation);
+          else failManualDownloadStart(operation);
+          return;
+        }
         if (!startResult || startResult.ok !== true) {
           failManualDownloadStart(operation);
           downloadState.isDownloading = false;
           setButtonLoading(downloadBtn, false);
           syncPrimaryActionState();
-          hideProgressBar();
+          hideManualProgressBar();
           showToast(
             startResult?.error?.message || 'Download request was rejected before starting.',
             { type: 'error' }
@@ -196,7 +238,7 @@ export function bindDownloadControls() {
         downloadState.isDownloading = false;
         setButtonLoading(downloadBtn, false);
         syncPrimaryActionState();
-        hideProgressBar();
+        hideManualProgressBar();
         showToast('An unexpected error occurred while starting the download. Please try again.', {
           type: 'error',
         });

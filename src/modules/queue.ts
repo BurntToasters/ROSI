@@ -1,3 +1,5 @@
+import { formatBytes, hostFromUrl } from './format';
+
 type QueueStatus = RosiQueueItem['status'];
 type QueueDirection = 'up' | 'down';
 
@@ -16,6 +18,12 @@ interface QueueDeps {
   copyDiagnostics: (item: QueueItem) => Promise<unknown> | unknown;
   openFileLocation?: (filePath: string, queueItemId: string) => Promise<unknown> | unknown;
   focusQueueItemId?: string | null;
+  // The action to focus in the focused row (for example after a neighbour's Remove
+  // is the replacement focus). Null takes the row's first enabled control.
+  focusQueueAction?: string | null;
+  // Set when a removal left no row to focus; the panel control takes focus instead.
+  focusPanelRequested?: boolean;
+  focusPanelControl?: HTMLElement | null;
   // The inline error for a row, or null. The controller decides whether it still applies.
   rowErrorFor?: (item: QueueItem) => string | null;
 }
@@ -28,6 +36,10 @@ const STATUS_LABELS: Record<QueueStatus, string> = {
   cancelled: 'Cancelled',
 };
 
+// Item ids whose failure or cancellation details the user opened. Broadcasts
+// rebuild every row, so the open state lives here and is applied on each render.
+const openDetailIds = new Set<string>();
+
 // window.rosiMessages is published by engine/messages.ts before any render runs.
 const uiMessages = () => window.rosiMessages as NonNullable<Window['rosiMessages']>;
 
@@ -37,11 +49,7 @@ export function resolveQueueSectionElement(root?: Document) {
 }
 
 function getHostname(url: string) {
-  try {
-    return new URL(url).hostname;
-  } catch {
-    return url.slice(0, 40);
-  }
+  return hostFromUrl(url) || url.slice(0, 40);
 }
 
 /**
@@ -63,15 +71,6 @@ function getUrlDisplay(url: string) {
   } catch {
     return url.slice(0, 56);
   }
-}
-
-function formatBytes(bytes: number | null | undefined) {
-  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
-  if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const value = bytes / 1024 ** index;
-  return `${value >= 10 || index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
 }
 
 function formatEta(seconds: number | null | undefined) {
@@ -116,52 +115,93 @@ function createActionButton(
   return button;
 }
 
-function buildProgressBlock(item: QueueItem): HTMLElement | null {
+type QueueProgress = NonNullable<QueueItem['progress']>;
+
+// The progress state a row shows, or null when the row shows no progress block.
+function visibleProgress(item: QueueItem): QueueProgress | null {
   const progress = item.progress;
   if (item.status !== 'downloading' || !progress || progress.phase === 'idle') return null;
+  return progress;
+}
 
+// An empty progress block. fillProgressBlock writes the state into it, so the
+// same element can be updated on later ticks instead of being replaced.
+function createProgressBlock(): HTMLElement {
   const row = document.createElement('div');
   row.className = 'queue-item-progress';
   const header = document.createElement('div');
   header.className = 'queue-item-progress-header';
   const status = document.createElement('span');
-  status.textContent = progress.status || STATUS_LABELS.downloading;
+  status.className = 'queue-item-progress-status';
   const percent = document.createElement('span');
-  const clamped = Math.max(0, Math.min(100, progress.itemOverallPercent));
-  percent.textContent = progress.indeterminate ? 'Working…' : `${Math.round(clamped)}%`;
+  percent.className = 'queue-item-progress-percent';
   header.append(status, percent);
 
   const track = document.createElement('div');
   track.className = 'queue-item-progress-track';
   track.setAttribute('role', 'progressbar');
-  track.setAttribute('aria-label', `${getHostname(item.url)} download progress`);
   track.setAttribute('aria-valuemin', '0');
   track.setAttribute('aria-valuemax', '100');
   const bar = document.createElement('div');
   bar.className = 'queue-item-progress-bar';
+  track.appendChild(bar);
+
+  row.append(header, track);
+  return row;
+}
+
+// Writes the progress state into a block from createProgressBlock. Returns false
+// when the block lacks its parts. The bar element is kept, so the width transition
+// and the indeterminate shimmer keep running across ticks.
+function fillProgressBlock(row: HTMLElement, item: QueueItem, progress: QueueProgress): boolean {
+  const status = row.querySelector<HTMLElement>('.queue-item-progress-status');
+  const percent = row.querySelector<HTMLElement>('.queue-item-progress-percent');
+  const track = row.querySelector<HTMLElement>('.queue-item-progress-track');
+  const bar = row.querySelector<HTMLElement>('.queue-item-progress-bar');
+  if (!status || !percent || !track || !bar) return false;
+
+  const clamped = Math.max(0, Math.min(100, progress.itemOverallPercent));
+  status.textContent = progress.status || STATUS_LABELS.downloading;
+  percent.textContent = progress.indeterminate ? 'Working…' : `${Math.round(clamped)}%`;
+  track.setAttribute('aria-label', `${getHostname(item.url)} Download Progress`);
   if (progress.indeterminate) {
     bar.classList.add('indeterminate');
+    bar.style.width = '';
     track.removeAttribute('aria-valuenow');
     track.setAttribute('aria-valuetext', progress.status || 'Working');
   } else {
+    bar.classList.remove('indeterminate');
     bar.style.width = `${clamped}%`;
+    track.removeAttribute('aria-valuetext');
     track.setAttribute('aria-valuenow', String(Math.round(clamped)));
   }
-  track.appendChild(bar);
 
   const detailParts: string[] = [];
   if (progress.details) detailParts.push(progress.details);
-  if (typeof progress.speedBytesPerSecond === 'number') {
-    detailParts.push(`${formatBytes(progress.speedBytesPerSecond)}/s`);
-  }
+  const speed = formatBytes(progress.speedBytesPerSecond);
+  if (speed) detailParts.push(`${speed}/s`);
   const eta = formatEta(progress.etaSeconds);
   if (eta) detailParts.push(`ETA ${eta}`);
-  const details = document.createElement('div');
-  details.className = 'queue-item-progress-details';
-  details.textContent = detailParts.join(' • ');
+  const detailText = detailParts.join(' • ');
+  const details = row.querySelector<HTMLElement>('.queue-item-progress-details');
+  if (!detailText) {
+    details?.remove();
+  } else if (details) {
+    details.textContent = detailText;
+  } else {
+    const created = document.createElement('div');
+    created.className = 'queue-item-progress-details';
+    created.textContent = detailText;
+    row.appendChild(created);
+  }
+  return true;
+}
 
-  row.append(header, track);
-  if (details.textContent) row.appendChild(details);
+function buildProgressBlock(item: QueueItem): HTMLElement | null {
+  const progress = visibleProgress(item);
+  if (!progress) return null;
+  const row = createProgressBlock();
+  fillProgressBlock(row, item, progress);
   return row;
 }
 
@@ -184,16 +224,20 @@ export function updateQueueItemProgress(item: QueueItem, elements: QueueElements
   const content = row.querySelector<HTMLElement>('.queue-item-content');
   if (!content) return false;
 
-  const existing = content.querySelector('.queue-item-progress');
-  const next = buildProgressBlock(item);
-  if (!next) {
+  const existing = content.querySelector<HTMLElement>('.queue-item-progress');
+  const progress = visibleProgress(item);
+  if (!progress) {
     existing?.remove();
     return true;
   }
+  if (existing && fillProgressBlock(existing, item, progress)) return true;
+  // Fallback: the block is missing its parts, so build a fresh one in its place.
+  const block = createProgressBlock();
+  fillProgressBlock(block, item, progress);
   if (existing) {
-    existing.replaceWith(next);
+    existing.replaceWith(block);
   } else {
-    content.appendChild(next);
+    content.appendChild(block);
   }
   return true;
 }
@@ -225,7 +269,8 @@ export function setQueueItemError(
   return true;
 }
 
-export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: QueueDeps) {
+/** Returns true when a requested focus target (row control or panel input) was focused. */
+export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: QueueDeps): boolean {
   const { queueList, queueSection, queueCount } = elements;
   const {
     removeFromQueue,
@@ -234,10 +279,20 @@ export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: Q
     copyDiagnostics,
     openFileLocation,
     focusQueueItemId = null,
+    focusQueueAction = null,
+    focusPanelRequested = false,
+    focusPanelControl = null,
     rowErrorFor,
   } = deps;
 
-  if (!queueList || !queueSection) return;
+  if (!queueList || !queueSection) return false;
+  // Forget open state for items that no longer show details.
+  for (const id of Array.from(openDetailIds)) {
+    const stillShowsDetails = queue.some(
+      (item) => item.id === id && (item.status === 'failed' || item.status === 'cancelled')
+    );
+    if (!stillShowsDetails) openDetailIds.delete(id);
+  }
   // Broadcasts re-render the whole list; keep keyboard focus on the same
   // control when it still exists afterwards.
   const focused = document.activeElement;
@@ -251,9 +306,15 @@ export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: Q
     queueList.replaceChildren();
     const emptyMessage = document.createElement('p');
     emptyMessage.className = 'queue-empty-message';
+    // The list container has role="list", so its only child must be a listitem.
+    emptyMessage.setAttribute('role', 'listitem');
     emptyMessage.textContent = 'No items in queue. Paste one or more links above to get started.';
     queueList.appendChild(emptyMessage);
-    return;
+    if (focusPanelRequested && focusPanelControl) {
+      focusPanelControl.focus();
+      return true;
+    }
+    return false;
   }
 
   const pendingItems = queue.filter((item) => item.status === 'pending');
@@ -348,7 +409,7 @@ export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: Q
         `${item.status === 'failed' ? 'Retry' : 'Requeue'} ${hostname}`
       );
       const copy = createActionButton(
-        'Copy details',
+        'Copy Details',
         'queue-item-copy',
         item,
         () => copyDiagnostics(item),
@@ -358,7 +419,7 @@ export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: Q
     } else if (item.status === 'completed' && item.outputPath && openFileLocation) {
       actions.append(
         createActionButton(
-          'Open folder',
+          'Open Folder',
           'queue-item-open',
           item,
           () => openFileLocation(item.outputPath as string, item.id),
@@ -384,8 +445,17 @@ export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: Q
     if (item.status === 'failed' || item.status === 'cancelled') {
       const details = document.createElement('details');
       details.className = 'queue-item-details';
+      details.open = openDetailIds.has(item.id);
+      const itemId = item.id;
+      details.addEventListener('toggle', () => {
+        if (details.open) openDetailIds.add(itemId);
+        else openDetailIds.delete(itemId);
+      });
       const summary = document.createElement('summary');
-      summary.textContent = item.status === 'failed' ? 'Failure details' : 'Cancellation details';
+      // The focus restore after a broadcast finds controls by these keys.
+      summary.dataset.queueId = item.id;
+      summary.dataset.queueAction = 'details';
+      summary.textContent = item.status === 'failed' ? 'Failure Details' : 'Cancellation Details';
       const message = document.createElement('p');
       message.textContent =
         item.error ||
@@ -416,13 +486,29 @@ export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: Q
     target?.focus();
   }
 
+  let focusApplied = false;
   if (focusQueueItemId) {
     // Prefer an enabled control: after a retry or removal the first action can
     // be disabled (for example "Up" on the new first item), and focusing a
     // disabled button silently drops focus to the body.
     const focusRow = findQueueRow(queueList, focusQueueItemId);
-    const focusTarget =
-      focusRow?.querySelector<HTMLElement>('[data-queue-action]:not([disabled])') ?? null;
-    focusTarget?.focus();
+    const focusTarget = focusRow
+      ? Array.from(focusRow.querySelectorAll<HTMLElement>('[data-queue-action]')).find(
+          (control) =>
+            !control.hasAttribute('disabled') &&
+            (focusQueueAction === null || control.dataset.queueAction === focusQueueAction)
+        )
+      : undefined;
+    if (focusTarget) {
+      focusTarget.focus();
+      focusApplied = true;
+    } else if (focusPanelRequested && focusPanelControl) {
+      focusPanelControl.focus();
+      focusApplied = true;
+    }
+  } else if (focusPanelRequested && focusPanelControl) {
+    focusPanelControl.focus();
+    focusApplied = true;
   }
+  return focusApplied;
 }

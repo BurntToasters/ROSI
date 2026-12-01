@@ -201,3 +201,364 @@ identical sha256, symlink target untouched, and fresh entries untouched.
 20. A stale empty `.rosi-probe-<uuid>` file is left when the app dies during a
     rename-flag probe. Expected: removed like other bookkeeping; a non-empty file
     with that name is retained.
+
+## Wave 1 A2: cancel ownership (queue and manual sessions)
+
+Every cancel names the owner whose session it may end. `cancel_download` ends
+only a manual session. Queue cancel and queue clear end only a queue session.
+App stop and shutdown still end any session. A cancel that names an owner
+never waits on a session it did not match: that session belongs to the other
+owner, or has already left the slot and is routed by its own finish.
+
+Before this change, every cancel used the current session, so the manual
+Cancel button could end a queue item, and queue cancel or clear could end a
+manual download that held the slot.
+
+Failure modes:
+
+C1. Manual Cancel (`cancel_download`) during a queue item: the queue item keeps
+downloading and completes; no queue outcome is cancelled. Fails on the
+pre-fix code (the queue item became cancelled). E2E: cancel-ownership
+spec, case (a).
+C2. Manual Cancel during a manual download: the manual download is cancelled
+with outcome `cancelled`. Guards the positive case: a filter that matches
+nothing would also pass C1. Fails if `cancel_download` does not end the manual
+session (no `cancelled` outcome; the 60 s wait times out) or if the download
+finishes first (outcome `success`; same timeout). E2E: case (a2).
+C2a. The start reply is the IPC envelope `{ok, data: {started, sessionId}}`
+(`renderer-globals.d.ts` `RosiIpcResult`; `ipc.rs` `IpcResult`). The check must
+read `data`. Reading `value` gives `undefined` and fails at the start assertion
+before any cancel is sent. That is a spec defect, not a product result; it is
+the failure in the 2026-11-13 Windows run (spec line 185).
+C2b. The check passes on leftover state only if an activity entry for the
+manual URL already exists before the start. The check asserts that no such
+entry exists before it starts the download, so a stale entry fails it.
+C3. Manual Cancel with no session in the slot: returns at once and waits for
+nothing (no await on the queue or on finished sessions). Covered by C1: the
+command is fire-and-forget, and the queue run continues afterwards.
+C4. Queue cancel while a manual download holds the slot: the manual download
+keeps running and completes. E2E: case (b). Not discriminating: the queue
+cannot start while a manual session is in the slot (`start` refuses through
+`can_start`), and `download_video` refuses while the queue runs. The only
+state where the pre-fix code could hit the manual session is the race at
+`queue.rs` "A manual download that was accepted just before the queue
+started" (the runner's `blocking_session` branch). IPC ordering cannot
+reach that race deterministically, so the case is a regression guard.
+C5. Queue clear while a manual download holds the slot: same as C4. E2E: case (b).
+C6. Queue cancel or clear while the queue session is in the slot: that session
+is cancelled, its item gets one outcome, and the call returns after the
+terminal result is routed. Covered by the existing `cancels a running queue
+    with one outcome per item` scenario in `e2e/specs/main.spec.js`.
+C7. Queue cancel or clear with no session of any owner in the slot: returns
+without awaiting every registered session (the pre-fix code awaited all of
+them, so a manual download could block a queue cancel). Not reachable
+deterministically through IPC; checked by code review only.
+C8. A cancel that lands while the runner is starting its session
+(`SessionStarted`) ends only that queue session. Race-dependent; checked by
+code review only.
+C9. App stop and shutdown (`cancel_active_session` with no owner filter,
+`kill_all_processes`) still end whichever session is current. Unchanged by
+this fix; not separately added. Checked by code review only.
+C10. An owner-filtered cancel in the slot-empty case may let a queue session
+that has already left the slot finish routing after a queue clear or cancel
+snapshot. The item is removed or recorded by its own runner; no outcome is
+lost. Accepted; checked by code review.
+C11. Manual Cancel of a streamed manual download whose origin response is
+delayed (`security-release-checks.spec.js`, "closes a delayed guarded HTTP
+response promptly when its download is cancelled"): the origin socket closes
+within 3 s, then the download must settle as `cancelled` with `completedAt`
+within 10 s. When the manual session holds the slot, the owner-filtered cancel
+builds the same `CancelPlan` as the pre-A2 cancel (same notify flags, same
+termination order, same `await_finalized` on the session it matched). A2 must
+not drop the kill, the reader wait, or finalization for that session. Fails
+if the cancelled session never finalizes after yt-dlp is killed (no terminal
+result, no `completedAt`). Covered by the security spec; not reproducible by
+the cancel-ownership spec alone.
+C12. Windows only. The reader thread waits on yt-dlp through
+`ManagedChild::wait_timeout`, which holds the child's state lock for each
+50 ms poll and retakes it at once after releasing it. Windows mutexes are
+not fair, so the waiter can win every time and `terminate_tree`, which takes
+the same lock before it kills the job, waits until yt-dlp exits by itself.
+The network cancellation still closes the origin socket within milliseconds,
+so the symptom is a cancel that closes sockets but settles seconds late or
+never: C11 times out after 10 s with no activity entry, and
+"cancels metadata and manual-download IPC during delayed connection DNS"
+settles after about 3 s instead of under 1 s. Fix: `terminate_tree` kills the
+Windows job before it takes the state lock (TerminateJobObject is safe to
+call concurrently with a wait and is a no-op on an empty job), and the
+Windows poll loop yields between polls so other lock users are not starved.
+Proof: the security spec run alone five times in a row with both cases
+passing, then the full gate.
+
+## Wave 1 A4: post-install directory sync (Unix only)
+
+`install_download_output_named` no-replace installs the file, then syncs the
+download folder. Before this fix a sync error returned `Err`, so the caller
+reported the download as failed with the now-missing staging path, and the
+installed file was not recorded. The fix logs a warning and returns the
+installed path. Conversion already treats a post-install sync failure as
+installed (`publication.rs` `publish_staged_source`).
+
+Failure modes:
+
+D1. Sync fails after install (Unix): the download completes with the installed
+path, `completedPaths` and `outputPath` name that file, a warning is logged,
+and the staging directory is removed. NOT E2E-tested: there is no fault seam
+for `fsync` on a directory, and `sync_directory` on Windows always returns
+`Ok`, so this path cannot run on Windows. Unproven on Windows and on Linux
+CI; needs a Unix run with a fault injected at the sync call (not available
+without a new seam).
+D2. Install itself fails (destination exists or no-replace refused): unchanged;
+the staged original is preserved and the download fails. Covered by the
+Finding 1 install-fallback case on exFAT.
+D3. Caption sidecar install after a media sync failure: the media path is
+recorded as installed, and caption handling runs as before. Covered by D1's
+reasoning, not separately tested.
+
+## Wave 1 A6: long paths on Windows
+
+ROSI's output template is `%(title).150B [%(id)s].%(ext)s`. The staging
+directory is `<download folder>\.rosi-download-<uuid>`, 52 characters after the
+folder. The Windows binary has no `longPathAware` manifest (tauri-build's
+default manifest only declares common controls), so Win32 calls on plain paths
+are limited to MAX_PATH (260 UTF-16 units, including the terminator).
+
+Reading the code: no `\?\` or verbatim conversion exists anywhere in
+`src-tauri/src`. Paths reach `file_identity` (`CreateFileW`) and
+`install_no_replace` (`MoveFileExW`) as they are resolved (`resolve_path` keeps
+a prefix only when the input has one, and settings paths are plain). A
+150-byte title plus `" [id].mp4"` in a 120-character folder gives a final path
+near 282 characters (120 folder, a separator, 150 title bytes, " [page].mp4"), so `MoveFileExW` fails with `ERROR_FILENAME_EXCED_RANGE`.
+The staged file path (about 335 characters) also fails `CreateFileW`, which
+makes `snapshot_stage_entries` report "Could not verify staged entry". Both
+calls therefore need a verbatim path when the path is long.
+
+Failure modes:
+
+L1. Final destination over 260 characters (current code): `install_no_replace`
+fails and the download fails. This is the case the E2E discriminates on.
+E2E: long-path spec, case (c). Expected to fail on the pre-fix code; not
+run on Windows at the time of writing.
+L2. Staged file over 260 characters (current code): `file_identity` returns
+`None`, the stage snapshot fails, and the download fails. Fixed by the same
+conversion. Covered by case (c).
+L3. Path under 260 units: passed to the Win32 call unchanged (no prefix). Covered
+by every existing downloader case that runs on Windows.
+L4. Relative path: unchanged (a verbatim prefix needs an absolute path). Not
+reachable from settings; code review only.
+L5. UNC download folder (`\server\share\...`): converted to `\?\UNC\server\share`.
+NOT E2E-tested: no network share in the gate. Unproven.
+L6. Destination collision on a long path: the existing file keeps its bytes
+and the new file takes a numbered name (no-replace semantics survive the
+prefix). Code review only; the existing exFAT case covers the no-replace
+behavior on macOS.
+L7. yt-dlp itself cannot create a file over 260 characters (the sidecar may not
+be long-path aware). If it fails, case (c) fails for a reason outside
+ROSI's staging code. The activity error and rosi.log must show which side
+failed; the spec records the activity error in its report.
+L8. `hide_on_windows` on the staging directory uses a raw call too. The stage
+directory is about 177 characters, so the call is below MAX_PATH; its
+failure is already ignored. Not changed.
+
+## Audit 5.1 H: convert handoff after a cancel (on_ytdlp_exit)
+
+The convert branch reads the staged paths, deletes the yt-dlp path file, then
+checks the handoff. A cancel that lands between the read and the check takes
+the not-handed-off branch. That branch must install the paths it already read,
+not re-read the deleted path file.
+
+Failure modes:
+
+H1. Cancel lands after the paths are read and before the handoff check
+(convert enabled): the staged downloads are installed and the session completes
+as `cancelled` with the installed paths, as every other cancel path does. Before
+the fix the re-read found no path file, the fallback found nothing, and the
+files stayed in staging with "Staging retained". Guard:
+`install_downloaded_file_paths(staged_downloads, ...)` in the not-handed-off
+branch. Not automated in E2E: the window is a few lines of code with no seam.
+Checked by code review of that branch.
+H2. Cancel before the paths are read: the top `if cancelled` branch runs and
+recovers from the path file as before. Unchanged. Not separately added.
+H3. Cancel after the handoff (conversion already taken): `run_conversion`
+receives the paths and owns the cancel. Unchanged. Checked by code review.
+H4. Handoff check and `session.ytdlp_exit_pending` / `conversion_pending` update
+stay in one `with_session` call, so a cancel cannot fall between them. Checked
+by code review.
+H5. `cleanup()` on the handed-off path still runs before `run_conversion`, so
+conversion never sees a path file that a later step could read. Unchanged.
+H6. A staged file vanished before the not-handed-off install: the install reports
+it in `failed_paths` and `errors` (the same as the other install paths). The
+session still completes as `cancelled`, with the error text. Checked by code
+review; not E2E-tested (race only).
+H7. `cancel_notify` false (no progress message, `suppress_legacy_complete`):
+the not-handed-off completion keeps the same metadata flags. Checked by code
+review.
+
+## Audit 5.1 S: on_ytdlp_exit simplification
+
+Failure modes:
+
+S1. Removing the format/file_path fallback after `completion_meta_for_paths`:
+the fallback runs only when `meta.format` is `None`. That happens only when
+the final path has no extension, and then the fallback also gets `None`. Its
+`file_path` is the same `downloaded.last()` that `completion_meta_for_paths`
+already set. The output is identical for every input. Checked by reading.
+S2. The removed `final_path` and `format` bindings are no longer needed, and the
+`let Some(final_path) ... else` branch is unreachable: `downloaded.is_empty()`
+already returns earlier in the same block. Removing it changes no path.
+Checked by reading.
+S3. Removing `&& !cancelled` from the playlist partial-failure condition: the
+earlier `if cancelled { return; }` exits before this check, so `cancelled` is
+always false here. The playlist partial-failure path still runs for a non-zero
+exit. Checked by reading; the partial-failure message is covered by
+`e2e/download-process.spec.js` (existing).
+S4. Removing the same condition must not drop the `exit.code.is_some()` check or
+the `playlist_run` check. Both stay. Checked by reading.
+
+## Audit 5.1 R5: cancel discards fragment and format-stream staging
+
+Before the change, a cancelled download discards its staging only when every
+entry ends in `.part`. Fragmented (`.part-FragN`, `.ytdl`) and multi-format
+(`name.fNNN.ext`) cancels keep staging and report a recovery error.
+
+1. Fragment files or `.ytdl` control files are the only entries beside `.part`
+   files. Expected: discarded. Matching reuses `staging::is_ytdlp_intermediate`.
+2. Per-format stream files (`name.f137.mp4`) from a cancelled merge. Expected:
+   discarded. Matching reuses `staging::format_stream_stem`.
+3. A cancelled download that left a plain file such as `clip.mp4`. Expected:
+   staging is kept, since a non-intermediate entry is not discardable.
+4. A directory or symlink named like an intermediate. Expected: kept, because
+   only regular files are discardable (the existing file-type check stays).
+5. Not a cancel (diagnostics incomplete or no cancel flag). Expected: unchanged,
+   only `path_output_file` is discardable, so a failed download still keeps its
+   staging for recovery.
+6. The destructor still verifies identity and contents on removal, so a file
+   that appeared after the snapshot is not deleted.
+
+E2E: not added. The local media server fixtures serve plain MP4 files, so yt-dlp
+writes only `.part` there and never `.part-FragN`, `.ytdl`, or `.fNNN` files.
+Observing cases 1 and 2 needs an HLS or DASH fixture that the suite does not
+have. Existing cancel specs (`cancel-ownership.spec.js`) cover the `.part` case.
+
+## Beta.3 backend: A8 process watchdog (POSIX, kill ROSI hard)
+
+Written before the runner case `process-watchdog` and its spec. The watchdog
+is a private `--rosi-process-watchdog` child of ROSI. ROSI writes `+<pgid>`
+when a child process group starts, `-<pgid>` when it ends, and `q` on a clean
+exit. When the pipe closes (ROSI gone), every group still registered gets
+SIGTERM, then SIGKILL after 5 s. The case runs on macOS and Linux only.
+
+Observable proof: the runner SIGKILLs the ROSI process (the parent of the
+watchdog) while a slow download is in flight, then checks the yt-dlp process
+group with `ps`.
+
+1. Watchdog not started (`start()` fails): ROSI logs a warning and runs
+   without protection. Case check "watchdog child of ROSI" fails.
+2. Watchdog started but yt-dlp's group is not registered (`register_group`
+   write fails or is skipped): yt-dlp survives ROSI's death. Case check
+   "registered group ends" fails with the surviving pid.
+3. ROSI dies and the watchdog reads EOF: it must SIGTERM the group. A missing
+   EOF path (watchdog blocked on read) leaves yt-dlp alive. Caught by the
+   group-empty check within 15 s (5 s grace plus margin).
+4. yt-dlp ignores SIGTERM: the watchdog must SIGKILL after the grace period.
+   Not exercised: yt-dlp exits on SIGTERM here. Documented gap.
+5. The watchdog exits before the group is empty (the stop loop returns early):
+   yt-dlp survives. Caught by the group-empty check; the watchdog-exit check
+   records whether it exited.
+6. Clean exit `q` path: not in this case (the case kills ROSI). The normal
+   close flow runs in main.spec.js; the clean-exit marker is not separately
+   proven here.
+7. A finished child's group is unregistered (`-<pgid>`) and not signalled
+   later. NOT PROVABLE from outside: the registered set lives only inside the
+   watchdog process, and a signal to an empty group is invisible. Left as an
+   open item; recorded in the case report as `unproven`, never as a pass.
+8. PGID reuse after a child exits while still registered. Needs a pid reuse
+   that the test cannot force. Not covered.
+9. A child that calls `setsid` leaves its group; it is not in the registered
+   group and is not signalled. Out of scope for this case.
+10. Watchdog and ROSI share a process group (the watchdog did not `setsid`):
+    a signal to ROSI's group would also reach the watchdog. The watchdog calls
+    `setsid` first, so the case expects the watchdog's `ps` pgid to differ
+    from ROSI's. Checked by reading `process_watchdog::run`.
+11. A registered group id of 0, 1 or ROSI's own group is ignored by `apply`.
+    Not exercised by this case; covered by reading.
+12. Windows: the watchdog is `cfg(unix)`. Windows children use Job Objects
+    instead. The case is recorded as skipped on win32 with an allowance; the
+    Job Object path has no case here.
+
+## Beta.3 backend: C6 AppImage update backup sweep (Linux only)
+
+Written before the runner case `appimage-backup-sweep` and its spec. The sweep
+runs on a spawned startup thread on Linux when `APPIMAGE` is set. It scans
+three roots (the AppImage's parent, `$XDG_CACHE_HOME` or `$HOME/.cache`, and
+the temp dir) for `.tauri-appimage-update-<pid>-<seq>` directories. It keeps the
+newest recovery copy across all roots and removes the others.
+
+The case plants fixtures in roots it owns before the app starts (the runner
+sets `APPIMAGE` and `HOME` to its profile), then waits for the sweep.
+
+1. Older stale directory holding only `current_app.AppImage` is removed.
+   Case check "older recovery copy removed".
+2. Newest directory is kept as the recovery copy. Check "newest copy kept".
+3. A directory with any other file (user data) is retained. Check
+   "unexpected contents retained".
+4. A symlink named like an update directory is not followed or removed. Check
+   "symlink retained".
+5. This process's own pid is never removed. Not planted (the app pid is not
+   known before launch); documented.
+6. Another live ROSI updating at the same time loses its staging file (no pid
+   liveness check). Open product risk from the lifecycle inventory (row 27); not
+   tested.
+7. One directory reached through two roots counted once. Not planted; the
+   (device, inode) set is covered by reading only.
+8. A non-digit pid or sequence is not matched. Planted as
+   `.tauri-appimage-update-pid-1`; check "non-numeric name retained".
+9. macOS and Windows never call the sweep. The case is skipped there with an
+   allowance; the Linux-only code path is not executed on the macOS host.
+   THIS SPEC HAS NOT BEEN RUN ON LINUX in this session.
+10. The sweep runs asynchronously after startup. The spec polls with a bounded
+    wait (30 s) and fails if the removal never happens.
+
+## Beta.3 backend: stale session id on cancel_download
+
+Covered in `cancel-ownership.spec.js`, case (c). `cancel_download({sessionId})`
+with an id that is not the live manual session must leave the live session
+running (the Rust side cancels only by id that the owner still holds).
+
+1. A stale id (live id minus one, and an id far outside the range) must not
+   end the manual download. Check: no outcome recorded for 3 s, and the
+   download completes with its own sha256.
+2. The live id cancels that session. Check: the cancelled outcome is recorded
+   for the live session id.
+3. `cancelDownload` returns no reply (`fire`). The spec observes activity, not
+   a return value.
+
+## Audit C-H1: identity fallback on non-persistent volumes (macOS AppleDouble)
+
+Written before the staging.rs change. Covers `DownloadStage::drop` and
+`stage_entries_match` when `persistent_identity` is false.
+
+1. An AppleDouble sidecar `._<name>` in the quarantined stage, where `<name>`
+   is a recorded owned entry, is allowed. Verification passes and the stage is
+   removed with it. Check: "no placeholder left behind".
+2. An AppleDouble sidecar `._<name>` where `<name>` is a ROSI-created
+   (`.rosi-*`) entry present in the same directory is allowed.
+3. An AppleDouble sidecar whose target is neither owned nor a present ROSI name
+   still fails verification. The stage is preserved, not removed.
+4. A non-sidecar unexpected entry (for example `notes.txt`, or `._` on a name
+   that is not `._<name>`) still fails verification and is preserved.
+5. A directory named `._<name>` is not treated as a sidecar.
+6. Off macOS the allowance is off: a `._<name>` entry that is not owned still
+   fails verification on Linux and Windows.
+7. After a verified removal, `._<quarantine name>` in the download folder is
+   removed too (macOS only). A directory `._<quarantine>` is not removed.
+8. The quarantine removal failure path is unchanged: a failed remove keeps the
+   log message and does not delete the sidecar.
+9. Identity mismatch on the root quarantine (persistent identity true) still
+   restores or retains the stage; the sidecar allowance does not change the root
+   check.
+10. The probe writes one byte before the rename. A zero-length probe reported a
+    changing identity on exFAT, which selected the weaker fallback checks. With
+    the byte, the strict identity path runs again. Check: the focused runner
+    passes "no placeholder left behind". Forcing the fallback with the allowance
+    still passes, so the fallback itself is not the failing part.

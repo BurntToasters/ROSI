@@ -100,6 +100,10 @@ and bundled yt-dlp sidecar. `npm run test:e2e` runs only the E2E suite and
 writes a reproducible evidence report to
 `e2e/artifacts/e2e-report-<platform>-<arch>.json`.
 
+Hosted CI (`.github/workflows/ci.yml`) runs the fast checks on pushes to `main`
+and `beta` and on pull requests to them. The native E2E matrix runs only from a
+manual `workflow_dispatch` run, so a green CI run is not native app proof.
+
 # Releases
 
 Releases follow the same destructive, VM-based pipeline as Zinnia. See
@@ -107,11 +111,17 @@ Releases follow the same destructive, VM-based pipeline as Zinnia. See
 
 - Beta: on each release VM run `npm run b`, then `npm run release:win`,
   `npm run release:mac` (or `release:mac:ssh`), or `npm run release:linux:x64`.
+  `b` and `r` reset the Git worktree without confirmation; run them only on a
+  disposable build VM.
 - Stable: `npm run r`, then the same platform commands.
-- Beta signing publishes `latest-*-beta-*.json` onto the latest stable release
-  so beta clients update immediately. After the draft is complete, run
-  `npm run release:verify:draft`, then `npm run release:publish` and
-  `npm run release:verify:published`.
+- Every `release:[os]` command warns, and does not stop, when the hosted
+  `ci-gate` for the commit is missing or not green. Its source checks (branch,
+  clean tree, pushed upstream, `gh` auth, `zstd`) still stop the release.
+- Signing a draft does not change live update feeds. After `release:publish`
+  publishes the draft, it copies the beta updater manifests
+  (`latest-*-beta-*.json`) onto the latest stable release so beta clients update
+  immediately. Then run `npm run release:verify:published`. Before publishing,
+  run `npm run release:verify:draft`.
 
 # ROSI LTS Version
 

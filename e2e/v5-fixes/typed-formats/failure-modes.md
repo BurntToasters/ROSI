@@ -72,6 +72,30 @@
     `displayLabel`. The renderer has no label fallback, so a missing field would
     show as `undefined`. The TypeScript type requires the field, and the spec
     asserts every option's text equals its entry's `displayLabel`.
+20. **A real failure is reported as a user cancel.** `error_result` must map
+    only the two fixed cancellation messages to `NOT_AVAILABLE`, by exact
+    equality. A failure whose yt-dlp output contains "cancel" (a URL path, or
+    site text such as "This live event has been canceled") must return
+    `INTERNAL_ERROR` with its message. Not automated in E2E yet. The guard is
+    the exact-equality check in `error_result`; a fixture URL containing
+    `cancel` would cover it.
+21. **A cancel path drifts from the fixed message.** Every cancellation return
+    in `media_info.rs` (the `is_cancelled()` checks, the `map_err` fallbacks
+    around the network and FFmpeg guards, the `TrackedError::Cancelled` arms,
+    and the cancellation check in the output callback) must use the shared
+    const. A copied literal that differs would turn a user cancel into an
+    error. Not automated in E2E. The guard is a grep for the literal strings,
+    which must find them only in the const definitions.
+22. **A substring match hides a real error.** A message that only contains a
+    fixed cancellation string, with extra text, must not be classified as a
+    cancel. Exact equality is the guard. Not automated in E2E.
+23. **A cancel without the reservation flag changes code.** A network or
+    FFmpeg guard error such as "The network operation was cancelled." that
+    reaches `error_result` without the reservation flag set now returns
+    `INTERNAL_ERROR`, not `NOT_AVAILABLE`. Every cancel path must set the
+    reservation flag first. The guard is the reservation `is_cancelled()`
+    check before each `map_err`. The E2E acceptance section below checks the
+    visible state, but not the error code.
 
 ## E2E acceptance
 
@@ -81,3 +105,33 @@ query stays usable as one current video, cancellation and URL changes retire
 stale results, and a failed/empty response leaves no usable stale selections.
 The existing E2E runner writes the repeatable report and app/source hashes
 under `e2e/artifacts/`.
+
+## Beta.3 wave 2 (A11c): format listing and video info refuse a truncated stdout
+
+Covered by `stdout-truncation.spec.js` (WebdriverIO pass, this area). The
+format listing and the video info read yt-dlp stdout through a 10 MB cap
+(`MAX_OUTPUT_BUFFER * 20`). `process_util` drains past the cap and sets
+`stdout_truncated`. `media_info.rs` returns an error before parsing a cut buffer
+(`Format metadata is larger than 10 MB and could not be read.` and `Video
+information is larger than 10 MB and could not be read.`). The spec serves an
+HLS master with 24 000 variant lines (yt-dlp lists them without fetching the
+variant playlists, as the existing typed-formats master does), so the
+`--dump-single-json` output is well over 10 MB.
+
+1. Output well over the cap (24 000 formats): both commands return the
+   truncation message. A cut JSON buffer must never be parsed. Check: `ok: false`
+   and the message names "larger than 10 MB".
+2. The same master through video info: same message. Check.
+3. A small master (the existing four-variant master) is not affected: the
+   listing parses and returns formats. Control check.
+4. The 2 MB cap before the wave: the same 24 000-format output also failed, but
+   with a parse or generic error. The message check separates the two.
+5. Output exactly at the 10 MB cap: not run. Needs a controlled size near the
+   boundary; the spec only checks well-over and small.
+6. A failing yt-dlp (non-zero exit) with huge stderr: the code-0 gate means the
+   exit message is shown, not the truncation message. NOT run (needs a failing
+   yt-dlp with large output).
+7. A slow listing that hits the 60 s `FORMAT_FETCH_TIMEOUT` returns a timeout,
+   not the truncation message. If yt-dlp is slower than 60 s on the test host,
+   the check fails with the timeout text; that is reported, not retried.
+8. Windows: the same code path; no Windows run here.

@@ -130,3 +130,50 @@ E2E acceptance: no scenario in this spec covers F6. It is a copy change in
 change set. The manager may add a check there that the modal message contains
 the version and "Restart Now", and does not contain "will be installed when you
 restart".
+
+## Beta.3 wave 2: audioOnly with an explicit format ID, progress flags, GPU log
+
+Covered by `audio-and-progress.spec.js` (WebdriverIO pass, this area).
+
+Explicit format ID (command_builders.rs): `audioFormat` is the yt-dlp format ID.
+`audioOutputFormat` is the extraction format. When `audioOnly` is set with no
+video selector, the extraction arguments (`-x --audio-format ...`) are added
+whether or not an explicit format ID was given. Before this change, an explicit
+ID skipped the extraction. The format ID is taken from a real listing
+(`getFormats`), not guessed.
+
+1. `audioOnly` with an explicit format ID and `audioOutputFormat: "mp3"`: the
+   download succeeds and the output is an MP3 stream (header check). Check.
+2. `audioOnly` with an explicit ID but no output format: falls back to MP3
+   (the builder's default). NOT run: the output-format default is covered by
+   the main audio-extract scenario with no explicit ID.
+3. An explicit ID that is not in the listing: yt-dlp refuses the selector.
+   NOT run; the spec uses only an ID from the listing.
+4. A video selector with `audioOnly`: no extraction is added (`video.is_none()`
+   guard). NOT run.
+
+Job progress flags (progress.rs, downloader.rs `plan`): `expectConvert` is
+`convertEnabled`, and `expectMerge` is `!audioOnly && (bestQuality ||
+advancedOptions)`. The spec subscribes to `job-progress` for three requests:
+a plain download (both flags false), an MP3 conversion (expectConvert true,
+expectMerge false), and an audio extraction (both false: extraction is yt-dlp's
+`-x`, not a conversion). Check: every event for the request carries the flags
+its request implies. Events from the previous request are not in the window: the
+spec waits for the activity entry and for a short settle.
+
+A `expectMerge: true` case (a merged best-quality download) is NOT run: the
+test host's media server serves one file per URL, so no merge occurs.
+
+GPU log (gpu.rs, conversion.rs): the "Using GPU acceleration" status is sent
+through the `progress` event, not the log file, only when the attempt really
+encodes with a GPU encoder. For MP3 and M4A conversions (audio-only targets with
+no video encoder) and GPU acceleration on, the status must not appear. Check:
+no `progress` message during the MP3 or M4A conversion contains "GPU".
+
+1. Stream-copy conversions (a video target that is copied): NOT run as a
+   separate case. The copy target depends on the source codecs, and the
+   M4A/MP3 cases cover the requirement that matters here.
+2. A positive control (a real GPU encode that does log the status): NOT run.
+   On this macOS host the status depends on the VideoToolbox encoder, which the
+   spec does not force; an absent status there would not prove the control.
+3. Windows and Linux GPU detection: not run here.

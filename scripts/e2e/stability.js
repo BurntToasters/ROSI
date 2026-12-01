@@ -5,8 +5,33 @@ import fs from "node:fs";
 import path from "node:path";
 import { REPO_ROOT } from "../../e2e/helpers/profile.js";
 import { ARTIFACT_DIR, gitCommit } from "./common.js";
-import { buildCoreRunPlan, coreArtifactPaths, createE2eRunId } from "./core.js";
+import {
+  buildCoreRunPlan,
+  createE2eRunId,
+  partialRunKind,
+  runArtifactPaths,
+} from "./core.js";
 import { EXPECTED_SCENARIOS } from "./manifest.js";
+
+/**
+ * The report file the gate writes for one run: the canonical full-suite report,
+ * or the latest-report path of the core or ad-hoc evidence directory.
+ */
+export function gateReportFile({
+  profile = null,
+  fullSuite,
+  platform,
+  arch,
+  root = ARTIFACT_DIR,
+  runId,
+}) {
+  const kind = partialRunKind({ profileName: profile, fullSuite });
+  if (kind) {
+    return runArtifactPaths({ kind, root, platform, arch, runId })
+      .latestReportPath;
+  }
+  return path.join(root, `e2e-report-${platform}-${arch}.json`);
+}
 
 /** `--repeat N` (or ROSI_E2E_REPEAT=N) reruns the whole suite N times. */
 export function parseRepeat(argv, env = process.env) {
@@ -70,27 +95,62 @@ export function summarizeStability(runs) {
   };
 }
 
-export async function runStability(times, runGate, { profile = null } = {}) {
-  const corePaths =
-    profile === "core"
-      ? coreArtifactPaths({
-          runId: `stability-${createE2eRunId()}`,
-        })
-      : null;
-  const reportFile = corePaths
-    ? corePaths.latestReportPath
-    : path.join(
-        ARTIFACT_DIR,
-        `e2e-report-${process.platform}-${process.arch}.json`,
-      );
-  const runDir = corePaths
-    ? path.join(corePaths.runDir, "runs")
+/**
+ * Throws unless a stability summary describes the full suite. Only a summary
+ * that passes this check may be written to the canonical
+ * e2e-stability-<platform>-<arch>.json, and release evidence must reject any
+ * summary that fails it.
+ */
+export function assertFullStabilitySummary(summary) {
+  const scope = summary?.scope ?? {};
+  const problems = [];
+  if (summary?.fullSuite !== true) problems.push("fullSuite is not true");
+  if (scope.kind !== "full") problems.push(`scope is ${scope.kind ?? "unset"}`);
+  if (summary?.profile) problems.push(`profile is ${summary.profile}`);
+  if (scope.onlySpec) problems.push(`ROSI_E2E_ONLY is ${scope.onlySpec}`);
+  if ((scope.groups ?? []).length > 0) {
+    problems.push(`groups are ${scope.groups.join(",")}`);
+  }
+  if (problems.length > 0) {
+    throw new Error(
+      `refusing to record a partial stability run as full-suite evidence: ${problems.join("; ")}`,
+    );
+  }
+  return summary;
+}
+
+export async function runStability(
+  times,
+  runGate,
+  { profile = null, fullSuite = true, onlySpec = null, groups = [] } = {},
+) {
+  const stabilityId = `stability-${createE2eRunId()}`;
+  // Core, ad-hoc (ROSI_E2E_ONLY) and group repeats write under their own run
+  // directory. Only a full-suite repeat may touch the canonical summary.
+  const partialKind = partialRunKind({ profileName: profile, fullSuite });
+  const partialPaths = partialKind
+    ? runArtifactPaths({
+        kind: partialKind,
+        platform: process.platform,
+        arch: process.arch,
+        runId: stabilityId,
+      })
+    : null;
+  const reportFile = gateReportFile({
+    profile,
+    fullSuite,
+    platform: process.platform,
+    arch: process.arch,
+    runId: stabilityId,
+  });
+  const runDir = partialPaths
+    ? path.join(partialPaths.runDir, "runs")
     : path.join(
         ARTIFACT_DIR,
         "stability",
         `${process.platform}-${process.arch}`,
       );
-  if (!corePaths) fs.rmSync(runDir, { recursive: true, force: true });
+  if (!partialPaths) fs.rmSync(runDir, { recursive: true, force: true });
   fs.mkdirSync(runDir, { recursive: true });
   const runs = [];
   const previousRunId = process.env.ROSI_E2E_RUN_ID;
@@ -154,18 +214,26 @@ export async function runStability(times, runGate, { profile = null } = {}) {
     arch: process.arch,
     commit: gitCommit(),
     finishedAt: new Date().toISOString(),
+    fullSuite: partialKind === null,
+    scope: {
+      kind: partialKind ?? "full",
+      profile,
+      onlySpec,
+      groups: [...groups],
+    },
     ...summarizeStability(runs),
   };
   summary.reportSha256 = crypto
     .createHash("sha256")
     .update(JSON.stringify(summary, null, 2))
     .digest("hex");
-  const file = corePaths
-    ? path.join(runDir, "stability-report.json")
+  const file = partialPaths
+    ? path.join(partialPaths.runDir, "stability-report.json")
     : path.join(
         ARTIFACT_DIR,
         `e2e-stability-${process.platform}-${process.arch}.json`,
       );
+  if (!partialPaths) assertFullStabilitySummary(summary);
   fs.writeFileSync(file, `${JSON.stringify(summary, null, 2)}\n`);
   console.log(
     `\nStability: ${times - summary.failedRuns.length}/${times} runs passed; ` +

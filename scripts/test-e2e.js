@@ -21,9 +21,10 @@ import {
   ARTIFACT_DIR,
   cleanupProfile,
   e2eBackgroundValue,
-  gitCommit,
-  gitSourceTree,
+  gitSourceSnapshot,
   relativeToRepo,
+  sourceChangeProblems,
+  waitForPortFree,
   which,
 } from "./e2e/common.js";
 import {
@@ -38,9 +39,10 @@ import {
 } from "./e2e/fixtures.js";
 import {
   buildCoreRunPlan,
-  coreArtifactPaths,
   createE2eRunId,
   parseE2eProfile,
+  partialRunKind,
+  runArtifactPaths,
 } from "./e2e/core.js";
 import {
   e2eOnlySpec,
@@ -90,9 +92,54 @@ export {
 } from "./e2e/manifest.js";
 export { e2eBackgroundValue, reportSelfHashMatches } from "./e2e/common.js";
 export { buildE2eBinary, mayReuseE2eBinary } from "./e2e/build.js";
+
+/**
+ * The binary is hashed right after the build and again at the end. A binary
+ * replaced in between no longer matches the evidence, so the gate fails.
+ */
+/** The sidecars next to the E2E binary: the yt-dlp, FFmpeg and ffprobe the app runs. */
+export function e2eSidecarNames(platform = process.platform) {
+  const extension = platform === "win32" ? ".exe" : "";
+  return ["rosi-yt-dlp", "rosi-ffmpeg", "rosi-ffprobe"].map(
+    (name) => `${name}${extension}`,
+  );
+}
+
+/** SHA-256 of each sidecar beside the binary, or null for one that is absent. */
+export function sidecarHashes(binaryPath, platform = process.platform) {
+  return Object.fromEntries(
+    e2eSidecarNames(platform).map((name) => {
+      const file = path.join(path.dirname(binaryPath), name);
+      return [name, fs.existsSync(file) ? sha256(fs.readFileSync(file)) : null];
+    }),
+  );
+}
+
+/**
+ * A sidecar whose hash differs between build and end fails the run, including
+ * one that appears or disappears. Absent at both points is not a change.
+ */
+export function sidecarChangeProblems(atBuild, atEnd) {
+  const names = new Set([...Object.keys(atBuild), ...Object.keys(atEnd)]);
+  return [...names]
+    .filter((name) => (atBuild[name] ?? null) !== (atEnd[name] ?? null))
+    .map(
+      (name) =>
+        `${name} changed during the run (${atBuild[name] ?? "absent"} -> ${atEnd[name] ?? "absent"})`,
+    );
+}
+
+export function binaryChangeProblems(atBuild, atEnd) {
+  if (!atBuild || !atEnd) return ["E2E binary hash is unreadable"];
+  if (atBuild !== atEnd) {
+    return [`E2E binary changed during the run (${atBuild} -> ${atEnd})`];
+  }
+  return [];
+}
 export { round2NativeReportProblems } from "./e2e/runners/native.js";
 export { discoverV5Fixes, findRunnerReport } from "./e2e/runners/v5-fixes.js";
 export { parseRepeat, summarizeStability } from "./e2e/stability.js";
+export { writeEvidence };
 
 function needsXvfb() {
   return (
@@ -128,30 +175,44 @@ function reexecUnderXvfb() {
   process.exit(result.status ?? 1);
 }
 
-function writeEvidence(report, { corePaths = null } = {}) {
-  fs.mkdirSync(corePaths?.hostDirectory ?? ARTIFACT_DIR, { recursive: true });
+/**
+ * Write the gate report. Only a full-suite run may write the canonical
+ * e2e-report-<platform>-<arch>.json; every partial run (core, ROSI_E2E_ONLY,
+ * or --group) must pass its own `runPaths` and never touches the canonical file.
+ */
+function writeEvidence(
+  report,
+  { runPaths = null, artifactDir = ARTIFACT_DIR } = {},
+) {
+  if (!report.fullSuite && !runPaths) {
+    throw new Error(
+      "partial E2E runs must write evidence to a per-run directory, not the canonical report",
+    );
+  }
+  fs.mkdirSync(runPaths?.hostDirectory ?? artifactDir, { recursive: true });
   const body = { ...report };
   const canonical = JSON.stringify(body, null, 2);
   body.reportSha256 = crypto
     .createHash("sha256")
     .update(canonical)
     .digest("hex");
-  const file = corePaths
-    ? corePaths.reportPath
+  const file = runPaths
+    ? runPaths.reportPath
     : path.join(
-        ARTIFACT_DIR,
+        artifactDir,
         `e2e-report-${process.platform}-${process.arch}.json`,
       );
   const contents = `${JSON.stringify(body, null, 2)}\n`;
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, contents);
-  if (corePaths) {
-    const temporaryLatest = `${corePaths.latestReportPath}.${body.runId}.tmp`;
+  if (runPaths) {
+    const temporaryLatest = `${runPaths.latestReportPath}.${body.runId}.tmp`;
     fs.writeFileSync(temporaryLatest, contents);
-    fs.rmSync(corePaths.latestReportPath, { force: true });
-    fs.renameSync(temporaryLatest, corePaths.latestReportPath);
+    fs.rmSync(runPaths.latestReportPath, { force: true });
+    fs.renameSync(temporaryLatest, runPaths.latestReportPath);
+    const label = report.profile ? "Core" : "Partial";
     console.log(
-      `Core E2E evidence written to ${path.relative(REPO_ROOT, file)} (latest: ${path.relative(REPO_ROOT, corePaths.latestReportPath)})`,
+      `${label} E2E evidence written to ${path.relative(REPO_ROOT, file)} (latest: ${path.relative(REPO_ROOT, runPaths.latestReportPath)})`,
     );
   } else {
     console.log(`E2E evidence written to ${path.relative(REPO_ROOT, file)}`);
@@ -234,7 +295,6 @@ async function runE2e(timing, options = {}) {
   const selectedGroups = parseE2eGroups(process.argv.slice(2), process.env);
   const runId =
     options.runId ?? (process.env.ROSI_E2E_RUN_ID?.trim() || createE2eRunId());
-  const corePaths = profileName ? coreArtifactPaths({ runId }) : null;
   const availableV5Areas = onlySpec || profileName ? [] : discoverV5Fixes();
   const runPlan = profileName
     ? buildCoreRunPlan()
@@ -243,6 +303,15 @@ async function runE2e(timing, options = {}) {
         selectedGroups,
         v5AreaNames: availableV5Areas.map((area) => area.area),
       });
+  // Partial runs get unique per-run evidence; only the full suite writes the
+  // canonical report and clears the canonical screenshot folder.
+  const partialKind = partialRunKind({
+    profileName,
+    fullSuite: runPlan.fullSuite,
+  });
+  const runPaths = partialKind
+    ? runArtifactPaths({ kind: partialKind, runId })
+    : null;
   const v5Areas = availableV5Areas.filter((area) =>
     runPlan.v5AreaNames.includes(area.area),
   );
@@ -256,10 +325,16 @@ async function runE2e(timing, options = {}) {
   if (background !== null) process.env.ROSI_E2E_BACKGROUND = background;
   reexecUnderXvfb();
   const startedAt = new Date().toISOString();
+  // Commit, source tree and worktree state are read together before the build,
+  // so the evidence describes the source the binary came from. They are read
+  // again after the run and any change fails the invocation. A plain cargo
+  // build rewrites the tracked acl-manifests.json and the E2E build restores
+  // it; that file is on the release allowlist, so it does not show up here.
+  const sourceAtStart = gitSourceSnapshot();
   // The full suite is release evidence and must always run against a freshly
   // compiled binary. Reuse is limited to an explicitly selected ad-hoc spec.
   const reuseRequested = process.env.ROSI_E2E_REUSE === "1";
-  await timedStage(timing, "build", () => {
+  const build = await timedStage(timing, "build", () => {
     const reuse = mayReuseE2eBinary({
       onlySpec: Boolean(onlySpec) && selectedGroups.length === 0,
       reuseRequested,
@@ -268,6 +343,10 @@ async function runE2e(timing, options = {}) {
     if (!reuse) buildE2eBinary();
     return { reusedBinary: reuse };
   });
+  const binarySha256AtBuild = sha256(fs.readFileSync(e2eBinaryPath()));
+  const sidecarSha256AtBuild = sidecarHashes(e2eBinaryPath());
+  // Recorded so the report shows whether this run reused an existing binary.
+  const reusedBinary = build.reusedBinary === true;
 
   let ffmpeg;
   let ffprobe;
@@ -306,15 +385,15 @@ async function runE2e(timing, options = {}) {
           "ROSI_E2E_REQUIRE_FFMPEG=1 but no FFmpeg was found (bundled, ROSI_E2E_FFMPEG, or PATH).",
         );
       }
-      screenshotDir = corePaths
-        ? corePaths.screenshotDir
+      screenshotDir = runPaths
+        ? runPaths.screenshotDir
         : path.join(
             ARTIFACT_DIR,
             "screenshots",
             `${process.platform}-${process.arch}`,
           );
-      // Full-run screenshots start empty; core paths are unique per invocation.
-      if (!corePaths) {
+      // Full-run screenshots start empty; partial run paths are unique per invocation.
+      if (!runPaths) {
         fs.rmSync(screenshotDir, { recursive: true, force: true });
       }
       fs.mkdirSync(screenshotDir, { recursive: true });
@@ -334,6 +413,13 @@ async function runE2e(timing, options = {}) {
     await server?.close();
     throw error;
   }
+  // Each runner waits for the embedded WebDriver port first, so an orphan from
+  // an earlier stage fails this stage instead of being attached to.
+  const runnerStage = (name, action) =>
+    timedStage(timing, name, async () => {
+      await waitForPortFree();
+      return action();
+    });
   const runRecordedPass = (pass, env) =>
     timedStage(timing, `wdio:${pass.name}`, async () => {
       await runRecordedWdioPass(pass, env, sharedEnv);
@@ -472,14 +558,14 @@ async function runE2e(timing, options = {}) {
     onlySpec || !ownerEnabled("process-repairs")
       ? []
       : [
-          await timedStage(timing, "runner:download-process-repairs", () =>
+          await runnerStage("runner:download-process-repairs", () =>
             runDownloadProcessRepairs({
               ffmpeg,
               binary: e2eBinaryPath(),
               suiteStartedAt: startedAt,
             }),
           ),
-          await timedStage(timing, "runner:audit3-native-targeted", () =>
+          await runnerStage("runner:audit3-native-targeted", () =>
             runDownloadProcessRepairs({
               ffmpeg,
               binary: e2eBinaryPath(),
@@ -493,7 +579,7 @@ async function runE2e(timing, options = {}) {
     onlySpec || !ownerEnabled("round2-native")
       ? []
       : [
-          await timedStage(timing, "runner:round2-native", () =>
+          await runnerStage("runner:round2-native", () =>
             runRound2NativeRepairs({
               ffmpeg,
               binary: e2eBinaryPath(),
@@ -508,7 +594,7 @@ async function runE2e(timing, options = {}) {
     onlySpec || !ownerEnabled("persistence")
       ? []
       : [
-          await timedStage(timing, "runner:long-term-persistence", () =>
+          await runnerStage("runner:long-term-persistence", () =>
             runLongTermPersistenceRepairs(),
           ),
         ];
@@ -516,24 +602,24 @@ async function runE2e(timing, options = {}) {
   const auditScenarios = [];
   if (!onlySpec && ownerEnabled("audit4-repairs")) {
     auditScenarios.push(
-      await timedStage(timing, "runner:audit4-repairs", () =>
+      await runnerStage("runner:audit4-repairs", () =>
         runAudit4Repairs({ ffmpeg, binary, suiteStartedAt: startedAt }),
       ),
     );
   }
   if (!onlySpec && ownerEnabled("audit-v5-beta2")) {
     auditScenarios.push(
-      await timedStage(timing, "runner:audit-v5-beta2", () =>
+      await runnerStage("runner:audit-v5-beta2", () =>
         runAuditV5Probes({ ffmpeg, binary, suiteStartedAt: startedAt }),
       ),
     );
   }
   if (!onlySpec && ownerEnabled("round3-renderer")) {
     auditScenarios.push(
-      await timedStage(timing, "runner:round3-renderer", () =>
+      await runnerStage("runner:round3-renderer", () =>
         runRound3Renderer({
-          snapshotPath: corePaths
-            ? path.join(corePaths.runDir, "renderer-dom-checks.json")
+          snapshotPath: runPaths
+            ? path.join(runPaths.runDir, "renderer-dom-checks.json")
             : null,
         }),
       ),
@@ -543,7 +629,7 @@ async function runE2e(timing, options = {}) {
     for (const area of v5Areas) {
       const pass = v5Passes.find((candidate) => candidate.area === area);
       const scenario = area.runner
-        ? await timedStage(timing, `runner:v5-fixes/${area.area}`, () => {
+        ? await runnerStage(`runner:v5-fixes/${area.area}`, () => {
             const runnerResult = runV5FixesRunner(area, binary, ffmpeg);
             return v5AreaScenario(
               area,
@@ -633,6 +719,24 @@ async function runE2e(timing, options = {}) {
     legacyPasses.map((pass) => [pass.legacyCase, readLogTail(pass, 15)]),
   );
   const appLogTail = readLogTail(mainPass, 40);
+  const sourceChanges = sourceChangeProblems(
+    sourceAtStart,
+    gitSourceSnapshot(),
+  );
+  if (sourceChanges.length > 0) {
+    const detail = `source changed during the run (${sourceChanges.join(", ")}); the binary no longer matches the checkout`;
+    failure = failure ? `${failure}; ${detail}` : detail;
+  }
+  const binarySha256 = sha256(fs.readFileSync(e2eBinaryPath()));
+  const sidecarSha256 = sidecarHashes(e2eBinaryPath());
+  const binaryChanges = [
+    ...binaryChangeProblems(binarySha256AtBuild, binarySha256),
+    ...sidecarChangeProblems(sidecarSha256AtBuild, sidecarSha256),
+  ];
+  if (binaryChanges.length > 0) {
+    const detail = binaryChanges.join("; ");
+    failure = failure ? `${failure}; ${detail}` : detail;
+  }
   await timedStage(timing, "cleanup:profiles", () => {
     for (const pass of wdioPasses) {
       cleanupProfile(pass.profile.profileDir);
@@ -645,10 +749,10 @@ async function runE2e(timing, options = {}) {
       fullSuite,
       runId,
       ...(profileName ? { profile: profileName } : {}),
-      ...(corePaths
+      ...(runPaths
         ? {
-            runDirectory: relativeToRepo(corePaths.runDir),
-            reportPath: relativeToRepo(corePaths.reportPath),
+            runDirectory: relativeToRepo(runPaths.runDir),
+            reportPath: relativeToRepo(runPaths.reportPath),
           }
         : {}),
       // Present only on partial runs, so full-gate evidence keeps its shape.
@@ -661,8 +765,8 @@ async function runE2e(timing, options = {}) {
         : {}),
       expectedScenarios,
       version: packageJson.version,
-      commit: gitCommit(),
-      sourceTree: gitSourceTree(),
+      ...sourceAtStart,
+      sourceChangedDuringRun: sourceChanges,
       packageLockSha256: sha256(
         fs.readFileSync(path.join(REPO_ROOT, "package-lock.json")),
       ),
@@ -672,7 +776,11 @@ async function runE2e(timing, options = {}) {
       platform: process.platform,
       arch: process.arch,
       node: process.version,
-      binarySha256: sha256(fs.readFileSync(e2eBinaryPath())),
+      binarySha256,
+      binarySha256AtBuild,
+      sidecarSha256,
+      sidecarSha256AtBuild,
+      reusedBinary,
       startedAt,
       ...(runPlan.requiredTools
         ? { requiredTools: runPlan.requiredTools }
@@ -712,7 +820,7 @@ async function runE2e(timing, options = {}) {
       finishedAt: new Date().toISOString(),
       timings: timingReport(timing),
     },
-    { corePaths },
+    { runPaths },
   );
   printTimingSummary(
     timing,
@@ -755,7 +863,13 @@ if (
     .then(() => {
       const times = parseRepeat(process.argv.slice(2));
       const profile = parseE2eProfile(process.argv.slice(2), process.env);
-      return times > 1 ? runStability(times, main, { profile }) : main();
+      // Ad-hoc and group repeats write per-run evidence; stability reads that path.
+      const onlySpec = e2eOnlySpec(process.env.ROSI_E2E_ONLY);
+      const groups = parseE2eGroups(process.argv.slice(2), process.env);
+      const fullSuite = onlySpec === null && groups.length === 0;
+      return times > 1
+        ? runStability(times, main, { profile, fullSuite, onlySpec, groups })
+        : main();
     })
     .catch((error) => {
       console.error(error instanceof Error ? error.message : String(error));

@@ -1,5 +1,6 @@
 // Startup bindings for the URL field and preview.
 import { getModifierKeyName } from '../core';
+import { refreshEffectiveOptionsSummary } from '../messages';
 import { clearDownloadResult } from '../manual-download';
 import { hideVideoPreview, previewState } from '../preview';
 import {
@@ -10,7 +11,12 @@ import {
 import { extractQueueLinks } from '../queue-controller';
 import { refs } from '../refs';
 import { showToast } from '../ui-helpers';
-import { syncPrimaryActionState, updateUrlButtons, urlActionState } from '../url-actions';
+import {
+  isDownloadButtonIdle,
+  syncPrimaryActionState,
+  updateUrlButtons,
+  urlActionState,
+} from '../url-actions';
 import { api } from '../../api';
 
 /** URL field: clear, paste, drop, and preview buttons. */
@@ -30,6 +36,8 @@ export function bindUrlInput() {
       urlInput.focus();
       urlActionState.hasUrlValidationIntent = false;
       updateUrlButtons();
+      // Clearing sets the value in code, so no input event reaches the summary.
+      refreshEffectiveOptionsSummary();
     });
     urlInput.addEventListener('input', () => {
       urlActionState.hasUrlValidationIntent = true;
@@ -44,6 +52,9 @@ export function bindUrlInput() {
     urlInput.addEventListener('keydown', (e) => {
       if (e.key !== 'Enter') return;
       e.preventDefault();
+      // Enter starts only the idle Download action. During a download the same
+      // button is Cancel, and after one it opens the folder, so Enter does nothing.
+      if (!isDownloadButtonIdle()) return;
       if (downloadBtn && !downloadBtn.disabled) {
         downloadBtn.click();
       } else {

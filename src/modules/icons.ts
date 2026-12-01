@@ -180,6 +180,12 @@ function parseStatus(text: string): { icon: string | null; tone: StatusTone; tex
 /** Write a status line into target, showing its emoji as a Lucide icon. */
 function renderStatus(target: HTMLElement, text: string) {
   const status = parseStatus(text);
+  // A line that repeats what the element shows now (same text and icon) is not
+  // written again, so the DOM and any live region's content stay untouched. The
+  // check reads the element itself, so a direct write elsewhere is never masked.
+  const shownIcon = target.firstElementChild?.getAttribute('data-icon') ?? null;
+  if (target.textContent === status.text && shownIcon === (status.icon ?? null)) return;
+
   const svg = status.icon ? icon(status.icon, 14, 'status-icon') : null;
   if (svg && status.tone) svg.classList.add(`status-icon--${status.tone}`);
   target.replaceChildren(...(svg ? [svg] : []), document.createTextNode(status.text));

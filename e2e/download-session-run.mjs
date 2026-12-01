@@ -9,6 +9,7 @@ import {
   e2eStampPath,
   REPO_ROOT,
 } from "./helpers/profile.js";
+import { cleanupProfile } from "../scripts/e2e/common.js";
 
 const sha256 = (bytes) =>
   crypto.createHash("sha256").update(bytes).digest("hex");
@@ -155,7 +156,8 @@ fs.writeFileSync(
   path.join(directory, "result.json"),
   JSON.stringify(report, null, 2) + "\n",
 );
-fs.rmSync(profile.profileDir, { recursive: true, force: true });
+// Never throws: a locked Windows profile must not stop the exit code below.
+cleanupProfile(profile.profileDir);
 console.log(JSON.stringify(report));
 process.exitCode =
   code === 0 && !timedOut && report.observationsPresent ? 0 : 1;

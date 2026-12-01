@@ -46,9 +46,9 @@ describe('renderer wiring and accessibility contracts', () => {
     const indexHtml = readRendererFile('index.html');
 
     expect(indexHtml).toMatch(/<label class="sr-only" for="url">Video URL<\/label>/);
-    expect(indexHtml).toMatch(/id="url"[\s\S]*aria-label="Video URL"/);
+    expect(indexHtml).toMatch(/id="url"[^>]*aria-label="Video URL"/);
     expect(indexHtml).toMatch(/<label class="sr-only" for="queueUrlInput">Queue URLs<\/label>/);
-    expect(indexHtml).toMatch(/id="queueUrlInput"[\s\S]*aria-label="Queue URLs"/);
+    expect(indexHtml).toMatch(/id="queueUrlInput"[^>]*aria-label="Queue URLs"/);
   });
 
   it('keeps queue controls and status messaging accessible', () => {
@@ -56,45 +56,45 @@ describe('renderer wiring and accessibility contracts', () => {
     const queueModule = readRendererFile('modules/queue.ts');
 
     expect(indexHtml).toMatch(/id="queueSection"/);
-    expect(indexHtml).toMatch(/id="queueStatusMessage"[\s\S]*role="status"/);
-    expect(indexHtml).toMatch(/id="queueStatusMessage"[\s\S]*aria-live="polite"/);
-    expect(indexHtml).toMatch(/id="queueStatusMessage"[\s\S]*aria-atomic="true"/);
+    expect(indexHtml).toMatch(/id="queueStatusMessage"[^>]*role="status"/);
+    expect(indexHtml).toMatch(/id="queueStatusMessage"[^>]*aria-live="polite"/);
+    expect(indexHtml).toMatch(/id="queueStatusMessage"[^>]*aria-atomic="true"/);
     expect(indexHtml).toMatch(/id="queueList"[^>]*role="list"/);
     expect(indexHtml).not.toMatch(/id="queueList"[^>]*aria-live/);
     expect(queueModule).toMatch(/setAttribute\('role', 'listitem'\)/);
 
     expect(indexHtml).toMatch(/id="addToQueueBtn"/);
-    expect(indexHtml).toMatch(/title="Add to queue"/);
+    expect(indexHtml).toMatch(/title="Add to Queue"/);
     expect(indexHtml).toMatch(/id="startQueueBtn"/);
-    expect(indexHtml).toMatch(/title="Start queue"/);
+    expect(indexHtml).toMatch(/title="Start Queue"/);
     expect(indexHtml).toMatch(/id="cancelQueueBtn"/);
-    expect(indexHtml).toMatch(/title="Cancel queue"/);
+    expect(indexHtml).toMatch(/title="Cancel Queue"/);
     expect(indexHtml).toMatch(/id="clearQueueBtn"/);
-    expect(indexHtml).toMatch(/title="Clear queue"/);
+    expect(indexHtml).toMatch(/title="Clear Queue"/);
   });
 
   it('wires collapsible regions with explicit aria-controls relationships', () => {
     const indexHtml = readRendererFile('index.html');
 
     expect(indexHtml).toMatch(
-      /id="settingsSectionHeaderDownload"[\s\S]*aria-controls="settingsSectionBodyDownload"/
+      /id="settingsSectionHeaderDownload"[^>]*aria-controls="settingsSectionBodyDownload"/
     );
     expect(indexHtml).toMatch(
-      /id="settingsSectionHeaderBrowser"[\s\S]*aria-controls="settingsSectionBodyBrowser"/
+      /id="settingsSectionHeaderBrowser"[^>]*aria-controls="settingsSectionBodyBrowser"/
     );
     expect(indexHtml).toMatch(
-      /id="settingsSectionHeaderInterface"[\s\S]*aria-controls="settingsSectionBodyInterface"/
+      /id="settingsSectionHeaderInterface"[^>]*aria-controls="settingsSectionBodyInterface"/
     );
     expect(indexHtml).toMatch(
-      /id="settingsSectionHeaderApplication"[\s\S]*aria-controls="settingsSectionBodyApplication"/
+      /id="settingsSectionHeaderApplication"[^>]*aria-controls="settingsSectionBodyApplication"/
     );
-    expect(indexHtml).toMatch(/id="dockTabQueue"[\s\S]*aria-controls="queueSection"/);
-    expect(indexHtml).toMatch(/id="dockTabActivity"[\s\S]*aria-controls="download-history"/);
-    expect(indexHtml).toMatch(/id="dockTabConsole"[\s\S]*aria-controls="console-section"/);
-    expect(indexHtml).toMatch(/id="progress-bar-wrapper"[\s\S]*role="progressbar"/);
-    expect(indexHtml).toMatch(/id="settingsBtn"[\s\S]*aria-expanded="false"/);
+    expect(indexHtml).toMatch(/id="dockTabQueue"[^>]*aria-controls="queueSection"/);
+    expect(indexHtml).toMatch(/id="dockTabActivity"[^>]*aria-controls="download-history"/);
+    expect(indexHtml).toMatch(/id="dockTabConsole"[^>]*aria-controls="console-section"/);
+    expect(indexHtml).toMatch(/id="progress-bar-wrapper"[^>]*role="progressbar"/);
+    expect(indexHtml).toMatch(/id="settingsBtn"[^>]*aria-expanded="false"/);
     expect(indexHtml).toMatch(/<title>ROSI<\/title>/);
-    expect(indexHtml).toMatch(/aria-label="Learn more about SponsorBlock"/);
+    expect(indexHtml).toMatch(/aria-label="Learn More About SponsorBlock"/);
     expect(readEngineSources()).toMatch(/onSettingsImported/);
     expect(readRendererFile('modules/settings.ts')).toMatch(/stopPropagation/);
   });
@@ -115,33 +115,33 @@ describe('renderer wiring and accessibility contracts', () => {
     const engine = readEngineSources();
     const uiModule = readRendererFile('modules/ui.ts');
 
-    expect(indexHtml).toMatch(/id="licenses-overlay"[\s\S]*aria-hidden="true"/);
-    expect(indexHtml).toMatch(/id="licenses-frame"[\s\S]*title="ROSI licenses"/);
+    expect(indexHtml).toMatch(/id="licenses-overlay"[^>]*aria-hidden="true"/);
+    expect(indexHtml).toMatch(/id="licenses-frame"[^>]*title="ROSI Licenses"/);
     expect(engine).toMatch(/licensesOverlayEl\.addEventListener\('click'/);
     expect(engine).not.toMatch(/licensesOverlay\.addEventListener\('click'/);
 
-    expect(indexHtml).toMatch(/class="wizard-progress"[\s\S]*role="progressbar"/);
-    expect(indexHtml).toMatch(/id="wizard-step-announce"[\s\S]*aria-live="polite"/);
+    expect(indexHtml).toMatch(/class="wizard-progress"[^>]*role="progressbar"/);
+    expect(indexHtml).toMatch(/id="wizard-step-announce"[^>]*aria-live="polite"/);
     expect(engine).toMatch(/backBtnEl\.setAttribute\('hidden'/);
 
     expect(indexHtml).toMatch(
-      /id="subtitleLangsInput"[\s\S]*aria-describedby="subtitleLangsHint subtitleLangsError"/
+      /id="subtitleLangsInput"[^>]*aria-describedby="subtitleLangsHint subtitleLangsError"/
     );
-    expect(indexHtml).toMatch(/id="progress-status"[\s\S]*aria-live="polite"/);
+    expect(indexHtml).toMatch(/id="progress-status"[^>]*aria-live="polite"/);
     expect(indexHtml).toMatch(/id="progress-details" class="progress-details"><\/div>/);
-    expect(indexHtml).toMatch(/id="versionLink"[\s\S]*opens externally/);
+    expect(indexHtml).toMatch(/id="versionLink"[^>]*Opens Externally/);
     expect(engine).toMatch(/barWrapper\.setAttribute\('aria-valuenow', '0'\)/);
     expect(engine).toMatch(/aria-current', 'step'/);
     expect(engine).toMatch(/busy: true/);
     expect(engine).toMatch(
-      /primary: true,\s*\n\s*action: \(\) => \{\s*\n\s*void api\.openExternal\('https:\/\/rosie\.run\/support'\)/
+      /primary: true,\s*\n\s*action: \(\) => \{\s*\n\s*void openExternalLink\('https:\/\/rosie\.run\/support'/
     );
 
     expect(
       fs.readFileSync(path.join(process.cwd(), 'public', 'licenses-iframe.html'), 'utf8')
     ).toMatch(/<html lang="en">/);
     expect(uiModule).toMatch(/setAttribute\('aria-label', cancelLabel\)/);
-    expect(engine).toMatch(/'Cancel format check'/);
-    expect(engine).toMatch(/'Cancel preview'/);
+    expect(engine).toMatch(/'Cancel Format Check'/);
+    expect(engine).toMatch(/'Cancel Preview'/);
   });
 });

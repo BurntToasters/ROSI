@@ -61,7 +61,7 @@
 }
 
 .dock-tab[aria-selected='true'] svg {
-  color: var(--accent-light);
+  color: var(--accent-text);
 }
 
 .dock-tab[aria-selected='true'] .count-badge {
@@ -212,7 +212,7 @@
 
 .history-error {
   font-size: var(--text-xs);
-  color: var(--danger);
+  color: var(--danger-text);
   word-break: break-word;
   overflow-wrap: anywhere;
 }
@@ -232,6 +232,11 @@
   transition:
     var(--button-transition),
     opacity var(--transition-fast);
+}
+
+/* At 0.55 the light-theme icons fall to about 2.9:1; 0.8 keeps them above 3:1. */
+:root[data-theme='light'] .history-item-actions .btn--icon {
+  opacity: 0.8;
 }
 
 .history-item-actions .btn--icon:focus,
@@ -259,18 +264,25 @@
 }
 
 .history-status.success {
-  color: var(--success);
+  color: var(--success-text);
   background: var(--success-subtle);
 }
 
 .history-status.failed {
-  color: var(--danger);
+  color: var(--danger-text);
   background: var(--danger-subtle);
 }
 
 .history-status.cancelled {
-  color: var(--warning);
+  color: var(--warning-text);
   background: var(--warning-subtle);
+}
+
+/* Partial: some outputs finished. Solid amber with dark ink (about 8:1 in dark
+   and purple, about 4.9:1 in light), so it reads as a badge, not an error. */
+.history-status.partial {
+  color: var(--warning-contrast);
+  background: var(--warning);
 }
 
 .history-empty,
@@ -294,6 +306,11 @@
   word-break: break-word;
   overflow-wrap: anywhere;
   background: var(--console-bg);
+}
+
+.console-output:empty::before {
+  content: 'No output yet.';
+  color: var(--text-muted);
 }
 
 /* ── Footer ── */

@@ -15,7 +15,10 @@ import githubCli from "./github-cli.cjs";
 import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
 import draftMetadata from "./release-draft-metadata.cjs";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
+import { createRequire } from "module";
 
+const require = createRequire(import.meta.url);
+const { gpgFlavor, gpgPath, resolveGpg } = require("./fetch-ytdlp.cjs");
 const { assertGitHubCliAuthenticated, githubApi, uploadReleaseAsset } =
   githubCli;
 const {
@@ -921,7 +924,78 @@ function generateChecksums(files) {
   return outputs;
 }
 
-function signFile(filePath) {
+// Each platform run records the commit it built from. --skip-check can upload
+// assets that were built from another commit, and nothing else ties them to
+// the draft's target, so verify-release-draft compares these records to it.
+const BUILD_COMMIT_ASSET = /^build-commit-[a-z0-9_-]+\.json$/i;
+
+function buildCommitAssetName(checksumName) {
+  const match = String(checksumName || "").match(
+    /^SHA256SUMS-([a-z0-9_-]+)\.txt$/i,
+  );
+  if (!match) {
+    throw new Error(
+      `Cannot derive a build record for ${checksumName}; expected SHA256SUMS-<platform>.txt.`,
+    );
+  }
+  return `build-commit-${match[1]}.json`;
+}
+
+function buildCommitRecord({ commit, version, tag, platform }) {
+  if (!/^[0-9a-f]{40}$/i.test(String(commit || ""))) {
+    throw new Error(
+      "Build record commit must be a 40-character hexadecimal SHA.",
+    );
+  }
+  if (!version || !tag || !platform) {
+    throw new Error("Build record needs a version, tag, and platform.");
+  }
+  return { commit, version, tag, platform };
+}
+
+function writeBuildCommitRecords({
+  checksumFiles,
+  commit,
+  version,
+  tag,
+  directory = releaseDir,
+}) {
+  return checksumFiles.map((checksumFile) => {
+    const checksumName = path.basename(checksumFile);
+    const assetName = buildCommitAssetName(checksumName);
+    const platform = checksumName.slice("SHA256SUMS-".length, -".txt".length);
+    const record = buildCommitRecord({ commit, version, tag, platform });
+    const destination = path.join(directory, assetName);
+    fs.writeFileSync(destination, `${JSON.stringify(record, null, 2)}\n`);
+    console.log(`  + ${assetName}`);
+    return destination;
+  });
+}
+
+let cachedGpgTools = null;
+
+// Real runs find gpg on PATH or in Git for Windows. An injected spawn is a
+// test double, so it never probes the machine.
+function gpgToolsFor({ spawn, gpg, platform }) {
+  const real = spawn === spawnSync && gpg === undefined;
+  if (real && cachedGpgTools && cachedGpgTools.platform === platform) {
+    return cachedGpgTools.tools;
+  }
+  const command = gpg ?? (spawn === spawnSync ? resolveGpg() : "gpg");
+  const flavor = gpgFlavor(command, { platform });
+  const tools = {
+    command,
+    toGpg: (filePath) => gpgPath(filePath, platform, flavor),
+  };
+  if (real) cachedGpgTools = { platform, tools };
+  return tools;
+}
+
+function signFile(
+  filePath,
+  { spawn = spawnSync, gpg, platform = process.platform } = {},
+) {
+  const { command, toGpg } = gpgToolsFor({ spawn, gpg, platform });
   const asc = `${filePath}.asc`;
   const args = ["--batch", "--yes", "--armor", "--detach-sign"];
   if (GPG_KEY_ID) {
@@ -931,9 +1005,9 @@ function signFile(filePath) {
   if (usePassphraseStdin) {
     args.push("--pinentry-mode", "loopback", "--passphrase-fd", "0");
   }
-  args.push("--output", asc, filePath);
+  args.push("--output", toGpg(asc), toGpg(filePath));
 
-  const result = spawnSync("gpg", args, {
+  const result = spawn(command, args, {
     stdio: "pipe",
     input: usePassphraseStdin ? `${GPG_PASSPHRASE}\n` : undefined,
     timeout: 120_000,
@@ -1068,7 +1142,11 @@ async function downloadUrlToFile(url, destination) {
     Accept: "application/octet-stream",
     "User-Agent": "ROSI-Release",
   };
-  const response = await fetch(url, { headers, redirect: "follow" });
+  const response = await githubCli.fetchWithTimeout(
+    url,
+    { headers, redirect: "follow" },
+    { timeoutMs: 10 * 60 * 1000 },
+  );
   if (!response.ok) {
     throw new Error(`Download ${url} failed with HTTP ${response.status}.`);
   }
@@ -1359,9 +1437,14 @@ async function uploadAssetWithReplace(
       (asset) => asset?.name === fileName && typeof asset.id === "number",
     );
     if (!existing) throw err;
-    if (!release.draft && !allowPublishedReplace) {
+    // A published release is live: deleting before the upload would leave the
+    // name missing, or gone for good if the upload fails. uploadAllAssets swaps
+    // known clashes in transactionally; a clash that appears later stops here.
+    if (!release.draft) {
       throw new Error(
-        `Refusing to replace existing asset "${fileName}" on published release ${TAG}. Set ALLOW_ASSET_REPLACE=true to override.`,
+        allowPublishedReplace
+          ? `Asset "${fileName}" appeared on published release ${TAG} during the upload. Run the upload again to replace it safely.`
+          : `Refusing to replace existing asset "${fileName}" on published release ${TAG}. Set ALLOW_ASSET_REPLACE=true to override.`,
       );
     }
 
@@ -1370,6 +1453,56 @@ async function uploadAssetWithReplace(
       `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${existing.id}`,
     );
     await uploadAsset(release.upload_url, filePath);
+  }
+}
+
+/** Upload file names that already exist as release assets, sorted. */
+function findAssetConflicts(existingAssets, files) {
+  const present = new Set(
+    existingAssets.map((asset) => asset?.name).filter(Boolean),
+  );
+  return Array.from(new Set(files.map((filePath) => path.basename(filePath))))
+    .filter((name) => present.has(name))
+    .sort();
+}
+
+/**
+ * Finds every name clash first and refuses a published release up front when
+ * replacement is not allowed. On a published release the clashing files are
+ * staged and renamed into place (replaceReleaseAssetsTransactionally); the
+ * rest upload normally. A draft replaces in place.
+ */
+async function uploadAllAssets(
+  release,
+  files,
+  {
+    allowReplace = ALLOW_ASSET_REPLACE,
+    listAssets = listReleaseAssets,
+    upload = uploadAssetWithReplace,
+    replaceTransactionally = replaceReleaseAssetsTransactionally,
+    log = console.log,
+  } = {},
+) {
+  const conflicts = findAssetConflicts(await listAssets(release.id), files);
+  if (conflicts.length > 0 && !release.draft && !allowReplace) {
+    throw new Error(
+      `Refusing to replace existing asset(s) on published release ${TAG}: ${conflicts.join(", ")}. Set ALLOW_ASSET_REPLACE=true to override.`,
+    );
+  }
+  const swapNames = new Set(release.draft ? [] : conflicts);
+  for (const filePath of files) {
+    if (swapNames.has(path.basename(filePath))) continue;
+    await upload(release, filePath, { allowPublishedReplace: allowReplace });
+    log(`  ^ ${path.basename(filePath)}`);
+  }
+  const swapFiles = files.filter((filePath) =>
+    swapNames.has(path.basename(filePath)),
+  );
+  if (swapFiles.length > 0) {
+    await replaceTransactionally(release, swapFiles);
+    for (const filePath of swapFiles) {
+      log(`  ^ ${path.basename(filePath)} (replaced)`);
+    }
   }
 }
 
@@ -1629,16 +1762,24 @@ async function loadAndVerifyPublishedBetaManifests(currentRelease) {
 function buildUploadList({
   artifacts,
   checksumFiles,
+  buildCommitFiles = [],
   signatureFiles,
   stagingDirectory = releaseDir,
 }) {
   const resolvedStagingDirectory = path.resolve(stagingDirectory);
   const unsigned = new Set(
-    [...artifacts, ...checksumFiles].map((filePath) => path.resolve(filePath)),
+    [...artifacts, ...checksumFiles, ...buildCommitFiles].map((filePath) =>
+      path.resolve(filePath),
+    ),
   );
   const groups = [
     [artifacts, (name) => isArtifact(name), "artifact or manifest"],
     [checksumFiles, (name) => isChecksumTextName(name), "checksum manifest"],
+    [
+      buildCommitFiles,
+      (name) => BUILD_COMMIT_ASSET.test(name),
+      "build commit record",
+    ],
     [
       signatureFiles,
       (name, filePath) =>
@@ -1690,9 +1831,13 @@ async function main() {
     process.exit(1);
   }
   try {
-    execSync("gpg --version", { stdio: "pipe" });
-  } catch {
-    console.error("gpg not found. Install GnuPG and try again.");
+    gpgToolsFor({
+      spawn: spawnSync,
+      gpg: undefined,
+      platform: process.platform,
+    });
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);
   }
 
@@ -1702,12 +1847,24 @@ async function main() {
 
   console.log("[3/5] Generating checksums...");
   const checksumFiles = generateChecksums(artifacts);
+  // The real checked-out commit, recorded even when FORCE_UPLOAD bypasses the
+  // draft target check in getOrCreateRelease.
+  const buildCommitFiles = writeBuildCommitRecords({
+    checksumFiles,
+    commit: currentReleaseCommit(),
+    version: VERSION,
+    tag: TAG,
+  });
 
   console.log("[4/5] Signing...");
   const ascFiles = signArtifacts(artifacts);
   for (const checksumFile of checksumFiles) {
     ascFiles.push(signFile(checksumFile));
     console.log(`  + ${path.basename(checksumFile)}.asc`);
+  }
+  for (const recordFile of buildCommitFiles) {
+    ascFiles.push(signFile(recordFile));
+    console.log(`  + ${path.basename(recordFile)}.asc`);
   }
 
   console.log("[5/5] Uploading to GitHub...");
@@ -1722,21 +1879,14 @@ async function main() {
   const everything = buildUploadList({
     artifacts,
     checksumFiles,
+    buildCommitFiles,
     signatureFiles: ascFiles,
   });
-  for (const f of everything) {
-    await uploadAssetWithReplace(release, f);
-    console.log(`  ^ ${path.basename(f)}`);
-  }
-  // Beta clients poll /releases/latest for latest-*-beta-*.json. Sync those
-  // manifests onto the latest *stable* release during every beta sign upload,
-  // including while this tag is still a draft. That is intentional: each
-  // release:*:continue VM should publish its platform feed as soon as it
-  // signs, preserving the established automatic beta-feed behavior.
-  // Keep release:sync-beta-manifests for recovery/re-sync only.
-  if (IS_PRERELEASE) {
-    await syncBetaManifestsToLatestStable(everything, release.id);
-  }
+  await uploadAllAssets(release, everything);
+  // Beta manifests are not synced onto /releases/latest here. While the tag is
+  // a draft, that would change the live beta updater feed before the release is
+  // verified and published. scripts/publish-release.cjs runs the sync after the
+  // publish flip, through this file's --sync-beta-manifests mode.
 
   console.log(
     `\nDone: ${TAG} uploaded as ${release.draft ? "draft" : "published"}.\n`,
@@ -1803,11 +1953,15 @@ export {
   isArtifact,
   isPerArchTauriAppArchive,
   assertReleaseTargetsCommit,
+  buildCommitAssetName,
+  buildCommitRecord,
   buildUploadList,
   checksumTargetKeysForArtifactName,
   checksumGroupsForArtifacts,
   pickNewestByBasename,
   isSignable,
+  signFile,
+  uploadAllAssets,
   isChecksumTextName,
   isDirectExecution,
   isExplicitTruthy,
@@ -1815,10 +1969,12 @@ export {
   isTransactionalStagingAssetName,
   listAllGithubPages,
   expectedPublishedBetaManifestNames,
+  findAssetConflicts,
   requiredPublishedBetaManifestNames,
   requiredLinuxTargetKeys,
   resolveUpdaterTargets,
   validatePublishedBetaManifest,
   syncBetaManifestsToLatestStable,
   updaterChannelVariants,
+  writeBuildCommitRecords,
 };

@@ -28,7 +28,7 @@
 .wizard-card {
   width: 90%;
   max-width: 520px;
-  background: color-mix(in srgb, var(--modal-bg-start) 80%, transparent);
+  background: color-mix(in srgb, var(--modal-bg-start) 96%, transparent);
   -webkit-backdrop-filter: blur(var(--blur-lg));
   backdrop-filter: blur(var(--blur-lg));
   border: 1px solid var(--card-border);
@@ -65,7 +65,8 @@
 
 .wizard-progress-bar {
   height: 100%;
-  width: 25%;
+  /* Seven steps: the default matches step 1 until the wizard sets the width. */
+  width: 14.29%;
   background: var(--accent);
   border-radius: 2px;
   transition: width var(--transition-normal);
@@ -85,6 +86,23 @@
 .wizard-step.active {
   display: flex;
   animation: wizardFadeIn 0.3s ease both;
+}
+
+.wizard-step::-webkit-scrollbar {
+  width: var(--scrollbar-width);
+}
+
+.wizard-step::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.wizard-step::-webkit-scrollbar-thumb {
+  background: var(--border-default);
+  border-radius: 3px;
+}
+
+.wizard-step::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
 }
 
 .wizard-icon {
@@ -220,7 +238,9 @@
 }
 
 .wizard-toggle input:focus-visible + .toggle-slider {
-  outline: none;
+  /* Forced-colors mode drops box-shadow, so the transparent outline becomes visible there. */
+  outline: 2px solid transparent;
+  outline-offset: 4px;
   border-color: var(--accent);
   box-shadow: 0 0 0 4px var(--accent-subtle);
 }
@@ -232,7 +252,7 @@
 
 .wizard-toggle input:checked + .toggle-slider::after {
   transform: translateX(20px);
-  background: #ffffff;
+  background: var(--accent-contrast);
 }
 
 .wizard-toggle-text {
@@ -263,6 +283,11 @@
   border-top: 1px solid var(--border-subtle);
 }
 
+/* Next stays at the right on every step, including the first, where Back is hidden. */
+#wizard-next {
+  margin-left: auto;
+}
+
 .wizard-nav-error {
   flex-basis: 100%;
   margin: 0 0 var(--spacing-sm);
@@ -271,25 +296,6 @@
 #wizard-folder-error {
   margin: 0;
   line-height: 1.35;
-}
-
-.wizard-dots {
-  display: flex;
-  gap: var(--spacing-xs);
-}
-
-.wizard-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-full);
-  background: var(--surface-3);
-  transition: var(--transition-fast);
-}
-
-.wizard-dot.active {
-  background: var(--accent);
-  width: 20px;
-  border-radius: 4px;
 }
 
 .wizard-btn {
@@ -437,7 +443,7 @@
 }
 
 .wizard-field .wizard-field-error {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .wizard-field-error:empty {
@@ -467,7 +473,7 @@
 }
 
 .wizard-status[data-state='missing'] .wizard-status-icon {
-  color: var(--warning);
+  color: var(--warning-text);
 }
 
 .wizard-status[data-state='error'] .wizard-status-icon {

@@ -1,4 +1,5 @@
-import { formatBytes } from './downloads';
+import { copyText } from './clipboard';
+import { formatBytes, hostFromUrl } from './format';
 import { api } from '../api';
 
 // window.rosiMessages is published by engine/messages.ts before any render runs.
@@ -35,7 +36,8 @@ interface ActivityRow {
   outcome: 'success' | 'failed' | 'cancelled';
   partial?: boolean;
   title: string;
-  subtitle: string;
+  // The row's detail text without the relative time, which refreshes on its own.
+  details: string;
   timestamp: number;
   url: string | null;
   outputPath?: string | null;
@@ -44,19 +46,35 @@ interface ActivityRow {
   request?: RosiDownloadCompletion['request'];
 }
 
-function hostFromUrl(url: string | null | undefined) {
+/** Last non-empty path segment, decoded when possible. Query and hash are never used. */
+function lastPathSegmentFromUrl(url: string | null | undefined) {
   if (!url) return '';
+  let pathname: string;
   try {
-    return new URL(url).hostname;
+    pathname = new URL(url).pathname;
   } catch {
     return '';
   }
+  const segments = pathname.split('/').filter((segment) => segment.length > 0);
+  const last = segments[segments.length - 1] ?? '';
+  try {
+    return decodeURIComponent(last);
+  } catch {
+    return last;
+  }
+}
+
+/** Filename first, then the URL's last path segment, then its host, then the raw URL. */
+function activityTitle(entry: Pick<RosiDownloadActivity, 'filename' | 'url'>) {
+  return (
+    entry.filename || lastPathSegmentFromUrl(entry.url) || hostFromUrl(entry.url) || entry.url || ''
+  );
 }
 
 function describeActivityProfile(entry: RosiDownloadActivity) {
   if (entry.presetName) return entry.presetName;
   if (entry.profile === 'compatible') return 'Compatible';
-  if (entry.profile === 'best-video') return 'Best video';
+  if (entry.profile === 'best-video') return 'Best Video';
   if (entry.profile === 'audio') return 'Audio';
   if (entry.profile === 'custom') return 'Custom';
   return '';
@@ -101,260 +119,387 @@ function restoreActivityFocus(listEl: HTMLElement, key: ActivityFocusKey | null)
   target?.focus({ preventScroll: true });
 }
 
-// Owns the download activity list. Call once, from the engine's startup.
-export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPanel {
-  const {
-    showToast,
-    renderStatusText,
-    formatRelativeTime,
-    revealFileLocation,
-    icon,
-    markUnseen,
-    onReplay,
-  } = deps;
-
-  let activityEntries: RosiDownloadActivity[] = [];
-  let activityFilter: ActivityFilter = 'all';
-  let activityLoaded = false;
-
-  // One polite region, never cleared, so each new entry is read once. Progress
-  // ticks never write to it. It sits beside the panel, which is hidden while
-  // another dock tab is selected.
+// One polite region. Each new entry is announced by clearing the text and setting
+// the new message in a later task. Progress ticks never write to it. It is a
+// visually hidden child of the body, outside the dock, so it stays in the
+// accessibility tree while the dock is collapsed.
+function createActivityAnnouncer(): HTMLElement {
   const announcer = document.createElement('p');
   announcer.id = LIVE_REGION_ID;
   announcer.className = 'sr-only';
   announcer.setAttribute('role', 'status');
   announcer.setAttribute('aria-live', 'polite');
   announcer.setAttribute('aria-atomic', 'true');
-  document.getElementById('download-history')?.before(announcer);
+  document.body.appendChild(announcer);
+  return announcer;
+}
 
-  function announceNewEntries(newIds: Set<string>) {
-    const newRows = toActivityRows().filter((row) => newIds.has(row.id));
-    const [only] = newRows;
-    if (!only) return;
-    announcer.textContent =
-      newRows.length === 1
-        ? `${activityStatusLabel(only)}: ${only.title}.`
-        : `${newRows.length} new downloads recorded.`;
-  }
+function announceNewEntries(announcer: HTMLElement, rows: ActivityRow[], newIds: Set<string>) {
+  const newRows = rows.filter((row) => newIds.has(row.id));
+  const [only] = newRows;
+  if (!only) return;
+  const message =
+    newRows.length === 1
+      ? `${activityStatusLabel(only)}: ${only.title}.`
+      : `${newRows.length} new downloads recorded.`;
+  // Clear first, then set the text in a later task: a screen reader announces a
+  // change to the text, so identical text would otherwise be silent.
+  announcer.textContent = '';
+  setTimeout(() => {
+    announcer.textContent = message;
+  }, 0);
+}
 
-  function toActivityRows(): ActivityRow[] {
-    if (activityEntries.length > 0) {
-      return activityEntries.map((entry) => {
-        // A failed entry's retained original is listed as an output and as
-        // a failure; count it once, as failed.
-        const failedPaths = entry.failedPaths ?? [];
-        const candidatePaths = [
-          ...new Set([
-            ...(entry.outputPaths ?? []),
-            ...(entry.outputPath ? [entry.outputPath] : []),
-          ]),
-        ];
-        const successfulPaths = candidatePaths.filter(
-          (outputPath) => !failedPaths.includes(outputPath)
-        );
-        const successfulOutputs = successfulPaths.length;
-        const failedOutputs = failedPaths.length;
-        const parts = [
-          hostFromUrl(entry.url),
-          describeActivityProfile(entry),
-          typeof entry.sizeBytes === 'number' ? formatBytes(entry.sizeBytes) : '',
-          failedOutputs > 0
-            ? uiMessages().activity.partialCount(
-                successfulOutputs,
-                successfulOutputs + failedOutputs
-              )
-            : successfulOutputs > 1
-              ? uiMessages().activity.filesSaved(successfulOutputs)
-              : '',
-          formatRelativeTime(entry.completedAt),
-        ].filter(Boolean);
-        return {
-          id: entry.id,
-          outcome: entry.outcome,
-          partial: entry.outcome === 'failed' && successfulOutputs > 0 && failedOutputs > 0,
-          title: entry.filename || hostFromUrl(entry.url) || entry.url,
-          subtitle: parts.join(' • '),
-          timestamp: entry.completedAt,
-          url: entry.url,
-          outputPath:
-            entry.outputPath && successfulPaths.includes(entry.outputPath)
-              ? entry.outputPath
-              : (successfulPaths[0] ?? null),
-          outputPaths: entry.outputPaths,
-          error: entry.error,
-          request: entry.request,
-        };
-      });
-    }
+/** Detail text followed by the relative time, the form every row's time line uses. */
+function activityTimeText(
+  details: string,
+  timestamp: number,
+  formatRelativeTime: RosiActivityPanelDeps['formatRelativeTime']
+) {
+  // A row without a valid time must not render "Invalid Date".
+  const when = Number.isFinite(timestamp) ? formatRelativeTime(timestamp) : 'Unknown time';
+  return [details, when].filter(Boolean).join(' • ');
+}
 
-    return loadLegacyHistory().map((entry, index) => ({
-      id: `legacy-${index}`,
-      outcome: entry.status,
-      partial: false,
-      title: entry.filename || 'Unknown file',
-      subtitle: formatRelativeTime(entry.timestamp),
-      timestamp: entry.timestamp,
-      url: null,
-      outputPath: entry.path ?? undefined,
-    }));
-  }
-  function createActivityActionButton(
-    iconName: string,
-    label: string,
-    ariaLabel: string,
-    actionKey: 'replay' | 'copy' | 'reveal',
-    action: () => void
-  ) {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'history-open-btn btn btn--ghost btn--xs btn--icon btn--accent-hover';
-    button.dataset.activityAction = actionKey;
-    button.setAttribute('aria-label', ariaLabel);
-    button.title = label;
-    const svg = icon(iconName, 16) ?? null;
-    if (svg) button.appendChild(svg);
-    else button.textContent = label;
-    button.addEventListener('focus', () => button.classList.add('is-focused'));
-    button.addEventListener('blur', () => button.classList.remove('is-focused'));
-    button.addEventListener('click', (event) => {
-      event.stopPropagation();
-      action();
+function toActivityRows(activityEntries: RosiDownloadActivity[]): ActivityRow[] {
+  if (activityEntries.length > 0) {
+    return activityEntries.map((entry) => {
+      // A failed entry's retained original is listed as an output and as
+      // a failure; count it once, as failed.
+      const failedPaths = entry.failedPaths ?? [];
+      const candidatePaths = [
+        ...new Set([...(entry.outputPaths ?? []), ...(entry.outputPath ? [entry.outputPath] : [])]),
+      ];
+      const successfulPaths = candidatePaths.filter(
+        (outputPath) => !failedPaths.includes(outputPath)
+      );
+      const successfulOutputs = successfulPaths.length;
+      const failedOutputs = failedPaths.length;
+      const host = hostFromUrl(entry.url);
+      const title = activityTitle(entry);
+      const parts = [
+        // The title already shows the host when it is the only identifier.
+        host !== title ? host : '',
+        describeActivityProfile(entry),
+        formatBytes(entry.sizeBytes),
+        failedOutputs > 0
+          ? uiMessages().activity.partialCount(successfulOutputs, successfulOutputs + failedOutputs)
+          : successfulOutputs > 1
+            ? uiMessages().activity.filesSaved(successfulOutputs)
+            : '',
+      ].filter(Boolean);
+      return {
+        id: entry.id,
+        outcome: entry.outcome,
+        partial: entry.outcome === 'failed' && successfulOutputs > 0 && failedOutputs > 0,
+        title,
+        details: parts.join(' • '),
+        timestamp: entry.completedAt,
+        url: entry.url,
+        outputPath:
+          entry.outputPath && successfulPaths.includes(entry.outputPath)
+            ? entry.outputPath
+            : (successfulPaths[0] ?? null),
+        outputPaths: entry.outputPaths,
+        error: entry.error,
+        request: entry.request,
+      };
     });
-    return button;
+  }
+
+  return loadLegacyHistory().map((entry, index) => ({
+    id: `legacy-${index}`,
+    outcome: entry.status,
+    partial: false,
+    title: entry.filename || 'Unknown file',
+    details: '',
+    timestamp: entry.timestamp,
+    url: null,
+    outputPath: entry.path ?? undefined,
+  }));
+}
+
+function filterActivityRows(rows: ActivityRow[], filter: ActivityFilter): ActivityRow[] {
+  return filter === 'all' ? rows : rows.filter((row) => row.outcome === filter);
+}
+
+function createActivityActionButton(
+  icon: RosiActivityPanelDeps['icon'],
+  iconName: string,
+  label: string,
+  ariaLabel: string,
+  actionKey: 'replay' | 'copy' | 'reveal',
+  action: () => void
+) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'history-open-btn btn btn--ghost btn--xs btn--icon btn--accent-hover';
+  button.dataset.activityAction = actionKey;
+  button.setAttribute('aria-label', ariaLabel);
+  button.title = label;
+  const svg = icon(iconName, 16) ?? null;
+  if (svg) button.appendChild(svg);
+  else button.textContent = label;
+  button.addEventListener('focus', () => button.classList.add('is-focused'));
+  button.addEventListener('blur', () => button.classList.remove('is-focused'));
+  button.addEventListener('click', (event) => {
+    event.stopPropagation();
+    action();
+  });
+  return button;
+}
+
+// Replay, copy source, and open folder buttons for one row, in that order.
+function appendActivityRowActions(
+  actions: HTMLElement,
+  row: ActivityRow,
+  activityEntries: RosiDownloadActivity[],
+  deps: RosiActivityPanelDeps
+) {
+  const { showToast, revealFileLocation, icon, onReplay } = deps;
+  if (row.request) {
+    const entry = activityEntries.find((candidate) => candidate.id === row.id);
+    if (entry) {
+      actions.appendChild(
+        createActivityActionButton(
+          icon,
+          'rotate-ccw',
+          'Download Again',
+          `Download ${row.title} again`,
+          'replay',
+          () => {
+            onReplay(entry);
+          }
+        )
+      );
+    }
+  }
+  if (row.url) {
+    const sourceUrl = row.url;
+    actions.appendChild(
+      createActivityActionButton(
+        icon,
+        'link',
+        'Copy Source',
+        `Copy source link for ${row.title}`,
+        'copy',
+        () => {
+          void copyText(sourceUrl).then((copied) =>
+            copied
+              ? showToast('Source link copied.', { type: 'info' })
+              : showToast('Could not copy the source link.', { type: 'warning' })
+          );
+        }
+      )
+    );
+  }
+  if (row.outputPath && (row.outcome === 'success' || row.outputPaths?.length)) {
+    const filePath = row.outputPath;
+    actions.appendChild(
+      createActivityActionButton(
+        icon,
+        'folder-open',
+        'Open Folder',
+        `Open file location for ${row.title}`,
+        'reveal',
+        () => {
+          void revealFileLocation(filePath);
+        }
+      )
+    );
+  }
+}
+
+function createActivityRowElement(
+  row: ActivityRow,
+  activityEntries: RosiDownloadActivity[],
+  deps: RosiActivityPanelDeps
+) {
+  const { renderStatusText, formatRelativeTime } = deps;
+  const formatTime = (timestamp: number) =>
+    activityTimeText(row.details, timestamp, formatRelativeTime);
+  const item = document.createElement('div');
+  item.className = 'history-item';
+  item.dataset.activityId = row.id;
+  item.setAttribute('role', 'listitem');
+
+  const statusLabel = activityStatusLabel(row);
+
+  const info = document.createElement('div');
+  info.className = 'history-item-info';
+  const filenameEl = document.createElement('span');
+  filenameEl.className = 'history-filename';
+  filenameEl.title = row.url || row.title;
+  filenameEl.textContent = row.title;
+  const timeEl = document.createElement('span');
+  timeEl.className = 'history-time';
+  // The refresh timer rewrites this text from the stored details and timestamp.
+  timeEl.dataset.details = row.details;
+  timeEl.dataset.timestamp = String(row.timestamp);
+  timeEl.textContent = formatTime(row.timestamp);
+  info.append(filenameEl, timeEl);
+  if (row.error) {
+    const errorEl = document.createElement('span');
+    errorEl.className = 'history-error';
+    renderStatusText(errorEl, row.error);
+    info.appendChild(errorEl);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'history-item-actions';
+  const statusEl = document.createElement('span');
+  statusEl.className = `history-status ${row.outcome}${row.partial ? ' partial' : ''}`;
+  statusEl.textContent = statusLabel;
+  actions.appendChild(statusEl);
+
+  appendActivityRowActions(actions, row, activityEntries, deps);
+
+  item.append(info, actions);
+  return item;
+}
+
+function renderActivityList(
+  activityEntries: RosiDownloadActivity[],
+  activityFilter: ActivityFilter,
+  deps: RosiActivityPanelDeps
+) {
+  const historySection = document.getElementById('download-history');
+  const listEl = document.getElementById('history-list');
+  const countEl = document.getElementById('history-count');
+  if (!listEl || !historySection) return;
+
+  const rows = toActivityRows(activityEntries);
+  const visibleRows = filterActivityRows(rows, activityFilter);
+  if (countEl) countEl.textContent = String(rows.length);
+
+  // Read before the rows are replaced: removing the focused node moves focus
+  // to BODY, and the same action is focused again after the rebuild.
+  const focusKey = activityFocusKey(listEl);
+
+  // The panel now stays mounted so the empty state remains discoverable.
+  historySection.classList.add('visible');
+  listEl.replaceChildren();
+
+  if (visibleRows.length === 0) {
+    const empty = document.createElement('p');
+    empty.className = 'history-empty';
+    // #history-list has role="list", so its only child must be a listitem.
+    empty.setAttribute('role', 'listitem');
+    empty.textContent =
+      rows.length === 0
+        ? 'No downloads yet. Finished, failed, and cancelled downloads will appear here.'
+        : 'No downloads match this filter.';
+    listEl.appendChild(empty);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  visibleRows.forEach((row) => {
+    fragment.appendChild(createActivityRowElement(row, activityEntries, deps));
+  });
+  listEl.appendChild(fragment);
+  restoreActivityFocus(listEl, focusKey);
+}
+
+function syncActivityFilterButtons(filter: ActivityFilter) {
+  document.querySelectorAll<HTMLButtonElement>('.activity-filter').forEach((button) => {
+    const isSelected = button.dataset.activityFilter === filter;
+    button.classList.toggle('selected', isSelected);
+    button.setAttribute('aria-pressed', String(isSelected));
+  });
+}
+
+function bindActivityFilterButtons(setActivityFilter: (filter: ActivityFilter) => void) {
+  document.querySelectorAll<HTMLButtonElement>('.activity-filter').forEach((button) => {
+    button.addEventListener('click', () => {
+      const filter = button.dataset.activityFilter;
+      if (
+        filter === 'all' ||
+        filter === 'success' ||
+        filter === 'failed' ||
+        filter === 'cancelled'
+      ) {
+        setActivityFilter(filter);
+      }
+    });
+  });
+}
+
+// Relative times ("5 min ago") age while the panel is on screen.
+const RELATIVE_TIME_REFRESH_MS = 60_000;
+
+/** The panel is on screen when it is not hidden and the dock is not collapsed. */
+function isActivityPanelShowing(): boolean {
+  const panel = document.getElementById('download-history');
+  const dock = document.getElementById('dock');
+  return !!panel && !panel.hidden && !dock?.classList.contains('collapsed');
+}
+
+/** Rewrites only the time text of each rendered row; the list is not rebuilt. */
+function refreshRelativeTimes(formatRelativeTime: RosiActivityPanelDeps['formatRelativeTime']) {
+  const listEl = document.getElementById('history-list');
+  if (!listEl) return;
+  listEl.querySelectorAll<HTMLElement>('.history-time[data-timestamp]').forEach((timeEl) => {
+    const timestamp = Number(timeEl.dataset.timestamp);
+    if (!Number.isFinite(timestamp)) return;
+    const text = activityTimeText(timeEl.dataset.details ?? '', timestamp, formatRelativeTime);
+    if (timeEl.textContent !== text) timeEl.textContent = text;
+  });
+}
+
+// Owns the download activity list. Call once, from the engine's startup.
+export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPanel {
+  const { showToast, formatRelativeTime, markUnseen } = deps;
+
+  let activityEntries: RosiDownloadActivity[] = [];
+  let activityFilter: ActivityFilter = 'all';
+  let activityLoaded = false;
+  let relativeTimeTimer: ReturnType<typeof setInterval> | null = null;
+
+  const announcer = createActivityAnnouncer();
+
+  // Start the timer while the panel shows and clear it when the panel hides.
+  function syncRelativeTimeTimer() {
+    if (isActivityPanelShowing()) {
+      if (relativeTimeTimer !== null) return;
+      refreshRelativeTimes(formatRelativeTime);
+      relativeTimeTimer = setInterval(
+        () => refreshRelativeTimes(formatRelativeTime),
+        RELATIVE_TIME_REFRESH_MS
+      );
+    } else if (relativeTimeTimer !== null) {
+      clearInterval(relativeTimeTimer);
+      relativeTimeTimer = null;
+    }
+  }
+  // The dock toggles the panel's hidden state and the collapsed class on tab changes.
+  const dock = document.getElementById('dock');
+  if (dock && typeof MutationObserver !== 'undefined') {
+    new MutationObserver(syncRelativeTimeTimer).observe(dock, {
+      attributes: true,
+      attributeFilter: ['class', 'hidden'],
+      subtree: true,
+    });
   }
 
   function renderActivity() {
-    const historySection = document.getElementById('download-history');
-    const listEl = document.getElementById('history-list');
-    const countEl = document.getElementById('history-count');
-    if (!listEl || !historySection) return;
-
-    const rows = toActivityRows();
-    const visibleRows =
-      activityFilter === 'all' ? rows : rows.filter((row) => row.outcome === activityFilter);
-    if (countEl) countEl.textContent = String(rows.length);
-
-    // Read before the rows are replaced: removing the focused node moves focus
-    // to BODY, and the same action is focused again after the rebuild.
-    const focusKey = activityFocusKey(listEl);
-
-    // The panel now stays mounted so the empty state remains discoverable.
-    historySection.classList.add('visible');
-    listEl.replaceChildren();
-
-    if (visibleRows.length === 0) {
-      const empty = document.createElement('p');
-      empty.className = 'history-empty';
-      empty.textContent =
-        rows.length === 0
-          ? 'No downloads yet. Finished, failed, and cancelled downloads will appear here.'
-          : 'No downloads match this filter.';
-      listEl.appendChild(empty);
-      return;
-    }
-
-    const fragment = document.createDocumentFragment();
-    visibleRows.forEach((row) => {
-      const item = document.createElement('div');
-      item.className = 'history-item';
-      item.dataset.activityId = row.id;
-      item.setAttribute('role', 'listitem');
-
-      const statusLabel = activityStatusLabel(row);
-
-      const info = document.createElement('div');
-      info.className = 'history-item-info';
-      const filenameEl = document.createElement('span');
-      filenameEl.className = 'history-filename';
-      filenameEl.title = row.url || row.title;
-      filenameEl.textContent = row.title;
-      const timeEl = document.createElement('span');
-      timeEl.className = 'history-time';
-      timeEl.textContent = row.subtitle || formatRelativeTime(row.timestamp);
-      info.append(filenameEl, timeEl);
-      if (row.error) {
-        const errorEl = document.createElement('span');
-        errorEl.className = 'history-error';
-        renderStatusText(errorEl, row.error);
-        info.appendChild(errorEl);
-      }
-
-      const actions = document.createElement('div');
-      actions.className = 'history-item-actions';
-      const statusEl = document.createElement('span');
-      statusEl.className = `history-status ${row.outcome}${row.partial ? ' partial' : ''}`;
-      statusEl.textContent = statusLabel;
-      actions.appendChild(statusEl);
-
-      if (row.request) {
-        const entry = activityEntries.find((candidate) => candidate.id === row.id);
-        if (entry) {
-          actions.appendChild(
-            createActivityActionButton(
-              'rotate-ccw',
-              'Download again',
-              `Download ${row.title} again`,
-              'replay',
-              () => {
-                onReplay(entry);
-              }
-            )
-          );
-        }
-      }
-      if (row.url) {
-        const sourceUrl = row.url;
-        actions.appendChild(
-          createActivityActionButton(
-            'link',
-            'Copy source',
-            `Copy source link for ${row.title}`,
-            'copy',
-            () => {
-              void navigator.clipboard.writeText(sourceUrl).then(
-                () => showToast('Source link copied.', { type: 'info' }),
-                () => showToast('Could not copy the source link.', { type: 'warning' })
-              );
-            }
-          )
-        );
-      }
-      if (row.outputPath && (row.outcome === 'success' || row.outputPaths?.length)) {
-        const filePath = row.outputPath;
-        actions.appendChild(
-          createActivityActionButton(
-            'folder-open',
-            'Open folder',
-            `Open file location for ${row.title}`,
-            'reveal',
-            () => {
-              void revealFileLocation(filePath);
-            }
-          )
-        );
-      }
-
-      item.append(info, actions);
-      fragment.appendChild(item);
-    });
-    listEl.appendChild(fragment);
-    restoreActivityFocus(listEl, focusKey);
+    renderActivityList(activityEntries, activityFilter, deps);
+    syncRelativeTimeTimer();
   }
 
   function setActivityEntries(entries: RosiDownloadActivity[]) {
     const previousIds = new Set(activityEntries.map((entry) => entry.id));
-    const previousCount = activityEntries.length;
     activityEntries = Array.isArray(entries) ? entries : [];
-    // The first load is history from earlier sessions, which is not news.
-    if (activityLoaded && activityEntries.length > previousCount) {
+    // Compare ids, not counts: the backend caps the log, so a full list can gain
+    // a new entry without growing. The first load is history, which is not news.
+    const newIds = new Set(
+      activityEntries.filter((entry) => !previousIds.has(entry.id)).map((entry) => entry.id)
+    );
+    if (activityLoaded && newIds.size > 0) {
       markUnseen('activity');
     }
     if (activityLoaded) {
-      const newIds = new Set(
-        activityEntries.filter((entry) => !previousIds.has(entry.id)).map((entry) => entry.id)
-      );
-      announceNewEntries(newIds);
+      announceNewEntries(announcer, toActivityRows(activityEntries), newIds);
     }
     activityLoaded = true;
     renderActivity();
@@ -362,24 +507,11 @@ export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPane
 
   function setActivityFilter(filter: ActivityFilter) {
     activityFilter = filter;
-    document.querySelectorAll<HTMLButtonElement>('.activity-filter').forEach((button) => {
-      const isSelected = button.dataset.activityFilter === filter;
-      button.classList.toggle('selected', isSelected);
-      button.setAttribute('aria-pressed', String(isSelected));
-    });
+    syncActivityFilterButtons(filter);
     renderActivity();
   }
 
   async function clearActivity(): Promise<boolean> {
-    if (typeof api.clearDownloadActivity !== 'function') {
-      try {
-        localStorage.removeItem(HISTORY_KEY);
-      } catch {
-        /* ignore */
-      }
-      setActivityEntries([]);
-      return true;
-    }
     try {
       const result = await api.clearDownloadActivity();
       if (!result || !result.ok) {
@@ -400,19 +532,13 @@ export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPane
   }
   renderActivity();
 
-  document.querySelectorAll<HTMLButtonElement>('.activity-filter').forEach((button) => {
-    button.addEventListener('click', () => {
-      const filter = button.dataset.activityFilter;
-      if (
-        filter === 'all' ||
-        filter === 'success' ||
-        filter === 'failed' ||
-        filter === 'cancelled'
-      ) {
-        setActivityFilter(filter);
-      }
-    });
-  });
+  bindActivityFilterButtons(setActivityFilter);
 
-  return { setEntries: setActivityEntries, clear: clearActivity };
+  return {
+    setEntries: setActivityEntries,
+    clear: clearActivity,
+    markLoadFailed: () => {
+      activityLoaded = true;
+    },
+  };
 }

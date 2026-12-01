@@ -89,24 +89,36 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
 /// briefly open freshly written files, so replacing one can fail with
 /// "access denied" / "sharing violation" for a few milliseconds; retry those.
 pub fn rename_replacing(from: &Path, to: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    let result = retry_transient_lock(|| windows_rename_replacing(from, to));
+    #[cfg(not(windows))]
+    let result = std::fs::rename(from, to);
+    result.map_err(|error| error.to_string())
+}
+
+/// True for the Windows errors a scanner or indexer causes by briefly holding
+/// a file: 5 (access denied), 32 (sharing violation), 33 (lock violation).
+/// 80 (file exists) and 183 (already exists) are never listed, so a no-replace
+/// collision is never retried.
+#[cfg(windows)]
+fn is_transient_lock_error(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Runs `operation`, retrying transient lock errors up to 10 times with a
+/// growing pause (about 1.4 s in total). Other errors return at once.
+#[cfg(windows)]
+pub(crate) fn retry_transient_lock<T>(
+    mut operation: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let mut attempt = 0;
     loop {
-        #[cfg(windows)]
-        let rename = windows_rename_replacing(from, to);
-        #[cfg(not(windows))]
-        let rename = std::fs::rename(from, to);
-        match rename {
-            Ok(()) => return Ok(()),
-            Err(error)
-                if cfg!(windows)
-                    && attempt < 10
-                    && (error.kind() == std::io::ErrorKind::PermissionDenied
-                        || error.raw_os_error() == Some(32)) =>
-            {
+        match operation() {
+            Err(error) if attempt < 10 && is_transient_lock_error(&error) => {
                 attempt += 1;
                 std::thread::sleep(std::time::Duration::from_millis(25 * attempt));
             }
-            Err(error) => return Err(error.to_string()),
+            other => return other,
         }
     }
 }
@@ -135,20 +147,24 @@ pub fn sync_directory(directory: &Path) -> Result<(), String> {
 
 #[cfg(windows)]
 fn windows_rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+        MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
 
-    let from: Vec<u16> = from.as_os_str().encode_wide().chain(Some(0)).collect();
-    let to: Vec<u16> = to.as_os_str().encode_wide().chain(Some(0)).collect();
-    let result = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
-    };
+    windows_move_file(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)
+}
+
+/// One `MoveFileExW` call with caller-chosen `flags`. Both paths go through
+/// `win32_path`, so long paths work. The caller owns the flag meaning and the
+/// error mapping; this returns the raw `last_os_error` on failure.
+#[cfg(windows)]
+pub(crate) fn windows_move_file(from: &Path, to: &Path, flags: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+    let from = win32_path(from);
+    let to = win32_path(to);
+    // SAFETY: both buffers are NUL-terminated and live across the call.
+    let result = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) };
     if result != 0 {
         Ok(())
     } else {
@@ -156,18 +172,80 @@ fn windows_rename_replacing(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// NUL-terminated UTF-16 path for a raw Win32 call. The binary has no
+/// long-path manifest, so Win32 limits a plain path to MAX_PATH, and directory
+/// creation to 12 fewer. A path at or over 248 units becomes verbatim (`\\?\`,
+/// or `\\?\UNC\` for a share), which lifts the limit. Shorter and relative paths are passed through unchanged.
+#[cfg(windows)]
+pub(crate) fn win32_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    // Directory creation fails at MAX_PATH minus 12 (248), so use that bound.
+    const MAX_PATH_UNITS: usize = 248;
+    fn units(text: &str) -> Vec<u16> {
+        text.encode_utf16().collect()
+    }
+    let plain: Vec<u16> = path.as_os_str().encode_wide().collect();
+    let verbatim = units(r"\\?\");
+    let device = units(r"\\.\");
+    let unc_prefix = units(r"\\");
+    let is_absolute_drive = plain.len() >= 3
+        && plain[0] < 128
+        && (plain[0] as u8).is_ascii_alphabetic()
+        && plain[1] == u16::from(b':')
+        && (plain[2] == u16::from(b'\\') || plain[2] == u16::from(b'/'));
+    let mut result = if plain.len() < MAX_PATH_UNITS
+        || plain.starts_with(&verbatim)
+        || plain.starts_with(&device)
+    {
+        plain
+    } else {
+        // Verbatim paths take no forward slashes and no `.` or `..` parts.
+        // Paths reaching here come from `resolve_path`, which removes those.
+        let normalized: Vec<u16> = plain
+            .iter()
+            .map(|&unit| {
+                if unit == u16::from(b'/') {
+                    u16::from(b'\\')
+                } else {
+                    unit
+                }
+            })
+            .collect();
+        if normalized.starts_with(&unc_prefix) {
+            let mut share = units(r"\\?\UNC\");
+            share.extend_from_slice(&normalized[2..]);
+            share
+        } else if is_absolute_drive {
+            let mut drive = verbatim.clone();
+            drive.extend_from_slice(&normalized);
+            drive
+        } else {
+            normalized
+        }
+    };
+    result.push(0);
+    result
+}
+
 pub fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
     let serialized = serde_json::to_vec_pretty(value).map_err(|error| error.to_string())?;
     atomic_write(path, &serialized)
 }
 
-/// Read a UTF-8 file of at most `max_bytes`. Missing files return `Ok(None)`.
-pub fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {
-    let metadata = match std::fs::metadata(path) {
-        Ok(metadata) => metadata,
+/// Read the raw bytes of a file of at most `max_bytes`. Missing files return
+/// `Ok(None)`.
+/// Oversize is an error, never a truncated read: callers such as
+/// `guard_before_replace` must see "too large", not damaged bytes to overwrite.
+pub fn read_bounded_bytes(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>, String> {
+    // Open first, then take the metadata from the handle, so the size checked
+    // is the size of the file that is read.
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
+    let metadata = file.metadata().map_err(|error| error.to_string())?;
     if !metadata.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -178,11 +256,27 @@ pub fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<String>, Strin
             metadata.len()
         ));
     }
-    let mut contents = String::new();
-    std::fs::File::open(path)
-        .and_then(|file| file.take(max_bytes + 1).read_to_string(&mut contents))
+    let mut contents = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut contents)
         .map_err(|error| error.to_string())?;
+    if contents.len() as u64 > max_bytes {
+        return Err(format!(
+            "{} grew past {max_bytes} bytes while it was read",
+            path.display()
+        ));
+    }
     Ok(Some(contents))
+}
+
+/// Read a UTF-8 file of at most `max_bytes`. Missing files return `Ok(None)`.
+pub fn read_bounded(path: &Path, max_bytes: u64) -> Result<Option<String>, String> {
+    match read_bounded_bytes(path, max_bytes)? {
+        Some(bytes) => String::from_utf8(bytes)
+            .map(Some)
+            .map_err(|error| format!("{} is not valid UTF-8: {error}", path.display())),
+        None => Ok(None),
+    }
 }
 
 pub fn read_json(path: &Path, max_bytes: u64) -> Option<serde_json::Value> {
@@ -218,33 +312,62 @@ fn recovery_copy_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("{stem}.recovery-{}.json", uuid_v4()))
 }
 
+/// Copy the bytes of `path` to a new recovery file and return its path. The
+/// original file is left as it is.
+fn write_recovery_copy(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    let recovery = recovery_copy_path(path);
+    atomic_write(&recovery, bytes)?;
+    Ok(recovery)
+}
+
+/// Copy the file at `path` to a recovery file before a load discards records
+/// that the next save would erase. The original file is not changed.
+pub fn copy_to_recovery(path: &Path, max_bytes: u64) -> Result<PathBuf, String> {
+    let bytes = read_bounded_bytes(path, max_bytes)?
+        .ok_or_else(|| format!("{} disappeared", path.display()))?;
+    write_recovery_copy(path, &bytes)
+}
+
 /// Run before a save replaces the persisted JSON file at `path`. A missing
 /// file passes. An unreadable or oversized file refuses the write, and so does
-/// a file that `check_schema` rejects. Bytes that are damaged or have the
-/// wrong shape are copied to a recovery file first, so a save never discards
-/// them.
+/// a file that `check_schema` rejects. Bytes that are damaged (not UTF-8 or not
+/// JSON) or have the wrong shape are copied to a recovery file first, so a save
+/// never discards them.
 pub fn guard_before_replace(
     path: &Path,
     max_bytes: u64,
     has_expected_shape: fn(&Value) -> bool,
     check_schema: impl FnOnce(&Value) -> Result<(), String>,
 ) -> Result<(), String> {
-    let Some(raw) = read_bounded(path, max_bytes)? else {
+    let Some(bytes) = read_bounded_bytes(path, max_bytes)? else {
         return Ok(());
     };
-    match serde_json::from_str::<Value>(&raw) {
-        Ok(value) if has_expected_shape(&value) => check_schema(&value),
-        _ => {
-            let recovery = recovery_copy_path(path);
-            atomic_write(&recovery, raw.as_bytes())?;
-            crate::logging::warn(&format!(
-                "Damaged file {} preserved at {} before it was replaced.",
-                path.display(),
-                recovery.display()
-            ));
-            Ok(())
+    let parsed = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    match parsed {
+        // A file that declares a schema version is checked before its shape,
+        // so a newer file is refused whatever it looks like.
+        Some(value) if value.get("schemaVersion").is_some() => {
+            check_schema(&value)?;
+            if has_expected_shape(&value) {
+                return Ok(());
+            }
+            preserve_damaged(path, &bytes)
         }
+        Some(value) if has_expected_shape(&value) => check_schema(&value),
+        _ => preserve_damaged(path, &bytes),
     }
+}
+
+fn preserve_damaged(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let recovery = write_recovery_copy(path, bytes)?;
+    crate::logging::warn(&format!(
+        "Damaged file {} preserved at {} before it was replaced.",
+        path.display(),
+        recovery.display()
+    ));
+    Ok(())
 }
 
 /// Refuse to touch a file that declares a `schemaVersion` this build does not

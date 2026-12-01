@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const { spawnSync } = require("child_process");
 
 const projectRoot = path.resolve(__dirname, "..");
 const checksumsPath = path.join(
@@ -187,8 +188,137 @@ function loadChecksums() {
   return JSON.parse(fs.readFileSync(checksumsPath, "utf8"));
 }
 
+/** Reads the version from an `ffmpeg -version` banner; null when absent. */
+function ffmpegVersionFromOutput(text) {
+  const match = /^ffmpeg version (\S+)/m.exec(String(text ?? ""));
+  return match ? match[1] : null;
+}
+
+const NOTICE_FILES = [
+  "resources/ffmpeg/NOTICE.txt",
+  "resources/ffmpeg/SOURCE_OFFER.txt",
+];
+
+/**
+ * True when `text` names `version` as a whole token. A longer number that only
+ * contains it (19.0.2, 9.0.20) or a word glued to it (9.0.2x) does not count.
+ */
+function mentionsVersion(text, version) {
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?<![\\d.])${escaped}(?![\\w]|\\.\\w)`).test(text);
+}
+
+/**
+ * Notice texts that do not name the checksums.json FFmpeg version. A null text
+ * is a missing file. Without a recorded version there is nothing to compare.
+ * @param {string | undefined} version
+ * @param {Record<string, string | null>} notices
+ * @returns {string[]}
+ */
+function noticeVersionProblems(version, notices) {
+  if (!version) return [];
+  const problems = [];
+  for (const [relativePath, text] of Object.entries(notices)) {
+    if (text === null) {
+      problems.push(`${relativePath} is missing`);
+    } else if (!mentionsVersion(text, version)) {
+      problems.push(
+        `${relativePath} does not mention FFmpeg ${version} (resources/ffmpeg/checksums.json)`,
+      );
+    }
+  }
+  return problems;
+}
+
+function assertNoticeVersions() {
+  const manifest = loadChecksums();
+  const notices = {};
+  for (const relativePath of NOTICE_FILES) {
+    const absolutePath = path.join(projectRoot, relativePath);
+    notices[relativePath] = fs.existsSync(absolutePath)
+      ? fs.readFileSync(absolutePath, "utf8")
+      : null;
+  }
+  const problems = noticeVersionProblems(manifest?.version, notices);
+  if (problems.length > 0) {
+    console.error("\nFFmpeg notice version check failed.");
+    for (const item of problems) {
+      console.error(`- ${item}`);
+    }
+    console.error(
+      "\nUpdate the FFmpeg version and source links in those files to match checksums.json.",
+    );
+    process.exit(1);
+  }
+}
+
+function runVersionProbe(binaryPath) {
+  const result = spawnSync(binaryPath, ["-version"], {
+    encoding: "utf8",
+    timeout: 15_000,
+    windowsHide: true,
+  });
+  return result.error || result.status !== 0 ? "" : String(result.stdout);
+}
+
+/** The version, or null when this host cannot run the binary. */
+function probeFfmpegVersion(binaryPath, probe) {
+  return ffmpegVersionFromOutput(probe(binaryPath));
+}
+
+/**
+ * One manifest entry. A version that cannot be probed (another architecture)
+ * keeps the one already recorded. Readers ignore the extra field.
+ */
+function buildChecksumEntry({ binaries, version, previous }) {
+  const known = version || previous?.version;
+  return known ? { version: known, binaries } : { binaries };
+}
+
+/**
+ * Target keys with no entry, or no entry for one of their binaries. Uses the
+ * same legacy single-binary fallback as validateTargets.
+ * @returns {string[]}
+ */
+function missingEntryProblems(manifest, targets) {
+  const problems = [];
+  for (const target of targets) {
+    const key = `${target.platform}:${target.arch}`;
+    const required = REQUIRED_BINARIES[target.platform][target.arch];
+    const entry = manifest?.[key];
+    if (!entry) {
+      problems.push(`${key} -> no checksum entry in manifest`);
+      continue;
+    }
+    for (const binaryName of Object.keys(required)) {
+      const binaryEntry =
+        entry.binaries?.[binaryName] ??
+        (binaryName === "ffmpeg" && entry.path && entry.sha256
+          ? { path: entry.path, sha256: entry.sha256 }
+          : null);
+      if (!binaryEntry) {
+        problems.push(`${key} -> no checksum entry for ${binaryName}`);
+      }
+    }
+  }
+  return problems;
+}
+
+/**
+ * The manifest to write: one top-level FFmpeg version (a detected one wins,
+ * otherwise the recorded one is kept), then the target entries.
+ */
+function assembleManifest({ previous, detectedVersion, entries }) {
+  const { version: recordedVersion, ...rest } = previous ?? {};
+  const version = detectedVersion || recordedVersion;
+  const out = version ? { version } : {};
+  return Object.assign(out, rest, entries);
+}
+
 function generateChecksumManifest(targets) {
-  const manifest = loadChecksums() || {};
+  const previous = loadChecksums();
+  const entries = {};
+  let detectedVersion = null;
   for (const target of targets) {
     const required = REQUIRED_BINARIES[target.platform][target.arch];
     const key = `${target.platform}:${target.arch}`;
@@ -208,10 +338,18 @@ function generateChecksumManifest(targets) {
       };
     }
 
-    manifest[key] = {
+    const probed = probeFfmpegVersion(
+      path.join(projectRoot, required.ffmpeg),
+      runVersionProbe,
+    );
+    detectedVersion = detectedVersion || probed;
+    entries[key] = buildChecksumEntry({
       binaries,
-    };
+      version: probed,
+      previous: previous?.[key],
+    });
   }
+  const manifest = assembleManifest({ previous, detectedVersion, entries });
   fs.writeFileSync(
     checksumsPath,
     JSON.stringify(manifest, null, 2) + "\n",
@@ -220,10 +358,29 @@ function generateChecksumManifest(targets) {
   console.log(`Checksums written to resources/ffmpeg/checksums.json`);
 }
 
-function validateTargets(targets, requireChecksums = false) {
+function validateTargets(
+  targets,
+  requireChecksums = false,
+  generating = false,
+) {
   const missing = [];
   const checksumErrors = [];
   const manifest = loadChecksums();
+
+  // A missing entry is a failure, not a warning. Generation is the one place
+  // that creates entries, so it is exempt.
+  const absentEntries =
+    manifest && !generating ? missingEntryProblems(manifest, targets) : [];
+  if (absentEntries.length > 0) {
+    console.error("\nFFmpeg/ffprobe checksum verification failed.");
+    for (const item of absentEntries) {
+      console.error(`- ${item}`);
+    }
+    console.error(
+      "\nRegenerate with: node scripts/check-ffmpeg.cjs --all --generate-checksums",
+    );
+    process.exit(1);
+  }
 
   if (requireChecksums && !manifest) {
     console.error("\nFFmpeg/ffprobe checksum verification failed.");
@@ -333,20 +490,33 @@ function validateTargets(targets, requireChecksums = false) {
   }
 }
 
-const {
-  targets,
-  generateChecksums: shouldGenerate,
-  requireChecksums,
-} = parseArgs(process.argv.slice(2));
-if (shouldGenerate) {
-  validateTargets(targets, requireChecksums);
-  generateChecksumManifest(targets);
-} else {
-  validateTargets(targets, requireChecksums);
+function main() {
+  const {
+    targets,
+    generateChecksums: shouldGenerate,
+    requireChecksums,
+  } = parseArgs(process.argv.slice(2));
+  if (shouldGenerate) {
+    validateTargets(targets, requireChecksums, true);
+    generateChecksumManifest(targets);
+  } else {
+    validateTargets(targets, requireChecksums);
+  }
+  assertNoticeVersions();
+  const checksumNote = loadChecksums()
+    ? " (checksums verified)"
+    : " (no checksum manifest found)";
+  console.log(
+    `FFmpeg/ffprobe prebuild check passed for: ${targets.map((t) => `${t.platform}:${t.arch}`).join(", ")}${checksumNote}`,
+  );
 }
-const checksumNote = loadChecksums()
-  ? " (checksums verified)"
-  : " (no checksum manifest found)";
-console.log(
-  `FFmpeg/ffprobe prebuild check passed for: ${targets.map((t) => `${t.platform}:${t.arch}`).join(", ")}${checksumNote}`,
-);
+
+module.exports = {
+  assembleManifest,
+  buildChecksumEntry,
+  ffmpegVersionFromOutput,
+  missingEntryProblems,
+  noticeVersionProblems,
+};
+
+if (require.main === module) main();

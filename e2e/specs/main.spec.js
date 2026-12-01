@@ -1,11 +1,29 @@
 import fs from "node:fs";
 import path from "node:path";
-import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { browser, $ } from "@wdio/globals";
 import { snapshotDir } from "../helpers/legacy-v4.js";
 import { readListFile } from "../helpers/persisted.js";
+import {
+  createRecorder,
+  processesMatching,
+  sha256File,
+  waitForNoProcess,
+} from "../helpers/host.js";
+import {
+  api,
+  clickById,
+  clickModalButton,
+  reloadRenderer,
+  restoreBridge,
+  setControl,
+  stubBridges,
+  stubCalls,
+  waitFor,
+  waitForModal,
+  waitForQueueRunnerExit,
+} from "../helpers/ui.js";
 
 const env = process.env;
 const DOWNLOADS = env.ROSI_E2E_DOWNLOADS;
@@ -19,86 +37,34 @@ const FFPROBE = env.ROSI_E2E_FFPROBE;
 // Windows code page cannot represent it.
 const UNICODE_FIXTURE = "日本語-Привет-café.mp4";
 
-const results = [];
+const { record, entries: results } = createRecorder({ status: "passed" });
 
-function record(name, details = {}) {
-  results.push({ name, status: "passed", ...details });
-}
-
-function sha256File(filePath) {
-  return crypto
-    .createHash("sha256")
-    .update(fs.readFileSync(filePath))
-    .digest("hex");
-}
-
-/** Call a `window.__ROSI_E2E__.api` method in the app and return its resolved value. */
-async function api(method, ...args) {
-  // The WebDriver bridge fails on script results containing non-ASCII text,
-  // so the page returns ASCII-escaped JSON and Node parses it.
-  const encoded = await browser.executeAsync(
-    (name, params, done) => {
-      const ascii = (value) =>
-        JSON.stringify(value).replace(
-          /[\u0080-\uffff]/g,
-          (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
-        );
-      Promise.resolve()
-        .then(() => window.__ROSI_E2E__.api[name](...params))
-        .then(
-          (value) => done(ascii({ ok: true, value: value ?? null })),
-          (error) =>
-            done(
-              ascii({
-                ok: false,
-                error: error instanceof Error ? error.message : String(error),
-              }),
-            ),
-        );
-    },
-    method,
-    args,
-  );
-  const outcome = JSON.parse(encoded);
-  if (!outcome.ok)
-    throw new Error(
-      `window.__ROSI_E2E__.api.${method} failed: ${outcome.error}`,
-    );
-  return outcome.value;
-}
-
-/** Command lines of live processes that mention `needle` (never this test). */
-function processesMatching(needle) {
-  const listing =
-    process.platform === "win32"
-      ? spawnSync(
-          "powershell.exe",
-          [
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_Process | ForEach-Object { $_.CommandLine }",
-          ],
-          { encoding: "utf8" },
-        ).stdout
-      : spawnSync("ps", ["-Ao", "command="], { encoding: "utf8" }).stdout;
-  return (listing ?? "")
-    .split(/\r?\n/)
-    .filter(
-      (line) =>
-        line.includes(needle) &&
-        !line.includes("ps -Ao") &&
-        !line.includes("Get-CimInstance"),
-    );
-}
-
-async function waitForNoProcess(needle, timeoutMsg) {
-  await browser.waitUntil(async () => processesMatching(needle).length === 0, {
-    // Unix sends SIGTERM, then SIGKILL after 5 s.
-    timeout: 15_000,
-    interval: 250,
-    timeoutMsg: `${timeoutMsg}: ${processesMatching(needle).join(" | ")}`,
-  });
-}
+// OS clipboard access for the Activity copy check. Platforms without an entry
+// have no OS read-back here, so that check relies on the toast and the page.
+const OS_CLIPBOARD_TOOLS = {
+  darwin: {
+    write: (text) => spawnSync("pbcopy", { input: text, encoding: "utf8" }),
+    read: () => spawnSync("pbpaste", { encoding: "utf8" }),
+  },
+  win32: {
+    write: (text) =>
+      spawnSync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-Command",
+          "Set-Clipboard -Value $env:ROSI_E2E_CLIPBOARD",
+        ],
+        { encoding: "utf8", env: { ...env, ROSI_E2E_CLIPBOARD: text } },
+      ),
+    read: () =>
+      spawnSync(
+        "powershell.exe",
+        ["-NoProfile", "-Command", "Get-Clipboard -Raw"],
+        { encoding: "utf8" },
+      ),
+  },
+};
 
 async function waitForActivity(predicate, timeoutMsg, timeout = 120_000) {
   let match = null;
@@ -181,11 +147,11 @@ async function waitForRenderedPreferences({ theme, flatUi }) {
 
 async function setRenderedPreferences({ theme, flatUi }) {
   if (flatUi !== undefined) {
-    await setControlValue("flatUiToggle", flatUi);
+    await setControl("flatUiToggle", flatUi);
     await waitForSavedSetting("flatUi", flatUi, "Flat UI was not saved");
   }
   if (theme !== undefined) {
-    await setControlValue("themeSelect", theme);
+    await setControl("themeSelect", theme);
     await waitForSavedSetting("theme", theme, `${theme} theme was not saved`);
   }
   await waitForRenderedPreferences({ theme, flatUi });
@@ -227,16 +193,41 @@ async function waitForStableSnapshot(
   return { snapshot: current, readyAndStable };
 }
 
-/** Let CSS transitions (up to the 500 ms springy curve) finish. */
-function settle(ms = 600) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Wait until no finite CSS transition or animation is running. */
+function waitForTransitions(message = "CSS transitions did not finish") {
+  return waitFor(
+    () =>
+      document.getAnimations().every((animation) => {
+        if (
+          animation.playState !== "running" &&
+          animation.playState !== "pending"
+        ) {
+          return true;
+        }
+        // Looping animations (spinners) never finish and are not awaited.
+        return animation.effect?.getComputedTiming().endTime === Infinity;
+      }),
+    message,
+  );
 }
 
-async function clickById(id) {
-  await browser.execute((target) => {
-    document.getElementById(target)?.click();
-  }, id);
+// A platform that refuses a window resize (Xvfb without a window manager)
+// never changes the viewport, so the wait for a change is bounded.
+const RESIZE_REFUSED_MS = 2_000;
+
+function viewportSize() {
+  return browser.execute(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
 }
+
+// Kept sleeps: no observable state marks the end of what they wait out.
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+// Post-wizard startup checks are async and leave no marker when they are done.
+const POST_WIZARD_QUIET_MS = 1_500;
 
 /** Dispatch a keydown the way a real key press reaches the renderer. */
 async function pressKey(targetSelector, init) {
@@ -254,19 +245,6 @@ async function pressKey(targetSelector, init) {
     },
     targetSelector,
     init,
-  );
-}
-
-async function setControlValue(id, value) {
-  await browser.execute(
-    (target, next) => {
-      const control = document.getElementById(target);
-      if (control.type === "checkbox") control.checked = next;
-      else control.value = next;
-      control.dispatchEvent(new Event("change", { bubbles: true }));
-    },
-    id,
-    value,
   );
 }
 
@@ -294,27 +272,9 @@ function dockState() {
   });
 }
 
-/** Reload the webview and wait for the renderer to come back. */
-async function reloadRenderer() {
-  // Defer the reload: WebView2 tears down the script context before the
-  // embedded WebDriver can answer a synchronous execute that navigates.
-  await browser.execute(() => {
-    window.__ROSI_E2E__.ready = false;
-    window.setTimeout(() => window.location.reload(), 50);
-  });
-  await browser.waitUntil(
-    async () =>
-      browser.execute(
-        () =>
-          Boolean(window.__ROSI_E2E__?.ready) &&
-          Boolean(window.__ROSI_E2E__?.api),
-      ),
-    { timeout: 60_000, timeoutMsg: "renderer did not come back after reload" },
-  );
-}
-
 /** Resize the window through Tauri and wait for layout to settle. */
 async function resizeWindow(width, height) {
+  const before = await viewportSize();
   const result = await browser.executeAsync(
     (w, h, done) => {
       const { getCurrentWindow } = window.__TAURI__.window;
@@ -322,7 +282,7 @@ async function resizeWindow(width, height) {
       getCurrentWindow()
         .setSize(new LogicalSize(w, h))
         .then(
-          () => setTimeout(() => done(JSON.stringify({ ok: true })), 600),
+          () => done(JSON.stringify({ ok: true })),
           (error) => done(JSON.stringify({ error: String(error) })),
         );
     },
@@ -331,6 +291,21 @@ async function resizeWindow(width, height) {
   );
   const parsed = JSON.parse(result);
   assert.equal(parsed.error, undefined, parsed.error);
+  try {
+    await browser.waitUntil(
+      async () => {
+        const now = await viewportSize();
+        return now.width !== before.width || now.height !== before.height;
+      },
+      { timeout: RESIZE_REFUSED_MS, interval: 50 },
+    );
+  } catch (error) {
+    if (!String(error).includes("waitUntil condition timed out after")) {
+      throw error;
+    }
+  }
+  await waitForStableSnapshot(viewportSize, "viewport after resize");
+  await waitForTransitions("transitions after resize did not finish");
 }
 
 /** Native window theme as Tauri reports it ("light", "dark" or null). */
@@ -422,7 +397,7 @@ async function setSidebarOpen(open) {
       timeoutMsg: `sidebar did not ${open ? "open" : "close"}`,
     },
   );
-  await settle();
+  await waitForTransitions("sidebar slide did not finish");
 }
 
 /**
@@ -614,89 +589,6 @@ async function restoreWizardSettings(original) {
   await reloadRenderer();
 }
 
-/**
- * Replace window.__ROSI_E2E__.api methods with recorders for bridge calls that would
- * leave the app (browser, Finder, OS dialogs, notifications). Each stub
- * records its arguments and resolves to the given value.
- */
-async function stubApi(stubs) {
-  await browser.execute((map) => {
-    window.__rosiStubs ??= { original: {}, calls: [] };
-    for (const [name, value] of Object.entries(map)) {
-      if (!(name in window.__rosiStubs.original)) {
-        window.__rosiStubs.original[name] = window.__ROSI_E2E__.api[name];
-      }
-      window.__ROSI_E2E__.api[name] = (...args) => {
-        window.__rosiStubs.calls.push({
-          name,
-          args: JSON.parse(JSON.stringify(args)),
-        });
-        return Promise.resolve(value);
-      };
-    }
-  }, stubs);
-}
-
-/** Calls recorded by stubApi so far. */
-function stubCalls(name) {
-  return browser.execute(
-    (target) =>
-      (window.__rosiStubs?.calls ?? [])
-        .filter((call) => !target || call.name === target)
-        .map((call) => call.args),
-    name ?? null,
-  );
-}
-
-/** Put the real bridge methods back and return every recorded call. */
-function restoreApi() {
-  return browser.execute(() => {
-    const stubs = window.__rosiStubs;
-    if (!stubs) return [];
-    Object.assign(window.__ROSI_E2E__.api, stubs.original);
-    window.__rosiStubs = undefined;
-    return stubs.calls;
-  });
-}
-
-/** The app's in-page modal: whether it is open, its title, and buttons. */
-function modalState() {
-  return browser.execute(() => {
-    const modal = document.getElementById("app-modal");
-    return {
-      open: modal.classList.contains("active"),
-      title: document.getElementById("modal-title").textContent,
-      message: document.getElementById("modal-message").textContent,
-      buttons: [...document.querySelectorAll("#modal-buttons button")].map(
-        (button) => button.textContent.trim(),
-      ),
-    };
-  });
-}
-
-async function waitForModal(open, timeoutMsg) {
-  let state = null;
-  await browser.waitUntil(
-    async () => {
-      state = await modalState();
-      return state.open === open;
-    },
-    { timeout: 10_000, timeoutMsg },
-  );
-  return state;
-}
-
-async function clickModalButton(label) {
-  const clicked = await browser.execute((text) => {
-    const button = [...document.querySelectorAll("#modal-buttons button")].find(
-      (candidate) => candidate.textContent.trim() === text,
-    );
-    button?.click();
-    return Boolean(button);
-  }, label);
-  assert.ok(clicked, `modal has no "${label}" button`);
-}
-
 /** Type a URL, press Download, and wait for its new activity entry. */
 async function downloadThroughUi(url, timeoutMsg) {
   await typeUrl(url);
@@ -775,6 +667,56 @@ function boxShadows(selectors) {
       ),
     selectors,
   );
+}
+
+// Flat UI replaces raised shadows with a zero, transparent layer (U-H1) instead
+// of "none", because "none" cannot join a comma-separated shadow list. Accept
+// either form, but only when every layer is invisible: its color is fully
+// transparent, or its offsets, blur and spread are all zero.
+function splitShadowLayers(value) {
+  const layers = [];
+  let depth = 0;
+  let current = "";
+  for (const char of value) {
+    if (char === "(") depth += 1;
+    if (char === ")") depth -= 1;
+    if (char === "," && depth === 0) {
+      layers.push(current.trim());
+      current = "";
+    } else {
+      current += char;
+    }
+  }
+  if (current.trim()) layers.push(current.trim());
+  return layers;
+}
+
+function isInvisibleShadowLayer(layer) {
+  const color = layer.match(/rgba?\(([^)]*)\)/);
+  if (!color) return false;
+  const channels = color[1].split(",").map((part) => part.trim());
+  const alpha = channels.length === 4 ? Number.parseFloat(channels[3]) : 1;
+  const lengths = layer
+    .replace(color[0], " ")
+    .replace(/\binset\b/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((token) => Number.parseFloat(token));
+  if (lengths.some((length) => !Number.isFinite(length))) return false;
+  const transparent = alpha === 0;
+  const zeroGeometry =
+    lengths.length >= 2 &&
+    lengths.length <= 4 &&
+    lengths.every((length) => length === 0);
+  return transparent || zeroGeometry;
+}
+
+function hasNoVisibleShadow(value) {
+  if (value === "none") return true;
+  if (typeof value !== "string" || value === "missing") return false;
+  const layers = splitShadowLayers(value);
+  return layers.length > 0 && layers.every(isInvisibleShadowLayer);
 }
 
 describe("ROSI main window", () => {
@@ -1068,7 +1010,7 @@ describe("ROSI main window", () => {
         ),
       { timeout: 10_000, timeoutMsg: "sidebar did not open" },
     );
-    await settle();
+    await waitForTransitions("sidebar slide did not finish");
     const layout = await browser.execute(() => {
       const sections = [...document.querySelectorAll(".settings-section")];
       return {
@@ -1161,7 +1103,7 @@ describe("ROSI main window", () => {
         () => boxShadows(selectors),
         "Flat UI control shadows",
         (shadows) =>
-          selectors.every((selector) => shadows[selector] === "none"),
+          selectors.every((selector) => hasNoVisibleShadow(shadows[selector])),
       );
       const flat = flatSample.snapshot;
       assert.equal(
@@ -1169,15 +1111,14 @@ describe("ROSI main window", () => {
         "true",
       );
       for (const selector of selectors) {
-        assert.equal(
-          flat[selector],
-          "none",
-          `${selector} kept a shadow in Flat UI (settled=${flatSample.readyAndStable}, observed=${JSON.stringify(flat)})`,
+        assert.ok(
+          hasNoVisibleShadow(flat[selector]),
+          `${selector} kept a visible shadow in Flat UI (settled=${flatSample.readyAndStable}, observed=${JSON.stringify(flat)})`,
         );
       }
       assert.ok(
         flatSample.readyAndStable,
-        `Flat UI control shadows did not settle to none: ${JSON.stringify(flat)}`,
+        `Flat UI control shadows did not settle to no visible shadow: ${JSON.stringify(flat)}`,
       );
 
       await setRenderedPreferences({ flatUi: false });
@@ -1217,13 +1158,13 @@ describe("ROSI main window", () => {
       ["light", "light"],
       ["dark", "dark"],
     ]) {
-      await setControlValue("themeSelect", theme);
+      await setControl("themeSelect", theme);
       await waitForSavedSetting("theme", theme, `${theme} theme was not saved`);
       await waitForWindowTheme(expected, `${theme} theme left the title bar`);
       seen[theme] = expected;
     }
     // System resolves to the page's rendered theme, never to null.
-    await setControlValue("themeSelect", "system");
+    await setControl("themeSelect", "system");
     await waitForSavedSetting("theme", "system", "system theme was not saved");
     const rendered = await browser.execute(
       () => document.documentElement.dataset.theme,
@@ -1231,7 +1172,7 @@ describe("ROSI main window", () => {
     const systemExpected = rendered === "light" ? "light" : "dark";
     await waitForWindowTheme(systemExpected, "system theme left the title bar");
     seen.system = systemExpected;
-    await setControlValue("themeSelect", original);
+    await setControl("themeSelect", original);
     await waitForSavedSetting("theme", original, "theme was not restored");
     record("window-theme", { seen });
   });
@@ -1289,21 +1230,25 @@ describe("ROSI main window", () => {
   it("frosts the floating sidebar and keeps Flat UI opaque", async () => {
     await setSidebarOpen(true);
     const floating = await surfaceStyles();
+    // U7: the floating sidebar is near-opaque on purpose (0.941 measured), so it
+    // stays readable where backdrop blur does not render. It must still be
+    // frosted, not fully solid, so the alpha must sit in [0.92, 1).
     assert.ok(
-      floating.sidebarAlpha < 0.7,
-      `floating sidebar alpha ${floating.sidebarAlpha} is too opaque`,
+      floating.sidebarAlpha >= 0.92 && floating.sidebarAlpha < 1,
+      `floating sidebar alpha ${floating.sidebarAlpha} is outside [0.92, 1): ` +
+        "it must stay nearly opaque for readability and not be solid",
     );
     assert.match(floating.sidebarFilter, /blur\(/);
     assert.match(floating.sidebarFilter, /saturate\(/);
     assert.match(floating.sidebarMask, /linear-gradient/);
     await setSidebarOpen(false);
 
-    await setControlValue("flatUiToggle", true);
+    await setControl("flatUiToggle", true);
     await waitForSavedSetting("flatUi", true, "Flat UI was not saved");
     await setSidebarOpen(true);
     const flat = await surfaceStyles();
     await setSidebarOpen(false);
-    await setControlValue("flatUiToggle", false);
+    await setControl("flatUiToggle", false);
     await waitForSavedSetting("flatUi", false, "Flat UI off was not saved");
 
     assert.equal(flat.sidebarAlpha, 1, "Flat UI sidebar is see-through");
@@ -1441,21 +1386,21 @@ describe("ROSI main window", () => {
 
   it("cancels an in-flight download and stops the yt-dlp process", async () => {
     const url = `${MEDIA}/slow.mp4`;
+    // A yt-dlp left over from an earlier scenario would satisfy the wait below
+    // without this download ever starting, so require none before starting.
+    await waitForNoProcess(
+      "slow.mp4",
+      "a slow.mp4 yt-dlp from an earlier scenario was still running",
+    );
     const started = await api("downloadVideo", { url, outputPath: DOWNLOADS });
     assert.equal(started.ok, true);
-    await browser.waitUntil(
-      async () =>
-        browser.execute(() =>
-          document
-            .getElementById("progress-container")
-            ?.classList.contains("visible"),
-        ),
-      { timeout: 60_000, timeoutMsg: "download progress never appeared" },
-    );
-    assert.ok(
-      processesMatching("slow.mp4").length > 0,
-      "yt-dlp was not running for the in-flight download",
-    );
+    // The progress bar can be left visible by an earlier scenario, so the
+    // signal is this download's yt-dlp process. The wait fails if it never starts.
+    await browser.waitUntil(() => processesMatching("slow.mp4").length > 0, {
+      timeout: 60_000,
+      interval: 250,
+      timeoutMsg: "yt-dlp never started for the in-flight download",
+    });
     await api("cancelDownload");
     const entry = await waitForActivity(
       (item) => item.url === url,
@@ -1691,16 +1636,20 @@ describe("ROSI main window", () => {
       // The frame's CSP blocks WebDriver script injection, so the click is a
       // DOM click on the frame's own link. It runs the frame's click handler,
       // which posts the message to this window.
-      const clicked = await browser.execute((url) => {
-        const frameDoc =
-          document.getElementById("licenses-frame")?.contentDocument;
-        const link = [
-          ...(frameDoc?.querySelectorAll("a[data-external]") ?? []),
-        ].find((candidate) => candidate.getAttribute("data-external") === url);
-        if (!link) return false;
-        link.click();
-        return true;
-      }, linkUrl);
+      const clickLicenseLink = (url) =>
+        browser.execute((target) => {
+          const frameDoc =
+            document.getElementById("licenses-frame")?.contentDocument;
+          const link = [
+            ...(frameDoc?.querySelectorAll("a[data-external]") ?? []),
+          ].find(
+            (candidate) => candidate.getAttribute("data-external") === target,
+          );
+          if (!link) return false;
+          link.click();
+          return true;
+        }, url);
+      const clicked = await clickLicenseLink(linkUrl);
       assert.ok(clicked, "licence link is missing from the frame");
       await browser.waitUntil(
         () => browser.execute(() => window.__rosiLicenseOpened.length === 1),
@@ -1716,11 +1665,20 @@ describe("ROSI main window", () => {
           window.location.origin,
         );
       }, linkUrl);
-      await browser.pause(300);
+      // Messages are handled in order. A real click posted after the forged
+      // message and handled proves the forged one was already refused.
+      assert.ok(
+        await clickLicenseLink(linkUrl),
+        "licence link is missing from the frame",
+      );
+      await browser.waitUntil(
+        () => browser.execute(() => window.__rosiLicenseOpened.length >= 2),
+        { timeout: 10_000, timeoutMsg: "second licence click did not open" },
+      );
       const afterForged = await browser.execute(
         () => window.__rosiLicenseOpened,
       );
-      assert.deepEqual(afterForged, [linkUrl]);
+      assert.deepEqual(afterForged, [linkUrl, linkUrl]);
     } finally {
       await browser.switchToParentFrame();
       await browser.execute(() => {
@@ -1739,21 +1697,30 @@ describe("ROSI main window", () => {
     // the Rust navigation guard must cancel it without opening a browser.
     // Use the media server's port: WebKitGTK refuses restricted ports such as
     // 9 before asking the app, which would bypass the guard under test.
+    const logFile = path.join(DATA_DIR, "logs", "rosi.log");
+    const blockedLines = () =>
+      fs.existsSync(logFile)
+        ? (
+            fs
+              .readFileSync(logFile, "utf8")
+              .match(/Blocked navigation to http/g) ?? []
+          ).length
+        : 0;
+    const blockedBefore = blockedLines();
     await browser.execute((target) => {
       window.location.assign(target);
     }, `${MEDIA}/rosi-e2e-blocked`);
-    await browser.pause(1500);
+    await browser.waitUntil(() => blockedLines() > blockedBefore, {
+      timeout: 15_000,
+      interval: 100,
+      timeoutMsg: "the navigation guard never logged the blocked URL",
+    });
     const after = await browser.execute(() => ({
       href: window.location.href,
       api: typeof window.__ROSI_E2E__?.api?.getAppVersion,
     }));
     assert.equal(after.href, before);
     assert.equal(after.api, "function");
-    const log = fs.readFileSync(
-      path.join(DATA_DIR, "logs", "rosi.log"),
-      "utf8",
-    );
-    assert.match(log, /Blocked navigation to http/);
     const appUrl = new URL(before);
     record("navigation-guard", { app: `${appUrl.protocol}//${appUrl.host}` });
   });
@@ -1819,6 +1786,10 @@ describe("ROSI main window", () => {
     const formats = await api("getFormats", url);
     assert.equal(formats.ok, true, formats.error?.message);
     assert.ok(Array.isArray(formats.data.formats));
+    assert.ok(
+      formats.data.formats.length > 0,
+      "the format list is empty, so no format was checked",
+    );
     assert.ok(
       formats.data.formats.every(
         (format) =>
@@ -1969,8 +1940,14 @@ describe("ROSI main window", () => {
         ),
       { timeout: 60_000, timeoutMsg: "queue item never started" },
     );
-    await browser.pause(1500);
-    assert.ok(processesMatching("queue=cancel").length > 0);
+    await browser.waitUntil(
+      () => processesMatching("queue=cancel").length > 0,
+      {
+        timeout: 30_000,
+        interval: 250,
+        timeoutMsg: "no yt-dlp process for the running queue item",
+      },
+    );
     assert.equal((await api("cancelQueue")).ok, true);
     await browser.waitUntil(
       async () =>
@@ -1981,7 +1958,23 @@ describe("ROSI main window", () => {
         timeoutMsg: "queue items were not cancelled",
       },
     );
-    await browser.pause(1000);
+    // Both items must be recorded and the process gone before counting.
+    await waitForActivity(
+      (item) => item.url === slow,
+      "running item was never recorded",
+      30_000,
+    );
+    await waitForActivity(
+      (item) => item.url === next,
+      "pending item was never recorded",
+      30_000,
+    );
+    await waitForNoProcess(
+      "queue=cancel",
+      "queue yt-dlp survived cancellation",
+    );
+    // A duplicate from the runner's own result is recorded before it exits.
+    await waitForQueueRunnerExit("the cancelled queue runner never exited");
     const activity = (await api("getDownloadActivity")).data;
     const slowEntries = activity.filter((item) => item.url === slow);
     const nextEntries = activity.filter((item) => item.url === next);
@@ -1989,13 +1982,14 @@ describe("ROSI main window", () => {
     assert.equal(nextEntries.length, 1, "pending item recorded more than once");
     assert.equal(slowEntries[0].outcome, "cancelled");
     assert.equal(nextEntries[0].outcome, "cancelled");
-    await waitForNoProcess(
-      "queue=cancel",
-      "queue yt-dlp survived cancellation",
-    );
     const leftovers = fs
       .readdirSync(DOWNLOADS)
       .filter((name) => name.startsWith("slow") && name.endsWith(".part"));
+    assert.deepEqual(
+      leftovers,
+      [],
+      "the cancelled download left a partial file behind",
+    );
     record("queue-cancel", {
       activityEntries: 2,
       partialFiles: leftovers.length,
@@ -2193,13 +2187,9 @@ describe("ROSI main window", () => {
     // 1366x768 laptops at 125% scaling leave roughly 1093x570 logical pixels.
     // Measure the CSS viewport: Tauri's innerSize() on Linux includes GTK
     // chrome, and Xvfb without a window manager ignores resize requests.
-    const result = await browser.executeAsync((done) => {
-      const { getCurrentWindow } = window.__TAURI__.window;
-      const { LogicalSize } = window.__TAURI__.dpi;
-      const win = getCurrentWindow();
-      const settle = () => new Promise((resolve) => setTimeout(resolve, 600));
-      const reachable = (selector) => {
-        const element = document.querySelector(selector);
+    const reachable = (selector) =>
+      browser.execute((target) => {
+        const element = document.querySelector(target);
         if (!element) return false;
         element.scrollIntoView({ block: "nearest" });
         const rect = element.getBoundingClientRect();
@@ -2209,35 +2199,28 @@ describe("ROSI main window", () => {
           rect.top >= -1 &&
           rect.bottom <= window.innerHeight + 1
         );
-      };
-      // Only the stage scrolls; the window chrome (header, tabs, footer) stays put.
-      const pageScrolls = () =>
-        document.scrollingElement.scrollHeight > window.innerHeight + 1;
-      (async () => {
-        const before = window.innerHeight;
-        await win.setSize(new LogicalSize(900, 560));
-        await settle();
-        const out = {
-          before,
-          viewportHeight: window.innerHeight,
-          resized: window.innerHeight !== before,
-          downloadButton: reachable("#downloadBtn"),
-          dockTabs: reachable("#dockTabQueue"),
-          footer: reachable(".main-footer"),
-          pageScrolls: pageScrolls(),
-        };
-        window.scrollTo(0, 0);
-        await win.setSize(new LogicalSize(1200, 900));
-        await settle();
-        out.pageScrollsLarge = pageScrolls();
-        return out;
-      })().then(
-        (value) => done(JSON.stringify(value)),
-        (error) => done(JSON.stringify({ error: String(error) })),
+      }, selector);
+    // Only the stage scrolls; the window chrome (header, tabs, footer) stays put.
+    const pageScrolls = () =>
+      browser.execute(
+        () => document.scrollingElement.scrollHeight > window.innerHeight + 1,
       );
-    });
-    const sizes = JSON.parse(result);
-    assert.equal(sizes.error, undefined, sizes.error);
+    const { height: before } = await viewportSize();
+    await resizeWindow(900, 560);
+    const { height: viewportHeight } = await viewportSize();
+    const sizes = {
+      before,
+      viewportHeight,
+      resized: viewportHeight !== before,
+      downloadButton: await reachable("#downloadBtn"),
+      dockTabs: await reachable("#dockTabQueue"),
+      footer: await reachable(".main-footer"),
+      pageScrolls: await pageScrolls(),
+    };
+    await browser.execute(() => window.scrollTo(0, 0));
+    await resizeWindow(1200, 900);
+    sizes.pageScrollsLarge = await pageScrolls();
+    const result = JSON.stringify(sizes);
     if (sizes.resized) {
       // minHeight must admit a 560px window (viewport = 560 minus title bar).
       assert.ok(sizes.viewportHeight <= 560, `560px window refused: ${result}`);
@@ -2247,7 +2230,20 @@ describe("ROSI main window", () => {
     assert.equal(sizes.footer, true, "footer unreachable");
     assert.equal(sizes.pageScrolls, false, "the page scrolls at 900x560");
     assert.equal(sizes.pageScrollsLarge, false, "the page scrolls at 1200x900");
-    record("small-window", sizes);
+    if (sizes.resized) {
+      record("small-window", sizes);
+    } else {
+      // The 560px bound never ran, so this is not a pass. The gate fails an
+      // expected scenario that is not passed.
+      results.push({
+        name: "small-window",
+        status: "not-proven",
+        invariantPassed: null,
+        reason:
+          "The window did not change height to 560px on this platform; the minimum-height bound did not run.",
+        ...sizes,
+      });
+    }
   });
 
   it("shrinks the dock to its empty message and grows it for content", async () => {
@@ -2271,7 +2267,7 @@ describe("ROSI main window", () => {
         timeout: 10_000,
         timeoutMsg,
       });
-      await settle();
+      await waitForTransitions("dock resize did not finish");
       return measure();
     };
 
@@ -2468,7 +2464,7 @@ describe("ROSI main window", () => {
       finished.label,
       finished.icon === "folder-open"
         ? "Open File Location"
-        : "Download complete",
+        : "Download Complete",
     );
     let restored = null;
     await browser.waitUntil(
@@ -2570,7 +2566,7 @@ describe("ROSI main window", () => {
     assert.equal(result.newlines, 4000, "line breaks drifted from line count");
 
     await clickById("clearConsole");
-    await settle();
+    await waitForTransitions("dock did not finish shrinking");
     const cleared = await browser.execute(() => ({
       nodes: document.getElementById("output").childNodes.length,
       dockEmpty: document.getElementById("dock").classList.contains("is-empty"),
@@ -2593,7 +2589,11 @@ describe("ROSI main window", () => {
       window.__ROSI_E2E__.modules.dock.selectTab("activity");
       document.activeElement?.blur();
     });
-    await settle();
+    await waitFor(
+      () => document.querySelector("#history-list .history-item") !== null,
+      "Activity tab showed no rows",
+    );
+    await waitForTransitions("Activity tab transitions did not finish");
     const rest = await browser.execute(() => {
       const row = document.querySelector("#history-list .history-item");
       const buttons = [...row.querySelectorAll(".history-item-actions button")];
@@ -2626,24 +2626,26 @@ describe("ROSI main window", () => {
     // The opacity transition can run slowly while the window sits behind
     // other apps, so poll until it finishes instead of sampling once.
     let focused;
-    await browser
-      .waitUntil(
-        async () => {
-          focused = await browser.execute(() => {
-            const button = document.querySelector(
-              "#history-list .history-item .history-item-actions button",
-            );
-            return {
-              opacity: Number(getComputedStyle(button).opacity),
-              active: document.activeElement === button,
-              windowFocused: document.hasFocus(),
-            };
-          });
-          return !focused.windowFocused || focused.opacity === 1;
-        },
-        { timeout: 5_000, interval: 100 },
-      )
-      .catch(() => {});
+    await browser.waitUntil(
+      async () => {
+        focused = await browser.execute(() => {
+          const button = document.querySelector(
+            "#history-list .history-item .history-item-actions button",
+          );
+          return {
+            opacity: Number(getComputedStyle(button).opacity),
+            active: document.activeElement === button,
+            windowFocused: document.hasFocus(),
+          };
+        });
+        return !focused.windowFocused || focused.opacity === 1;
+      },
+      {
+        timeout: 5_000,
+        interval: 100,
+        timeoutMsg: "focused action row never settled its opacity",
+      },
+    );
     assert.ok(rest.opacity < 1, `actions are loud at rest (${rest.opacity})`);
     // WebKit can report the button as active while the embedded window is not
     // focused; CSS :focus-within is unavailable in that harness state.
@@ -2666,7 +2668,10 @@ describe("ROSI main window", () => {
     await browser.execute(() =>
       window.__ROSI_E2E__.modules.dock.selectTab("activity"),
     );
-    await settle();
+    await waitFor(
+      () => document.querySelector("#history-list .history-item") !== null,
+      "Activity tab showed no rows",
+    );
     const activity = (await api("getDownloadActivity")).data;
     const target = activity.find(
       (item) => item.outcome === "success" && item.outputPath,
@@ -2709,7 +2714,10 @@ describe("ROSI main window", () => {
       await clickAction("folder-open"),
       "row has no Open folder action",
     );
-    await settle(300);
+    await waitFor(
+      () => window.__rosiOpened.length >= 1,
+      "Open folder never called the bridge",
+    );
     const opened = await browser.execute(() => {
       window.__ROSI_E2E__.api.openFileLocation = window.__rosiOpenFileLocation;
       return window.__rosiOpened;
@@ -2720,24 +2728,96 @@ describe("ROSI main window", () => {
       "Open folder used the wrong path",
     );
 
-    // Copy source: the real clipboard, read back through the OS on macOS.
-    assert.ok(await clickAction("link"), "row has no Copy source action");
-    let toast = null;
-    await browser.waitUntil(
-      async () => {
-        toast = await lastToast();
-        return /source link/i.test(toast ?? "");
-      },
-      { timeout: 5_000, timeoutMsg: "Copy source showed no toast" },
-    );
-    assert.equal(toast, "Source link copied.", `copy failed: ${toast}`);
-    if (process.platform === "darwin") {
-      const pasted = spawnSync("pbpaste", { encoding: "utf8" }).stdout;
-      assert.equal(
-        pasted,
-        target.url,
-        "clipboard does not hold the source URL",
+    // Copy source. WebView2 refuses clipboard writes from a page without
+    // document focus, and background runs (the Windows default) never focus
+    // the page. A focused page takes the real clipboard path, read back from
+    // the OS where a tool exists. An unfocused page records the text the
+    // product passes to navigator.clipboard.writeText for this one click, so
+    // the copy logic and the toast are still checked. Both routes are reported.
+    const pageFocused = await browser.execute(() => document.hasFocus());
+    const clipboardRoute = pageFocused ? "real" : "recorded-unfocused";
+    const osClipboard = OS_CLIPBOARD_TOOLS[process.platform] ?? null;
+    let clipboardWrites = null;
+    let clipboardOsText = null;
+    if (clipboardRoute === "real" && osClipboard) {
+      // A sentinel makes stale clipboard text fail the read-back below.
+      const seeded = osClipboard.write(
+        `rosi-e2e-sentinel-${process.pid}-${Date.now()}`,
       );
+      assert.equal(
+        seeded.status,
+        0,
+        `could not seed the OS clipboard: ${seeded.stderr}`,
+      );
+    }
+    try {
+      if (clipboardRoute === "recorded-unfocused") {
+        const installed = await browser.execute(() => {
+          const clipboard = navigator.clipboard;
+          if (!clipboard) return false;
+          window.__rosiClipboardSaved =
+            Object.getOwnPropertyDescriptor(clipboard, "writeText") ?? null;
+          window.__rosiClipboardWrites = [];
+          Object.defineProperty(clipboard, "writeText", {
+            configurable: true,
+            writable: true,
+            value: (text) => {
+              window.__rosiClipboardWrites.push(String(text));
+              return Promise.resolve();
+            },
+          });
+          return true;
+        });
+        assert.ok(installed, "page has no navigator.clipboard to record");
+      }
+      assert.ok(await clickAction("link"), "row has no Copy source action");
+      let toast = null;
+      await browser.waitUntil(
+        async () => {
+          toast = await lastToast();
+          return /source link|could not copy/i.test(toast ?? "");
+        },
+        { timeout: 5_000, timeoutMsg: "Copy source showed no toast" },
+      );
+      assert.equal(toast, "Source link copied.", `copy failed: ${toast}`);
+      if (clipboardRoute === "recorded-unfocused") {
+        clipboardWrites = await browser.execute(
+          () => window.__rosiClipboardWrites,
+        );
+        assert.deepEqual(
+          clipboardWrites,
+          [target.url],
+          `Copy source passed ${JSON.stringify(clipboardWrites)} to the clipboard, expected only the source URL`,
+        );
+      } else if (osClipboard) {
+        const read = osClipboard.read();
+        assert.equal(
+          read.status,
+          0,
+          `could not read the OS clipboard: ${read.stderr}`,
+        );
+        clipboardOsText = read.stdout.replace(/\r?\n$/, "");
+        assert.equal(
+          clipboardOsText,
+          target.url,
+          "clipboard does not hold the source URL",
+        );
+      }
+    } finally {
+      // Put the original writeText back, whether the copy passed or failed.
+      if (clipboardRoute === "recorded-unfocused") {
+        await browser.execute(() => {
+          if (navigator.clipboard) {
+            delete navigator.clipboard.writeText;
+            const saved = window.__rosiClipboardSaved;
+            if (saved) {
+              Object.defineProperty(navigator.clipboard, "writeText", saved);
+            }
+          }
+          delete window.__rosiClipboardSaved;
+          delete window.__rosiClipboardWrites;
+        });
+      }
     }
 
     // Download again: a new activity entry for the same URL.
@@ -2759,6 +2839,10 @@ describe("ROSI main window", () => {
     record("activity-action-clicks", {
       opened: path.basename(target.outputPath),
       replayed: path.basename(replay.outputPath ?? ""),
+      clipboardRoute,
+      pageFocused,
+      clipboardWrites,
+      clipboardOsText,
     });
   });
 
@@ -2858,17 +2942,22 @@ describe("ROSI main window", () => {
     assert.equal(state.skipHidden, false, "Skip is missing on the first step");
     const next = async () => {
       await clickById("wizard-next");
-      await settle(200);
+      await waitForTransitions("wizard step transition did not finish");
       return wizardState();
     };
     const shots = [];
     const shoot = async (name) => {
       if (!SCREENSHOT_DIR) return;
-      await settle();
+      await waitForTransitions("transitions before the screenshot");
       fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
       const file = path.join(SCREENSHOT_DIR, `${name}.png`);
       await browser.saveScreenshot(file);
-      shots.push({ name, sha256: sha256File(file) });
+      shots.push({
+        name,
+        file: path.basename(file),
+        sha256: sha256File(file),
+        bytes: fs.statSync(file).size,
+      });
     };
     await shoot("wizard-welcome");
 
@@ -2924,7 +3013,7 @@ describe("ROSI main window", () => {
     // Back and forward again keeps every choice made so far.
     await clickById("wizard-back");
     await clickById("wizard-back");
-    await settle(200);
+    await waitForTransitions("wizard step transition did not finish");
     assert.equal((await wizardState()).step, 1);
     await next();
     state = await next();
@@ -2965,7 +3054,12 @@ describe("ROSI main window", () => {
       },
       { timeout: 15_000, timeoutMsg: "Deno check never finished" },
     );
-    assert.ok(["installed", "missing", "error"].includes(deno.state));
+    // The backend check reports installed or missing. "error" is the wizard's
+    // catch for a rejected check, and check_deno_installed never rejects.
+    assert.ok(
+      ["installed", "missing"].includes(deno.state),
+      `Deno check ended in state ${deno.state}`,
+    );
     assert.ok(deno.icon, "Deno status has no icon");
     if (deno.state !== "installed") {
       assert.ok(deno.action, "missing Deno offers no next step");
@@ -2999,7 +3093,8 @@ describe("ROSI main window", () => {
     for (const [key, value] of Object.entries(expected)) {
       assert.deepEqual(saved[key], value, `wizard saved ${key}=${saved[key]}`);
     }
-    await settle(1500);
+    // The wizard is closed and saved before this quiet window starts.
+    await sleep(POST_WIZARD_QUIET_MS);
     const followUp = await browser.execute(
       () =>
         document.querySelector(".modal-overlay.active, .modal.active")
@@ -3088,9 +3183,9 @@ describe("ROSI main window", () => {
     await pressEscape();
     await waitModal(true);
     const prompt = await modalState();
-    assert.equal(prompt.title, "Skip setup?");
-    assert.deepEqual(prompt.buttons, ["Keep setting up", "Skip setup"]);
-    await clickModal("Keep setting up");
+    assert.equal(prompt.title, "Skip Setup?");
+    assert.deepEqual(prompt.buttons, ["Keep Setting Up", "Skip Setup"]);
+    await clickModal("Keep Setting Up");
     await waitModal(false);
     const kept = await wizardState();
     assert.equal(kept.open, true, "Keep setting up closed the wizard");
@@ -3106,7 +3201,7 @@ describe("ROSI main window", () => {
 
     await pressEscape();
     await waitModal(true);
-    await clickModal("Skip setup");
+    await clickModal("Skip Setup");
     await waitForWizardClosed();
     await waitForSavedSetting(
       "firstLaunch",
@@ -3159,7 +3254,7 @@ describe("ROSI main window", () => {
         `step ${step} does not fit 900x560`,
       );
       if (step < 6) await clickById("wizard-next");
-      await settle(200);
+      await waitForTransitions("wizard step transition did not finish");
     }
     await clickById("wizard-next");
     await waitForWizardClosed();
@@ -3212,6 +3307,15 @@ describe("ROSI main window", () => {
           calls: window.__rosiDeno,
         };
       });
+    const waitForExternalCalls = async (count) => {
+      await browser.waitUntil(
+        async () => (await denoView()).calls.external.length >= count,
+        {
+          timeout: 5_000,
+          timeoutMsg: `Deno step opened fewer than ${count} external links`,
+        },
+      );
+    };
     const waitDeno = async (state) => {
       let view = null;
       await browser.waitUntil(
@@ -3265,9 +3369,9 @@ describe("ROSI main window", () => {
     view = await waitDeno("error");
     assert.equal(view.icon, "circle-x");
     assert.match(view.text, /winget exploded/);
-    assert.equal(view.action, "Open install instructions");
+    assert.equal(view.action, "Open Install Instructions");
     await clickById("wizard-deno-action");
-    await settle(200);
+    await waitForExternalCalls(1);
     assert.deepEqual((await denoView()).calls.external, [
       "https://docs.deno.com/runtime/getting_started/installation/",
     ]);
@@ -3277,16 +3381,16 @@ describe("ROSI main window", () => {
     // A failed lookup still offers the instructions.
     await toDenoStep({ check: "throw", installs: [] });
     view = await waitDeno("error");
-    assert.equal(view.action, "Open install instructions");
+    assert.equal(view.action, "Open Install Instructions");
     seen.checkFailure = view.state;
     await leave();
 
     // Linux has no automatic install: it links to the instructions.
     await toDenoStep({ linux: true, installs: [] });
     view = await waitDeno("missing");
-    assert.equal(view.action, "Open install instructions");
+    assert.equal(view.action, "Open Install Instructions");
     await clickById("wizard-deno-action");
-    await settle(200);
+    await waitForExternalCalls(1);
     view = await denoView();
     assert.equal(view.calls.installs, 0, "Linux tried an automatic install");
     assert.deepEqual(view.calls.external, [
@@ -3386,7 +3490,7 @@ describe("ROSI main window", () => {
     fs.mkdirSync(SCREENSHOT_DIR, { recursive: true });
     const shots = [];
     const shoot = async (name) => {
-      await settle();
+      await waitForTransitions("transitions before the screenshot");
       const file = path.join(SCREENSHOT_DIR, `${name}.png`);
       await browser.saveScreenshot(file);
       const bytes = fs.statSync(file).size;
@@ -3406,7 +3510,7 @@ describe("ROSI main window", () => {
 
     await resizeWindow(1200, 900);
     await typeUrl("");
-    await setControlValue("themeSelect", "dark");
+    await setControl("themeSelect", "dark");
     await waitForSavedSetting("theme", "dark", "dark theme was not saved");
     await selectDock("activity");
     await shoot("default-dark");
@@ -3434,36 +3538,36 @@ describe("ROSI main window", () => {
     await shoot("settings-open");
     await clickById("closeSidebar");
 
-    await setControlValue("flatUiToggle", true);
+    await setControl("flatUiToggle", true);
     await waitForSavedSetting("flatUi", true, "Flat UI was not saved");
     await shoot("flat-ui");
-    await setControlValue("flatUiToggle", false);
+    await setControl("flatUiToggle", false);
     await waitForSavedSetting("flatUi", false, "Flat UI off was not saved");
 
-    await setControlValue("themeSelect", "light");
+    await setControl("themeSelect", "light");
     await waitForSavedSetting("theme", "light", "light theme was not saved");
     await shoot("theme-light");
-    await setControlValue("themeSelect", "purple");
+    await setControl("themeSelect", "purple");
     await waitForSavedSetting("theme", "purple", "purple theme was not saved");
     await shoot("theme-purple");
     await setSidebarOpen(true);
     await shoot("settings-floating-purple");
     await setSidebarOpen(false);
-    await setControlValue("flatUiToggle", true);
+    await setControl("flatUiToggle", true);
     await waitForSavedSetting("flatUi", true, "Flat UI was not saved");
     await setSidebarOpen(true);
     await shoot("settings-flat-purple");
     await setSidebarOpen(false);
-    await setControlValue("flatUiToggle", false);
+    await setControl("flatUiToggle", false);
     await waitForSavedSetting("flatUi", false, "Flat UI off was not saved");
-    await setControlValue("themeSelect", "dark");
+    await setControl("themeSelect", "dark");
     await waitForSavedSetting("theme", "dark", "dark theme was not restored");
 
     await resizeWindow(900, 560);
     await shoot("compact-900x560");
     await resizeWindow(1200, 900);
     await selectDock("queue");
-    await setControlValue("themeSelect", "system");
+    await setControl("themeSelect", "system");
     await waitForSavedSetting(
       "theme",
       "system",
@@ -3487,7 +3591,7 @@ describe("ROSI main window", () => {
   it("searches, collapses, and resets settings sections", async () => {
     const original = settingsOnDisk();
     await clickById("settingsBtn");
-    await settle();
+    await waitForTransitions("sidebar slide did not finish");
     const search = (query) =>
       browser.execute((text) => {
         const input = document.getElementById("settingsSearch");
@@ -3558,12 +3662,9 @@ describe("ROSI main window", () => {
 
     // Per-section reset puts that section's keys back to the defaults only.
     const defaults = (await api("getDefaultSettings")).data;
-    await setControlValue("embedMetadataToggle", !defaults.embedMetadata);
-    await setControlValue("sponsorblockToggle", !defaults.sponsorblockRemove);
-    await setControlValue(
-      "taskbarProgressToggle",
-      !defaults.showTaskbarProgress,
-    );
+    await setControl("embedMetadataToggle", !defaults.embedMetadata);
+    await setControl("sponsorblockToggle", !defaults.sponsorblockRemove);
+    await setControl("taskbarProgressToggle", !defaults.showTaskbarProgress);
     await waitForSavedSetting(
       "sponsorblockRemove",
       !defaults.sponsorblockRemove,
@@ -3579,18 +3680,26 @@ describe("ROSI main window", () => {
       );
     // Reset asks first: Cancel must leave the changed values alone.
     await resetEnhancements();
-    await waitForModal(true, "section reset did not ask for confirmation");
+    await waitForModal(true, {
+      timeoutMsg: "section reset did not ask for confirmation",
+    });
     await clickModalButton("Cancel");
-    await waitForModal(false, "Cancel did not close the reset prompt");
+    await waitForModal(false, {
+      timeoutMsg: "Cancel did not close the reset prompt",
+    });
     assert.equal(
       settingsOnDisk().embedMetadata,
       !defaults.embedMetadata,
       "Cancel changed the metadata setting",
     );
     await resetEnhancements();
-    await waitForModal(true, "section reset did not reopen the prompt");
-    await clickModalButton("Reset section");
-    await waitForModal(false, "confirmed reset did not close the prompt");
+    await waitForModal(true, {
+      timeoutMsg: "section reset did not reopen the prompt",
+    });
+    await clickModalButton("Reset Section");
+    await waitForModal(false, {
+      timeoutMsg: "confirmed reset did not close the prompt",
+    });
     await waitForSavedSetting(
       "embedMetadata",
       defaults.embedMetadata,
@@ -3606,10 +3715,7 @@ describe("ROSI main window", () => {
       !defaults.showTaskbarProgress,
       "Enhancements reset touched the Interface section",
     );
-    await setControlValue(
-      "taskbarProgressToggle",
-      original.showTaskbarProgress,
-    );
+    await setControl("taskbarProgressToggle", original.showTaskbarProgress);
     await waitForSavedSetting(
       "showTaskbarProgress",
       original.showTaskbarProgress,
@@ -3640,7 +3746,7 @@ describe("ROSI main window", () => {
     ];
     for (const [id, key, shows] of toggles) {
       for (const value of [!original[key], original[key]]) {
-        await setControlValue(id, value);
+        await setControl(id, value);
         await waitForSavedSetting(
           key,
           value,
@@ -3659,7 +3765,7 @@ describe("ROSI main window", () => {
     }
 
     // Side effects the toggles drive outside Settings.
-    await setControlValue("animateBackgroundToggle", true);
+    await setControl("animateBackgroundToggle", true);
     await waitForSavedSetting(
       "animateBackground",
       true,
@@ -3671,16 +3777,13 @@ describe("ROSI main window", () => {
       ),
       "animated background did not start",
     );
-    await setControlValue(
-      "animateBackgroundToggle",
-      original.animateBackground,
-    );
+    await setControl("animateBackgroundToggle", original.animateBackground);
     await waitForSavedSetting(
       "animateBackground",
       original.animateBackground,
       "animated background was not restored",
     );
-    await setControlValue("consoleToggle", false);
+    await setControl("consoleToggle", false);
     await waitForSavedSetting(
       "showConsoleOutput",
       false,
@@ -3692,7 +3795,7 @@ describe("ROSI main window", () => {
       ),
       "hiding the console left its dock tab",
     );
-    await setControlValue("consoleToggle", true);
+    await setControl("consoleToggle", true);
     await waitForSavedSetting(
       "showConsoleOutput",
       true,
@@ -3707,9 +3810,9 @@ describe("ROSI main window", () => {
       ["profileAudioFormatSelect", "audioFormat", "flac"],
     ];
     for (const [id, key, value] of selects) {
-      await setControlValue(id, value);
+      await setControl(id, value);
       await waitForSavedSetting(key, value, `${id} did not save ${value}`);
-      await setControlValue(id, original[key]);
+      await setControl(id, original[key]);
       await waitForSavedSetting(key, original[key], `${id} was not restored`);
       checked.push(id);
     }
@@ -3724,13 +3827,13 @@ describe("ROSI main window", () => {
       ),
       "update channel did not reveal",
     );
-    await setControlValue("updateChannelSelect", "beta");
+    await setControl("updateChannelSelect", "beta");
     await waitForSavedSetting(
       "updateChannel",
       "beta",
       "update channel was not saved",
     );
-    await setControlValue("updateChannelSelect", original.updateChannel);
+    await setControl("updateChannelSelect", original.updateChannel);
     await waitForSavedSetting(
       "updateChannel",
       original.updateChannel,
@@ -3768,19 +3871,25 @@ describe("ROSI main window", () => {
   it("asks before Reset All, then resets and restarts", async () => {
     // The real reset restarts the app, which would end the WebDriver session;
     // the bridge call is recorded instead.
-    await stubApi({ resetSettings: { ok: true } });
+    await stubBridges({ resetSettings: { ok: true } });
     await clickById("resetSettings");
-    let modal = await waitForModal(true, "Reset All asked nothing");
+    let modal = await waitForModal(true, {
+      timeoutMsg: "Reset All asked nothing",
+    });
     assert.equal(modal.buttons.length, 2);
     await clickModalButton("Cancel");
-    await waitForModal(false, "Cancel did not close the reset prompt");
+    await waitForModal(false, {
+      timeoutMsg: "Cancel did not close the reset prompt",
+    });
     assert.deepEqual(
       await stubCalls("resetSettings"),
       [],
       "Cancel still reset",
     );
     await clickById("resetSettings");
-    modal = await waitForModal(true, "Reset All asked nothing the second time");
+    modal = await waitForModal(true, {
+      timeoutMsg: "Reset All asked nothing the second time",
+    });
     const confirmedAt = Date.now();
     await clickModalButton(modal.buttons.find((label) => /reset/i.test(label)));
     // The confirm runs after the modal's hide timer and the settings flush
@@ -3791,13 +3900,13 @@ describe("ROSI main window", () => {
     );
     const resetMs = Date.now() - confirmedAt;
     const calls = await stubCalls("resetSettings");
-    await restoreApi();
+    await restoreBridge();
     assert.equal(calls.length, 1, "confirming did not reset");
     record("settings-reset-all", { prompt: modal.title, resetMs });
   });
 
   it("opens every help and support link at the right address", async () => {
-    await stubApi({ openExternal: null });
+    await stubBridges({ openExternal: null });
     const links = {
       helpLink: "https://help.rosie.run/rosi/en-us/faq",
       supportLink: "https://rosie.run/support",
@@ -3808,8 +3917,12 @@ describe("ROSI main window", () => {
         "https://help.rosie.run/rosi/en-us/about-browser-cookies",
     };
     for (const id of Object.keys(links)) await clickById(id);
-    await settle(200);
-    const opened = (await restoreApi()).map((call) => call.args[0]);
+    await browser.waitUntil(
+      async () =>
+        (await stubCalls("openExternal")).length >= Object.keys(links).length,
+      { timeout: 10_000, timeoutMsg: "not every help link reached the bridge" },
+    );
+    const opened = (await restoreBridge()).map((call) => call.args[0]);
     assert.deepEqual(opened, Object.values(links));
     record("external-links", { links: opened.length });
   });
@@ -3818,47 +3931,45 @@ describe("ROSI main window", () => {
     const emit = (action) =>
       browser.executeAsync((name, done) => {
         window.__TAURI__.event.emit("menu-action", name).then(
-          () => setTimeout(done, 400),
+          () => done(null),
           (error) => done(String(error)),
         );
       }, action);
+    const waitForSidebar = (open, timeoutMsg) =>
+      browser.waitUntil(async () => (await sidebarOpen()) === open, {
+        timeout: 10_000,
+        timeoutMsg,
+      });
     const sidebarOpen = () =>
       browser.execute(() =>
         document.getElementById("sidebar").classList.contains("open"),
       );
     assert.equal(await emit("open-settings"), null);
-    assert.equal(
-      await sidebarOpen(),
-      true,
-      "open-settings did not open Settings",
-    );
-    await emit("open-settings");
-    assert.equal(
-      await sidebarOpen(),
-      true,
-      "open-settings closed an open sidebar",
-    );
-    await emit("toggle-sidebar");
-    assert.equal(
-      await sidebarOpen(),
+    await waitForSidebar(true, "open-settings did not open Settings");
+    // Menu events are handled in order: if the second open-settings had
+    // closed the sidebar, the toggle would reopen it and the wait would fail.
+    assert.equal(await emit("open-settings"), null);
+    assert.equal(await emit("toggle-sidebar"), null);
+    await waitForSidebar(
       false,
-      "toggle-sidebar did not close Settings",
+      "open-settings closed an open sidebar, or toggle-sidebar did not close Settings",
     );
-    await emit("show-licenses");
-    assert.ok(
-      await browser.execute(() =>
+    assert.equal(await emit("show-licenses"), null);
+    await waitFor(
+      () =>
         document
           .getElementById("licenses-overlay")
           .classList.contains("active"),
-      ),
       "show-licenses did not open the licenses",
     );
     await clickById("close-licenses");
-    await emit("check-for-updates");
-    const modal = await waitForModal(true, "check-for-updates showed nothing");
+    assert.equal(await emit("check-for-updates"), null);
+    const modal = await waitForModal(true, {
+      timeoutMsg: "check-for-updates showed nothing",
+    });
     assert.equal(modal.title, "Development Mode");
     await clickModalButton("OK");
-    await waitForModal(false, "update result did not close");
+    await waitForModal(false, { timeoutMsg: "update result did not close" });
     record("menu-actions", {
       actions: [
         "open-settings",
@@ -3871,25 +3982,35 @@ describe("ROSI main window", () => {
 
   it("checks for updates from Settings", async () => {
     await clickById("checkUpdateBtn");
-    const modal = await waitForModal(true, "Check for Updates showed nothing");
+    const modal = await waitForModal(true, {
+      timeoutMsg: "Check for Updates showed nothing",
+    });
     // Unpackaged builds never reach the network; they say so instead.
     assert.equal(modal.title, "Development Mode");
     await clickModalButton("OK");
-    await waitForModal(false, "update result did not close");
+    await waitForModal(false, { timeoutMsg: "update result did not close" });
     record("update-check", { result: modal.title });
   });
 
   it("shows the keyboard shortcuts and statistics, and resets statistics", async () => {
     await clickById("shortcutsBtn");
-    let modal = await waitForModal(true, "shortcuts did not open");
+    let modal = await waitForModal(true, {
+      timeoutMsg: "shortcuts did not open",
+    });
     assert.equal(modal.title, "Keyboard Shortcuts");
-    assert.match(modal.message, /Alt\+1 \/ Alt\+2 \/ Alt\+3/);
+    // The app names the Alt key "Option" on macOS (src/engine/overlays.ts).
+    assert.match(
+      modal.message,
+      process.platform === "darwin"
+        ? /Option\+1 \/ Option\+2 \/ Option\+3 - Show Queue, Activity, or Console/
+        : /Alt\+1 \/ Alt\+2 \/ Alt\+3 - Show Queue, Activity, or Console/,
+    );
     await clickModalButton("OK");
-    await waitForModal(false, "shortcuts did not close");
+    await waitForModal(false, { timeoutMsg: "shortcuts did not close" });
 
     const stats = await api("getStats");
     await clickById("viewStatsBtn");
-    modal = await waitForModal(true, "statistics did not open");
+    modal = await waitForModal(true, { timeoutMsg: "statistics did not open" });
     assert.equal(modal.title, "Download Statistics");
     assert.match(
       modal.message,
@@ -3900,7 +4021,14 @@ describe("ROSI main window", () => {
       new RegExp(`Successful: ${stats.successfulDownloads}\\b`),
     );
     await clickModalButton("Reset Stats");
-    await waitForModal(false, "Reset Stats did not close the dialog");
+    // Reset Stats asks first; only the confirm resets.
+    await waitForModal("Reset Statistics?", {
+      timeoutMsg: "Reset Stats did not ask for confirmation",
+    });
+    await clickModalButton("Reset Stats");
+    await waitForModal(false, {
+      timeoutMsg: "Reset Stats did not close the dialog",
+    });
     let reset = null;
     await browser.waitUntil(
       async () => {
@@ -3985,7 +4113,7 @@ describe("ROSI main window", () => {
     assert.match(await presetStatus(), /Enter a name/);
 
     await selectProfile("audio");
-    await setControlValue("profileAudioFormatSelect", "flac");
+    await setControl("profileAudioFormatSelect", "flac");
     await waitForSavedSetting(
       "audioFormat",
       "flac",
@@ -4024,6 +4152,10 @@ describe("ROSI main window", () => {
     assert.match(await presetStatus(), /Applied E2E Audio/);
 
     await clickById("deletePresetBtn");
+    await waitForModal("Delete Preset?", {
+      timeoutMsg: "Delete preset did not ask for confirmation",
+    });
+    await clickModalButton("Delete");
     await browser.waitUntil(
       async () =>
         !settingsOnDisk().downloadPresets.some(
@@ -4033,7 +4165,7 @@ describe("ROSI main window", () => {
     );
     assert.match(await presetStatus(), /Deleted E2E Audio/);
     await pressKey("#presetNameInput", { key: "Escape" });
-    await setControlValue("profileAudioFormatSelect", original.audioFormat);
+    await setControl("profileAudioFormatSelect", original.audioFormat);
     await waitForSavedSetting(
       "audioFormat",
       original.audioFormat,
@@ -4064,8 +4196,8 @@ describe("ROSI main window", () => {
       },
       { timeout: 60_000, timeoutMsg: "formats never loaded" },
     );
-    await setControlValue("videoFormat", formats.video[0]);
-    await setControlValue("audioFormat", formats.audio[0]);
+    await setControl("videoFormat", formats.video[0]);
+    await setControl("audioFormat", formats.audio[0]);
     const clickedAt = Date.now();
     await clickById("downloadBtn");
     const entry = await waitForActivity(
@@ -4127,7 +4259,10 @@ describe("ROSI main window", () => {
     // A backwards range is refused before anything downloads.
     await setRange(3, 2);
     await clickById("downloadBtn");
-    await settle();
+    await waitFor(
+      () => document.getElementById("playlistScopeError").textContent !== "",
+      "a backwards range showed no error",
+    );
     const refused = await browser.execute(() => ({
       // An `error` key would read as a thrown error to the WebDriver bridge.
       scopeError: document.getElementById("playlistScopeError").textContent,
@@ -4180,7 +4315,7 @@ describe("ROSI main window", () => {
       ["writeSubtitlesToggle", "writeSubtitles"],
     ];
     for (const [id, key] of extras) {
-      await setControlValue(id, true);
+      await setControl(id, true);
       await waitForSavedSetting(key, true, `${id} was not saved`);
     }
     await browser.execute(() => {
@@ -4211,7 +4346,7 @@ describe("ROSI main window", () => {
     assert.equal(embedded.thumbnail, true, "no cover art was embedded");
     assert.equal(embedded.subtitles, true, "no subtitle track was embedded");
     for (const [id, key] of extras) {
-      await setControlValue(id, original[key]);
+      await setControl(id, original[key]);
       await waitForSavedSetting(key, original[key], `${id} was not restored`);
     }
     await browser.execute((value) => {
@@ -4278,6 +4413,12 @@ describe("ROSI main window", () => {
         timeoutMsg: "slow link was not queued",
       },
     );
+    // Hide the bar first, so the checks below see it shown again by this run.
+    await browser.execute(() =>
+      document
+        .getElementById("progress-container")
+        ?.classList.remove("visible"),
+    );
     await clickById("startQueueBtn");
     await browser.waitUntil(
       async () =>
@@ -4285,8 +4426,42 @@ describe("ROSI main window", () => {
         "downloading",
       { timeout: 30_000, timeoutMsg: "slow item never started" },
     );
+    await browser.waitUntil(
+      () =>
+        browser.execute(() =>
+          Boolean(
+            document
+              .getElementById("progress-container")
+              ?.classList.contains("visible"),
+          ),
+        ),
+      {
+        timeout: 30_000,
+        timeoutMsg: "queue run never showed the progress bar",
+      },
+    );
+    // Start stays disabled while an item downloads, even with another link pending.
+    const pendingNext = `${MEDIA}/clip-three.mp4?queue=ui-pending`;
+    await fillQueueInput(pendingNext);
+    await clickById("addToQueueBtn");
+    await browser.waitUntil(
+      async () =>
+        (await api("getQueue")).some((item) => item.url === pendingNext),
+      {
+        timeout: 10_000,
+        timeoutMsg: "pending link was not queued during the run",
+      },
+    );
+    const startWhileRunning = await browser.execute(
+      () => document.getElementById("startQueueBtn")?.disabled,
+    );
+    assert.equal(
+      startWhileRunning,
+      true,
+      "Start stayed enabled while an item downloads",
+    );
     await clickById("cancelQueueBtn");
-    const stop = await waitForModal(true, "Stop asked nothing");
+    const stop = await waitForModal(true, { timeoutMsg: "Stop asked nothing" });
     assert.equal(stop.title, "Cancel Queue");
     await clickModalButton("Cancel Queue");
     await browser.waitUntil(
@@ -4295,11 +4470,67 @@ describe("ROSI main window", () => {
         "cancelled",
       { timeout: 30_000, timeoutMsg: "Stop did not cancel the running item" },
     );
+    // The run ended on its own, so the bar must leave the screen shortly after.
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () =>
+            !document
+              .getElementById("progress-container")
+              ?.classList.contains("visible"),
+        ),
+      {
+        timeout: 5_000,
+        interval: 250,
+        timeoutMsg: "progress bar stayed visible 5 s after the queue run ended",
+      },
+    );
+    // Cancel marks every unfinished link cancelled, so none may stay pending.
+    const afterStop = await api("getQueue");
+    assert.equal(
+      afterStop.some((item) => item.status === "pending"),
+      false,
+      `a pending link survived the cancel: ${JSON.stringify(afterStop)}`,
+    );
+    const unfinished = afterStop.filter((item) => item.status !== "completed");
+    assert.ok(
+      unfinished.length >= 2,
+      `the stop left ${unfinished.length} unfinished link(s), expected the running and pending links`,
+    );
+    for (const item of unfinished) {
+      assert.equal(
+        item.status,
+        "cancelled",
+        `${item.url} was not cancelled by the stop`,
+      );
+    }
+    // A fresh link queued after the stop lets Start run again.
+    const fresh = `${MEDIA}/clip-one.mp4?queue=ui-after-stop`;
+    await fillQueueInput(fresh);
+    await clickById("addToQueueBtn");
+    await browser.waitUntil(
+      async () => (await api("getQueue")).some((item) => item.url === fresh),
+      {
+        timeout: 10_000,
+        timeoutMsg: "fresh link was not queued after the stop",
+      },
+    );
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () => !document.getElementById("startQueueBtn")?.disabled,
+        ),
+      {
+        timeout: 10_000,
+        timeoutMsg:
+          "Start stayed disabled after the stop with a fresh pending link",
+      },
+    );
 
     // Clear asks first, then empties the queue. The Cancel modal and the busy
     // lock can linger briefly after the backend reports the cancel, and a click
     // on a disabled button does nothing, so wait for both to clear.
-    await waitForModal(false, "Cancel modal did not close");
+    await waitForModal(false, { timeoutMsg: "Cancel modal did not close" });
     await browser.waitUntil(
       () =>
         browser.execute(() => {
@@ -4312,7 +4543,9 @@ describe("ROSI main window", () => {
       },
     );
     await clickById("clearQueueBtn");
-    const clear = await waitForModal(true, "Clear asked nothing");
+    const clear = await waitForModal(true, {
+      timeoutMsg: "Clear asked nothing",
+    });
     assert.equal(clear.title, "Clear Queue");
     await clickModalButton("Clear");
     await browser.waitUntil(async () => (await api("getQueue")).length === 0, {
@@ -4320,6 +4553,275 @@ describe("ROSI main window", () => {
       timeoutMsg: "Clear did not empty the queue",
     });
     record("queue-controls", { completed: urls.length, cancelled: 1 });
+  });
+
+  it("sends one notification when a queue run drains and none after a user cancel", async () => {
+    await restoreBridge();
+    await api("clearQueue");
+    const original = settingsOnDisk().notifications;
+    await setControl("notificationsToggle", true);
+    await waitForSavedSetting(
+      "notifications",
+      true,
+      "notifications were not saved",
+    );
+    await stubBridges({ showNotification: { ok: true } });
+    let drainCalls = [];
+    let cancelCalls = [];
+    const flushQueueSnapshots = async () => {
+      await waitFor(() => {
+        const button = document.getElementById("clearFinishedQueueBtn");
+        return button !== null && !button.disabled;
+      }, "the renderer never showed the finished queue item");
+      assert.equal((await api("clearQueue")).ok, true);
+      await waitFor(
+        () => document.getElementById("clearFinishedQueueBtn").disabled,
+        "the renderer never showed the cleared queue",
+      );
+    };
+    try {
+      // A run that drains on its own sends exactly one notification.
+      const drain = `${MEDIA}/clip-three.mp4?notify=drain`;
+      assert.equal((await api("addToQueue", [drain])).ok, true);
+      assert.equal((await api("startQueue")).ok, true);
+      await browser.waitUntil(
+        async () =>
+          (await api("getQueue")).find((item) => item.url === drain)?.status ===
+          "completed",
+        { timeout: 120_000, timeoutMsg: "drained queue item never completed" },
+      );
+      await browser.waitUntil(
+        async () => (await stubCalls("showNotification")).length > 0,
+        {
+          timeout: 10_000,
+          timeoutMsg: "drained queue run sent no notification",
+        },
+      );
+      // A clear is a snapshot behind every earlier one. Once the renderer
+      // shows it, any duplicate from the drained snapshots has been handled.
+      await flushQueueSnapshots();
+      drainCalls = await stubCalls("showNotification");
+      assert.equal(
+        drainCalls.length,
+        1,
+        `drained run sent ${drainCalls.length} notifications`,
+      );
+      assert.equal(drainCalls[0][0].title, "Queue Complete");
+      assert.equal(drainCalls[0][0].body, "1 completed, 0 failed.");
+
+      // A run the user cancels ends silently.
+      const slow = `${MEDIA}/slow.mp4?notify=cancel`;
+      assert.equal((await api("addToQueue", [slow])).ok, true);
+      assert.equal((await api("startQueue")).ok, true);
+      await browser.waitUntil(
+        async () =>
+          (await api("getQueue")).find((item) => item.url === slow)?.status ===
+          "downloading",
+        { timeout: 30_000, timeoutMsg: "cancel-run item never started" },
+      );
+      await browser.waitUntil(
+        () =>
+          browser.execute(
+            () => !document.getElementById("cancelQueueBtn")?.disabled,
+          ),
+        { timeout: 10_000, timeoutMsg: "Cancel queue stayed disabled" },
+      );
+      await clickById("cancelQueueBtn");
+      await waitForModal(true, { timeoutMsg: "Cancel modal did not open" });
+      await clickModalButton("Cancel Queue");
+      await browser.waitUntil(
+        async () =>
+          (await api("getQueue")).find((item) => item.url === slow)?.status ===
+          "cancelled",
+        { timeout: 30_000, timeoutMsg: "user cancel did not stop the run" },
+      );
+      await flushQueueSnapshots();
+      cancelCalls = await stubCalls("showNotification");
+      assert.equal(
+        cancelCalls.length,
+        drainCalls.length,
+        `a user cancel sent ${cancelCalls.length - drainCalls.length} notification(s)`,
+      );
+    } finally {
+      await restoreBridge();
+      await setControl("notificationsToggle", original);
+      await waitForSavedSetting(
+        "notifications",
+        original,
+        "notifications were not restored",
+      );
+    }
+    record("queue-notify-drain", {
+      drained: drainCalls.length,
+      afterUserCancel: cancelCalls.length,
+      title: drainCalls[0][0].title,
+    });
+  });
+
+  it("keeps Failure details open when the queue updates", async () => {
+    await api("clearQueue");
+    const missing = `${MEDIA}/missing.mp4`;
+    const next = `${MEDIA}/clip-two.mp4?details=next`;
+    assert.equal((await api("addToQueue", [missing])).ok, true);
+    assert.equal((await api("startQueue")).ok, true);
+    await browser.waitUntil(
+      async () =>
+        (await api("getQueue")).find((item) => item.url === missing)?.status ===
+        "failed",
+      { timeout: 120_000, timeoutMsg: "missing item never failed" },
+    );
+    await browser.execute(() =>
+      window.__ROSI_E2E__.modules.dock.selectTab("queue"),
+    );
+    await browser.waitUntil(
+      () =>
+        browser.execute(() =>
+          Boolean(
+            document.querySelector(
+              ".queue-item.queue-failed .queue-item-details > summary",
+            ),
+          ),
+        ),
+      { timeout: 10_000, timeoutMsg: "failed row never rendered its details" },
+    );
+    // Open the details as a user does. The probe marks this row node, so a
+    // later full re-render is visible as a new node.
+    await browser.execute(() => {
+      const row = document.querySelector(".queue-item.queue-failed");
+      row.querySelector(".queue-item-details > summary").click();
+      row.__probe = true;
+    });
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () =>
+            document.querySelector(
+              ".queue-item.queue-failed .queue-item-details",
+            )?.open === true,
+        ),
+      { timeout: 5_000, timeoutMsg: "Failure details did not open" },
+    );
+
+    assert.equal((await api("addToQueue", [next])).ok, true);
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () => document.querySelectorAll(".queue-item").length === 2,
+        ),
+      {
+        timeout: 10_000,
+        timeoutMsg: "queue update did not render the new link",
+      },
+    );
+    const after = await browser.execute(() => {
+      const row = document.querySelector(".queue-item.queue-failed");
+      return {
+        rebuilt: row?.__probe !== true,
+        open: row?.querySelector(".queue-item-details")?.open === true,
+      };
+    });
+    assert.equal(
+      after.rebuilt,
+      true,
+      "the failed row was not re-rendered by the update",
+    );
+    assert.equal(
+      after.open,
+      true,
+      "Failure details closed after a queue update",
+    );
+    // A pending link with no run leaves Start enabled.
+    await browser.waitUntil(
+      () =>
+        browser.execute(
+          () => !document.getElementById("startQueueBtn")?.disabled,
+        ),
+      {
+        timeout: 10_000,
+        timeoutMsg: "Start stayed disabled with a pending link and no run",
+      },
+    );
+    await api("clearQueue");
+    record("queue-failure-details", {
+      rebuilt: after.rebuilt,
+      open: after.open,
+    });
+  });
+
+  it("keeps settings marked saved after a settings import", async () => {
+    await browser.waitUntil(
+      () =>
+        browser.execute(() => {
+          const store = window.__ROSI_E2E__.modules.settings.settingsStore;
+          return store.settingsSavedRevision === store.settingsRevision;
+        }),
+      {
+        timeout: 15_000,
+        timeoutMsg: "settings were not saved before the import",
+      },
+    );
+    const revisionBefore = await browser.execute(
+      () => window.__ROSI_E2E__.modules.settings.settingsStore.settingsRevision,
+    );
+    // The backend emits settings-imported with the saved settings after an import.
+    const emitted = await browser.executeAsync((done) => {
+      const store = window.__ROSI_E2E__.modules.settings.settingsStore;
+      window.__TAURI__.event
+        .emit("settings-imported", JSON.parse(JSON.stringify(store.settings)))
+        .then(
+          () => done(true),
+          (error) => done(String(error)),
+        );
+    });
+    assert.equal(emitted, true, "settings-imported was not emitted");
+    // The handler bumps the revision, so a higher revision proves it ran.
+    await waitFor(
+      (previous) => {
+        const store = window.__ROSI_E2E__.modules.settings.settingsStore;
+        return (
+          store.settingsRevision > previous &&
+          store.settingsSavedRevision === store.settingsRevision
+        );
+      },
+      "the import left the settings marked unsaved",
+      15_000,
+      revisionBefore,
+    );
+    const revisions = await browser.execute(() => {
+      const store = window.__ROSI_E2E__.modules.settings.settingsStore;
+      return {
+        saved: store.settingsSavedRevision,
+        current: store.settingsRevision,
+      };
+    });
+    assert.equal(
+      revisions.saved,
+      revisions.current,
+      "the import left the settings marked unsaved",
+    );
+    // A valid link makes the options summary read the settings state.
+    await typeUrl(`${MEDIA}/clip-one.mp4?import=1`);
+    await waitFor(
+      () =>
+        ["resolved", "error", "settings-unsaved"].includes(
+          document.getElementById("downloadOutputSummary")?.dataset.state,
+        ),
+      "the options summary never settled",
+      15_000,
+    );
+    const summary = await browser.execute(
+      () => document.getElementById("downloadOutputSummary")?.textContent ?? "",
+    );
+    assert.doesNotMatch(
+      summary,
+      /Settings are not saved/,
+      `options summary after import: ${summary}`,
+    );
+    await typeUrl("");
+    record("settings-import-saved", {
+      saved: revisions.saved,
+      current: revisions.current,
+    });
   });
 
   it("splits a mixed paste through the backend and queues only the safe links", async () => {
@@ -4367,9 +4869,21 @@ describe("ROSI main window", () => {
     );
     const queued = (await api("getQueue")).map((item) => item.url);
     assert.deepEqual(queued, kept, "queue differs from the safe links");
-    const status = await browser.execute(
-      () => document.getElementById("queueStatusMessage")?.textContent ?? "",
-    );
+    // The renderer writes this status only after api.addToQueue resolves, so
+    // wait for it rather than reading it as soon as the queue has the links.
+    let status = "";
+    await browser
+      .waitUntil(
+        async () => {
+          status = await browser.execute(
+            () =>
+              document.getElementById("queueStatusMessage")?.textContent ?? "",
+          );
+          return /3 ignored as invalid\./.test(status);
+        },
+        { timeout: 10_000, interval: 150, timeoutMsg: `status was: ${status}` },
+      )
+      .catch(() => {});
     assert.match(status, /3 ignored as invalid\./, `status was: ${status}`);
     record("queue-paste-extraction", {
       queued: queued.length,
@@ -4392,7 +4906,7 @@ describe("ROSI main window", () => {
     fs.mkdirSync(picked, { recursive: true });
     fs.mkdirSync(asked, { recursive: true });
     // The OS folder dialog is replaced by a recorder that returns a folder.
-    await stubApi({ selectDownloadLocation: picked });
+    await stubBridges({ selectDownloadLocation: picked });
     await clickById("changeDownloadFolderBtn");
     await waitForSavedSetting(
       "downloadFolder",
@@ -4406,8 +4920,8 @@ describe("ROSI main window", () => {
       picked,
     );
 
-    await stubApi({ selectDownloadLocation: asked });
-    await setControlValue("askDownloadLocationToggle", true);
+    await stubBridges({ selectDownloadLocation: asked });
+    await setControl("askDownloadLocationToggle", true);
     await waitForSavedSetting(
       "askDownloadLocation",
       true,
@@ -4430,10 +4944,16 @@ describe("ROSI main window", () => {
     );
 
     // A cancelled picker cancels the download.
-    await stubApi({ selectDownloadLocation: null });
+    await stubBridges({ selectDownloadLocation: null });
     await typeUrl(`${MEDIA}/clip-one.mp4?ask=cancel`);
     await clickById("downloadBtn");
-    await settle();
+    await waitFor(
+      () =>
+        document
+          .getElementById("output")
+          .textContent.includes("No save location selected"),
+      "a cancelled picker logged no message",
+    );
     const cancelled = await browser.execute(() => ({
       busy: document
         .getElementById("downloadBtn")
@@ -4443,8 +4963,8 @@ describe("ROSI main window", () => {
     assert.equal(cancelled.busy, false, "a cancelled picker still downloaded");
     assert.match(cancelled.console, /No save location selected/);
 
-    await restoreApi();
-    await setControlValue("askDownloadLocationToggle", false);
+    await restoreBridge();
+    await setControl("askDownloadLocationToggle", false);
     await waitForSavedSetting(
       "askDownloadLocation",
       false,
@@ -4464,13 +4984,13 @@ describe("ROSI main window", () => {
 
   it("notifies when a download finishes", async () => {
     const original = settingsOnDisk().notifications;
-    await setControlValue("notificationsToggle", true);
+    await setControl("notificationsToggle", true);
     await waitForSavedSetting(
       "notifications",
       true,
       "notifications were not saved",
     );
-    await stubApi({ showNotification: { ok: true } });
+    await stubBridges({ showNotification: { ok: true } });
     const entry = await downloadThroughUi(
       `${MEDIA}/clip-one.mp4?notify=1`,
       "notified download never finished",
@@ -4484,9 +5004,9 @@ describe("ROSI main window", () => {
       },
       { timeout: 5_000, timeoutMsg: "no notification was shown" },
     );
-    await restoreApi();
+    await restoreBridge();
     assert.equal(calls[0][0].title, "Download Complete!");
-    await setControlValue("notificationsToggle", original);
+    await setControl("notificationsToggle", original);
     await waitForSavedSetting(
       "notifications",
       original,
@@ -4499,7 +5019,7 @@ describe("ROSI main window", () => {
   it("starts a new download right after one finishes", async () => {
     // For a few seconds after a download the button offers "Open File
     // Location". Typing a new link must turn it back into Download.
-    await stubApi({ openFileLocation: { ok: true } });
+    await stubBridges({ openFileLocation: { ok: true } });
     await downloadThroughUi(
       `${MEDIA}/clip-one.mp4?again=1`,
       "first download never finished",
@@ -4511,19 +5031,20 @@ describe("ROSI main window", () => {
     );
     const clickedAt = Date.now();
     await clickById("downloadBtn");
-    await settle(500);
-    const opened = await stubCalls("openFileLocation");
-    await restoreApi();
+    // The second download finishing proves the click started a download.
+    const entry = await waitForActivity(
+      (item) => item.url === second && item.completedAt >= clickedAt,
+      "the second download never started",
+    );
+    const opened = (await restoreBridge())
+      .filter((call) => call.name === "openFileLocation")
+      .map((call) => call.args);
     assert.equal(
       button,
       "Download",
       `button still read "${button}" after typing`,
     );
     assert.deepEqual(opened, [], "Download opened the old file's folder");
-    const entry = await waitForActivity(
-      (item) => item.url === second && item.completedAt >= clickedAt,
-      "the second download never started",
-    );
     await waitForIdle();
     assert.equal(entry.outcome, "success");
     await typeUrl("");

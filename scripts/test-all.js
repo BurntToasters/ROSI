@@ -34,7 +34,10 @@ const defaultTimeoutMs = 300_000;
 const rustTimeoutMs = process.platform === "win32" ? 1_200_000 : 600_000;
 // The gate runs every wired E2E suite in sequence, so it needs more headroom
 // than the single-pass budget it used before those suites were wired in.
-const e2eTimeoutMs = 2_700_000;
+// Full native E2E on hosted Linux runners exceeded 45 minutes, so this bound is
+// 90 minutes. The CI quality-gate job timeout is 105 minutes, above this bound,
+// so the failure log is written before the job is killed.
+const e2eTimeoutMs = 5_400_000;
 
 function createInitialResults() {
   return {
@@ -231,6 +234,8 @@ function runCommand(name, command, args, parser, results, options = {}) {
     shell: useShell,
     windowsHide: true,
     timeout,
+    // Chatty steps (cargo, E2E) pass the 1 MiB default and die with ENOBUFS.
+    maxBuffer: Infinity,
     env: options.env ? { ...process.env, ...options.env } : process.env,
   });
 
@@ -431,6 +436,19 @@ ${colors.reset}`);
   return 1;
 }
 
+// Partial E2E selectors. Left in the environment they make the E2E gate run a
+// subset (ROSI_E2E_MOCHA_TITLES is read by wdio.conf.js to pick Mocha titles;
+// ROSI_E2E_REPEAT turns the gate into a stability run), which still exits 0, so
+// test:all refuses them like SKIP_E2E. A blank value counts as unset, as it does
+// for the gate.
+const PARTIAL_E2E_ENV = [
+  "ROSI_E2E_ONLY",
+  "ROSI_E2E_GROUPS",
+  "ROSI_E2E_REUSE",
+  "ROSI_E2E_MOCHA_TITLES",
+  "ROSI_E2E_REPEAT",
+];
+
 function main({
   root = resolve(__dirname, ".."),
   clearProof = clearQualityGateProof,
@@ -451,6 +469,16 @@ function main({
     );
     return 1;
   }
+  // --skip-e2e never runs the E2E gate, so leftover selectors cannot make a partial run.
+  const partialSelectors = skipE2e
+    ? []
+    : PARTIAL_E2E_ENV.filter((name) => (process.env[name] ?? "").trim() !== "");
+  if (partialSelectors.length > 0) {
+    console.error(
+      `${colors.red}${partialSelectors.join(", ")} ${partialSelectors.length === 1 ? "is" : "are"} set. npm run test:all runs the full E2E gate, and these variables would make it a partial run that still passes. Unset them and rerun.${colors.reset}`,
+    );
+    return 1;
+  }
   printBanner();
 
   runner("typecheck", npm, ["run", "typecheck"], null, results);
@@ -460,13 +488,7 @@ function main({
   runner("changelog", npm, ["run", "validate:changelog"], null, results);
   runner("updater", npm, ["run", "validate:updater"], null, results);
   runner("flatpak", npm, ["run", "validate:flatpak"], null, results);
-  runner(
-    "cargoSafeUpdate",
-    npm,
-    ["run", "test:cargo-safe-update"],
-    null,
-    results,
-  );
+  runner("cargoSafeUpdate", npm, ["run", "test:scripts"], null, results);
   runner(
     "cargoUpdatePolicy",
     npm,

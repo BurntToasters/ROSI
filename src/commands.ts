@@ -17,10 +17,18 @@ export interface Commands {
   reset_stats: { args: void; result: Envelope<void> };
   get_download_activity: { args: void; result: Envelope<Ipc.DownloadCompletion[]> };
   clear_download_activity: { args: void; result: Envelope<void> };
-  get_formats: { args: { url: string }; result: Envelope<Ipc.FormatList> };
+  get_formats: {
+    args: { url: string; hookBrowser?: boolean; browserChoice?: string };
+    result: Envelope<Ipc.FormatList>;
+  };
   cancel_formats: { args: void; result: void };
   get_video_info: {
-    args: { url: string; playlistMode: 'current' | 'all' | null };
+    args: {
+      url: string;
+      playlistMode: 'current' | 'all' | null;
+      hookBrowser?: boolean;
+      browserChoice?: string;
+    };
     result: Envelope<Ipc.VideoInfo>;
   };
   cancel_video_info: { args: void; result: void };
@@ -36,7 +44,9 @@ export interface Commands {
     args: { options: Ipc.PresetOptionsInput };
     result: Envelope<Ipc.DownloadRequestOptions>;
   };
-  cancel_download: { args: void; result: void };
+  // Without a sessionId the current manual download is cancelled; with one, only
+  // that session, and only while it is still the manual session (stale ids no-op).
+  cancel_download: { args: { sessionId?: number } | undefined; result: void };
   add_to_queue: {
     args: { urls: string[]; options: Ipc.DownloadRequestInput | null };
     result: Envelope<Ipc.AddResult>;
@@ -63,10 +73,8 @@ export interface Commands {
   is_packaged: { args: void; result: boolean };
   is_flatpak: { args: void; result: boolean };
   get_app_platform: { args: void; result: NodeJS.Platform };
-  get_distribution_channel: { args: void; result: string };
-  get_beta_updater_target: { args: void; result: string };
-  get_compact_updater_target: { args: { beta: boolean }; result: string | null };
-  check_for_updates: { args: void; result: Ipc.CheckRefusal | null };
+  // `manual` is true only for the user's Check button; startup checks omit it.
+  check_for_updates: { args: { manual?: boolean } | undefined; result: Ipc.CheckRefusal | null };
   download_update: { args: { candidateId: number }; result: Ipc.DownloadOutcome };
   install_update: { args: { candidateId: number }; result: void };
   cancel_update_download: { args: void; result: void };
@@ -78,9 +86,26 @@ export interface Commands {
 }
 
 export type CommandName = keyof Commands;
+// An args type that admits `undefined` makes the argument optional, so a call
+// that omits it still compiles.
 export type CommandArgs<K extends CommandName> = Commands[K]['args'] extends void
   ? []
-  : [Commands[K]['args']];
+  : undefined extends Commands[K]['args']
+    ? [Commands[K]['args']?]
+    : [Commands[K]['args']];
+
+// E2E-only seam: the WebDriver probe registers stubs here. A stub receives the
+// command arguments and `next`, which performs the real invoke with the same
+// arguments. A stub answers the call (resolve or reject) or passes it through.
+type E2eIpcStub = (args: unknown, next: () => Promise<unknown>) => Promise<unknown>;
+type E2eWindow = Window & {
+  __ROSI_E2E_IPC_STUBS__?: Partial<Record<CommandName, E2eIpcStub>>;
+};
+
+function e2eStubFor(command: CommandName): E2eIpcStub | null {
+  const stub = (window as E2eWindow).__ROSI_E2E_IPC_STUBS__?.[command];
+  return typeof stub === 'function' ? stub : null;
+}
 
 /** Calls a Rust command with its typed arguments and result. */
 export function call<K extends CommandName>(
@@ -88,9 +113,16 @@ export function call<K extends CommandName>(
   ...args: CommandArgs<K>
 ): Promise<Commands[K]['result']> {
   const [payload] = args;
-  return payload === undefined
-    ? invoke<Commands[K]['result']>(command)
-    : invoke<Commands[K]['result']>(command, payload as Record<string, unknown>);
+  const invokeCommand = (): Promise<Commands[K]['result']> =>
+    payload === undefined
+      ? invoke<Commands[K]['result']>(command)
+      : invoke<Commands[K]['result']>(command, payload as Record<string, unknown>);
+  // Compared against the Vite define directly, so production builds drop this branch.
+  if (import.meta.env.VITE_ROSI_E2E === '1') {
+    const stub = e2eStubFor(command);
+    if (stub) return stub(payload, invokeCommand) as Promise<Commands[K]['result']>;
+  }
+  return invokeCommand();
 }
 
 /** Calls a Rust command without waiting; failures are logged to the console. */

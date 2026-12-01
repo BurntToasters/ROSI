@@ -4,7 +4,8 @@
 use super::conversion::ConversionFailure;
 use super::{active_not_cancelled, send_progress, with_session};
 use crate::staging::{
-    file_identity, install_no_replace, sync_staged_file, DownloadStage, FileIdentity,
+    bounded_file_name, create_private_dir, entry_matches, install_no_replace, remove_dir_retrying,
+    remove_file_retrying, sync_staged_file, DownloadStage, OwnedEntry, MAX_FILE_NAME_BYTES,
 };
 use std::path::{Path, PathBuf};
 
@@ -37,23 +38,32 @@ fn install_download_output_named(
     sync_staged_file(temp)
         .map_err(|error| format!("Could not sync downloaded file {}: {error}", temp.display()))?;
     for suffix in 0..10_000u32 {
-        let name = if suffix == 0 {
+        // Every candidate stays within the 255-byte component cap. Only the
+        // stem is cut; the collision label and extension are kept.
+        let name = if suffix == 0 && preferred.len() <= MAX_FILE_NAME_BYTES {
             preferred.to_string()
-        } else if let Some(extension) = extension.as_deref() {
-            format!("{stem} ({suffix}).{extension}")
         } else {
-            format!("{stem} ({suffix})")
+            let label = if suffix == 0 {
+                String::new()
+            } else {
+                format!(" ({suffix})")
+            };
+            bounded_file_name(&stem, &label, extension.as_deref())
         };
         let destination = download_dir.join(name);
         match install_no_replace(temp, &destination) {
             Ok(()) => {
-                crate::fs_util::sync_directory(download_dir).map_err(|error| {
-                    format!(
+                // The file is already installed under its final name, and the
+                // staged source is gone. A failed directory sync is reported as
+                // a warning: returning an error here would report the download
+                // as failed and drop the installed file from the results.
+                if let Err(error) = crate::fs_util::sync_directory(download_dir) {
+                    crate::logging::warn(&format!(
                         "Could not sync download directory {} after installing {}: {error}",
                         download_dir.display(),
                         destination.display()
-                    )
-                })?;
+                    ));
+                }
                 return Ok(destination);
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -75,7 +85,7 @@ const CAPTION_EXTENSIONS: &[&str] = &[
 fn caption_sidecar_paths(
     input: &Path,
     stage: &DownloadStage,
-) -> Result<Vec<(PathBuf, FileIdentity)>, String> {
+) -> Result<Vec<(PathBuf, OwnedEntry)>, String> {
     let parent = input
         .parent()
         .ok_or_else(|| format!("Caption source has no parent: {}", input.display()))?;
@@ -90,7 +100,7 @@ fn caption_sidecar_paths(
         )
     })?;
     let mut paths = Vec::new();
-    for (relative, expected_identity) in owned_entries {
+    for (relative, expected_entry) in owned_entries {
         let path = stage.directory.join(relative);
         if path.parent() != Some(parent) {
             continue;
@@ -120,13 +130,13 @@ fn caption_sidecar_paths(
                 path.display()
             ));
         }
-        if file_identity(&path) != Some(*expected_identity) {
+        if !stage.same_entry(&path, expected_entry) {
             return Err(format!(
                 "Staged caption changed after ownership was recorded: {}",
                 path.display()
             ));
         }
-        paths.push((path, *expected_identity));
+        paths.push((path, *expected_entry));
     }
     paths.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(paths)
@@ -134,12 +144,12 @@ fn caption_sidecar_paths(
 
 fn publish_owned_caption_sidecar(
     sidecar: &Path,
-    expected_identity: FileIdentity,
+    expected: OwnedEntry,
     download_dir: &Path,
     preferred_name: &str,
     stage: &mut DownloadStage,
 ) -> Result<PathBuf, String> {
-    if file_identity(sidecar) != Some(expected_identity) {
+    if !stage.same_entry(sidecar, &expected) {
         stage.preserve_on_drop = true;
         return Err(format!(
             "Staged caption changed before publication: {}",
@@ -178,7 +188,7 @@ fn publish_owned_caption_sidecar(
             sidecar.display()
         ));
     };
-    if file_identity(&quarantine) != Some(expected_identity) {
+    if !stage.same_entry(&quarantine, &expected) {
         stage.preserve_on_drop = true;
         let restore = install_no_replace(&quarantine, sidecar);
         return Err(match restore {
@@ -194,8 +204,13 @@ fn publish_owned_caption_sidecar(
     }
 
     match install_download_output_named(&quarantine, download_dir, preferred_name) {
-        Ok(published) if file_identity(&published) == Some(expected_identity) => Ok(published),
         Ok(published) => {
+            // The caption has left staging. Recovery passes must not look for it
+            // there again, which would fail on its missing source.
+            stage.release_owned(sidecar);
+            if stage.same_entry(&published, &expected) {
+                return Ok(published);
+            }
             stage.preserve_on_drop = true;
             Err(format!(
                 "Caption identity changed during publication; inspect the staged recovery at {} (destination {}).",
@@ -243,7 +258,7 @@ pub(super) fn publish_caption_sidecars(
         }
     };
     let mut published = Vec::new();
-    for (sidecar, expected_identity) in sidecars {
+    for (sidecar, expected) in sidecars {
         let Some(name) = sidecar.file_name().map(|name| name.to_string_lossy()) else {
             continue;
         };
@@ -251,13 +266,7 @@ pub(super) fn publish_caption_sidecars(
             continue;
         };
         let preferred = format!("{output_stem}{suffix}");
-        match publish_owned_caption_sidecar(
-            &sidecar,
-            expected_identity,
-            download_dir,
-            &preferred,
-            stage,
-        ) {
+        match publish_owned_caption_sidecar(&sidecar, expected, download_dir, &preferred, stage) {
             Ok(path) => published.push(path),
             Err(error) => {
                 stage.preserve_on_drop = true;
@@ -277,14 +286,23 @@ pub(super) struct PublicationFailure {
     pub(super) detail: String,
 }
 
-fn find_published_identity(download_dir: &Path, identity: FileIdentity) -> Option<PathBuf> {
+/// Finds the installed copy of a staged source by identity. Without persistent
+/// identity no identity can locate the copy, so the search returns None there.
+fn find_published_entry(
+    download_dir: &Path,
+    expected: &OwnedEntry,
+    persistent: bool,
+) -> Option<PathBuf> {
+    if !persistent {
+        return None;
+    }
     std::fs::read_dir(download_dir)
         .ok()?
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .find(|path| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
-                && file_identity(path) == Some(identity)
+                && entry_matches(path, expected, true)
         })
 }
 
@@ -310,9 +328,9 @@ pub(super) fn publish_staged_source(
                 // move succeeded. In that case the source is already present
                 // at its final path, so preserving the now-empty staging
                 // directory would add no protection.
-                let media_path = stage
-                    .identity_for(input)
-                    .and_then(|identity| find_published_identity(download_dir, identity));
+                let media_path = stage.identity_for(input).and_then(|expected| {
+                    find_published_entry(download_dir, &expected, stage.persistent_identity)
+                });
                 Err(PublicationFailure {
                     media_path,
                     detail: error,
@@ -393,7 +411,7 @@ pub(super) fn retire_staged_source(
     download_dir: &Path,
     stage: &mut DownloadStage,
 ) -> Result<Option<PathBuf>, PublicationFailure> {
-    let Some(expected_identity) = stage.identity_for(input) else {
+    let Some(expected) = stage.identity_for(input) else {
         return publish_staged_source(input, download_dir, stage).map(Some);
     };
     let Some(parent) = input.parent() else {
@@ -414,7 +432,7 @@ pub(super) fn retire_staged_source(
     for _ in 0..32 {
         let quarantine_dir =
             parent.join(format!(".rosi-source-retire-{}", crate::fs_util::uuid_v4()));
-        match crate::fs_util::private_dir_builder().create(&quarantine_dir) {
+        match create_private_dir(&quarantine_dir) {
             Ok(()) => crate::staging::hide_on_windows(&quarantine_dir),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(error) => {
@@ -431,8 +449,8 @@ pub(super) fn retire_staged_source(
         let quarantine = quarantine_dir.join(file_name);
         match install_no_replace(input, &quarantine) {
             Ok(()) => {
-                if file_identity(&quarantine) == Some(expected_identity) {
-                    if let Err(error) = std::fs::remove_file(&quarantine) {
+                if stage.same_entry(&quarantine, &expected) {
+                    if let Err(error) = remove_file_retrying(&quarantine) {
                         stage.preserve_on_drop = true;
                         return Err(PublicationFailure {
                             media_path: None,
@@ -443,7 +461,7 @@ pub(super) fn retire_staged_source(
                             ),
                         });
                     }
-                    if let Err(error) = std::fs::remove_dir(&quarantine_dir) {
+                    if let Err(error) = remove_dir_retrying(&quarantine_dir) {
                         stage.preserve_on_drop = true;
                         return Err(PublicationFailure {
                             media_path: None,
@@ -456,7 +474,7 @@ pub(super) fn retire_staged_source(
                     return Ok(None);
                 }
                 return match install_download_output(&quarantine, download_dir) {
-                    Ok(path) => match std::fs::remove_dir(&quarantine_dir) {
+                    Ok(path) => match remove_dir_retrying(&quarantine_dir) {
                         Ok(()) => Ok(Some(path)),
                         Err(error) => {
                             stage.preserve_on_drop = true;
@@ -473,7 +491,7 @@ pub(super) fn retire_staged_source(
                     Err(error) => {
                         let source_remains = quarantine.exists();
                         if !source_remains {
-                            let _ = std::fs::remove_dir(&quarantine_dir);
+                            let _ = remove_dir_retrying(&quarantine_dir);
                         }
                         stage.preserve_on_drop = source_remains || quarantine_dir.exists();
                         Err(PublicationFailure {
@@ -497,7 +515,7 @@ pub(super) fn retire_staged_source(
                 });
             }
             Err(error) => {
-                let _ = std::fs::remove_dir(&quarantine_dir);
+                let _ = remove_dir_retrying(&quarantine_dir);
                 if input.exists() {
                     stage.preserve_on_drop = true;
                 }

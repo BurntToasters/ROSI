@@ -2,6 +2,7 @@
 import { RosiSettings, logError } from './core';
 import { UI_MESSAGES, setRuntimeCheckFailed } from './messages';
 import { showModal } from './overlays';
+import { openExternalLink } from './ui-helpers';
 import { showRestartFailure } from './updater-ui';
 import { api } from '../api';
 
@@ -36,13 +37,15 @@ export async function checkDenoInstallation(
           'Recent updates to yt-dlp require Deno for full YouTube functionality.\n\nInstall Deno with the official instructions (or your package manager), then restart ROSI.',
         buttons: [
           {
-            label: 'Open Deno Instructions',
+            label: UI_MESSAGES.wizard.installInstructions,
             primary: true,
-            action: () => api.openExternal(DENO_INSTALL_DOCS),
+            action: () => {
+              void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
+            },
           },
           { label: UI_MESSAGES.wizard.later },
           {
-            label: "No, don't remind me",
+            label: "No, Don't Remind Me",
             action: () => {
               settings.denoReminderDismissed = true;
               void persist();
@@ -117,9 +120,11 @@ export async function checkDenoInstallation(
                     : `Deno could not be installed automatically.\n\n${errMsg}\n\nInstall Deno with the official instructions, then restart ROSI.`,
                   buttons: [
                     {
-                      label: 'Open Install Instructions',
+                      label: UI_MESSAGES.wizard.installInstructions,
                       primary: true,
-                      action: () => api.openExternal(DENO_INSTALL_DOCS),
+                      action: () => {
+                        void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
+                      },
                     },
                     { label: 'OK' },
                   ],
@@ -130,7 +135,7 @@ export async function checkDenoInstallation(
           },
           { label: 'Later' },
           {
-            label: "No, don't remind me",
+            label: "No, Don't Remind Me",
             action: () => {
               settings.denoReminderDismissed = true;
               void persist();
@@ -149,7 +154,9 @@ export async function checkDenoInstallation(
         {
           label: UI_MESSAGES.wizard.installInstructions,
           primary: true,
-          action: () => api.openExternal(DENO_INSTALL_DOCS),
+          action: () => {
+            void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
+          },
         },
         { label: 'Later' },
       ],

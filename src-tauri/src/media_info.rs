@@ -1,8 +1,10 @@
 //! yt-dlp format listing (`-F`) and metadata previews (`--dump-single-json`).
 
 use crate::constants::*;
+use crate::download_options::browser_choice_for_platform;
 use crate::ipc::{
-    self, FalliblePayload, IpcResult, INTERNAL_ERROR, INVALID_URL, NOT_AVAILABLE, VALIDATION_ERROR,
+    self, FalliblePayload, IpcError, IpcResult, INTERNAL_ERROR, INVALID_URL, NOT_AVAILABLE,
+    VALIDATION_ERROR,
 };
 use crate::process_util::{TrackedError, TrackedReservation, TrackedSlot};
 use crate::types::{FormatEntry, FormatList, StreamKind, VideoInfo};
@@ -11,6 +13,137 @@ use serde_json::{Map, Value};
 
 static FORMATS: TrackedSlot = TrackedSlot::new();
 static VIDEO_INFO: TrackedSlot = TrackedSlot::new();
+
+// Messages sent to the renderer for each lookup. Cancellation and timeouts are
+// carried by FetchError variants, never recognized from message text.
+const FORMAT_FETCH_CANCELLED: &str = "Format fetch cancelled.";
+/// Built from `FORMAT_FETCH_TIMEOUT` so the stated duration cannot drift.
+fn format_fetch_timed_out() -> String {
+    format!(
+        "Format fetch timed out after {}. The server may be slow or unresponsive.",
+        duration_phrase(FORMAT_FETCH_TIMEOUT)
+    )
+}
+const VIDEO_INFO_CANCELLED: &str = "Video info request cancelled.";
+const VIDEO_INFO_TIMED_OUT: &str =
+    "Video info request timed out. The server may be slow or unresponsive.";
+
+/// Why a metadata lookup failed. Only `Cancelled` maps to NOT_AVAILABLE.
+#[derive(Debug)]
+enum FetchError {
+    Cancelled(&'static str),
+    TimedOut(String),
+    Other(String),
+}
+
+impl From<String> for FetchError {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+
+/// Most stderr bytes an error message carries.
+const MAX_ERROR_TAIL_BYTES: usize = 4096;
+
+/// The end of yt-dlp's stderr, where the error text is, with the proxy URL
+/// hidden. When cut, it starts on a line boundary.
+fn stderr_tail(stderr: &str, proxy_url: &str) -> String {
+    let text = if proxy_url.is_empty() {
+        stderr.trim().to_string()
+    } else {
+        stderr
+            .replace(proxy_url, "<ephemeral proxy credentials>")
+            .trim()
+            .to_string()
+    };
+    if text.len() <= MAX_ERROR_TAIL_BYTES {
+        return text;
+    }
+    let mut cut = text.len() - MAX_ERROR_TAIL_BYTES;
+    while !text.is_char_boundary(cut) {
+        cut += 1;
+    }
+    let tail = &text[cut..];
+    let tail = tail.split_once('\n').map_or(tail, |(_, rest)| rest);
+    format!("...{tail}")
+}
+
+/// Cookie choice a format listing or preview uses in place of the saved
+/// settings. The renderer sends the choice the next download would resolve. An
+/// absent field keeps the saved value, and no field means the saved settings.
+#[derive(Clone, Debug, Default)]
+pub struct CookieChoice {
+    pub hook_browser: Option<bool>,
+    pub browser_choice: Option<String>,
+}
+
+impl CookieChoice {
+    fn cookie_args(&self, settings: &crate::types::Settings) -> Vec<String> {
+        let hook_browser = self.hook_browser.unwrap_or(settings.hook_browser);
+        let browser = self
+            .browser_choice
+            .as_deref()
+            .unwrap_or(&settings.browser_choice);
+        crate::command_builders::build_browser_cookie_args(hook_browser, browser)
+    }
+}
+
+fn cookie_choice_from_args(
+    hook_browser: Option<FalliblePayload<bool>>,
+    browser_choice: Option<FalliblePayload<String>>,
+) -> Result<CookieChoice, IpcError> {
+    let hook_browser = match hook_browser {
+        None => None,
+        Some(value) => {
+            Some(value.into_typed(VALIDATION_ERROR, "hookBrowser must be true or false.")?)
+        }
+    };
+    let browser_choice = match browser_choice {
+        None => None,
+        Some(value) => Some(browser_choice_for_platform(
+            &value.into_typed(VALIDATION_ERROR, "browserChoice must be a string.")?,
+        )),
+    };
+    Ok(CookieChoice {
+        hook_browser,
+        browser_choice,
+    })
+}
+
+/// E2E builds with `ROSI_E2E_YTDLP_ARGS_LOG` set append each yt-dlp argument
+/// list to that file as one JSON line, with the proxy value redacted, and then
+/// stop before yt-dlp starts. Specs read the file to check the cookie arguments
+/// without a browser profile. Returns the message to report, or None when
+/// capture is off.
+#[cfg(feature = "e2e")]
+fn e2e_capture_ytdlp_args(command: &str, args: &[String]) -> Option<String> {
+    use std::io::Write;
+    let path = std::env::var_os("ROSI_E2E_YTDLP_ARGS_LOG").filter(|value| !value.is_empty())?;
+    let mut redacted: Vec<&str> = Vec::with_capacity(args.len());
+    let mut hide_next = false;
+    for argument in args {
+        if hide_next {
+            redacted.push("<redacted>");
+            hide_next = false;
+            continue;
+        }
+        hide_next = argument == "--proxy";
+        redacted.push(argument.as_str());
+    }
+    let line = serde_json::json!({ "command": command, "args": redacted }).to_string();
+    let written = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    Some(match written {
+        Ok(()) => format!("E2E capture recorded the {command} yt-dlp arguments."),
+        Err(error) => format!(
+            "E2E capture could not write {}: {error}",
+            path.to_string_lossy()
+        ),
+    })
+}
 
 fn pick_string(value: Option<&Value>) -> Option<String> {
     value
@@ -351,6 +484,7 @@ fn resolve_playlist_mode(url: &str, requested: Option<&str>) -> &'static str {
 fn insert_common_args(
     args: &mut Vec<String>,
     settings: &crate::types::Settings,
+    cookies: &CookieChoice,
     guard: &crate::network_security::NetworkSecurityGuard,
     ffmpeg_guard: &crate::ffmpeg_guard::FfmpegToolGuard,
 ) {
@@ -359,10 +493,7 @@ fn insert_common_args(
         .position(|argument| argument == "--")
         .unwrap_or(args.len());
     let mut common = crate::command_builders::build_ytdlp_runtime_args();
-    common.extend(crate::command_builders::build_browser_cookie_args(
-        settings.hook_browser,
-        &settings.browser_choice,
-    ));
+    common.extend(cookies.cookie_args(settings));
     common.extend(["--proxy".into(), guard.proxy_url().to_string()]);
     common.extend([
         "--ffmpeg-location".into(),
@@ -380,27 +511,42 @@ fn ytdlp_command(args: Vec<String>) -> std::process::Command {
     crate::process_util::command(crate::sidecars::ytdlp_path(), &args, &extra_env, true)
 }
 
-fn error_result<T: serde::Serialize>(message: String) -> IpcResult<T> {
-    if message.to_lowercase().contains("cancel") {
-        ipc::err(NOT_AVAILABLE, message)
-    } else {
-        ipc::err(INTERNAL_ERROR, message)
+fn tracked_error(
+    error: TrackedError,
+    cancelled: &'static str,
+    timed_out: impl Into<String>,
+) -> FetchError {
+    match error {
+        TrackedError::Cancelled => FetchError::Cancelled(cancelled),
+        TrackedError::TimedOut => FetchError::TimedOut(timed_out.into()),
+        TrackedError::Spawn(error) => FetchError::Other(format!("Failed to start yt-dlp: {error}")),
     }
+}
+
+/// The only place a lookup failure becomes an IPC error.
+fn ipc_error<T: serde::Serialize>(error: FetchError) -> IpcResult<T> {
+    let (code, message) = match error {
+        FetchError::Cancelled(message) => (NOT_AVAILABLE, message.to_string()),
+        FetchError::TimedOut(message) => (INTERNAL_ERROR, message),
+        FetchError::Other(message) => (INTERNAL_ERROR, message),
+    };
+    ipc::err(code, message)
 }
 
 fn fetch_formats(
     url: String,
+    cookies: CookieChoice,
     reservation: TrackedReservation<'static>,
-) -> Result<FormatList, String> {
+) -> Result<FormatList, FetchError> {
     if reservation.is_cancelled() {
-        return Err("Format fetch cancelled.".into());
+        return Err(FetchError::Cancelled(FORMAT_FETCH_CANCELLED));
     }
     let ytdlp = crate::sidecars::ytdlp_path();
     if reservation.is_cancelled() {
-        return Err("Format fetch cancelled.".into());
+        return Err(FetchError::Cancelled(FORMAT_FETCH_CANCELLED));
     }
     if !ytdlp.exists() {
-        return Err(format!("yt-dlp binary not found at {}", ytdlp.display()));
+        return Err(format!("yt-dlp binary not found at {}", ytdlp.display()).into());
     }
     let settings = crate::settings::load();
     let guard = crate::network_security::NetworkSecurityGuard::start_with_cancel_signal(
@@ -409,24 +555,24 @@ fn fetch_formats(
     )
     .map_err(|error| {
         if reservation.is_cancelled() {
-            "Format fetch cancelled.".to_string()
+            FetchError::Cancelled(FORMAT_FETCH_CANCELLED)
         } else {
-            error
+            FetchError::Other(error)
         }
     })?;
     if reservation.is_cancelled() {
-        return Err("Format fetch cancelled.".into());
+        return Err(FetchError::Cancelled(FORMAT_FETCH_CANCELLED));
     }
     let ffmpeg_guard = crate::ffmpeg_guard::FfmpegToolGuard::create(Some(&settings.ffmpeg_path))
         .map_err(|error| {
             if reservation.is_cancelled() {
-                "Format fetch cancelled.".to_string()
+                FetchError::Cancelled(FORMAT_FETCH_CANCELLED)
             } else {
-                error
+                FetchError::Other(error)
             }
         })?;
     if reservation.is_cancelled() {
-        return Err("Format fetch cancelled.".into());
+        return Err(FetchError::Cancelled(FORMAT_FETCH_CANCELLED));
     }
     let mut args = vec![
         "--dump-single-json".into(),
@@ -436,57 +582,64 @@ fn fetch_formats(
         "--".into(),
         url,
     ];
-    insert_common_args(&mut args, &settings, &guard, &ffmpeg_guard);
+    insert_common_args(&mut args, &settings, &cookies, &guard, &ffmpeg_guard);
+    #[cfg(feature = "e2e")]
+    {
+        if let Some(message) = e2e_capture_ytdlp_args("get_formats", &args) {
+            return Err(message.into());
+        }
+    }
     let command = ytdlp_command(args);
     match FORMATS.run_reserved_with(
         reservation,
         command,
         FORMAT_FETCH_TIMEOUT,
-        MAX_OUTPUT_BUFFER * 4,
+        // Same cap as video info, so both lookups accept the same metadata.
+        MAX_OUTPUT_BUFFER * 20,
         MAX_ERROR_BUFFER,
         |output| {
             if output.code == Some(0) {
+                if output.stdout_truncated {
+                    return Err(
+                        "Format metadata is larger than 10 MB and could not be read.".into(),
+                    );
+                }
                 parse_format_list(&output.stdout)
             } else {
                 Err(format!(
-                    "yt-dlp exited with code {}.\nOutput:\n{}\nError:\n{}",
+                    "yt-dlp exited with code {}.\n{}",
                     output
                         .code
                         .map_or("null".to_string(), |code| code.to_string()),
-                    output
-                        .stdout
-                        .replace(guard.proxy_url(), "<ephemeral proxy credentials>"),
-                    output
-                        .stderr
-                        .replace(guard.proxy_url(), "<ephemeral proxy credentials>")
+                    stderr_tail(&output.stderr, guard.proxy_url())
                 ))
             }
         },
     ) {
-        Ok(result) => result,
-        Err(TrackedError::Cancelled) => Err("Format fetch cancelled.".into()),
-        Err(TrackedError::TimedOut) => Err(
-            "Format fetch timed out after 60 seconds. The server may be slow or unresponsive."
-                .into(),
-        ),
-        Err(TrackedError::Spawn(error)) => Err(format!("Failed to start yt-dlp: {error}")),
+        Ok(result) => result.map_err(FetchError::Other),
+        Err(error) => Err(tracked_error(
+            error,
+            FORMAT_FETCH_CANCELLED,
+            format_fetch_timed_out(),
+        )),
     }
 }
 
 fn fetch_video_info(
     url: String,
     playlist_mode: Option<String>,
+    cookies: CookieChoice,
     reservation: TrackedReservation<'static>,
-) -> Result<VideoInfo, String> {
+) -> Result<VideoInfo, FetchError> {
     if reservation.is_cancelled() {
-        return Err("Video info request cancelled.".into());
+        return Err(FetchError::Cancelled(VIDEO_INFO_CANCELLED));
     }
     let ytdlp = crate::sidecars::ytdlp_path();
     if reservation.is_cancelled() {
-        return Err("Video info request cancelled.".into());
+        return Err(FetchError::Cancelled(VIDEO_INFO_CANCELLED));
     }
     if !ytdlp.exists() {
-        return Err(format!("yt-dlp binary not found at {}", ytdlp.display()));
+        return Err(format!("yt-dlp binary not found at {}", ytdlp.display()).into());
     }
     let mode = resolve_playlist_mode(&url, playlist_mode.as_deref());
     let cancellation = reservation.cancellation_flag();
@@ -497,24 +650,24 @@ fn fetch_video_info(
     )
     .map_err(|error| {
         if reservation.is_cancelled() {
-            "Video info request cancelled.".to_string()
+            FetchError::Cancelled(VIDEO_INFO_CANCELLED)
         } else {
-            error
+            FetchError::Other(error)
         }
     })?;
     if reservation.is_cancelled() {
-        return Err("Video info request cancelled.".into());
+        return Err(FetchError::Cancelled(VIDEO_INFO_CANCELLED));
     }
     let ffmpeg_guard = crate::ffmpeg_guard::FfmpegToolGuard::create(Some(&settings.ffmpeg_path))
         .map_err(|error| {
             if reservation.is_cancelled() {
-                "Video info request cancelled.".to_string()
+                FetchError::Cancelled(VIDEO_INFO_CANCELLED)
             } else {
-                error
+                FetchError::Other(error)
             }
         })?;
     if reservation.is_cancelled() {
-        return Err("Video info request cancelled.".into());
+        return Err(FetchError::Cancelled(VIDEO_INFO_CANCELLED));
     }
     let mut args = vec!["--dump-single-json".to_string()];
     if mode == "all" {
@@ -533,7 +686,13 @@ fn fetch_video_info(
         "--".to_string(),
         url,
     ]);
-    insert_common_args(&mut args, &settings, &guard, &ffmpeg_guard);
+    insert_common_args(&mut args, &settings, &cookies, &guard, &ffmpeg_guard);
+    #[cfg(feature = "e2e")]
+    {
+        if let Some(message) = e2e_capture_ytdlp_args("get_video_info", &args) {
+            return Err(message.into());
+        }
+    }
     match VIDEO_INFO.run_reserved_with(
         reservation,
         ytdlp_command(args),
@@ -542,21 +701,24 @@ fn fetch_video_info(
         MAX_ERROR_BUFFER,
         |output| {
             if *cancellation.borrow() {
-                return Err("Video info request cancelled.".into());
+                return Err(FetchError::Cancelled(VIDEO_INFO_CANCELLED));
+            }
+            if output.code == Some(0) && output.stdout_truncated {
+                return Err(FetchError::Other(
+                    "Video information is larger than 10 MB and could not be read.".into(),
+                ));
             }
             if output.code != Some(0) {
-                return Err(format!(
+                return Err(FetchError::Other(format!(
                     "yt-dlp exited with code {}.\n{}",
                     output
                         .code
                         .map_or("null".to_string(), |code| code.to_string()),
-                    output
-                        .stderr
-                        .replace(guard.proxy_url(), "<ephemeral proxy credentials>")
-                ));
+                    stderr_tail(&output.stderr, guard.proxy_url())
+                )));
             }
             let mut info = parse_video_info(&output.stdout, PLAYLIST_PREVIEW_ENTRY_LIMIT)
-                .ok_or_else(|| "Could not parse video information.".to_string())?;
+                .ok_or_else(|| FetchError::Other("Could not parse video information.".into()))?;
             if let Some(thumbnail_url) = info.thumbnail.as_deref() {
                 // This metadata worker is itself a Tokio blocking task. Drive
                 // the async thumbnail client from a plain scoped thread so it
@@ -575,11 +737,11 @@ fn fetch_video_info(
         },
     ) {
         Ok(result) => result,
-        Err(TrackedError::Cancelled) => Err("Video info request cancelled.".into()),
-        Err(TrackedError::TimedOut) => {
-            Err("Video info request timed out. The server may be slow or unresponsive.".into())
-        }
-        Err(TrackedError::Spawn(error)) => Err(format!("Failed to start yt-dlp: {error}")),
+        Err(error) => Err(tracked_error(
+            error,
+            VIDEO_INFO_CANCELLED,
+            VIDEO_INFO_TIMED_OUT,
+        )),
     }
 }
 
@@ -601,8 +763,15 @@ impl PlaylistPreviewMode {
 }
 
 #[tauri::command]
-pub async fn get_formats(url: FalliblePayload<String>) -> IpcResult<FormatList> {
-    let reservation = FORMATS.reserve();
+pub async fn get_formats(
+    url: FalliblePayload<String>,
+    hook_browser: Option<FalliblePayload<bool>>,
+    browser_choice: Option<FalliblePayload<String>>,
+) -> IpcResult<FormatList> {
+    // Reserving can end the previous lookup's process tree, which waits.
+    let Ok(reservation) = tauri::async_runtime::spawn_blocking(|| FORMATS.reserve()).await else {
+        return ipc::err(INTERNAL_ERROR, "Format lookup could not start.");
+    };
     let Some(url) = url
         .into_typed(INVALID_URL, "Invalid URL provided.")
         .ok()
@@ -610,24 +779,36 @@ pub async fn get_formats(url: FalliblePayload<String>) -> IpcResult<FormatList> 
     else {
         return ipc::err(INVALID_URL, "Invalid URL provided.");
     };
-    match tauri::async_runtime::spawn_blocking(move || fetch_formats(url, reservation)).await {
+    let cookies = match cookie_choice_from_args(hook_browser, browser_choice) {
+        Ok(cookies) => cookies,
+        Err(error) => return ipc::from_error(error),
+    };
+    match tauri::async_runtime::spawn_blocking(move || fetch_formats(url, cookies, reservation))
+        .await
+    {
         Ok(Ok(formats)) => ipc::ok(formats),
-        Ok(Err(message)) => error_result(message),
+        Ok(Err(error)) => ipc_error(error),
         Err(error) => ipc::err(INTERNAL_ERROR, error.to_string()),
     }
 }
 
-#[tauri::command(async)]
-pub fn cancel_formats() {
-    FORMATS.cancel();
+#[tauri::command]
+pub async fn cancel_formats() {
+    // Cancelling terminates the lookup's process tree.
+    let _ = tauri::async_runtime::spawn_blocking(|| FORMATS.cancel()).await;
 }
 
 #[tauri::command]
 pub async fn get_video_info(
     url: FalliblePayload<String>,
     playlist_mode: Option<FalliblePayload<PlaylistPreviewMode>>,
+    hook_browser: Option<FalliblePayload<bool>>,
+    browser_choice: Option<FalliblePayload<String>>,
 ) -> IpcResult<VideoInfo> {
-    let reservation = VIDEO_INFO.reserve();
+    let Ok(reservation) = tauri::async_runtime::spawn_blocking(|| VIDEO_INFO.reserve()).await
+    else {
+        return ipc::err(INTERNAL_ERROR, "Video info lookup could not start.");
+    };
     let Some(url) = url
         .into_typed(INVALID_URL, "Invalid URL provided.")
         .ok()
@@ -646,23 +827,100 @@ pub async fn get_video_info(
             Err(error) => return ipc::from_error(error),
         },
     };
+    let cookies = match cookie_choice_from_args(hook_browser, browser_choice) {
+        Ok(cookies) => cookies,
+        Err(error) => return ipc::from_error(error),
+    };
     match tauri::async_runtime::spawn_blocking(move || {
-        fetch_video_info(url, playlist_mode, reservation)
+        fetch_video_info(url, playlist_mode, cookies, reservation)
     })
     .await
     {
         Ok(Ok(info)) => ipc::ok(info),
-        Ok(Err(message)) => error_result(message),
+        Ok(Err(error)) => ipc_error(error),
         Err(error) => ipc::err(INTERNAL_ERROR, error.to_string()),
     }
 }
 
-#[tauri::command(async)]
-pub fn cancel_video_info() {
-    VIDEO_INFO.cancel();
+#[tauri::command]
+pub async fn cancel_video_info() {
+    let _ = tauri::async_runtime::spawn_blocking(|| VIDEO_INFO.cancel()).await;
 }
 
 pub fn cancel_all() {
     FORMATS.cancel();
     VIDEO_INFO.cancel();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ipc_json(error: FetchError) -> Value {
+        serde_json::to_value(ipc_error::<()>(error)).expect("serialize IPC result")
+    }
+
+    #[test]
+    fn cancelled_requests_map_to_not_available_with_operation_message() {
+        let formats = ipc_json(FetchError::Cancelled(FORMAT_FETCH_CANCELLED));
+        assert_eq!(formats["error"]["code"], "NOT_AVAILABLE");
+        assert_eq!(formats["error"]["message"], "Format fetch cancelled.");
+
+        let info = ipc_json(FetchError::Cancelled(VIDEO_INFO_CANCELLED));
+        assert_eq!(info["error"]["code"], "NOT_AVAILABLE");
+        assert_eq!(info["error"]["message"], "Video info request cancelled.");
+    }
+
+    #[test]
+    fn timeouts_map_to_internal_error_with_their_message() {
+        let value = ipc_json(FetchError::TimedOut(VIDEO_INFO_TIMED_OUT.to_string()));
+        assert_eq!(value["error"]["code"], "INTERNAL_ERROR");
+        assert_eq!(
+            value["error"]["message"],
+            "Video info request timed out. The server may be slow or unresponsive."
+        );
+    }
+
+    #[test]
+    fn other_errors_stay_internal_even_when_text_mentions_cancel() {
+        let value = ipc_json(FetchError::Other("Format fetch cancelled.".into()));
+        assert_eq!(value["error"]["code"], "INTERNAL_ERROR");
+        assert_eq!(value["error"]["message"], "Format fetch cancelled.");
+    }
+
+    #[test]
+    fn tracked_cancel_and_timeout_map_to_operation_messages() {
+        let cancelled = tracked_error(
+            TrackedError::Cancelled,
+            VIDEO_INFO_CANCELLED,
+            VIDEO_INFO_TIMED_OUT,
+        );
+        match cancelled {
+            FetchError::Cancelled(message) => assert_eq!(message, VIDEO_INFO_CANCELLED),
+            _ => panic!("cancel must map to Cancelled"),
+        }
+
+        let timed_out = tracked_error(
+            TrackedError::TimedOut,
+            FORMAT_FETCH_CANCELLED,
+            format_fetch_timed_out(),
+        );
+        match timed_out {
+            FetchError::TimedOut(message) => assert_eq!(message, format_fetch_timed_out()),
+            _ => panic!("timeout must map to TimedOut"),
+        }
+    }
+
+    #[test]
+    fn tracked_spawn_failure_is_other_with_start_message() {
+        let spawn = tracked_error(
+            TrackedError::Spawn("permission denied".into()),
+            FORMAT_FETCH_CANCELLED,
+            format_fetch_timed_out(),
+        );
+        let FetchError::Other(message) = spawn else {
+            panic!("spawn failure must be an Other error");
+        };
+        assert_eq!(message, "Failed to start yt-dlp: permission denied");
+    }
 }

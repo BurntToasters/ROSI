@@ -10,7 +10,12 @@ import {
 } from "../../../e2e/helpers/profile.js";
 import { sha256 } from "../../../e2e/helpers/media-server.js";
 import { seedLegacyV4Data } from "../../../e2e/helpers/legacy-v4.js";
-import { ARTIFACT_DIR, npxCommand, runAsync } from "../common.js";
+import {
+  ARTIFACT_DIR,
+  npxCommand,
+  runAsync,
+  waitForPortFree,
+} from "../common.js";
 import { companionFfprobe } from "../fixtures.js";
 import { round2RendererResultProblems } from "../manifest.js";
 
@@ -119,6 +124,9 @@ export function buildSharedWdioEnv({ ffmpeg, ffprobe, server, fixtures }) {
 }
 
 async function runWdioPass(pass, env, sharedEnv) {
+  // The app listens on a fixed port. Launching while an orphan holds it would
+  // attach this pass to that stale app, so fail here instead.
+  await waitForPortFree();
   return runAsync(npxCommand(), ["wdio", "run", "e2e/wdio.conf.js"], {
     env: {
       ...pass.profile.env,
@@ -127,6 +135,9 @@ async function runWdioPass(pass, env, sharedEnv) {
       ROSI_E2E_XDG_DOWNLOADS: pass.profile.xdgDownloads,
       ROSI_E2E_PROFILE: pass.profile.profileDir,
       ROSI_E2E_RESULTS: pass.resultsPath,
+      // wdio.conf.js appends one line per finished test here, so the gate can
+      // tell a pass that ran tests from one that matched none.
+      ROSI_E2E_EXECUTED: pass.executedPath ?? "",
       ...env,
     },
   });
@@ -155,7 +166,7 @@ export function buildWdioPasses({ onlySpec, ownerEnabled, ffmpeg, v5Areas }) {
   const legacyPasses =
     onlySpec || !ownerEnabled("legacy-import")
       ? []
-      : ["import", "corrupt-settings"].map((legacyCase) => {
+      : ["import", "corrupt-settings", "preserve-v5"].map((legacyCase) => {
           const legacyProfile = createE2eProfile({ seedSettings: false });
           return {
             name: `legacy-import/${legacyCase}`,
@@ -163,8 +174,11 @@ export function buildWdioPasses({ onlySpec, ownerEnabled, ffmpeg, v5Areas }) {
             profile: legacyProfile,
             status: "pending",
             reason: null,
+            // preserve-v5 starts with ROSI 5 data and a finished import marker
+            // already in place, so its launch must not replace that data.
             seed: seedLegacyV4Data(legacyProfile, {
               corruptSettings: legacyCase === "corrupt-settings",
+              rosi5Data: legacyCase === "preserve-v5",
             }),
             resultsPath: path.join(legacyProfile.profileDir, "results.json"),
           };
@@ -284,6 +298,7 @@ export function buildWdioPasses({ onlySpec, ownerEnabled, ffmpeg, v5Areas }) {
         area,
         profile,
         resultsPath: path.join(profile.profileDir, "results.json"),
+        executedPath: path.join(profile.profileDir, "executed-tests.jsonl"),
         status: "pending",
         reason: null,
       };

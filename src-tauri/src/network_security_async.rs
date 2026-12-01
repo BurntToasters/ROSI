@@ -13,23 +13,20 @@ use super::{
 use crate::ip_policy::is_public_ip;
 use std::collections::VecDeque;
 use std::io;
-#[cfg(feature = "e2e")]
-use std::io::{Read, Write};
-#[cfg(feature = "e2e")]
-use std::net::TcpStream as StdTcpStream;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-#[cfg(feature = "e2e")]
-use std::sync::OnceLock;
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-#[cfg(feature = "e2e")]
-use std::time::Instant as StdInstant;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::{self, Instant};
+
+/// E2E-only probes of this proxy. Not compiled into release builds.
+#[cfg(feature = "e2e")]
+#[path = "network_security/e2e_async.rs"]
+pub(super) mod e2e_async;
 
 const MAX_ACTIVE_PROXY_CLIENTS: usize = 256;
 const MAX_PENDING_PROXY_CLIENTS: usize = 128;
@@ -40,9 +37,57 @@ const CLIENT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const CLIENT_DRAIN_MAX_BYTES: usize = 64 * 1024;
 const MAX_DRAINING_REJECTS: usize = 32;
 const MAX_CHUNK_METADATA_LINE_BYTES: usize = 8192;
+/// Budget for a client to finish sending its request head, before the
+/// proxy-authorization check. Kept short so a local process cannot hold a
+/// connection slot for long without authenticating.
+const PRE_AUTH_HEADER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Why a destination was not vetted. Only `Refused` is a policy decision.
+#[derive(Clone, Copy)]
+enum DestinationError {
+    Refused,
+    ResolveFailed,
+    Cancelled,
+}
+
+/// Why a direct connect to a vetted destination failed.
+#[derive(Clone, Copy)]
+enum ConnectError {
+    TimedOut,
+    Failed,
+}
 
 fn io_timeout_error() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "proxy I/O timed out")
+}
+
+/// Compares secrets without returning at the first differing byte. Only the
+/// length is compared directly.
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+            == 0
+}
+
+/// Chunk trailers are forwarded upstream, so each one gets the checks a request
+/// header line gets: clean line endings, then a token name before the colon.
+fn is_valid_trailer_line(line: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return false;
+    };
+    if !super::has_clean_header_bytes(text) {
+        return false;
+    }
+    let Some(text) = text.strip_suffix("\r\n") else {
+        return false;
+    };
+    let Some((name, _)) = text.split_once(':') else {
+        return false;
+    };
+    !name.is_empty() && name.bytes().all(super::is_header_token_byte)
 }
 
 struct ProxyMetrics {
@@ -94,20 +139,6 @@ impl ProxyMetrics {
             metrics: Arc::clone(self),
         }
     }
-
-    #[cfg(feature = "e2e")]
-    fn snapshot(&self) -> ProxyMetricsSnapshot {
-        ProxyMetricsSnapshot {
-            active_connections: self.active_connections.load(Ordering::Acquire),
-            peak_active_connections: self.peak_active_connections.load(Ordering::Acquire),
-            active_tunnels: self.active_tunnels.load(Ordering::Acquire),
-            peak_active_tunnels: self.peak_active_tunnels.load(Ordering::Acquire),
-            pending_admissions: self.pending_admissions.load(Ordering::Acquire),
-            peak_pending_admissions: self.peak_pending_admissions.load(Ordering::Acquire),
-            overload_rejections: self.overload_rejections.load(Ordering::Acquire),
-            idle_wakeups: self.idle_wakeups.load(Ordering::Acquire),
-        }
-    }
 }
 
 fn update_peak(peak: &AtomicUsize, observed: usize) {
@@ -151,19 +182,6 @@ impl Drop for PendingMetricGuard {
             .pending_admissions
             .fetch_sub(1, Ordering::AcqRel);
     }
-}
-
-#[cfg(feature = "e2e")]
-#[derive(Clone, Copy)]
-struct ProxyMetricsSnapshot {
-    active_connections: usize,
-    peak_active_connections: usize,
-    active_tunnels: usize,
-    peak_active_tunnels: usize,
-    pending_admissions: usize,
-    peak_pending_admissions: usize,
-    overload_rejections: usize,
-    idle_wakeups: u64,
 }
 
 /// Where an operation's cancellation comes from. Downloader and metadata
@@ -236,13 +254,6 @@ impl ProxyShared {
             }
             #[cfg(feature = "e2e")]
             self.note_idle_wakeup();
-        }
-    }
-
-    #[cfg(feature = "e2e")]
-    fn note_idle_wakeup(&self) {
-        if !self.is_cancelled() {
-            self.metrics.idle_wakeups.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -523,11 +534,11 @@ fn spawn_client(
 }
 
 async fn handle_client(mut client: TcpStream, expected_auth: Arc<str>, shared: Arc<ProxyShared>) {
-    let (header, buffered) = match time::timeout(IO_TIMEOUT, read_request_header(&mut client)).await
-    {
-        Ok(Ok(result)) => result,
-        _ => return,
-    };
+    let (header, buffered) =
+        match time::timeout(PRE_AUTH_HEADER_TIMEOUT, read_request_header(&mut client)).await {
+            Ok(Ok(result)) => result,
+            _ => return,
+        };
     let Ok(header_text) = std::str::from_utf8(&header) else {
         reject_client(&mut client, 400, "Bad Request").await;
         return;
@@ -541,7 +552,9 @@ async fn handle_client(mut client: TcpStream, expected_auth: Arc<str>, shared: A
         .filter(|(name, _)| name.eq_ignore_ascii_case("proxy-authorization"))
         .map(|(_, value)| value.trim())
         .collect();
-    if auth_values.len() != 1 || auth_values[0] != expected_auth.as_ref() {
+    if auth_values.len() != 1
+        || !constant_time_eq(auth_values[0].as_bytes(), expected_auth.as_bytes())
+    {
         reject_client(&mut client, 407, "Proxy Authentication Required").await;
         return;
     }
@@ -551,16 +564,18 @@ async fn handle_client(mut client: TcpStream, expected_auth: Arc<str>, shared: A
             reject_client(&mut client, 400, "Bad CONNECT Target").await;
             return;
         };
-        let Some(addresses) = vet_destination(&host, port, is_literal_loopback, &shared).await
-        else {
-            reject_client(&mut client, 403, "Destination Blocked").await;
-            return;
+        let addresses = match vet_destination(&host, port, is_literal_loopback, &shared).await {
+            Ok(addresses) => addresses,
+            Err(error) => {
+                reject_destination(&mut client, error).await;
+                return;
+            }
         };
         let (mut upstream, tunnel_leftover) = match shared.upstream.as_ref() {
             None => match connect_addresses(addresses).await {
-                Some(stream) => (stream, Vec::new()),
-                None => {
-                    reject_client(&mut client, 403, "Destination Blocked").await;
+                Ok(stream) => (stream, Vec::new()),
+                Err(error) => {
+                    reject_connect_failure(&mut client, error).await;
                     return;
                 }
             },
@@ -624,16 +639,26 @@ async fn handle_client(mut client: TcpStream, expected_auth: Arc<str>, shared: A
         return;
     };
     let literal_loopback = super::host_is_loopback(&url_host);
-    let Some(addresses) = vet_destination(&host, port, literal_loopback, &shared).await else {
-        reject_client(&mut client, 403, "Destination Blocked").await;
-        return;
+    let addresses = match vet_destination(&host, port, literal_loopback, &shared).await {
+        Ok(addresses) => addresses,
+        Err(error) => {
+            reject_destination(&mut client, error).await;
+            return;
+        }
     };
     let absolute_form = shared.upstream.is_some();
+    // Framing is validated before any upstream connection is opened.
+    let Some((forwarded, body_mode, expect_continue)) =
+        super::build_forwarded_request(&method, &version, &url, &headers, absolute_form)
+    else {
+        reject_client(&mut client, 400, "Unsupported HTTP Request").await;
+        return;
+    };
     let mut upstream = match shared.upstream.as_ref() {
         None => match connect_addresses(addresses).await {
-            Some(stream) => stream,
-            None => {
-                reject_client(&mut client, 403, "Destination Blocked").await;
+            Ok(stream) => stream,
+            Err(error) => {
+                reject_connect_failure(&mut client, error).await;
                 return;
             }
         },
@@ -644,12 +669,6 @@ async fn handle_client(mut client: TcpStream, expected_auth: Arc<str>, shared: A
                 return;
             }
         },
-    };
-    let Some((forwarded, body_mode, expect_continue)) =
-        super::build_forwarded_request(&method, &version, &url, &headers, absolute_form)
-    else {
-        reject_client(&mut client, 400, "Unsupported HTTP Request").await;
-        return;
     };
     if !matches!(
         time::timeout(IO_TIMEOUT, upstream.write_all(&forwarded)).await,
@@ -676,6 +695,15 @@ async fn handle_client(mut client: TcpStream, expected_auth: Arc<str>, shared: A
         }
         HttpBodyMode::Chunked => copy_chunked_body(&mut client, &mut upstream, &buffered).await,
     };
+    if !shared.is_cancelled()
+        && copied
+            .as_ref()
+            .is_err_and(|error| error.kind() == io::ErrorKind::InvalidInput)
+    {
+        // Only a malformed chunk trailer is answered; other body errors close.
+        reject_client(&mut client, 400, "Bad Request").await;
+        return;
+    }
     if copied.is_err() || shared.is_cancelled() {
         return;
     }
@@ -705,9 +733,16 @@ async fn read_request_header(stream: &mut TcpStream) -> io::Result<(Vec<u8>, Vec
                 "proxy header too large",
             ));
         }
+        // A terminator can straddle the previous read by up to three bytes, so
+        // only the new bytes and that overlap are searched.
+        let previous_len = bytes.len();
         bytes.extend_from_slice(&chunk[..count]);
-        if let Some(index) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            let split = index + 4;
+        let search_start = previous_len.saturating_sub(3);
+        if let Some(offset) = bytes[search_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let split = search_start + offset + 4;
             return Ok((bytes[..split].to_vec(), bytes[split..].to_vec()));
         }
     }
@@ -716,6 +751,23 @@ async fn read_request_header(stream: &mut TcpStream) -> io::Result<(Vec<u8>, Vec
 async fn reject_client(stream: &mut TcpStream, code: u16, reason: &str) {
     write_rejection(stream, code, reason).await;
     drain_rejected_client(stream).await;
+}
+
+/// Policy refusals are 403. Resolution failures are 502. A cancelled proxy
+/// answers nothing, since the client is being torn down.
+async fn reject_destination(stream: &mut TcpStream, error: DestinationError) {
+    match error {
+        DestinationError::Refused => reject_client(stream, 403, "Destination Blocked").await,
+        DestinationError::ResolveFailed => reject_client(stream, 502, "Bad Gateway").await,
+        DestinationError::Cancelled => {}
+    }
+}
+
+async fn reject_connect_failure(stream: &mut TcpStream, error: ConnectError) {
+    match error {
+        ConnectError::TimedOut => reject_client(stream, 504, "Gateway Timeout").await,
+        ConnectError::Failed => reject_client(stream, 502, "Bad Gateway").await,
+    }
 }
 
 async fn write_rejection(stream: &mut TcpStream, code: u16, reason: &str) {
@@ -774,10 +826,12 @@ async fn vet_destination(
     port: u16,
     allow_literal_loopback: bool,
     shared: &ProxyShared,
-) -> Option<Vec<SocketAddr>> {
+) -> Result<Vec<SocketAddr>, DestinationError> {
     let addresses = time::timeout(DNS_RESOLUTION_TIMEOUT, resolve_destination(host, port))
         .await
-        .ok()??;
+        .ok()
+        .flatten()
+        .ok_or(DestinationError::ResolveFailed)?;
     let allowed = !addresses.is_empty()
         && addresses.iter().all(|address| {
             is_public_ip(address.ip())
@@ -785,11 +839,17 @@ async fn vet_destination(
                     && super::e2e_allows_literal_loopback(host, address.ip()))
         });
     #[cfg(feature = "e2e")]
-    super::record_proxy_decision("connection", host, &addresses, allowed);
-    if !allowed || shared.is_cancelled() {
-        return None;
+    super::e2e::record_proxy_decision("connection", host, &addresses, allowed);
+    if shared.is_cancelled() {
+        return Err(DestinationError::Cancelled);
     }
-    Some(addresses)
+    if addresses.is_empty() {
+        return Err(DestinationError::ResolveFailed);
+    }
+    if !allowed {
+        return Err(DestinationError::Refused);
+    }
+    Ok(addresses)
 }
 
 async fn resolve_destination(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
@@ -797,7 +857,7 @@ async fn resolve_destination(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
         return Some(vec![SocketAddr::new(ip, port)]);
     }
     #[cfg(feature = "e2e")]
-    if let Some(ip) = super::e2e_proxy_dns_override(host) {
+    if let Some(ip) = super::e2e::e2e_proxy_dns_override(host) {
         return Some(vec![SocketAddr::new(ip, port)]);
     }
 
@@ -812,20 +872,26 @@ async fn resolve_destination(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     answer.ok().flatten()
 }
 
-async fn connect_addresses(addresses: Vec<SocketAddr>) -> Option<TcpStream> {
+async fn connect_addresses(addresses: Vec<SocketAddr>) -> Result<TcpStream, ConnectError> {
     let deadline = Instant::now() + CONNECT_TOTAL_TIMEOUT;
+    let mut timed_out = false;
     for address in super::interleave_address_families(addresses) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
+            timed_out = true;
             break;
         }
-        if let Ok(Ok(stream)) =
-            time::timeout(remaining.min(CONNECT_TIMEOUT), TcpStream::connect(address)).await
-        {
-            return Some(stream);
+        match time::timeout(remaining.min(CONNECT_TIMEOUT), TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(_)) => {}
+            Err(_) => timed_out = true,
         }
     }
-    None
+    Err(if timed_out {
+        ConnectError::TimedOut
+    } else {
+        ConnectError::Failed
+    })
 }
 
 /// Connects to the user's upstream proxy without applying public-IP policy to
@@ -837,7 +903,7 @@ async fn connect_to_upstream_proxy(proxy: &UpstreamProxy) -> Option<TcpStream> {
     )
     .await
     .ok()??;
-    connect_addresses(addresses).await
+    connect_addresses(addresses).await.ok()
 }
 
 async fn connect_via_upstream(
@@ -996,6 +1062,7 @@ async fn copy_chunked_body(
         position: 0,
     };
     let mut total = 0u64;
+    let mut trailer_bytes = 0usize;
     loop {
         let line = reader.read_crlf_line().await?;
         let line_without_crlf = line
@@ -1006,8 +1073,16 @@ async fn copy_chunked_body(
             .next()
             .unwrap_or_default();
         let size_text = std::str::from_utf8(size_text)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
-        let size = u64::from_str_radix(size_text.trim(), 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?
+            .trim_matches(|c: char| c == ' ' || c == '\t');
+        // Only hex digits form a size, so a sign or prefix is refused.
+        if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid chunk size",
+            ));
+        }
+        let size = u64::from_str_radix(size_text, 16)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
         if size > MAX_HTTP_REQUEST_BODY_BYTES.saturating_sub(total) {
             return Err(io::Error::new(
@@ -1015,12 +1090,30 @@ async fn copy_chunked_body(
                 "HTTP request body exceeds the configured limit",
             ));
         }
-        time::timeout(IO_TIMEOUT, upstream.write_all(&line))
-            .await
-            .map_err(|_| io_timeout_error())??;
+        // The chunk extension (if any) is dropped, so the forwarded size line is canonical.
+        let canonical_size_line = format!("{size:x}\r\n");
+        time::timeout(
+            IO_TIMEOUT,
+            upstream.write_all(canonical_size_line.as_bytes()),
+        )
+        .await
+        .map_err(|_| io_timeout_error())??;
         if size == 0 {
             loop {
                 let trailer = reader.read_crlf_line().await?;
+                trailer_bytes += trailer.len();
+                if trailer_bytes > MAX_PROXY_HEADER_BYTES {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "chunk trailers exceed the header limit",
+                    ));
+                }
+                if trailer != b"\r\n" && !is_valid_trailer_line(&trailer) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid chunk trailer",
+                    ));
+                }
                 time::timeout(IO_TIMEOUT, upstream.write_all(&trailer))
                     .await
                     .map_err(|_| io_timeout_error())??;
@@ -1194,473 +1287,7 @@ async fn relay_bidirectional(
         }
     };
     #[cfg(feature = "e2e")]
-    let relay_loop = count_bare_wakeups(relay_loop, Arc::clone(&activity), Arc::clone(&shared));
+    let relay_loop =
+        e2e_async::count_bare_wakeups(relay_loop, Arc::clone(&activity), Arc::clone(&shared));
     relay_loop.await
-}
-
-/// E2E only: counts each poll of a tunnel's relay that found no I/O since the
-/// previous poll, was not an idle close, and was not a cancellation. The first
-/// poll is the start of the tunnel, not a wake.
-#[cfg(feature = "e2e")]
-fn count_bare_wakeups<F: std::future::Future>(
-    inner: F,
-    activity: Arc<Activity>,
-    shared: Arc<ProxyShared>,
-) -> impl std::future::Future<Output = F::Output> {
-    let mut inner = Box::pin(inner);
-    let mut polls = 0u64;
-    let mut seen_records = 0u64;
-    std::future::poll_fn(move |cx| {
-        let records = activity.records.load(Ordering::Acquire);
-        let bare = polls > 0
-            && records == seen_records
-            && activity.deadline() > Instant::now()
-            && !shared.is_cancelled();
-        if bare {
-            shared.metrics.idle_wakeups.fetch_add(1, Ordering::AcqRel);
-        }
-        polls += 1;
-        seen_records = records;
-        std::future::Future::poll(inner.as_mut(), cx)
-    })
-}
-
-#[cfg(feature = "e2e")]
-struct CapacityClients {
-    active: Vec<StdTcpStream>,
-    pending: Vec<StdTcpStream>,
-}
-
-#[cfg(feature = "e2e")]
-pub(super) fn e2e_capacity_probe() -> Result<serde_json::Value, String> {
-    static RESULT: OnceLock<Result<serde_json::Value, String>> = OnceLock::new();
-    RESULT.get_or_init(run_e2e_capacity_probe).clone()
-}
-
-#[cfg(feature = "e2e")]
-fn run_e2e_capacity_probe() -> Result<serde_json::Value, String> {
-    let (cancel_sender, cancel_receiver) = watch::channel(false);
-    let guard = NetworkSecurityGuard::start_with_cancel_signal(cancel_receiver.clone(), "")?;
-    let metrics = Arc::clone(&guard.shared.metrics);
-    let origin = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(|error| format!("could not bind async proxy origin: {error}"))?;
-    origin
-        .set_nonblocking(true)
-        .map_err(|error| format!("could not configure async proxy origin: {error}"))?;
-    let origin_port = origin
-        .local_addr()
-        .map_err(|error| format!("could not inspect async proxy origin: {error}"))?
-        .port();
-    let (origin_count_sender, origin_count_receiver) = mpsc::sync_channel(1);
-    let (origin_release_sender, origin_release_receiver) = mpsc::sync_channel(1);
-    let origin_cancellation = cancel_receiver.clone();
-    let origin_thread = std::thread::Builder::new()
-        .name("rosi-e2e-async-proxy-origin".into())
-        .spawn(move || {
-            let mut streams = Vec::with_capacity(MAX_ACTIVE_PROXY_CLIENTS);
-            let deadline = StdInstant::now() + Duration::from_secs(20);
-            while streams.len() < MAX_ACTIVE_PROXY_CLIENTS
-                && StdInstant::now() < deadline
-                && !*origin_cancellation.borrow()
-            {
-                match origin.accept() {
-                    Ok((stream, _)) => streams.push(stream),
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break,
-                }
-            }
-            let accepted = streams.len();
-            let _ = origin_count_sender.send(accepted);
-            let _ = origin_release_receiver.recv_timeout(Duration::from_secs(10));
-            let mut closed = 0usize;
-            for mut stream in streams {
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut byte = [0u8; 1];
-                match stream.read(&mut byte) {
-                    Ok(0) | Err(_) => closed += 1,
-                    Ok(_) => {}
-                }
-            }
-            (accepted, closed)
-        })
-        .map_err(|error| format!("could not start async proxy origin: {error}"))?;
-
-    let capacity_phase = run_capacity_phase(&guard, origin_port, origin_count_receiver);
-    let cancellation_started = StdInstant::now();
-    cancel_sender.send_replace(true);
-    let cancellation_drained =
-        wait_for_proxy_metrics(&metrics, Duration::from_secs(5), |snapshot| {
-            snapshot.active_connections == 0
-                && snapshot.active_tunnels == 0
-                && snapshot.pending_admissions == 0
-        });
-    let after_cancel = metrics.snapshot();
-    drop(guard);
-    let _ = origin_release_sender.send(());
-    let origin_result = origin_thread
-        .join()
-        .map_err(|_| "async proxy E2E origin thread panicked".to_owned());
-    let (capacity, clients) = capacity_phase?;
-    let (origin_accepted, origin_closed) = origin_result?;
-    let closed_clients = clients
-        .active
-        .into_iter()
-        .chain(clients.pending)
-        .filter(|mut stream| {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-            let mut byte = [0u8; 1];
-            socket_closed(stream.read(&mut byte))
-        })
-        .count();
-    if !cancellation_drained {
-        return Err(format!(
-            "operation cancellation did not drain proxy tasks: active={} tunnels={} pending={}",
-            after_cancel.active_connections,
-            after_cancel.active_tunnels,
-            after_cancel.pending_admissions
-        ));
-    }
-    if closed_clients != MAX_ACTIVE_PROXY_CLIENTS + MAX_PENDING_PROXY_CLIENTS {
-        return Err(format!(
-            "operation cancellation closed {closed_clients} client sockets; expected {}",
-            MAX_ACTIVE_PROXY_CLIENTS + MAX_PENDING_PROXY_CLIENTS
-        ));
-    }
-    if origin_accepted != MAX_ACTIVE_PROXY_CLIENTS || origin_closed != MAX_ACTIVE_PROXY_CLIENTS {
-        return Err(format!(
-            "operation cancellation closed {origin_closed}/{origin_accepted} origin sockets; expected {}",
-            MAX_ACTIVE_PROXY_CLIENTS
-        ));
-    }
-
-    let cancellation_elapsed_ms = cancellation_started.elapsed().as_millis();
-    let drop = e2e_guard_drop_probe()?;
-    let idle = e2e_idle_wakeup_probe()?;
-    Ok(serde_json::json!({
-        "capacity": capacity,
-        "idle": idle,
-        "cancellation": {
-            "activeConnectionsAfterCancel": after_cancel.active_connections,
-            "activeTunnelsAfterCancel": after_cancel.active_tunnels,
-            "pendingAdmissionsAfterCancel": after_cancel.pending_admissions,
-            "closedClientSockets": closed_clients,
-            "expectedClientSockets": MAX_ACTIVE_PROXY_CLIENTS + MAX_PENDING_PROXY_CLIENTS,
-            "closedOriginSockets": origin_closed,
-            "expectedOriginSockets": MAX_ACTIVE_PROXY_CLIENTS,
-            "elapsedMs": cancellation_elapsed_ms,
-        },
-        "drop": drop,
-    }))
-}
-
-#[cfg(feature = "e2e")]
-fn run_capacity_phase(
-    guard: &NetworkSecurityGuard,
-    origin_port: u16,
-    origin_count_receiver: mpsc::Receiver<usize>,
-) -> Result<(serde_json::Value, CapacityClients), String> {
-    let (proxy_address, authorization) = proxy_e2e_credentials(guard.proxy_url())?;
-    let connect_request = format!(
-        "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {authorization}\r\n\r\n"
-    );
-    let mut active = Vec::with_capacity(MAX_ACTIVE_PROXY_CLIENTS);
-    for index in 0..MAX_ACTIVE_PROXY_CLIENTS {
-        let mut client = connect_e2e_client(proxy_address)?;
-        client
-            .write_all(connect_request.as_bytes())
-            .map_err(|error| format!("could not open E2E tunnel {index}: {error}"))?;
-        let (status, _) = read_e2e_response_head(&mut client)?;
-        if status != 200 {
-            return Err(format!(
-                "E2E tunnel {index} received HTTP {status}, expected 200"
-            ));
-        }
-        active.push(client);
-    }
-
-    let origin_accepted = origin_count_receiver
-        .recv_timeout(Duration::from_secs(10))
-        .map_err(|error| format!("async proxy origin did not accept tunnels: {error}"))?;
-    if origin_accepted != MAX_ACTIVE_PROXY_CLIENTS {
-        return Err(format!(
-            "origin accepted {origin_accepted} tunnels, expected {MAX_ACTIVE_PROXY_CLIENTS}"
-        ));
-    }
-    if !wait_for_proxy_metrics(&guard.shared.metrics, Duration::from_secs(5), |snapshot| {
-        snapshot.active_tunnels >= MAX_ACTIVE_PROXY_CLIENTS
-    }) {
-        let snapshot = guard.shared.metrics.snapshot();
-        return Err(format!(
-            "only {} of {} concurrent tunnels became active",
-            snapshot.active_tunnels, MAX_ACTIVE_PROXY_CLIENTS
-        ));
-    }
-    let at_capacity = guard.shared.metrics.snapshot();
-
-    let mut pending = Vec::with_capacity(MAX_PENDING_PROXY_CLIENTS);
-    for index in 0..MAX_PENDING_PROXY_CLIENTS {
-        let mut client = connect_e2e_client(proxy_address)?;
-        client
-            .write_all(connect_request.as_bytes())
-            .map_err(|error| format!("could not queue E2E client {index}: {error}"))?;
-        let expected_pending = index + 1;
-        if !wait_for_proxy_metrics(&guard.shared.metrics, Duration::from_secs(2), |snapshot| {
-            snapshot.pending_admissions >= expected_pending
-        }) {
-            return Err(format!(
-                "pending admission queue stopped at {} of {MAX_PENDING_PROXY_CLIENTS}",
-                guard.shared.metrics.snapshot().pending_admissions
-            ));
-        }
-        pending.push(client);
-    }
-
-    let mut overload = connect_e2e_client(proxy_address)?;
-    overload
-        .write_all(connect_request.as_bytes())
-        .map_err(|error| format!("could not submit overloaded E2E request: {error}"))?;
-    let (overload_status, mut response_tail) = read_e2e_response_head(&mut overload)?;
-    overload
-        .read_to_end(&mut response_tail)
-        .map_err(|error| format!("could not read overload response: {error}"))?;
-    if overload_status != 503 || !String::from_utf8_lossy(&response_tail).contains("Proxy Busy") {
-        return Err(format!(
-            "overload response was HTTP {overload_status} without the bounded Proxy Busy response"
-        ));
-    }
-    let full_queue = guard.shared.metrics.snapshot();
-    if full_queue.pending_admissions != MAX_PENDING_PROXY_CLIENTS
-        || full_queue.peak_pending_admissions != MAX_PENDING_PROXY_CLIENTS
-        || full_queue.overload_rejections == 0
-    {
-        return Err(format!(
-            "overload metrics mismatch: pending={} peak={} rejected={}",
-            full_queue.pending_admissions,
-            full_queue.peak_pending_admissions,
-            full_queue.overload_rejections
-        ));
-    }
-
-    Ok((
-        serde_json::json!({
-            "requestedTunnels": MAX_ACTIVE_PROXY_CLIENTS,
-            "activeLimit": MAX_ACTIVE_PROXY_CLIENTS,
-            "activeAtCapacity": at_capacity.active_tunnels,
-            "peakActiveTunnels": at_capacity.peak_active_tunnels,
-            "peakActiveConnections": at_capacity.peak_active_connections,
-            "pendingLimit": MAX_PENDING_PROXY_CLIENTS,
-            "pendingHighWater": full_queue.peak_pending_admissions,
-            "overloadStatus": overload_status,
-            "overloadRejections": full_queue.overload_rejections,
-        }),
-        CapacityClients { active, pending },
-    ))
-}
-
-#[cfg(feature = "e2e")]
-fn proxy_e2e_credentials(proxy_url: &str) -> Result<(SocketAddr, String), String> {
-    let url = url::Url::parse(proxy_url)
-        .map_err(|error| format!("could not inspect E2E proxy URL: {error}"))?;
-    let host = url.host_str().ok_or("E2E proxy URL has no host")?;
-    let port = url
-        .port_or_known_default()
-        .ok_or("E2E proxy URL has no port")?;
-    let address = format!("{host}:{port}")
-        .parse::<SocketAddr>()
-        .map_err(|error| format!("E2E proxy bind address is invalid: {error}"))?;
-    let password = url.password().ok_or("E2E proxy URL has no token")?;
-    let authorization = super::base64_encode(format!("rosi:{password}").as_bytes());
-    Ok((address, authorization))
-}
-
-#[cfg(feature = "e2e")]
-fn connect_e2e_client(address: SocketAddr) -> Result<StdTcpStream, String> {
-    let stream = StdTcpStream::connect_timeout(&address, Duration::from_secs(3))
-        .map_err(|error| format!("could not connect to E2E proxy: {error}"))?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .map_err(|error| format!("could not configure E2E client timeout: {error}"))?;
-    stream
-        .set_write_timeout(Some(Duration::from_secs(5)))
-        .map_err(|error| format!("could not configure E2E client timeout: {error}"))?;
-    Ok(stream)
-}
-
-#[cfg(feature = "e2e")]
-fn read_e2e_response_head(stream: &mut StdTcpStream) -> Result<(u16, Vec<u8>), String> {
-    let mut bytes = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    loop {
-        if bytes.len() >= 16 * 1024 {
-            return Err("E2E proxy response header exceeded 16 KiB".into());
-        }
-        let count = stream
-            .read(&mut chunk)
-            .map_err(|error| format!("could not read E2E proxy response: {error}"))?;
-        if count == 0 {
-            return Err("E2E proxy closed before completing its response header".into());
-        }
-        bytes.extend_from_slice(&chunk[..count]);
-        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-            let status = std::str::from_utf8(&bytes[..end])
-                .ok()
-                .and_then(|head| head.lines().next())
-                .and_then(|line| line.split_whitespace().nth(1))
-                .and_then(|status| status.parse::<u16>().ok())
-                .ok_or_else(|| "E2E proxy returned an invalid HTTP status line".to_owned())?;
-            let split = end + 4;
-            return Ok((status, bytes[split..].to_vec()));
-        }
-    }
-}
-
-#[cfg(feature = "e2e")]
-fn wait_for_proxy_metrics(
-    metrics: &ProxyMetrics,
-    timeout: Duration,
-    predicate: impl Fn(ProxyMetricsSnapshot) -> bool,
-) -> bool {
-    let deadline = StdInstant::now() + timeout;
-    loop {
-        if predicate(metrics.snapshot()) {
-            return true;
-        }
-        if StdInstant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-}
-
-#[cfg(feature = "e2e")]
-fn e2e_guard_drop_probe() -> Result<serde_json::Value, String> {
-    let guard = NetworkSecurityGuard::start()?;
-    let metrics = Arc::clone(&guard.shared.metrics);
-    let (address, _) = proxy_e2e_credentials(guard.proxy_url())?;
-    let mut client = connect_e2e_client(address)?;
-    if !wait_for_proxy_metrics(&metrics, Duration::from_secs(2), |snapshot| {
-        snapshot.active_connections == 1
-    }) {
-        return Err("drop E2E client was not admitted".into());
-    }
-    let started = StdInstant::now();
-    drop(guard);
-    let active_after_drop = wait_for_proxy_metrics(&metrics, Duration::from_secs(5), |snapshot| {
-        snapshot.active_connections == 0
-    });
-    let _ = client.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut byte = [0u8; 1];
-    let closed_client = socket_closed(client.read(&mut byte));
-    if !active_after_drop || !closed_client {
-        return Err(format!(
-            "guard drop cleanup failed: active={} clientClosed={closed_client}",
-            metrics.snapshot().active_connections
-        ));
-    }
-    Ok(serde_json::json!({
-        "activeConnectionsAfterDrop": metrics.snapshot().active_connections,
-        "closedClientSocket": closed_client,
-        "elapsedMs": started.elapsed().as_millis(),
-    }))
-}
-
-/// Measurement window for the idle check. Shorter than the 60 s in the plan so
-/// the suite stays fast; the tunnel idle deadline is 15 s, so it stays open.
-#[cfg(feature = "e2e")]
-const E2E_IDLE_WINDOW: Duration = Duration::from_secs(5);
-
-/// Holds one CONNECT tunnel open with no traffic for `E2E_IDLE_WINDOW` and
-/// reports the relay wakes counted during that window. A healthy relay has
-/// none: it wakes only for I/O, cancellation, or its idle deadline.
-#[cfg(feature = "e2e")]
-fn e2e_idle_wakeup_probe() -> Result<serde_json::Value, String> {
-    let guard = NetworkSecurityGuard::start()?;
-    let metrics = Arc::clone(&guard.shared.metrics);
-    let origin = StdTcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(|error| format!("could not bind idle origin: {error}"))?;
-    origin
-        .set_nonblocking(true)
-        .map_err(|error| format!("could not configure idle origin: {error}"))?;
-    let origin_port = origin
-        .local_addr()
-        .map_err(|error| format!("could not inspect idle origin: {error}"))?
-        .port();
-    let (release_sender, release_receiver) = mpsc::sync_channel::<()>(1);
-    let origin_thread = std::thread::Builder::new()
-        .name("rosi-e2e-async-proxy-idle-origin".into())
-        .spawn(move || {
-            let deadline = StdInstant::now() + Duration::from_secs(20);
-            let held = loop {
-                match origin.accept() {
-                    Ok((stream, _)) => break Some(stream),
-                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                        if StdInstant::now() >= deadline {
-                            break None;
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                    }
-                    Err(_) => break None,
-                }
-            };
-            let _ = release_receiver.recv_timeout(Duration::from_secs(30));
-            drop(held);
-        })
-        .map_err(|error| format!("could not start idle origin: {error}"))?;
-
-    let (address, authorization) = proxy_e2e_credentials(guard.proxy_url())?;
-    let mut client = connect_e2e_client(address)?;
-    let connect_request = format!(
-        "CONNECT 127.0.0.1:{origin_port} HTTP/1.1\r\nHost: 127.0.0.1:{origin_port}\r\nProxy-Authorization: Basic {authorization}\r\n\r\n"
-    );
-    client
-        .write_all(connect_request.as_bytes())
-        .map_err(|error| format!("could not open idle E2E tunnel: {error}"))?;
-    let (status, _) = read_e2e_response_head(&mut client)?;
-    if status != 200 {
-        return Err(format!(
-            "idle E2E tunnel received HTTP {status}, expected 200"
-        ));
-    }
-    if !wait_for_proxy_metrics(&metrics, Duration::from_secs(5), |snapshot| {
-        snapshot.active_tunnels == 1
-    }) {
-        return Err("idle E2E tunnel did not become active".into());
-    }
-    let baseline = metrics.snapshot().idle_wakeups;
-    std::thread::sleep(E2E_IDLE_WINDOW);
-    let after = metrics.snapshot();
-    let idle_wakeups = after.idle_wakeups.saturating_sub(baseline);
-    if after.active_tunnels != 1 {
-        return Err(format!(
-            "idle E2E tunnel closed during the {}s window (active={})",
-            E2E_IDLE_WINDOW.as_secs(),
-            after.active_tunnels
-        ));
-    }
-    drop(client);
-    drop(guard);
-    let _ = release_sender.send(());
-    origin_thread
-        .join()
-        .map_err(|_| "idle E2E origin thread panicked".to_owned())?;
-    Ok(serde_json::json!({
-        "openTunnels": 1,
-        "windowMs": E2E_IDLE_WINDOW.as_millis(),
-        "activeTunnelsAtWindowEnd": after.active_tunnels,
-        "idleWakeups": idle_wakeups,
-    }))
-}
-
-#[cfg(feature = "e2e")]
-fn socket_closed(result: io::Result<usize>) -> bool {
-    match result {
-        Ok(0) => true,
-        Ok(_) => false,
-        Err(error) => !matches!(
-            error.kind(),
-            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        ),
-    }
 }

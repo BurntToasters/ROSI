@@ -42,7 +42,7 @@ import { fetchFormats } from './engine/formats';
 import { showModal } from './engine/overlays';
 import { formatRelativeTime, revealFileLocation } from './engine/progress';
 import { applyTheme } from './engine/theme';
-import { showToast } from './engine/ui-helpers';
+import { openExternalLink, showToast } from './engine/ui-helpers';
 import { cleanupUpdaterListeners, setupAutoUpdater } from './engine/updater-ui';
 import { launchSetupWizard } from './engine/wizard';
 import { api } from './api';
@@ -73,6 +73,7 @@ function setPrepareForCloseHandler(handler: PrepareForCloseHandler) {
  * that call fails too; its version mirrors CURRENT_SETTINGS_VERSION in
  * `src-tauri/src/constants.rs` because no backend answer exists at that point.
  */
+// Must track CURRENT_SETTINGS_VERSION in src-tauri/src/constants.rs.
 const MINIMAL_SETTINGS_VERSION = 7;
 
 async function settingsAfterLoadFailure(): Promise<{
@@ -98,7 +99,8 @@ async function settingsAfterLoadFailure(): Promise<{
   }
 }
 
-async function initializeRenderer() {
+/** Phase 1: close handshake listener and per-run renderer state. */
+function registerCloseListener(): Array<() => void> {
   const ipcCleanupFunctions: Array<() => void> = (refs.ipcCleanupFunctions = []);
   ipcCleanupFunctions.push(
     api.onPrepareForClose(async (generation) => {
@@ -117,6 +119,11 @@ async function initializeRenderer() {
     })
   );
   refs.pendingManualCompletions = new Map<number, RosiDownloadCompletion>();
+  return ipcCleanupFunctions;
+}
+
+/** Phase 2: load, track and apply the saved settings. */
+async function loadSettings() {
   try {
     settingsStore.settings = (await api.getSettings()) as RosiSettings;
   } catch (error) {
@@ -133,7 +140,10 @@ async function initializeRenderer() {
   }
   settingsStore.settings = trackSettings(settingsStore.settings);
   applyTheme(settingsStore.settings.theme ?? 'system');
+}
 
+/** Phase 3a: show the app version and wire the release notes link. */
+async function applyAppVersion() {
   try {
     const version = await api.getAppVersion();
     const versionLink = document.getElementById('versionLink');
@@ -142,11 +152,14 @@ async function initializeRenderer() {
       versionLink.textContent = `v${version}`;
       versionLink.setAttribute(
         'aria-label',
-        `View release notes for v${version} (opens externally)`
+        `View Release Notes for v${version} (Opens Externally)`
       );
       versionLink.addEventListener('click', (event) => {
         event.preventDefault();
-        void api.openExternal(`https://github.com/BurntToasters/ROSI/releases/tag/v${version}`);
+        void openExternalLink(
+          `https://github.com/BurntToasters/ROSI/releases/tag/v${version}`,
+          'the release notes'
+        );
       });
       // Same rule as is_beta_version in src-tauri/src/updater.rs; the Rust side
       // owns the update policy, this only styles the version label.
@@ -159,11 +172,16 @@ async function initializeRenderer() {
     logError('Could not get app version', e);
     const versionLink = document.getElementById('versionLink');
     if (versionLink) {
-      versionLink.textContent = 'Version unknown';
-      versionLink.setAttribute('aria-label', 'View release notes (opens externally)');
+      // No release to open, so drop the link: plain text, not a focusable "#" anchor.
+      versionLink.removeAttribute('href');
+      versionLink.removeAttribute('aria-label');
+      versionLink.textContent = 'Version Unknown';
     }
   }
+}
 
+/** Phase 3b: hide platform-specific settings. */
+async function applyPlatformUi() {
   try {
     const platform = await api.getAppPlatform();
     const taskbarSetting = document.getElementById('taskbarProgressSetting');
@@ -179,23 +197,16 @@ async function initializeRenderer() {
   } catch (e) {
     logError('Could not resolve app platform for settings UI', e);
   }
+}
+
+/** Phase 3c: detect the Flatpak build and start the auto-updater. */
+async function detectBuildAndStartUpdater() {
   try {
     settingsStore.isFlatpakBuild = (await api.isFlatpak?.()) === true;
   } catch (e) {
     logError('Could not detect the Flatpak build', e);
   }
-  if (settingsStore.isFlatpakBuild) {
-    // The sandbox cannot read browser profiles, so cookies cannot work here.
-    const cookieToggle = document.getElementById('hookBrowserToggle') as HTMLInputElement | null;
-    if (cookieToggle) {
-      cookieToggle.checked = false;
-      cookieToggle.disabled = true;
-      cookieToggle.closest('.toggle-switch')?.classList.add('disabled');
-    }
-    document.getElementById('browserChoiceContainer')?.classList.add('hidden');
-    document.getElementById('browserFlatpakHint')?.classList.remove('hidden');
-  }
-
+  // The Flatpak cookie rule is applied by updateUIFromSettings, so it survives later refreshes.
   if (api.getChannel() !== 'msstore') {
     try {
       setupAutoUpdater(() => flushBeforeRestart('Installing the update'));
@@ -203,15 +214,38 @@ async function initializeRenderer() {
       logError('Failed to setup auto-updater', e);
     }
   }
+}
 
+/**
+ * Rust's answer to a flush that arrives after its close deadline. By then Rust has
+ * already shown its native "Save Still Pending" dialog, so the webview must not add a second one.
+ */
+const EXPIRED_CLOSE_FLUSH_MESSAGE = 'The close request expired before its state flush completed.';
+
+function isExpiredCloseFlush(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes(EXPIRED_CLOSE_FLUSH_MESSAGE);
+}
+
+/** Phase 4: answer the backend close request after flushing settings. */
+function installCloseHandler() {
   setPrepareForCloseHandler(async (generation) => {
     try {
-      const saved = await persistSettings(false, true);
+      const saved = await persistSettings({ immediate: true });
       // A settings file from a newer ROSI is preserved on purpose; it must not
       // keep the app from closing.
-      if (!saved && settingsStore.lastSettingsSaveErrorCode !== 'NEWER_VERSION') return;
+      if (!saved && settingsStore.lastSettingsSaveErrorCode !== 'NEWER_VERSION') {
+        // Say so now. The backend only reports a pending save after its timeout.
+        const detail = settingsStore.lastSettingsSaveErrorMessage;
+        showToast(
+          `Settings could not be saved before closing.${detail ? ` ${detail}` : ''} ROSI will stay open until the save works or you choose to close without saving.`,
+          { type: 'error', duration: 12_000 }
+        );
+        return;
+      }
       await api.notifySettingsFlushed(generation);
     } catch (error) {
+      if (isExpiredCloseFlush(error)) return;
       const detail = error instanceof Error ? error.message : String(error);
       showModal({
         title: 'ROSI Could Not Close Safely',
@@ -221,7 +255,10 @@ async function initializeRenderer() {
       });
     }
   });
+}
 
+/** Phase 5: resolve DOM references and prepare the profile buttons. */
+function resolveDomRefs() {
   refs.consoleToggle = byId<HTMLInputElement>('consoleToggle');
   refs.keepOriginalToggle = byId<HTMLInputElement>('keepOriginalToggle');
   refs.hookBrowserToggle = byId<HTMLInputElement>('hookBrowserToggle');
@@ -254,7 +291,6 @@ async function initializeRenderer() {
   refs.downloadFolderSummary = byId('downloadFolderSummary');
   refs.changeDownloadFolderBtn = byId<HTMLButtonElement>('changeDownloadFolderBtn');
   refs.askDownloadLocationToggle = byId<HTMLInputElement>('askDownloadLocationToggle');
-  refs.downloadOutputSummary = byId('downloadOutputSummary');
   refs.notificationsToggle = byId<HTMLInputElement>('notificationsToggle');
   refs.taskbarProgressToggle = byId<HTMLInputElement>('taskbarProgressToggle');
   refs.checkUpdatesOnStartupToggle = byId<HTMLInputElement>('checkUpdatesOnStartupToggle');
@@ -317,7 +353,10 @@ async function initializeRenderer() {
     ['audio', profileAudioBtn],
     ['custom', profileCustomBtn],
   ] as const;
+}
 
+/** Phase 6: apply the loaded settings to the controls. */
+function applySettingsToControls() {
   try {
     updateUIFromSettings();
   } catch (e) {
@@ -331,7 +370,10 @@ async function initializeRenderer() {
     }
   };
   syncDockFromSettings();
+}
 
+/** Phase 7: bind feature controls and backend events. */
+function bindFeatureControls(ipcCleanupFunctions: Array<() => void>) {
   // Sidebar controls
   bindAppShell();
 
@@ -384,12 +426,16 @@ async function initializeRenderer() {
     });
     cleanupUpdaterListeners();
   });
+}
 
+/** Phase 8: first-run wizard, or the regular startup checks. */
+function startWizardOrStartupChecks() {
   if (settingsStore.settings.firstLaunch) {
     launchSetupWizard(
       settingsStore.settings,
       applyTheme,
-      persistSettings,
+      // The wizard's dependency keeps its (silent, immediate) shape.
+      (_silent, immediate) => persistSettings({ immediate }),
       (outcome) => {
         updateUIFromSettings();
         if (!outcome.denoReviewed) {
@@ -414,11 +460,28 @@ async function initializeRenderer() {
     void checkUpdatesOnStartup();
     setTimeout(maybeShowSupportModal, 1500);
   }
+}
 
+/** Phase 9: overlay and keyboard bindings that follow the wizard launch. */
+function bindOverlaysAndShortcuts() {
   bindLicensesOverlay();
   bindLicensesExternalLinks();
 
   bindKeyboardShortcuts();
+}
+
+async function initializeRenderer() {
+  const ipcCleanupFunctions = registerCloseListener();
+  await loadSettings();
+  await applyAppVersion();
+  await applyPlatformUi();
+  await detectBuildAndStartUpdater();
+  installCloseHandler();
+  resolveDomRefs();
+  applySettingsToControls();
+  bindFeatureControls(ipcCleanupFunctions);
+  startWizardOrStartupChecks();
+  bindOverlaysAndShortcuts();
 }
 
 document.addEventListener('DOMContentLoaded', () => {

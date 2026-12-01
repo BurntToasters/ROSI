@@ -47,7 +47,7 @@ s.downloadFolder = "/tmp/downloads";
 s.advancedOptions = true;
 let downloadArgs;
 const previewCalls = [];
-let resolvePreview;
+let cancelVideoInfoCalls = 0;
 const ok = (data) => Promise.resolve({ ok: true, data });
 const previewResolutions = new Map();
 const api = new Proxy(
@@ -66,6 +66,9 @@ const api = new Proxy(
       return new Promise((r) => {
         previewResolutions.set(url, r);
       });
+    },
+    cancelVideoInfo: () => {
+      cancelVideoInfoCalls += 1;
     },
     downloadVideo: (a) => {
       downloadArgs = a;
@@ -94,32 +97,57 @@ const load = require("./load-renderer.cjs").createRendererLoader(
 for (const m of ["ui", "downloads", "queue", "settings", "updates", "dock"])
   load("modules/" + m + ".ts");
 load("rosiEngine.ts");
-const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const { previewController } = load("engine/preview-controller.ts");
+const { until, within } = require("./wait.cjs");
 (async () => {
-  await wait(120);
-  await w.__ROSI_RENDERER_STARTUP_READY__;
+  await within(
+    w.__ROSI_RENDERER_STARTUP_READY__,
+    "the renderer did not finish starting",
+  );
 
   const input = w.document.getElementById("url");
   input.value = "https://example.com/a";
   input.dispatchEvent(new w.Event("input", { bubbles: true }));
-  await wait(550);
+  await until(
+    () => previewCalls.includes("https://example.com/a"),
+    "the preview for A was not requested",
+  );
   input.value = "https://example.com/b";
   input.dispatchEvent(new w.Event("input", { bubbles: true }));
-  await wait(550);
-  previewResolutions.get("https://example.com/a")?.({
-    ok: true,
-    data: { title: "A", url: "https://example.com/a" },
-  });
-  await wait(50);
+  // Changing the URL cancels A's lookup and does not park B behind it. B's
+  // debounce fires and its lookup is requested while A has not settled.
+  await until(
+    () => previewCalls.includes("https://example.com/b"),
+    "the preview for B waited behind the in-flight preview for A",
+  );
+  const cancelCallsAtBRequest = cancelVideoInfoCalls;
+  const parkedBehindA = previewController.pendingPreviewUrl;
   previewResolutions.get("https://example.com/b")?.({
     ok: true,
     data: { title: "B", url: "https://example.com/b" },
   });
-  await wait(100);
+  await until(
+    () =>
+      w.document.getElementById("preview-title").textContent === "B" &&
+      !w.document.getElementById("previewBtn").classList.contains("loading"),
+    "the preview for B was not shown",
+  );
+  // A settles late. Its reply is stale and must not overwrite B's preview or
+  // clear B's loading state.
+  previewResolutions.get("https://example.com/a")?.({
+    ok: true,
+    data: { title: "A", url: "https://example.com/a" },
+  });
+  // A stale reply has no state to poll for, so one turn lets it run.
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
   console.log(
     JSON.stringify(
       {
         previewCalls,
+        cancelVideoInfoCalls,
+        cancelCallsAtBRequest,
+        parkedBehindA,
         input: input.value,
         previewVisible: w.document
           .getElementById("preview-card")

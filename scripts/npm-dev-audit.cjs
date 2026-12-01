@@ -6,18 +6,49 @@ const path = require("node:path");
 const { npmInvocation } = require("./npm-cli.cjs");
 const { spawnSync } = require("node:child_process");
 
-const REVIEW_EXPIRES = "2026-12-01";
+const REVIEW_EXPIRES = "2026-12-31";
+// Only advisories that npm still reports, on the same package, with every
+// affected node dev-only in the lock, are reviewed. GHSA-GGR8-5VV4-36MX
+// (deepmerge-ts) and GHSA-VFJ7-8CJW-P6XM (braces) were dropped on 2026-11-30:
+// npm no longer reports them.
 const REVIEWED_ADVISORIES = new Map([
-  ["GHSA-GGR8-5VV4-36MX", "deepmerge-ts"],
   ["GHSA-JMR9-QJV8-65GV", "extract-zip"],
   ["GHSA-7PQW-9J4J-H8Q3", "extract-zip"],
   ["GHSA-5C6J-R48X-RMVQ", "serialize-javascript"],
   ["GHSA-QJ8W-GFJ5-8C6V", "serialize-javascript"],
-  // GHSA-C475-QRG2-PJ4R is fixed through the get-uri-scoped basic-ftp 6.2.1
-  // override in package.json; this version is outside the affected range.
-  ["GHSA-VFJ7-8CJW-P6XM", "braces"],
+  // Reviewed 2026-12-01. They clear only on wdio 10 (blocked by the
+  // @wdio/tauri-service peer range) or a license-checker major downgrade.
+  ["GHSA-M5MM-P8H7-M29V", "serialize-javascript"],
+  ["GHSA-G3HV-75WG-M249", "minimatch"],
+  ["GHSA-C859-JR93-M5J4", "minimatch"],
+  ["GHSA-3G3M-2FJR-6PW4", "glob"],
+  ["GHSA-QXR8-Q827-836C", "glob"],
+  // The basic-ftp advisories (GHSA-C475-QRG2-PJ4R and the two reported on
+  // 2026-12-01) are fixed through the get-uri-scoped basic-ftp 6.2.6 override
+  // in package.json. cross-spawn (GHSA-GHV9-86VM-4V8M) and ws
+  // (GHSA-37G9-W4HG-H9QR) are fixed through the 7.1.0 and 8.23.1 overrides.
 ]);
 const REVIEWED_ADVISORY_RATIONALES = new Map([
+  [
+    "GHSA-M5MM-P8H7-M29V",
+    "serialize-javascript <7.1.3 can leave </script unescaped at the end of a serialized function body. The affected node is reachable only through @wdio/mocha-framework > mocha, which serializes test results between worker processes. Nothing in this repository writes that output into an HTML page.",
+  ],
+  [
+    "GHSA-G3HV-75WG-M249",
+    "minimatch denial of service through a crafted glob pattern. The affected nodes are dev-only (wdio, eslint config loading, license-checker through @npmcli/arborist). Every pattern they receive is a fixed, reviewed path in this repository; none comes from downloaded content or user input.",
+  ],
+  [
+    "GHSA-C859-JR93-M5J4",
+    "minimatch.escape() output can match more or less than its literal input. The affected nodes are dev-only and this repository does not pass untrusted text through minimatch.escape().",
+  ],
+  [
+    "GHSA-3G3M-2FJR-6PW4",
+    "glob can keep walking the filesystem after an AbortSignal cancels it. The affected nodes are dev-only (wdio spec discovery, npm tooling) and walk only this workspace, with no abort-based timeout that a security decision depends on.",
+  ],
+  [
+    "GHSA-QXR8-Q827-836C",
+    "glob ignore patterns lack the brace expansion limit. The affected nodes are dev-only and every ignore pattern is a fixed value in this repository's configuration.",
+  ],
   [
     "GHSA-VFJ7-8CJW-P6XM",
     "The advisory affects braces <=3.0.3; npm reports no patched release. The affected node is node_modules/braces, reachable only through @wdio/mocha-framework > mocha > chokidar in this development-only toolchain. Exploitation requires a deeply nested brace pattern; this repository's suite uses fixed, reviewed spec paths and never derives globs from downloaded content or user input. Re-review by 2026-12-01 or sooner when a patched compatible release appears.",
@@ -101,12 +132,16 @@ function evaluateAudit(report, lock, now = new Date()) {
       const actualPackage = String(
         item.advisory?.name || item.packageName || "",
       );
-      if (!expectedPackage) {
-        unreviewed.set(item.id, actualPackage || name);
-        continue;
-      }
-      if (actualPackage !== expectedPackage) {
-        unreviewed.set(item.id, actualPackage || "unknown package");
+      if (!expectedPackage || actualPackage !== expectedPackage) {
+        const packageName = actualPackage || name;
+        const firstSighting = !unreviewed.has(item.id);
+        unreviewed.set(item.id, packageName);
+        // A production-reachable node is already an error above.
+        if (provenDevOnly && firstSighting) {
+          errors.push(
+            `${name}: unreviewed advisory ${item.id} (${packageName}) has no entry in REVIEWED_ADVISORIES; review it or fix the dependency chain`,
+          );
+        }
         continue;
       }
       reviewed.set(item.id, expectedPackage);

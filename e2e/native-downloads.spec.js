@@ -8,6 +8,7 @@ import path from "node:path";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "./helpers/app-bridge.js";
 import { readListFile } from "./helpers/persisted.js";
+import { startQueueWhenRunnerExits } from "./helpers/ui.js";
 
 const env = process.env;
 const downloads = env.ROSI_E2E_DOWNLOADS;
@@ -163,7 +164,11 @@ async function waitForNoStaging(timeout = 10_000) {
 function guardTempRoots() {
   return [
     ...(process.platform === "win32"
-      ? [path.join(dataDirectory, "media-tools")]
+      ? [
+          // Shared per-run launchers; the old roaming root stays for leftovers.
+          path.join(dataDirectory, "local", "media-tools"),
+          path.join(dataDirectory, "media-tools"),
+        ]
       : []),
     os.tmpdir(),
     env.TMPDIR,
@@ -257,18 +262,52 @@ async function terminateProbeTree(child) {
   });
 }
 
+// Windows stores the canonical path with a verbatim (\\?\) prefix.
+function normalizeToolPath(value) {
+  const plain = String(value ?? "").replace(/^\\\\\?\\/, "");
+  let resolved = path.resolve(plain);
+  try {
+    // Expands short (8.3) names the way the app's canonical path does.
+    resolved = fs.realpathSync.native(resolved).replace(/^\\\\\?\\/, "");
+  } catch {
+    // A missing file keeps its resolved path and fails the comparison.
+  }
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+// A launcher may be shared for the whole run, so an existing one counts when
+// its config names the FFmpeg this download uses.
+function usesDownloadFfmpeg(launcher) {
+  const expected = env.ROSI_ROUND2_NATIVE_FFMPEG_WRAPPER;
+  return (
+    Boolean(expected) &&
+    normalizeToolPath(launcher.config.ffmpeg) === normalizeToolPath(expected)
+  );
+}
+
+// Gap between launcher directory scans while the app creates its alias.
+const LAUNCHER_POLL_INTERVAL_MS = 50;
+
 async function probeAppCreatedFfmpegAlias(existingLaunchers) {
   const existingKeys = new Set(existingLaunchers.map(guardLauncherKey));
   const deadline = Date.now() + 10_000;
   let observedLaunchers = [];
   let launcher;
+  let launcherSource;
   while (Date.now() < deadline) {
     observedLaunchers = listGuardLaunchers();
     launcher = observedLaunchers.find(
       (candidate) => !existingKeys.has(guardLauncherKey(candidate)),
     );
+    launcherSource = "new";
+    if (!launcher) {
+      launcher = observedLaunchers.find(usesDownloadFfmpeg);
+      launcherSource = "reused";
+    }
     if (launcher) break;
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) =>
+      setTimeout(resolve, LAUNCHER_POLL_INTERVAL_MS),
+    );
   }
   if (!launcher) {
     return {
@@ -291,6 +330,7 @@ async function probeAppCreatedFfmpegAlias(existingLaunchers) {
       aliasRoots: guardTempRoots(),
       aliasDirectory: launcher.directory,
       launcherConfigPath: launcher.configPath,
+      launcherSource,
       configuredFfmpeg: launcher.config.ffmpeg,
       aliasOwnedByApp,
       invariantPassed: false,
@@ -324,6 +364,7 @@ async function probeAppCreatedFfmpegAlias(existingLaunchers) {
   return {
     aliasDirectory: launcher.directory,
     launcherConfigPath: launcher.configPath,
+    launcherSource,
     configuredFfmpeg: launcher.config.ffmpeg,
     configuredFfprobe: launcher.config.ffprobe,
     aliasInvocationArgv0,
@@ -446,7 +487,7 @@ describe("ROSI round 2 native repairs", () => {
       (item) => item.url === retryUrl,
     );
     assert.ok(queueItem, "Retry fixture was not added to the queue");
-    assert.equal((await api("startQueue")).ok, true);
+    await startQueueWhenRunnerExits("The retry fixture run did not start");
     await browser.waitUntil(
       async () =>
         (await api("getQueue")).find((item) => item.id === queueItem.id)
@@ -459,7 +500,7 @@ describe("ROSI round 2 native repairs", () => {
     );
     await waitForNoStaging();
     assert.equal((await api("retryQueueItem", queueItem.id)).ok, true);
-    assert.equal((await api("startQueue")).ok, true);
+    await startQueueWhenRunnerExits("The queue retry did not start");
     await browser.waitUntil(
       async () =>
         (await api("getQueue")).find((item) => item.id === queueItem.id)
@@ -553,7 +594,8 @@ describe("ROSI round 2 native repairs", () => {
         skipped: true,
         skipReason:
           "The POSIX FFmpeg gate wrapper used to replace a source during conversion is unavailable on Windows.",
-        invariantPassed: true,
+        // A skipped record proves nothing, so it does not report a pass.
+        invariantPassed: null,
       });
     } else {
       const replacementUrl = `${mediaUrl}/replace-source.mp4?round2-replacement=1`;
@@ -623,8 +665,11 @@ describe("ROSI round 2 native repairs", () => {
 
     const deno = await probeDeno();
     record("deno-version-probe", deno);
+    // A skipped probe (Windows: POSIX fixture) reports null and proves nothing.
     assert.equal(
-      deno.invariantPassed,
+      deno.skipped === true
+        ? deno.invariantPassed === null
+        : deno.invariantPassed,
       true,
       "Deno detection accepted a broken executable or rejected a valid one",
     );
@@ -767,7 +812,8 @@ describe("ROSI round 2 native repairs", () => {
       skipped: true,
       skipReason:
         "This suite does not force a real app helper leader to exit while a descendant keeps an inherited pipe open.",
-      invariantPassed: true,
+      // Unproven, so no pass: a skipped record reports null.
+      invariantPassed: null,
     });
   });
 });
@@ -779,7 +825,8 @@ async function probeDeno() {
       skipped: true,
       skipReason:
         "The isolated executable fixture currently uses a POSIX script.",
-      invariantPassed: true,
+      // A skipped record proves nothing, so it does not report a pass.
+      invariantPassed: null,
     };
   }
   const denoPath = env.ROSI_ROUND2_NATIVE_DENO;

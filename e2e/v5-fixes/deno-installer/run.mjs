@@ -13,19 +13,24 @@ import {
   e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
+import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
+import { spawnSyncTree } from "../../../scripts/e2e/process-tree.js";
 
 const SPEC_NAME = "deno-installer";
 const SPEC_FILE = `e2e/v5-fixes/${SPEC_NAME}/${SPEC_NAME}.spec.js`;
 const hash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
+// The gate sets ROSI_E2E_ARTIFACT_DIR and ROSI_E2E_BINARY; standalone runs use
+// the defaults.
 const artifactRoot = path.join(
-  REPO_ROOT,
-  "e2e",
-  "artifacts",
-  "v5-fixes-deno-installer",
+  path.resolve(
+    REPO_ROOT,
+    process.env.ROSI_E2E_ARTIFACT_DIR ??
+      path.join(REPO_ROOT, "e2e", "artifacts", "v5-fixes-deno-installer"),
+  ),
   stamp,
 );
-const binary = e2eBinaryPath();
+const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
 const buildStamp = e2eStampPath();
 if (
   !fs.existsSync(binary) ||
@@ -60,7 +65,7 @@ const startedAt = new Date().toISOString();
 // specDir/report.json; the runner folds that into the top-level report.
 function runSpec(profile, env, specDir) {
   fs.mkdirSync(specDir, { recursive: true });
-  const result = spawnSync(
+  const result = spawnSyncTree(
     process.execPath,
     [
       path.join(REPO_ROOT, "node_modules", "@wdio", "cli", "bin", "wdio.js"),
@@ -95,9 +100,17 @@ function runSpec(profile, env, specDir) {
       fs.readFileSync(path.join(specDir, "report.json"), "utf8"),
     ).checks;
   } catch {}
+  // A skipped check reports null; the gate decides whether the skip is allowed.
   const allPassed =
     checks.length > 0 &&
-    checks.every((check) => check.invariantPassed === true);
+    checks.every(
+      (check) =>
+        check.invariantPassed === true ||
+        (check.skipped === true &&
+          check.invariantPassed === null &&
+          typeof check.reason === "string" &&
+          check.reason.trim() !== ""),
+    );
   return {
     name: SPEC_NAME,
     spec: SPEC_FILE,
@@ -146,12 +159,16 @@ try {
     specDir,
   );
 } finally {
-  fs.rmSync(profile.profileDir, { recursive: true, force: true });
+  cleanupProfile(profile.profileDir);
 }
 
 const body = {
   suite: "v5-fixes-deno-installer",
   schemaVersion: 1,
+  commit: gitCommit(),
+  version: JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  ).version,
   startedAt,
   finishedAt: new Date().toISOString(),
   platform: process.platform,

@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { browser } from "@wdio/globals";
-import { api, waitForAppReady } from "../helpers/app-bridge.js";
+import { api, waitFor, waitForAppReady } from "../helpers/ui.js";
 
 const directory = process.env.ROSI_AUDIT_DIRECTORY;
 const downloads = process.env.ROSI_AUDIT_DOWNLOADS;
@@ -14,7 +14,9 @@ const securityOnly = process.env.ROSI_AUDIT_SECURITY_ONLY === "1";
 const uiOnly = process.env.ROSI_AUDIT_UI_ONLY === "1";
 const terminationOnly = process.env.ROSI_AUDIT_TERMINATION_ONLY === "1";
 const hash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
-const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// The app's cancel path escalates to a kill; survivors after this long are a
+// defect. Waits for "no process left" end early and never run longer.
+const TERMINATION_GRACE_MS = 6500;
 function record(name, details) {
   observations.push({ name, ...details });
   fs.writeFileSync(
@@ -48,6 +50,62 @@ async function download(url, overrides = {}, oldId) {
   assert.equal(response.ok, true, JSON.stringify(response));
   return activity(url, oldId);
 }
+/** Wait for a Node-side condition; false on timeout so the caller records it. */
+async function settles(check, timeout, message) {
+  try {
+    await browser.waitUntil(check, {
+      timeout,
+      interval: 100,
+      timeoutMsg: message,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+// A start admitted before the cancel can still spawn yt-dlp after the first
+// empty listing, and nothing marks the last possible spawn. So "none left"
+// means the listing stays empty this long. Returns every process seen in it.
+const ABSENCE_HOLD_MS = 2_000;
+async function processesDuringHold(list) {
+  const seen = new Map();
+  const end = Date.now() + ABSENCE_HOLD_MS;
+  do {
+    for (const entry of list()) seen.set(entry.pid, entry);
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < end);
+  return [...seen.values()];
+}
+/** Wait until the renderer has no settings save queued or in flight. */
+function waitForSettingsSavesIdle(message) {
+  return waitFor(
+    () => {
+      const store = window.__ROSI_E2E__.modules.settings.settingsStore;
+      return (
+        !store.settingsSaveInFlight &&
+        store.settingsSaveWaiters.length === 0 &&
+        !store.persistDebounceTimer
+      );
+    },
+    message,
+    15_000,
+  );
+}
+/** Wait until no CSS transition is running, so computed styles are final. */
+function waitForTransitionsDone(message) {
+  return waitFor(
+    () =>
+      !document
+        .getAnimations()
+        .some(
+          (animation) =>
+            animation instanceof CSSTransition &&
+            animation.playState === "running",
+        ),
+    message,
+    10_000,
+  );
+}
 function files() {
   return fs
     .readdirSync(downloads)
@@ -74,6 +132,123 @@ function processes(marker) {
       pid: Number(line.trim().split(/\s+/)[0]),
       command: line.trim(),
     }));
+}
+
+// Rendered UI invariants. Each is computed from the samples the diagnostics
+// collect, so the observation carries its own verdict (see failure-modes.md,
+// items 15-21).
+const UI_THEMES = ["dark", "light", "purple"];
+const UI_GEOMETRY = [
+  "main-content",
+  "download-section",
+  "download-card",
+  "dock",
+];
+/** Splits a computed box-shadow list into layers with their colour alpha. */
+function shadowLayers(value) {
+  if (value === "none") return [];
+  const layers = [];
+  let depth = 0;
+  let current = "";
+  for (const char of value) {
+    if (char === "(") depth += 1;
+    else if (char === ")") depth -= 1;
+    if (char === "," && depth === 0) {
+      layers.push(current);
+      current = "";
+    } else current += char;
+  }
+  layers.push(current);
+  return layers.map((text) => {
+    const color = text.match(/rgba?\([^)]*\)|transparent/)?.[0] ?? "";
+    const channels = color.match(/[\d.]+/g)?.map(Number) ?? [];
+    const alpha =
+      color === "transparent" ? 0 : channels.length === 4 ? channels[3] : 1;
+    const lengths = [...text.matchAll(/(-?\d*\.?\d+)px/g)].map((match) =>
+      Number(match[1]),
+    );
+    return {
+      layer: text.trim(),
+      alpha,
+      visible: alpha > 0 && lengths.some((length) => length !== 0),
+    };
+  });
+}
+/** Sub-results for one sample. Focus is not gated: see failure-modes.md, item 21. */
+function sampleInvariants(sample) {
+  const flat = sample.flat === "true";
+  const geometry = sample.geometry;
+  // The recorded element is the id or the full class list, so match a token.
+  const named = (node, name) => node.element.split(/\s+/).includes(name);
+  const mainContent = geometry.find((node) => named(node, "main-content"));
+  const visibleLayers = shadowLayers(sample.downloadShadow).filter(
+    (layer) => layer.visible,
+  ).length;
+  return {
+    theme: sample.theme,
+    flat,
+    geometryPresent: UI_GEOMETRY.every((name) =>
+      geometry.some((node) => named(node, name)),
+    ),
+    geometryVisible: geometry.every(
+      (node) =>
+        node.display !== "none" &&
+        node.visibility === "visible" &&
+        Number(node.opacity) > 0 &&
+        node.width > 0 &&
+        node.height > 0,
+    ),
+    geometryWithinViewport: geometry.every(
+      (node) =>
+        node.x >= 0 &&
+        node.y >= 0 &&
+        node.x + node.width <= sample.innerWidth &&
+        node.y + node.height <= sample.innerHeight,
+    ),
+    mainContentWithinViewport:
+      mainContent !== undefined &&
+      mainContent.y + mainContent.height <= sample.innerHeight,
+    downloadEnabled: sample.downloadDisabled === false,
+    downloadVisibleShadowLayers: visibleLayers,
+    ...(flat
+      ? { flatShadowAbsent: visibleLayers === 0 }
+      : { raisedShadowPresent: visibleLayers > 0 }),
+  };
+}
+/** Aggregate verdict over every sample plus the Activity focus state. */
+function renderedUiInvariants(samples, focus) {
+  const results = samples.map(sampleInvariants);
+  const keys = results.map(
+    (result) => `${result.theme}/${result.flat ? "flat" : "raised"}`,
+  );
+  const expectedKeys = UI_THEMES.flatMap((theme) => [
+    `${theme}/raised`,
+    `${theme}/flat`,
+  ]);
+  const every = (name) => results.every((result) => result[name] === true);
+  const invariants = {
+    sampleCoverage:
+      keys.length === expectedKeys.length &&
+      expectedKeys.every((key) => keys.includes(key)),
+    geometryPresent: every("geometryPresent"),
+    geometryVisible: every("geometryVisible"),
+    geometryWithinViewport: every("geometryWithinViewport"),
+    mainContentWithinViewport: every("mainContentWithinViewport"),
+    downloadEnabled: every("downloadEnabled"),
+    flatShadowAbsent: results
+      .filter((result) => result.flat)
+      .every((result) => result.flatShadowAbsent === true),
+    raisedShadowPresent: results
+      .filter((result) => !result.flat)
+      .every((result) => result.raisedShadowPresent === true),
+    activityFocusVisible:
+      focus.buttonFocused === true && Number(focus.opacity) > 0,
+  };
+  return {
+    invariants,
+    sampleResults: results,
+    invariantPassed: Object.values(invariants).every((value) => value === true),
+  };
 }
 
 (securityOnly || uiOnly || terminationOnly ? describe.skip : describe)(
@@ -119,7 +294,7 @@ function processes(marker) {
         () => browser.execute(() => window.auditSaveCalls.length >= 2),
         { timeout: 10_000 },
       );
-      await pause(500);
+      await waitForSettingsSavesIdle("settings saves never settled");
       const saved = await api("getSettings");
       const state = await browser.execute(() => ({
         calls: window.auditSaveCalls,
@@ -240,7 +415,7 @@ function processes(marker) {
             theme,
             flat,
           );
-          await pause(350);
+          await waitForTransitionsDone("control transitions never finished");
           samples.push(
             await browser.execute(() => {
               const button = document.getElementById("downloadBtn");
@@ -271,7 +446,7 @@ function processes(marker) {
           .querySelector("#history-list .history-item-actions button")
           .focus();
       });
-      await pause(500);
+      await waitForTransitionsDone("activity focus transitions never finished");
       const focus = await browser.execute(() => {
         const button = document.querySelector(
           "#history-list .history-item-actions button",
@@ -324,11 +499,19 @@ function processes(marker) {
         media,
         downloads,
       );
-      await pause(600);
+      await browser.waitUntil(() => processes(marker).length > 0, {
+        timeout: 15_000,
+        interval: 100,
+        timeoutMsg: "no yt-dlp process appeared for the concurrent starts",
+      });
       const before = processes(marker);
       await api("cancelDownload");
-      await pause(6500);
-      const after = processes(marker);
+      await settles(
+        () => processes(marker).length === 0,
+        TERMINATION_GRACE_MS,
+        "yt-dlp processes survived the cancel",
+      );
+      const after = await processesDuringHold(() => processes(marker));
       record("concurrent-start-cancel", {
         starts: JSON.parse(outcomes),
         processesBefore: before,
@@ -360,11 +543,29 @@ function processes(marker) {
             );
         }
       }, media);
-      await pause(1500);
+      await browser.waitUntil(() => processes(marker).length > 0, {
+        timeout: 15_000,
+        interval: 100,
+        timeoutMsg: "no yt-dlp process appeared for the preview requests",
+      });
       const before = processes(marker);
       await api("cancelVideoInfo");
-      await pause(6500);
-      const after = processes(marker);
+      await settles(
+        () => processes(marker).length === 0,
+        TERMINATION_GRACE_MS,
+        "yt-dlp preview processes survived the cancel",
+      );
+      // Every preview request settles once cancelled; a request still pending
+      // could spawn after the hold.
+      await browser.waitUntil(
+        () => browser.execute(() => window.auditPreviewResults.length === 10),
+        {
+          timeout: TERMINATION_GRACE_MS,
+          interval: 100,
+          timeoutMsg: "not every preview request settled after the cancel",
+        },
+      );
+      const after = await processesDuringHold(() => processes(marker));
       record("concurrent-preview-cancel", {
         processesBefore: before,
         processesAfter: after,
@@ -403,7 +604,22 @@ function processes(marker) {
       const child = JSON.parse(fs.readFileSync(ready, "utf8"));
       try {
         await api("cancelDownload");
-        await pause(6500);
+        await settles(
+          () => {
+            const alive = spawnSync(
+              "ps",
+              ["-p", String(child.pid), "-o", "pid=,stat=,command="],
+              { encoding: "utf8" },
+            );
+            return (
+              alive.status !== 0 ||
+              !alive.stdout.includes(helper) ||
+              /^\s*\d+\s+Z/.test(alive.stdout)
+            );
+          },
+          TERMINATION_GRACE_MS,
+          "descendant survived the cancel",
+        );
         const listing = spawnSync(
           "ps",
           ["-p", String(child.pid), "-o", "pid=,stat=,command="],
@@ -436,7 +652,18 @@ function processes(marker) {
             process.kill(child.pid, "SIGKILL");
           } catch {}
         }
-        await pause(500);
+        await settles(
+          () => {
+            const left = spawnSync(
+              "ps",
+              ["-p", String(child.pid), "-o", "command="],
+              { encoding: "utf8" },
+            );
+            return left.status !== 0 || !left.stdout.includes(helper);
+          },
+          5_000,
+          "descendant outlived SIGKILL",
+        );
       }
     });
   },
@@ -453,29 +680,47 @@ function processes(marker) {
         { encoding: "utf8" },
       );
       assert.equal(activated.status, 0, activated.stdout + activated.stderr);
+      // Focus is recorded below; a window that never takes it is evidence.
+      await settles(
+        () => browser.execute(() => document.hasFocus()),
+        5_000,
+        "window did not take focus after activation",
+      );
     }
-    await pause(2000);
     await download(`${media}/a.mp4`);
     const samples = [];
     for (const theme of ["dark", "light", "purple"]) {
       for (const flat of [false, true]) {
         await browser.execute(
-          (name, enabled) => {
+          (name, enabled, url) => {
             const select = document.getElementById("themeSelect");
             select.value = name;
             select.dispatchEvent(new Event("change", { bubbles: true }));
             const toggle = document.getElementById("flatUiToggle");
             toggle.checked = enabled;
             toggle.dispatchEvent(new Event("change", { bubbles: true }));
-            document.getElementById("url").value = "";
+            // A valid URL enables the Download button. A disabled button has
+            // box-shadow none by design, so the shadow check needs it enabled.
+            document.getElementById("url").value = url;
             document
               .getElementById("url")
               .dispatchEvent(new Event("input", { bubbles: true }));
           },
           theme,
           flat,
+          `${media}/a.mp4`,
         );
-        await pause(2000);
+        // Not gated here: a button that stays disabled fails downloadEnabled.
+        await settles(
+          () =>
+            browser.execute(
+              () => !document.getElementById("downloadBtn").disabled,
+            ),
+          5_000,
+          "download button stayed disabled for a valid URL",
+        );
+        await waitForSettingsSavesIdle("theme and flat UI saves never settled");
+        await waitForTransitionsDone("theme transitions never finished");
         samples.push(
           await browser.execute(() => {
             const button = document.getElementById("downloadBtn");
@@ -508,6 +753,9 @@ function processes(marker) {
               addShadow: getComputedStyle(
                 document.getElementById("addToQueueBtn"),
               ).boxShadow,
+              downloadShadow: style.boxShadow,
+              innerWidth: window.innerWidth,
+              innerHeight: window.innerHeight,
               downloadDisabled: button.disabled,
               ariaDisabled: button.getAttribute("aria-disabled"),
               classes: button.className,
@@ -527,7 +775,7 @@ function processes(marker) {
         .querySelector("#history-list .history-item-actions button")
         .focus();
     });
-    await pause(500);
+    await waitForTransitionsDone("activity focus transitions never finished");
     const focus = await browser.execute(() => {
       const button = document.querySelector(
         "#history-list .history-item-actions button",
@@ -540,7 +788,11 @@ function processes(marker) {
         opacity: getComputedStyle(button).opacity,
       };
     });
-    record("rendered-ui-diagnostics", { samples, focus });
+    record("rendered-ui-diagnostics", {
+      samples,
+      focus,
+      ...renderedUiInvariants(samples, focus),
+    });
     await browser.saveScreenshot(
       path.join(directory, "actual-settings-controls.png"),
     );

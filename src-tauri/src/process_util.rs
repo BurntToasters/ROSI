@@ -217,6 +217,14 @@ pub fn command<P: AsRef<OsStr>>(
     }
     #[cfg(unix)]
     {
+        // Release builds use `panic = "abort"`, so a ROSI abort skips every
+        // cleanup path. Windows is covered by the kill-on-close job. Linux
+        // direct children also get PR_SET_PDEATHSIG, set in `spawn` on the
+        // process-lifetime `rosi-spawner` thread (PDEATHSIG tracks the forking
+        // thread). It does not reach grandchildren such as yt-dlp's own
+        // FFmpeg, and macOS has none. So `spawn` registers every child process
+        // group with `process_watchdog`, which signals the registered groups
+        // after ROSI dies.
         use std::os::unix::process::CommandExt;
         if new_group {
             command.process_group(0);
@@ -228,7 +236,21 @@ pub fn command<P: AsRef<OsStr>>(
 struct ManagedState {
     status: Option<std::process::ExitStatus>,
     terminating: bool,
-    owned_group_survivors: bool,
+    /// True while this child's process group is registered with the watchdog.
+    #[cfg(unix)]
+    watchdog_registered: bool,
+}
+
+#[cfg(unix)]
+impl ManagedState {
+    /// Removes the group from the watchdog once. Call it only while the group
+    /// leader is still unreaped or has just been reaped, so its PGID cannot be
+    /// reused by an unrelated process before the watchdog forgets it.
+    fn unregister_watchdog(&mut self, pgid: u32) {
+        if std::mem::take(&mut self.watchdog_registered) {
+            watchdog_unregister(pgid);
+        }
+    }
 }
 
 /// Shared child handle with a short polling gate around reaping. Tree
@@ -317,17 +339,21 @@ fn assign_windows_job(pid: u32) -> std::io::Result<WindowsJob> {
 
     // CommandExt::creation_flags starts the primary thread suspended, so the
     // process cannot spawn descendants before it joins this owned job.
+    // NtResumeProcess is an undocumented ntdll export. It returns an NTSTATUS
+    // and does not set the thread's last error, so the status is reported.
     #[link(name = "ntdll")]
     extern "system" {
         fn NtResumeProcess(process_handle: HANDLE) -> i32;
     }
-    let resumed = unsafe { NtResumeProcess(process) } >= 0;
-    let resume_error = (!resumed).then(std::io::Error::last_os_error);
+    let status = unsafe { NtResumeProcess(process) };
     unsafe {
         CloseHandle(process);
     }
-    if let Some(error) = resume_error {
-        return Err(error);
+    if status < 0 {
+        return Err(std::io::Error::other(format!(
+            "NtResumeProcess failed with NTSTATUS 0x{:08X}",
+            status as u32
+        )));
     }
     Ok(owned_job)
 }
@@ -373,13 +399,7 @@ impl ManagedChild {
         loop {
             let mut state = self.state();
             if let Some(status) = state.status.as_ref() {
-                let status = *status;
-                let clean_group = state.owned_group_survivors;
-                drop(state);
-                if clean_group {
-                    terminate_tree(self);
-                }
-                return Ok(Some(status));
+                return Ok(Some(*status));
             }
             // Keep cancellation responsive while retaining exclusive control
             // of the small interval in which SharedChild may reap the leader.
@@ -395,6 +415,8 @@ impl ManagedChild {
                     // Once the leader has exited, any remaining group member
                     // is an orphaned helper and must not outlive the operation.
                     signal_group(self.child.id(), libc::SIGKILL);
+                    // The group is dead and its leader still pins the PGID.
+                    state.unregister_watchdog(self.child.id());
                 }
                 Some(self.child.wait()?)
             } else {
@@ -405,7 +427,6 @@ impl ManagedChild {
             if let Some(status) = status {
                 #[cfg(windows)]
                 self.job.terminate();
-                state.owned_group_survivors = false;
                 state.status = Some(status);
                 state.terminating = false;
                 return Ok(Some(status));
@@ -416,6 +437,11 @@ impl ManagedChild {
             drop(state);
             if cfg!(unix) {
                 std::thread::sleep(poll);
+            } else {
+                // The Windows poll already waited on the process. A short
+                // pause lets other lock users (such as `terminate_tree`) in;
+                // without it this loop can retake the unfair lock every time.
+                std::thread::sleep(Duration::from_millis(1));
             }
         }
     }
@@ -451,7 +477,121 @@ fn child_exit_observed(pid: u32) -> std::io::Result<bool> {
     }
 }
 
+/// One spawn request for the `rosi-spawner` thread. The sender blocks on
+/// `reply` until the spawner has finished with `command`.
+#[cfg(target_os = "linux")]
+struct SpawnJob {
+    command: *mut Command,
+    reply: mpsc::Sender<std::io::Result<SharedChild>>,
+}
+
+// SAFETY: `spawn_child` sends a job and then blocks on its reply, so the
+// `&mut Command` behind `command` stays valid and is used by only the spawner
+// until it sends the reply. The pointer is never used after that reply.
+#[cfg(target_os = "linux")]
+unsafe impl Send for SpawnJob {}
+
+/// Sender to the process-lifetime `rosi-spawner` thread, or None when that
+/// thread could not be started. PDEATHSIG fires when the thread that forked
+/// the child exits, so children must be forked from a thread that lives as
+/// long as ROSI does.
+#[cfg(target_os = "linux")]
+fn spawner() -> Option<&'static mpsc::Sender<SpawnJob>> {
+    static SPAWNER: std::sync::OnceLock<Option<mpsc::Sender<SpawnJob>>> =
+        std::sync::OnceLock::new();
+    SPAWNER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::channel::<SpawnJob>();
+            std::thread::Builder::new()
+                .name("rosi-spawner".into())
+                .spawn(move || {
+                    for job in receiver {
+                        // SAFETY: see `unsafe impl Send for SpawnJob`.
+                        let result = spawn_with_death_signal(unsafe { &mut *job.command });
+                        let _ = job.reply.send(result);
+                    }
+                })
+                .ok()
+                .map(|_| sender)
+        })
+        .as_ref()
+}
+
+/// Forks `command` with PR_SET_PDEATHSIG(SIGKILL) so the child dies with ROSI,
+/// including when ROSI aborts without running its cleanup. Runs on the spawner.
+#[cfg(target_os = "linux")]
+fn spawn_with_death_signal(command: &mut Command) -> std::io::Result<SharedChild> {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: getpid has no preconditions.
+    let parent = unsafe { libc::getpid() };
+    // SAFETY: the hook runs in the forked child before exec and makes only
+    // async-signal-safe calls: prctl, getppid, and building an error from
+    // errno without allocating.
+    unsafe {
+        command.pre_exec(move || {
+            // prctl is variadic and the kernel reads this argument as unsigned long.
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // ROSI may have died before prctl took effect. Then the child was
+            // re-parented and would never receive the signal, so fail the spawn.
+            if libc::getppid() != parent {
+                return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+            }
+            Ok(())
+        });
+    }
+    SharedChild::spawn(command)
+}
+
+/// Logs once that children start without PDEATHSIG. The watchdog still covers
+/// their process groups.
+#[cfg(target_os = "linux")]
+fn warn_without_death_signal(reason: &str) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        crate::logging::warn_deferred(&format!(
+            "Starting helper processes without PR_SET_PDEATHSIG because {reason}; \
+             they rely on the process watchdog if ROSI dies."
+        ));
+    }
+}
+
+/// Spawns through the spawner thread so the child gets PDEATHSIG. If the
+/// spawner cannot be started or has stopped before taking the job, spawns on
+/// the calling thread without the hook.
+#[cfg(target_os = "linux")]
+fn spawn_child(command: &mut Command) -> std::io::Result<SharedChild> {
+    let Some(sender) = spawner() else {
+        warn_without_death_signal("the rosi-spawner thread could not be started");
+        return SharedChild::spawn(command);
+    };
+    let (reply, result) = mpsc::channel();
+    let job = SpawnJob {
+        command: std::ptr::from_mut(&mut *command),
+        reply,
+    };
+    if let Err(mpsc::SendError(_unsent)) = sender.send(job) {
+        // The job was never taken, so `command` is still exclusively ours.
+        warn_without_death_signal("the rosi-spawner thread has stopped");
+        return SharedChild::spawn(command);
+    }
+    // Blocking here keeps `command` borrowed until the spawner replies; see
+    // the SAFETY note on `SpawnJob`. A reply channel closed without a result
+    // means the spawner panicked after taking the job, so the child may
+    // already exist. Report an error rather than spawn a second child.
+    result.recv().unwrap_or_else(|_| {
+        Err(std::io::Error::other(
+            "rosi-spawner stopped before reporting the child process",
+        ))
+    })
+}
+
 pub fn spawn(command: &mut Command) -> std::io::Result<Arc<ManagedChild>> {
+    #[cfg(target_os = "linux")]
+    let child = spawn_child(command)?;
+    #[cfg(not(target_os = "linux"))]
     let child = SharedChild::spawn(command)?;
     #[cfg(windows)]
     let job = match assign_windows_job(child.id()) {
@@ -467,18 +607,63 @@ pub fn spawn(command: &mut Command) -> std::io::Result<Arc<ManagedChild>> {
     #[cfg(unix)]
     let process_group =
         unsafe { libc::getpgid(child.id() as libc::pid_t) == child.id() as libc::pid_t };
+    #[cfg(unix)]
+    if process_group {
+        watchdog_note(crate::process_watchdog::register_group(child.id()));
+    }
     Ok(Arc::new(ManagedChild {
         child,
         state: Mutex::new(ManagedState {
             status: None,
             terminating: false,
-            owned_group_survivors: false,
+            #[cfg(unix)]
+            watchdog_registered: process_group,
         }),
         #[cfg(unix)]
         process_group,
         #[cfg(windows)]
         job,
     }))
+}
+
+/// Logs the first watchdog write failure only. A missing watchdog never stops
+/// or delays a download; helpers just lose the crash protection it adds.
+#[cfg(unix)]
+fn watchdog_note(result: std::io::Result<()>) {
+    static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if let Err(error) = result {
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            crate::logging::warn_deferred(&format!(
+                "The process watchdog is not accepting updates ({error}); \
+                 helper processes may outlive ROSI after a crash."
+            ));
+        }
+    }
+}
+
+#[cfg(unix)]
+fn watchdog_unregister(pgid: u32) {
+    watchdog_note(crate::process_watchdog::unregister_group(pgid));
+}
+
+#[cfg(unix)]
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        let pid = self.child.id();
+        let state = self
+            .state
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !state.watchdog_registered {
+            return;
+        }
+        if state.status.is_none() {
+            // No waiter remains, so the group must not run unattended. The
+            // leader is still unreaped, which keeps the PGID from being reused.
+            signal_group(pid, libc::SIGKILL);
+        }
+        state.unregister_watchdog(pid);
+    }
 }
 
 #[cfg(unix)]
@@ -493,11 +678,17 @@ fn signal_group(pid: u32, signal: i32) -> bool {
 pub fn terminate_tree(child: &Arc<ManagedChild>) {
     #[cfg(unix)]
     let pid = child.id();
+    // A waiter in `wait_timeout` can hold the state lock for most of the time
+    // (Windows mutexes are not fair), so the kill must not wait for that lock.
+    // TerminateJobObject is safe to call concurrently with a wait and does
+    // nothing to an empty job.
+    #[cfg(windows)]
+    child.job.terminate();
     let mut state = child.state();
     if state.terminating {
         return;
     }
-    if state.status.is_some() && !state.owned_group_survivors {
+    if state.status.is_some() {
         return;
     }
     state.terminating = true;
@@ -507,7 +698,7 @@ pub fn terminate_tree(child: &Arc<ManagedChild>) {
             if !signal_group(pid, libc::SIGTERM) {
                 let _ = child.child.kill();
             }
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + crate::process_watchdog::GRACE_PERIOD;
             loop {
                 match child_exit_observed(pid) {
                     Ok(true) => {
@@ -537,9 +728,19 @@ pub fn terminate_tree(child: &Arc<ManagedChild>) {
             }
         } else {
             let _ = unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
-            if matches!(child.child.wait_timeout(Duration::from_secs(5)), Ok(None)) {
+            if matches!(
+                child
+                    .child
+                    .wait_timeout(crate::process_watchdog::GRACE_PERIOD),
+                Ok(None)
+            ) {
                 let _ = child.child.kill();
             }
+        }
+        if child.process_group {
+            // Every branch above has killed the group or the leader, and the
+            // unreaped leader still pins the PGID.
+            state.unregister_watchdog(pid);
         }
         if let Ok(status) = child.child.wait() {
             state.status = Some(status);
@@ -553,38 +754,47 @@ pub fn terminate_tree(child: &Arc<ManagedChild>) {
             state.status = Some(status);
         }
     }
-    state.owned_group_survivors = false;
     state.terminating = false;
 }
 
-fn drain<R: Read + Send + 'static>(reader: Option<R>, limit: usize) -> mpsc::Receiver<String> {
+/// Reads a pipe to its end, keeping at most `limit` bytes. The reply says
+/// whether any bytes were dropped, so a caller never parses a cut buffer.
+fn drain<R: Read + Send + 'static>(
+    reader: Option<R>,
+    limit: usize,
+) -> mpsc::Receiver<(String, bool)> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let Some(mut reader) = reader else {
-            let _ = sender.send(String::new());
+            let _ = sender.send((String::new(), false));
             return;
         };
         let mut kept = Vec::new();
+        let mut truncated = false;
         let mut chunk = [0u8; 8192];
         loop {
             match reader.read(&mut chunk) {
                 Ok(0) | Err(_) => break,
                 Ok(read) => {
                     let room = limit.saturating_sub(kept.len());
+                    truncated |= read > room;
                     kept.extend_from_slice(&chunk[..read.min(room)]);
                 }
             }
         }
-        let _ = sender.send(String::from_utf8_lossy(&kept).into_owned());
+        let _ = sender.send((String::from_utf8_lossy(&kept).into_owned(), truncated));
     });
     receiver
 }
 
-fn receive_drain(receiver: mpsc::Receiver<String>, deadline: std::time::Instant) -> (String, bool) {
+fn receive_drain(
+    receiver: mpsc::Receiver<(String, bool)>,
+    deadline: std::time::Instant,
+) -> ((String, bool), bool) {
     match receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
         Ok(output) => (output, true),
-        Err(mpsc::RecvTimeoutError::Disconnected) => (String::new(), true),
-        Err(mpsc::RecvTimeoutError::Timeout) => (String::new(), false),
+        Err(mpsc::RecvTimeoutError::Disconnected) => ((String::new(), false), true),
+        Err(mpsc::RecvTimeoutError::Timeout) => ((String::new(), false), false),
     }
 }
 
@@ -593,6 +803,9 @@ pub struct Output {
     pub stdout: String,
     pub stderr: String,
     pub timed_out: bool,
+    /// True when stdout was longer than its capture limit; `stdout` then holds
+    /// only the first part of the stream.
+    pub stdout_truncated: bool,
 }
 
 /// Run a command to completion (or timeout), capturing bounded output.
@@ -630,8 +843,8 @@ pub fn wait_with_output(
         }
     };
     let drain_deadline = std::time::Instant::now() + PIPE_DRAIN_TIMEOUT;
-    let (stdout, stdout_drained) = receive_drain(stdout, drain_deadline);
-    let (stderr, stderr_drained) = receive_drain(stderr, drain_deadline);
+    let ((stdout, stdout_truncated), stdout_drained) = receive_drain(stdout, drain_deadline);
+    let ((stderr, _), stderr_drained) = receive_drain(stderr, drain_deadline);
     timed_out |= !stdout_drained || !stderr_drained;
     if let Some(error) = wait_error {
         return Err(error);
@@ -646,6 +859,7 @@ pub fn wait_with_output(
         stdout,
         stderr,
         timed_out,
+        stdout_truncated,
     };
     Ok(output)
 }

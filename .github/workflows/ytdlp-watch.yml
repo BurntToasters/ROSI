@@ -83,6 +83,13 @@ jobs:
           TAG: ${{ steps.latest.outputs.tag }}
         run: node scripts/fetch-ytdlp.cjs --update "$TAG"
 
+      # public/yt-dlp-third-party-licenses.txt is a tracked copy of the license
+      # file the manifest names. Refresh it in the bump commit so the tree stays
+      # clean for --require-clean-proof.
+      - name: Refresh the tracked bundled license copy
+        if: steps.latest.outputs.update == 'true'
+        run: npm run licenses:bundled
+
       - name: Prove the new manifest against upstream binaries
         if: steps.latest.outputs.update == 'true'
         run: |
@@ -102,7 +109,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$BRANCH"
-          git add -A assets src-tauri/tauri.conf.json
+          git add -A assets src-tauri/tauri.conf.json public/yt-dlp-third-party-licenses.txt
           git commit -m "Bump yt-dlp to $TAG"
           git push --force-with-lease origin "$BRANCH"
           body="$RUNNER_TEMP/ytdlp-pr-body.md"

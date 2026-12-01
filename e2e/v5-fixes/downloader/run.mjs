@@ -5,25 +5,37 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
   e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
+import {
+  deterministicBytes,
+  startMediaServer,
+} from "../../helpers/media-server.js";
+import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
+import {
+  killProcessTree,
+  spawnSyncTree,
+} from "../../../scripts/e2e/process-tree.js";
 
 const SPEC_DIR = "./v5-fixes/downloader";
 const hash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 const stamp = `${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`;
+// The gate sets ROSI_E2E_ARTIFACT_DIR and ROSI_E2E_BINARY; standalone runs use
+// the defaults.
 const artifactRoot = path.join(
-  REPO_ROOT,
-  "e2e",
-  "artifacts",
-  "v5-fixes-downloader",
+  path.resolve(
+    REPO_ROOT,
+    process.env.ROSI_E2E_ARTIFACT_DIR ??
+      path.join(REPO_ROOT, "e2e", "artifacts", "v5-fixes-downloader"),
+  ),
   stamp,
 );
-const binary = e2eBinaryPath();
+const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
 const buildStamp = e2eStampPath();
 if (
   !fs.existsSync(binary) ||
@@ -40,10 +52,18 @@ const sourceFiles = [
   "e2e/v5-fixes/downloader/install-fallback.spec.js",
   "e2e/v5-fixes/downloader/orphan-sweep.spec.js",
   "e2e/v5-fixes/downloader/panic-trace.spec.js",
+  "e2e/v5-fixes/downloader/cancel-ownership.spec.js",
+  "e2e/v5-fixes/downloader/long-path.spec.js",
+  "e2e/v5-fixes/downloader/process-watchdog.spec.js",
+  "e2e/v5-fixes/downloader/appimage-sweep.spec.js",
   "e2e/v5-fixes/downloader/failure-modes.md",
   "src-tauri/src/fs_util.rs",
   "src-tauri/src/staging.rs",
   "src-tauri/src/logging.rs",
+  "src-tauri/src/downloader.rs",
+  "src-tauri/src/downloader/publication.rs",
+  "src-tauri/src/downloader/session_owner.rs",
+  "src-tauri/src/queue.rs",
 ];
 fs.mkdirSync(artifactRoot, { recursive: true });
 const sources = sourceFiles.map((source) => {
@@ -60,7 +80,7 @@ const startedAt = new Date().toISOString();
 // specDir/report.json; the runner folds that into the top-level report.
 function runSpec(name, profile, env, specDir) {
   fs.mkdirSync(specDir, { recursive: true });
-  const result = spawnSync(
+  const result = spawnSyncTree(
     process.execPath,
     [
       path.join(REPO_ROOT, "node_modules", "@wdio", "cli", "bin", "wdio.js"),
@@ -256,6 +276,51 @@ function withExFatMount(profile, action) {
   }
 }
 
+// AppImage update roots for the C6 sweep (src-tauri/src/staging.rs). The
+// profile's XDG_CACHE_HOME is absolute, and APPIMAGE and TMPDIR point into
+// the profile, so the sweep never reads or removes anything on the host.
+// Each planted directory is named after the sweep rules: the stale and newest
+// copies are candidates, the others must survive.
+function plantAppImageRoots(profile) {
+  const appimageRoot = path.join(profile.profileDir, "appimage-root");
+  const cacheRoot = path.join(profile.profileDir, "cache");
+  const tempRoot = path.join(profile.profileDir, "tmp");
+  for (const dir of [appimageRoot, cacheRoot, tempRoot]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000);
+  const anHourAgo = new Date(Date.now() - 3_600_000);
+  const manifest = {
+    appImage: path.join(appimageRoot, "ROSI.AppImage"),
+    tempRoot,
+    stale: path.join(appimageRoot, ".tauri-appimage-update-900001-1"),
+    newest: path.join(appimageRoot, ".tauri-appimage-update-900002-1"),
+    unexpected: path.join(cacheRoot, ".tauri-appimage-update-900003-1"),
+    symlink: path.join(cacheRoot, ".tauri-appimage-update-900004-1"),
+    symlinkTarget: path.join(profile.profileDir, "symlink-target"),
+    nonNumeric: path.join(cacheRoot, ".tauri-appimage-update-pid-1"),
+  };
+  fs.mkdirSync(manifest.stale);
+  fs.writeFileSync(path.join(manifest.stale, "current_app.AppImage"), "STALE");
+  fs.lutimesSync(manifest.stale, twoDaysAgo, twoDaysAgo);
+  fs.mkdirSync(manifest.newest);
+  fs.writeFileSync(path.join(manifest.newest, "current_app.AppImage"), "NEWEST");
+  fs.lutimesSync(manifest.newest, anHourAgo, anHourAgo);
+  fs.mkdirSync(manifest.unexpected);
+  fs.writeFileSync(path.join(manifest.unexpected, "next_app.AppImage"), "X");
+  fs.writeFileSync(path.join(manifest.unexpected, "user-notes.txt"), "keep me");
+  fs.lutimesSync(manifest.unexpected, twoDaysAgo, twoDaysAgo);
+  fs.mkdirSync(manifest.symlinkTarget);
+  fs.writeFileSync(path.join(manifest.symlinkTarget, "current_app.AppImage"), "LINKED");
+  fs.symlinkSync(manifest.symlinkTarget, manifest.symlink);
+  fs.mkdirSync(manifest.nonNumeric);
+  fs.writeFileSync(path.join(manifest.nonNumeric, "current_app.AppImage"), "PID");
+  fs.lutimesSync(manifest.nonNumeric, twoDaysAgo, twoDaysAgo);
+  const manifestPath = path.join(profile.profileDir, "appimage-manifest.json");
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  return manifestPath;
+}
+
 const cases = [];
 const skipped = [];
 const runnerProfiles = [];
@@ -320,16 +385,291 @@ try {
   const panicProfile = createE2eProfile();
   runnerProfiles.push(panicProfile);
   cases.push(runSpec("panic-trace", panicProfile, {}, dirFor("panic-trace")));
-} finally {
-  for (const profile of runnerProfiles) {
-    fs.rmSync(profile.profileDir, { recursive: true, force: true });
+
+  const cancelProfile = createE2eProfile();
+  runnerProfiles.push(cancelProfile);
+  cases.push(
+    runSpec("cancel-ownership", cancelProfile, {}, dirFor("cancel-ownership")),
+  );
+
+  const longPathProfile = createE2eProfile();
+  runnerProfiles.push(longPathProfile);
+  cases.push(runSpec("long-path", longPathProfile, {}, dirFor("long-path")));
+
+  // appimage-sweep (C6): Linux only. The sweep is compiled for Linux, so the
+  // case is skipped elsewhere and needs an allowance in e2e/suites.json.
+  if (process.platform === "linux") {
+    const sweepProfile = createE2eProfile();
+    runnerProfiles.push(sweepProfile);
+    const manifestPath = plantAppImageRoots(sweepProfile);
+    cases.push(
+      runSpec(
+        "appimage-sweep",
+        sweepProfile,
+        {
+          ROSI_APPIMAGE_MANIFEST: manifestPath,
+          APPIMAGE: path.join(sweepProfile.profileDir, "appimage-root", "ROSI.AppImage"),
+          TMPDIR: path.join(sweepProfile.profileDir, "tmp"),
+        },
+        dirFor("appimage-sweep"),
+      ),
+    );
+  } else {
+    skipped.push({
+      name: "appimage-sweep",
+      spec: "e2e/v5-fixes/downloader/appimage-sweep.spec.js",
+      status: "skipped",
+      reason: `platform: ${process.platform}; the AppImage backup sweep is compiled for Linux only (src-tauri/src/staging.rs)`,
+    });
   }
+} finally {
+  // cleanupProfile retries and never throws, so a Windows EBUSY cannot stop
+  // the report below from being written.
+  for (const profile of runnerProfiles) cleanupProfile(profile.profileDir);
+}
+
+// process-watchdog (A8): POSIX only. The app is started by a WebDriver spec
+// that begins one slow download and writes a handshake. This runner then
+// SIGKILLs ROSI itself (the parent of the watchdog child), so the watchdog sees
+// its pipe close and must end yt-dlp's process group. Every verdict below is
+// the runner's, read from `ps`; the spec's own result is not used.
+const WATCHDOG_ARG = "--rosi-process-watchdog";
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function processTable() {
+  const result = spawnSync(
+    "ps",
+    ["-axo", "pid=,ppid=,pgid=,stat=,command="],
+    { encoding: "utf8", timeout: 10_000 },
+  );
+  if (result.error || result.status !== 0) {
+    throw new Error(
+      `ps failed: ${result.error?.message ?? result.stderr ?? result.status}`,
+    );
+  }
+  return result.stdout.split("\n").flatMap((line) => {
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/);
+    return match
+      ? [
+          {
+            pid: Number(match[1]),
+            ppid: Number(match[2]),
+            pgid: Number(match[3]),
+            stat: match[4],
+            command: match[5],
+          },
+        ]
+      : [];
+  });
+}
+
+// A zombie has exited and is only waiting to be reaped, so it is not running.
+const isRunning = (row) => !row.stat.startsWith("Z");
+
+async function pollUntil(predicate, timeoutMs, intervalMs = 100) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = predicate();
+    if (value) return value;
+    if (Date.now() > deadline) return null;
+    await sleep(intervalMs);
+  }
+}
+
+async function runWatchdogCase() {
+  const name = "process-watchdog";
+  const specDir = dirFor(name);
+  fs.mkdirSync(specDir, { recursive: true });
+  const profile = createE2eProfile();
+  const bytes = deterministicBytes(2 * 1024 * 1024, "process-watchdog");
+  const server = await startMediaServer({
+    "/watchdog-slow.mp4": { body: bytes, slow: true },
+  });
+  const mediaUrl = `${server.baseUrl}/watchdog-slow.mp4`;
+  const handshakePath = path.join(specDir, "handshake.json");
+  const killDonePath = path.join(specDir, "kill-done");
+  const checks = [];
+  const record = (check, details) => checks.push({ name: check, ...details });
+  let child = null;
+  let wdioOutput = "";
+  let childExit = null;
+  try {
+    child = spawn(
+      process.execPath,
+      [
+        path.join(REPO_ROOT, "node_modules", "@wdio", "cli", "bin", "wdio.js"),
+        "run",
+        path.join(REPO_ROOT, "e2e", "wdio.conf.js"),
+      ],
+      {
+        cwd: REPO_ROOT,
+        // Own process group, so the runner can stop the whole WebDriver tree.
+        detached: true,
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          ...profile.env,
+          ROSI_E2E_BINARY: binary,
+          ROSI_E2E_DOWNLOADS: profile.downloads,
+          ROSI_E2E_XDG_DOWNLOADS: profile.xdgDownloads,
+          ROSI_E2E_PROFILE: profile.profileDir,
+          ROSI_E2E_SPECS: `${SPEC_DIR}/${name}.spec.js`,
+          ROSI_V5_FIX_ARTIFACTS: specDir,
+          ROSI_WATCHDOG_URL: mediaUrl,
+          ROSI_WATCHDOG_HANDSHAKE: handshakePath,
+          ROSI_WATCHDOG_KILL_DONE: killDonePath,
+        },
+      },
+    );
+    child.stdout.on("data", (chunk) => {
+      wdioOutput += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      wdioOutput += chunk;
+    });
+    child.on("exit", (code, signal) => {
+      childExit = { code, signal };
+    });
+
+    const handshakeReady = await pollUntil(
+      () => fs.existsSync(handshakePath),
+      180_000,
+      250,
+    );
+    record("download started under the app", {
+      invariantPassed: handshakeReady === true,
+      sessionId: handshakeReady
+        ? JSON.parse(fs.readFileSync(handshakePath, "utf8")).sessionId
+        : null,
+    });
+    if (!handshakeReady) throw new Error("the spec never started a download");
+
+    // Wait until yt-dlp is downloading: it is a group leader with the URL on
+    // its command line, a child of the ROSI process, and has requested the file.
+    const found = await pollUntil(() => {
+      const table = processTable();
+      const watchdog = table.find(
+        (row) => row.command.includes(WATCHDOG_ARG) && isRunning(row),
+      );
+      const ytdlp = table.find(
+        (row) =>
+          row.command.includes("/watchdog-slow.mp4") &&
+          isRunning(row) &&
+          row.pgid === row.pid,
+      );
+      const requested = server.requests.some(
+        (request) => request.path === "/watchdog-slow.mp4",
+      );
+      return watchdog && ytdlp && requested ? { table, watchdog, ytdlp } : null;
+    }, 120_000);
+    if (!found) {
+      throw new Error(
+        "no yt-dlp process group with a registered watchdog appeared within 120 s",
+      );
+    }
+    const { table, watchdog, ytdlp } = found;
+    const rosi = table.find((row) => row.pid === watchdog.ppid);
+    record("watchdog is a child of the ROSI app", {
+      invariantPassed:
+        rosi !== undefined && rosi.command.includes(binary) && isRunning(rosi),
+      watchdogPid: watchdog.pid,
+      rosiPid: watchdog.ppid,
+    });
+    record("yt-dlp leads its own process group under ROSI", {
+      invariantPassed: ytdlp.ppid === watchdog.ppid && ytdlp.pgid === ytdlp.pid,
+      ytdlpPid: ytdlp.pid,
+      pgid: ytdlp.pgid,
+    });
+    const killedAt = Date.now();
+    process.kill(watchdog.ppid, "SIGKILL");
+    const groupMembers = (rows) =>
+      rows.filter((row) => row.pgid === ytdlp.pgid && isRunning(row));
+    const ended = await pollUntil(
+      () => {
+        const rows = processTable();
+        return groupMembers(rows).length === 0 &&
+          !rows.some((row) => row.pid === watchdog.pid && isRunning(row))
+          ? rows
+          : null;
+      },
+      15_000,
+    );
+    const survivors = groupMembers(ended ?? processTable()).map((row) => ({
+      pid: row.pid,
+      command: row.command.slice(0, 160),
+    }));
+    if (survivors.length > 0) {
+      // Leave nothing running behind the failed check.
+      try {
+        process.kill(-ytdlp.pgid, "SIGKILL");
+      } catch {}
+    }
+    record("SIGKILL to ROSI ends the registered yt-dlp group", {
+      invariantPassed: survivors.length === 0,
+      elapsedMs: Date.now() - killedAt,
+      survivors,
+    });
+    record("watchdog exits after ROSI is gone", {
+      invariantPassed: !processTable().some(
+        (row) => row.pid === watchdog.pid && isRunning(row),
+      ),
+    });
+    record("interrupted download leaves no finished file", {
+      invariantPassed: !fs.existsSync(path.join(profile.downloads, "watchdog-slow.mp4")),
+    });
+    // A finished child's group is unregistered and never signalled later. The
+    // registered set lives only inside the watchdog, so no outside observation
+    // can show it. Recorded as unproven: it is not in `checks`.
+  } catch (error) {
+    record("case ran to completion", {
+      invariantPassed: false,
+      reason: error instanceof Error ? error.message : String(error),
+    });
+  } finally {
+    fs.writeFileSync(killDonePath, "done\n");
+    if (child) {
+      const exited = await pollUntil(() => childExit, 60_000, 250);
+      if (!exited) killProcessTree(child.pid);
+    }
+    await server.close();
+    fs.writeFileSync(path.join(specDir, "wdio.log"), wdioOutput);
+    cleanupProfile(profile.profileDir);
+  }
+  const status =
+    checks.length > 0 && checks.every((check) => check.invariantPassed === true)
+      ? "passed"
+      : "failed";
+  return {
+    name,
+    spec: `e2e/v5-fixes/downloader/${name}.spec.js`,
+    status,
+    exitStatus: childExit?.code ?? null,
+    error: null,
+    checks,
+    artifacts: path.relative(REPO_ROOT, specDir),
+  };
+}
+
+if (process.platform === "win32") {
+  skipped.push({
+    name: "process-watchdog",
+    spec: "e2e/v5-fixes/downloader/process-watchdog.spec.js",
+    status: "skipped",
+    reason:
+      "platform: win32; the process watchdog is POSIX only (src-tauri/src/process_watchdog.rs). Windows children use Job Objects, which this case does not cover",
+  });
+} else {
+  cases.push(await runWatchdogCase());
 }
 
 const allCases = [...cases, ...skipped];
 const body = {
   suite: "v5-fixes-downloader",
   schemaVersion: 1,
+  commit: gitCommit(),
+  version: JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  ).version,
   startedAt,
   finishedAt: new Date().toISOString(),
   platform: process.platform,

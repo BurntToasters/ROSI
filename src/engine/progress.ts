@@ -3,7 +3,7 @@ import { RosiJobProgressEvent, renderStatusText } from './core';
 import { showToast } from './ui-helpers';
 import { api } from '../api';
 
-export { formatBytes } from '../modules/downloads';
+export { formatBytes } from '../modules/format';
 
 export function setProgressPhase(phase: string) {
   const phases = document.querySelectorAll<HTMLElement>('.progress-phase');
@@ -109,7 +109,8 @@ export function updateProgressBar(
     barWrapper.removeAttribute('aria-valuetext');
   }
   if (statusText && statusEl) renderStatusText(statusEl, statusText);
-  if (detailsText && details) details.textContent = detailsText;
+  // An event without details clears the old speed/ETA text.
+  if (details) details.textContent = detailsText ?? '';
 }
 
 export function setProgressIndeterminate(status = 'Processing...') {
@@ -130,6 +131,11 @@ export function setProgressIndeterminate(status = 'Processing...') {
 }
 
 export function applyJobProgress(event: RosiJobProgressEvent) {
+  // The session's own flags plan the phases, so presets, queue items, and
+  // replays are not planned from the settings currently on screen.
+  if (typeof event.expectMerge === 'boolean' && typeof event.expectConvert === 'boolean') {
+    configureProgressPhases(event.expectMerge, event.expectConvert);
+  }
   if (event.phase && event.phase !== 'idle') {
     setProgressPhase(event.phase);
   }
@@ -141,6 +147,14 @@ export function applyJobProgress(event: RosiJobProgressEvent) {
     ? event.overallPercent
     : (event.phasePercent ?? 0);
   updateProgressBar(displayPercent, event.status, event.details ?? null);
+}
+
+/** A failed run keeps the card on screen until its hide timer, so the card says so. */
+export function showProgressFailed(status = 'Download failed') {
+  const statusEl = document.getElementById('progress-status');
+  const bar = document.getElementById('progress-bar') as HTMLElement | null;
+  if (statusEl) renderStatusText(statusEl, status);
+  if (bar) bar.classList.remove('indeterminate', 'active-glow');
 }
 
 export function hideProgressBar() {
@@ -186,11 +200,9 @@ export async function revealFileLocation(filePath: string) {
 
 // Shared with the renderer controller, which updates these while it runs.
 export const downloadState: {
-  isDownloading: unknown;
+  isDownloading: boolean;
   downloadAbort: (() => void) | null;
-  lastDownloadedFilePath: string | null;
 } = {
   isDownloading: false,
   downloadAbort: null,
-  lastDownloadedFilePath: null,
 };

@@ -8,6 +8,8 @@ import {
   e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
+import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
+import { spawnSyncTree } from "../../../scripts/e2e/process-tree.js";
 
 const relativeArtifactRoot = path.join(
   process.env.ROSI_E2E_ARTIFACT_DIR ??
@@ -49,6 +51,7 @@ for (const source of sourceFiles) {
 }
 const patch = spawnSync("git", ["diff", "--binary", "HEAD"], {
   cwd: REPO_ROOT,
+  maxBuffer: 256 * 1024 * 1024,
   encoding: "buffer",
 });
 if (patch.error || patch.status !== 0) {
@@ -58,9 +61,10 @@ if (patch.error || patch.status !== 0) {
 }
 fs.writeFileSync(path.join(artifactRoot, "working-tree.patch"), patch.stdout);
 
+const startedAt = new Date().toISOString();
 const profile = createE2eProfile();
 const resultsDirectory = path.join(artifactRoot, "app");
-const result = spawnSync(
+const result = spawnSyncTree(
   process.execPath,
   [
     path.join(REPO_ROOT, "node_modules", "@wdio", "cli", "bin", "wdio.js"),
@@ -85,6 +89,9 @@ const result = spawnSync(
     maxBuffer: 16 * 1024 * 1024,
   },
 );
+// Removal retries on Windows and never throws, so a locked profile cannot stop
+// the report from being written.
+cleanupProfile(profile.profileDir);
 const launchError = result.error
   ? {
       message: result.error.message,
@@ -104,7 +111,14 @@ try {
 } catch {}
 const body = {
   suite: "v5-fixes-async-proxy",
-  startedAt: new Date().toISOString(),
+  commit: gitCommit(),
+  version: JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  ).version,
+  platform: process.platform,
+  arch: process.arch,
+  startedAt,
+  finishedAt: new Date().toISOString(),
   exitStatus: result.status,
   signal: result.signal ?? null,
   launchError,
@@ -124,12 +138,13 @@ const body = {
 };
 const passed =
   result.status === 0 &&
-  observations.length === 6 &&
+  observations.length === 7 &&
   observations.every((observation) => observation.invariantPassed === true);
+// The self-hash covers `passed`, so the verdict cannot be edited after the run.
+const unsigned = { ...body, passed };
 const report = {
-  ...body,
-  passed,
-  reportSha256: hash(Buffer.from(JSON.stringify(body, null, 2))),
+  ...unsigned,
+  reportSha256: hash(Buffer.from(JSON.stringify(unsigned, null, 2))),
 };
 fs.writeFileSync(
   path.join(artifactRoot, "report.json"),

@@ -1,9 +1,18 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { usesWindowsCmdShell } from "./npm-safe-update.mjs";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
+import { expectedReleaseBranch } from "./release-preflight.js";
+
+const require = createRequire(import.meta.url);
+const {
+  assertReleaseBranchProtection,
+} = require("./release-branch-protection.cjs");
+const { githubApi } = require("./github-cli.cjs");
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -53,8 +62,38 @@ function runNpm(script, extraArgs = [], envOverrides = {}) {
   if (result.status !== 0) process.exit(result.status ?? 1);
 }
 
-export function main(argv = process.argv.slice(2), runner = runNpm) {
+/**
+ * Reads the release branch protection for the version in package.json. Hosted
+ * ci-gate protection is advisory for release:[os], so a weaker or unreadable
+ * protection logs a warning and returns null instead of stopping the release.
+ * Beta is exempt inside assertReleaseBranchProtection. Stable releases read main.
+ */
+export function assertReleaseRunProtection({
+  api = githubApi,
+  version = JSON.parse(fs.readFileSync(resolve(root, "package.json"), "utf8"))
+    .version,
+  env = process.env,
+  log = console,
+} = {}) {
+  const branch = expectedReleaseBranch(String(version ?? ""));
+  try {
+    return assertReleaseBranchProtection(branch, { api, env });
+  } catch (error) {
+    log.warn(
+      `WARNING: ${branch} branch protection was not verified: ${error instanceof Error ? error.message : String(error)} ` +
+        "Continuing; hosted ci-gate does not block release:[os].",
+    );
+    return null;
+  }
+}
+
+export function main(
+  argv = process.argv.slice(2),
+  runner = runNpm,
+  { assertProtection = assertReleaseRunProtection } = {},
+) {
   const { skipCheck, continueScript } = parseReleaseArgs(argv);
+  assertProtection();
   runner("prerelease:prepare");
   runner("workspace:bootstrap");
   runner("test:all", ["--", "--require-clean-proof", "--skip-e2e"]);

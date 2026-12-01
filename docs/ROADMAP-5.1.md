@@ -14,11 +14,41 @@ Check acceptance criteria against evidence from the change that produces it.
 Where a plan adds a dependency, the change must be approved on its own; this
 roadmap does not add one.
 
+## 5.1.0 scope status
+
+This table is the release-scope view. It follows the deferred list in the 5.1.0
+action plan. "In 5.1.0" means the change is in the source tree of this release
+candidate; it does not mean platform proof exists (see
+[IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md)). Nothing here is shipped until
+5.1.0 is released.
+
+| #   | Item                                                   | In 5.1.0                                                                                                | Deferred to                                                                                                                                                        |
+| --- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1   | Split renderer engine into feature modules             | Feature modules in `src/engine/` and `src/engine/bind/`; ES imports (B6)                                | 5.1.x: `initializeRenderer` factory and TS circular-import refactor                                                                                                |
+| 2   | Typed command layer, generated IPC types               | `commands.ts`, generated `ipc-types.ts`, and the bug-driven IPC changes listed in IMPLEMENTATION-5.1.md | 5.1.x: method list of `RosiRendererApi` generated from `commands.ts`; larger TS-to-Rust migrations                                                                 |
+| 3   | Serde enums and typed IPC structs                      | Settings enums (5.0.0-beta.4)                                                                           | 5.1.x / 5.2: typed IPC structs in place of `serde_json::Value`; `SaveSettingsOutcome`, activity partial DTO, playlist URL heuristic, Preset CRUD, `get_app_info()` |
+| 4   | Replace downloader and queue locks with a state thread | Coordinator and session owner (B7); the globals are removed                                             | Full-gate proof at HEAD on every required platform                                                                                                                 |
+| 5   | Async proxy relay on the Tokio runtime                 | Tokio relay in `network_security_async.rs` (256 active, 128 pending)                                    | 5.1.x: `DnsResolverPool` rewrite (blocking threads and 25 ms poll in `network_security.rs`)                                                                        |
+| 6   | Regroup E2E suites by feature                          | `e2e/suites.json`, `--group` selection, and `scenarioGroups` in reports                                 | 5.1.x: rename of the 12 `ui-polish` `*audit*` files; trimming `scripts/test-e2e.js` under 800 lines                                                                |
+| 7   | Centralize user-facing strings                         | Not in 5.1.0                                                                                            | Beyond 5.1                                                                                                                                                         |
+| 8   | macOS sidecar entitlements                             | Not in 5.1.0; `entitlements.sidecar.plist` exists but is not used                                       | 5.1.x / 5.2: pipeline redesign (see ARCHITECTURE.md)                                                                                                               |
+| 9   | Signed yt-dlp-only update channel                      | Not in 5.1.0                                                                                            | Beyond 5.1                                                                                                                                                         |
+| 10  | Dual-key updater support                               | Not in 5.1.0                                                                                            | Beyond 5.1                                                                                                                                                         |
+| 11  | Deno end of life                                       | Not a 5.1.0 change. Deno code remains and is tracked in ARCHITECTURE.md                                 | Replace the Deno pieces when yt-dlp chooses a runtime                                                                                                              |
+| 12  | Flathub or a hosted Flatpak repository                 | Sideloaded Flatpak packaging remains in the required Linux x64 release scope                            | Beyond 5.1 (new hosting); Linux arm64 also beyond 5.1                                                                                                              |
+
+Also deferred from the 5.1.0 plan, and not roadmap items: rebuilding
+`BurntToasters/ffmpeg-static-builds` as a trimmed or shared-library FFmpeg
+(5.1.x / 5.2, see [FFMPEG-SIZE-5.1.md](FFMPEG-SIZE-5.1.md)); the macOS privileged
+root-install redesign (`S-M8`); and Linux `PR_SET_PDEATHSIG` as a verified
+feature. The code in `process_util.rs` already requests PDEATHSIG, but no Linux
+run has proved it.
+
 ## 1. Split the renderer engine into feature modules
 
 **Status (2026-11-07): partial implementation present.** Feature logic lives in
 `src/engine/`, and per-feature event binding in `src/engine/bind/`.
-`src/rosiEngine.ts` is 439 lines and still defines `initializeRenderer`
+`src/rosiEngine.ts` is 502 lines (checked at e0e2a0f plus the working tree) and still defines `initializeRenderer`
 (line 101). No `window.rosiModules` reference remains in `src/`; the modules are
 ES imports (see B6). The extraction is useful existing work, but
 the acceptance criteria below are not all met. No completion is claimed here.
@@ -62,11 +92,10 @@ in E2E builds. The method list is still hand-written, so this item is not done.
 
 **Problem.** The API object (formerly `src/tauri-bridge.ts`, now `src/api.ts`)
 copies the v4 Electron contract onto Tauri. The renderer also depends on IIFE modules
-exposed as window globals. The settings shape is written twice by hand:
-`src-tauri/src/types.rs:59` (`struct Settings`) and the TypeScript copy in
-`src/rosiEngine.ts:39` (`theme: 'system' | 'light' | 'dark' | 'purple'`). They
-can drift without a compile error. Neither `tauri-specta` nor `ts-rs` is in
-`src-tauri/Cargo.toml`.
+exposed as window globals. The settings shape is generated. `src/generated/ipc-types.ts` renders the `Settings` struct (`src-tauri/src/types.rs:133`) through the `ts-rs` test, and the hand
+copy that was in `src/rosiEngine.ts` is gone. `src/engine/theme.ts` still
+hand-types `ThemeName`. `tauri-specta` is not in `src-tauri/Cargo.toml`, and
+`ts-rs` is a dev-dependency only.
 
 **Plan.**
 
@@ -97,11 +126,12 @@ The settings enums are present in `src-tauri/src/types.rs`. `serde_json::Value`
 still appears in backend helpers and command/probe code; no claim is made that
 the old acceptance criteria are complete.
 
-**Problem.** Several settings are free-form strings: `theme`
-(`src-tauri/src/types.rs:61`), `dock_tab` (`:63`), `download_mode` (`:65`),
-`gpu_type` (`:82`), and `update_channel` (`:88`). `src-tauri/src/validation.rs`
-is 1,057 lines and checks them by hand. There are 12 `serde_json::Value` uses in
-`src-tauri/src/`, which bypass the struct types.
+**Problem.** These settings were free-form strings: `theme`, `dock_tab`,
+`download_mode`, `gpu_type`, and `update_channel`. They are typed enums now
+(`src-tauri/src/types.rs:135`, `:137`, `:139`, `:156`, `:163`). Re-measured on
+2026-11-14 (uncommitted tree): `src-tauri/src/validation.rs` is 1,178 lines and
+checks URLs, paths, and command input by hand, and 17 `serde_json::Value` uses
+remain in `src-tauri/src/` across 9 files, which bypass the struct types.
 
 `validation.rs` is the security boundary for URLs, paths, and command input.
 Migration must stay lenient: ROSI 4 and older ROSI 5 settings files can hold
@@ -222,10 +252,13 @@ idle relay still wakes up on its sleep.
 
 **Status (2026-11-07): implemented with residue, see [IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md).**
 `e2e/suites.json`, `--group` selection, and `scenarioGroups` in reports are in
-place. No file name under `e2e/` contains `round`, `audit`, or `repair`. Residue:
+place. Tracked file names under `e2e/` no longer contain `round` or `repair`, but 12
+tracked files in `e2e/v5-fixes/ui-polish/` still contain `audit` (six specs and
+six failure-mode files). Residue:
 
-- No residue in the file layout or suite list: `scripts/test-e2e.js` is 764
-  lines (target < 800), reads `e2e/suites.json` through `scripts/e2e/manifest.js`,
+- File names: the `audit` names in `e2e/v5-fixes/ui-polish/` listed above.
+- `scripts/test-e2e.js` is 828 lines, over its target of under 800. It reads
+  `e2e/suites.json` through `scripts/e2e/manifest.js`,
   and runs the runners from `scripts/e2e/runners/`. Whether the gate still
   produces the same results after the move is not re-proved at HEAD.
 
@@ -375,10 +408,11 @@ release too. [KEY-COMPROMISE.md](KEY-COMPROMISE.md) describes this limit.
 
 **Problem.** yt-dlp uses Deno as its default JavaScript runtime for YouTube.
 Deno is expected to shut down around October 2027, and yt-dlp has not picked a
-replacement. ROSI finds Deno by path in `src-tauri/src/deno.rs:19` to `:48`, and
-no `--js-runtimes` argument is built in `src-tauri/src/`. Deno-specific code is
-spread across `deno.rs`, `process_util.rs`, the startup reminder, and the setup
-wizard in `src/rosiEngine.ts`. See also the "Deno end of life" section of
+replacement. ROSI finds Deno by path in `src-tauri/src/deno.rs:13` to `:48`. `--js-runtimes`
+is built only in the Flatpak, by `js_runtime_args_for` in
+`src-tauri/src/command_builders.rs`, and only when the bundled Node.js is
+runnable. Deno-specific code is spread across `deno.rs`, `process_util.rs`, the
+startup reminder, and the setup wizard in `src/engine/wizard.ts`. See also the "Deno end of life" section of
 [ARCHITECTURE.md](../ARCHITECTURE.md).
 
 **Plan.**
@@ -426,15 +460,32 @@ updater gate requires a manual reinstall for the same reason.
 
 ## Deferred to 5.1.x
 
-These items are not required for 5.1.0. They are planned for 5.1.x and have not
-started. The proof gaps for the accepted milestones are in
+These items are not required for 5.1.0. The 5.1.0 action plan defers them to
+5.1.x or 5.2, and none has started unless a note below says otherwise. The proof
+gaps for the accepted milestones are in
 [IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md).
+
+- **5.1.x / 5.2:** trimmed or shared-library FFmpeg rebuild; larger
+  TS-to-Rust migrations (`get_app_info()`, Preset CRUD,
+  `reset_settings_section()`, OS notifications in Rust, `SaveSettingsOutcome`,
+  activity partial DTO, playlist URL heuristic); `DnsResolverPool` rewrite;
+  macOS `entitlements.sidecar.plist` pipeline redesign, macOS privileged
+  root-install redesign (`S-M8`), and Linux `PR_SET_PDEATHSIG` as a verified
+  feature; `.url-input-container` flex-well rewrite, dead CSS and HTML class
+  sweeps, TS circular-import and `initializeRenderer` factory refactor, renaming
+  the 12 `ui-polish` `*audit*` files, and trimming `scripts/test-e2e.js` under
+  800 lines.
+- **Beyond 5.1:** an independent yt-dlp update channel, updater key rotation,
+  new Flatpak hosting, Linux arm64, and major product features (see
+  IMPLEMENTATION-5.1.md).
 
 ### Open follow-ups from the 5.1 audit plan
 
 These items came from the audit plan that previously lived in `plan.md`. Each
-was checked against source at HEAD `8e32e90`. Items already done in source were
-dropped, and no results from these checks are claimed as passing evidence.
+was checked against source at HEAD `8e32e90`, then at `306ecf5`. HEAD is now
+`e0e2a0f`, so recheck an item against current source before relying on it. Items
+already done in source were dropped, and no results from these checks are
+claimed as passing evidence.
 
 - **Full-gate evidence at HEAD.** Run `npm run test:all -- --require-clean-proof`
   on macOS arm64, Windows x64, Windows arm64, and Linux x64. Each required
@@ -448,12 +499,18 @@ dropped, and no results from these checks are claimed as passing evidence.
   mode the Reset-All modal click and the close-flow scenario in `main.spec.js`
   have failed. Either make background mode reliable, or require
   `ROSI_E2E_FOREGROUND=1` for release evidence and state that in `e2e/README.md`
-  and `docs/RELEASE-STABLE.md`.
-- **ui-polish triage (workstream D0).** The audit recorded 4 of 8 failing
-  assertions in background mode and 5 of 8 in foreground mode on `6f244bd`
-  (`e2e/v5-fixes/ui-polish/ui-polish.spec.js`). Classify each as a spec
-  assumption or a product defect before fixing either. Workstream D1 to D7 depend
-  on that triage and have not been re-verified.
+  and `docs/RELEASE-STABLE.md`. `docs/RELEASE-STABLE.md` now requires the release
+  record to name the window mode that produced the evidence. Choosing between the
+  two options is still open.
+- **ui-polish triage (workstream D0): triage done, one row open.** The audit
+  recorded 4 of 8 failing assertions in background mode and 5 of 8 in foreground
+  mode on `6f244bd`. Each row is classified in
+  `e2e/v5-fixes/ui-polish/failure-modes.md` (the D0 section and the
+  background-mode section after it). Only T4 is open: the first `addToQueue`
+  timeout in `dependent-controls-and-queue-focus`, not yet classified as a spec
+  or product defect. It passed in the 2026-11-13 Windows x64 rerun, so its cause
+  is still unexplained. The ui-polish group passed 10 of 10 spec files on Windows
+  x64 on 2026-11-14 (uncommitted tree).
 - **DNS resolver pool (roadmap item 5 residue).** The DNS pool in
   `network_security.rs` uses blocking threads with a condvar, and
   `resolve_system_dns_with_cancel` checks its reply every 25 ms
@@ -463,13 +520,18 @@ dropped, and no results from these checks are claimed as passing evidence.
   (`MINIMAL_SETTINGS_VERSION` and the object beside it) keeps a hand-written
   settings object used only when `get_default_settings` fails. Keep it as a
   documented fallback or remove it.
-- **Downloader split (workstream B10).** `src-tauri/src/downloader.rs` is 1,676
-  lines, down from 3,207. Conversion, publication, and session ownership already
-  live in `downloader/`. The rest of the split is not a 5.1.0 blocker.
+- **Downloader split (workstream B10).** `src-tauri/src/downloader.rs` is 2,190
+  lines at e0e2a0f plus the working tree (3,207 at the audit, 1,710 on
+  2026-11-14 in an earlier uncommitted tree). Conversion, publication, and
+  session ownership already live in `downloader/`. The rest of the split is not
+  a 5.1.0 blocker and is deferred to 5.1.x.
 
 ### B7: Finish coordinator ownership (roadmap item 4)
 
-**Precondition.** The full gate, `npm run test:all -- --require-clean-proof`,
+**Status: done in source (parts A and B), included in 5.1.0.** Full-gate proof at
+HEAD on every required platform is still outstanding.
+
+**Precondition (historical).** The full gate, `npm run test:all -- --require-clean-proof`,
 must be green on every required platform (macOS 15 and newer, Linux x64,
 Windows x64, and Windows arm64) before this change starts. Today it is green
 only on macOS arm64. Before the port, write failure-mode rows for
@@ -483,15 +545,15 @@ only on macOS arm64. Before the port, write failure-mode rows for
 | --------------------------------------------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `QUEUE`: `OnceLock<Mutex<QueueState>>`, read by `state()` | `queue.rs:42`, `queue.rs:197` | **Done (B7 part A).** Removed. `QueueState` is a local in `coordinator::run`; reads are `Snapshot` and `IsRunning` requests.                                    |
 | `PERSISTENCE` (inside `persistence()`)                    | `queue.rs:188`                | **Kept.** Configuration only: file paths and the writer's channel. Revision state lives on the writer thread, not behind a lock.                                |
-| `WRITER` (inside `writer()`)                              | `queue.rs:328`                | **Kept.** A `OnceLock` holding the writer's channel sender, not shared state.                                                                                   |
+| `WRITER` (inside `writer()`)                              | `queue.rs:326`                | **Kept.** A `OnceLock` holding the writer's channel sender, not shared state.                                                                                   |
 | `ACTIVE`: `Mutex<Option<Session>>`, read by `lock()`      | `downloader.rs` (was `:82`)   | **Done (B7 part B).** Removed. The session lives on the session owner thread (`downloader/session_owner.rs`). Reads and changes are tasks run in arrival order. |
 | `ACTIVE_PRESENT`: `AtomicBool`                            | `downloader.rs` (was `:85`)   | **Done (B7 part B).** Replaced by the owner's read-only `SLOT_OWNER` hint, which `is_busy` and `can_start` read. The install task decides.                      |
 | `STARTUP`: `Mutex<()>`                                    | `downloader.rs` (was `:87`)   | **Done (B7 part B).** Removed. `install` makes the one authoritative check. A same-owner start cancels the occupant by id, awaits it, and retries.              |
 | `EVENT_PUBLISH`: `Mutex<()>`                              | `downloader.rs` (was `:88`)   | **Done (B7 part B).** Removed. The owner runs every event emit in arrival order, so a replaced session's events are dropped.                                    |
-| `COUNTER`: `AtomicU64`                                    | `downloader.rs:94`            | **Kept with reason.** Mints session ids before install, so no owner round trip is needed. It is an atomic counter, not shared state.                            |
+| `COUNTER`: `AtomicU64`                                    | `downloader.rs:81`            | **Kept with reason.** Mints session ids before install, so no owner round trip is needed. It is an atomic counter, not shared state.                            |
 
 The `downloader/conversion.rs` and `downloader/publication.rs` modules declare no
-statics. Test-only statics (`SERIAL` at `downloader.rs:1631`) are excluded.
+statics. Test-only statics (`SERIAL` at `downloader.rs:1658`) are excluded.
 Outside this list: `coordinator.rs` `COORDINATOR` holds a channel sender, not
 state, and `activity.rs` `state()` is outside the queue and downloader scope.
 

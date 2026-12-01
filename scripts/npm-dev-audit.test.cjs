@@ -13,28 +13,28 @@ function lockFor(...nodes) {
 test("reviewed WDIO advisory chains pass only when every node is dev-only", () => {
   const report = {
     vulnerabilities: {
-      "deepmerge-ts": {
-        nodes: ["node_modules/deepmerge-ts"],
+      "extract-zip": {
+        nodes: ["node_modules/extract-zip"],
         via: [
           {
-            name: "deepmerge-ts",
-            url: "https://github.com/advisories/GHSA-ggr8-5vv4-36mx",
+            name: "extract-zip",
+            url: "https://github.com/advisories/GHSA-jmr9-qjv8-65gv",
           },
         ],
       },
-      webdriver: {
-        nodes: ["node_modules/webdriver"],
-        via: ["deepmerge-ts"],
+      "@puppeteer/browsers": {
+        nodes: ["node_modules/@puppeteer/browsers"],
+        via: ["extract-zip"],
       },
     },
   };
   const result = evaluateAudit(
     report,
-    lockFor("node_modules/deepmerge-ts", "node_modules/webdriver"),
+    lockFor("node_modules/extract-zip", "node_modules/@puppeteer/browsers"),
     new Date("2026-09-05T00:00:00Z"),
   );
   assert.deepEqual(result.errors, []);
-  assert.deepEqual(result.reviewed, [["GHSA-GGR8-5VV4-36MX", "deepmerge-ts"]]);
+  assert.deepEqual(result.reviewed, [["GHSA-JMR9-QJV8-65GV", "extract-zip"]]);
   assert.deepEqual(result.unreviewed, []);
 });
 
@@ -77,7 +77,7 @@ test("a reviewed advisory fails if npm can reach a production node", () => {
   assert.match(result.errors.join("\n"), /not proven dev-only/);
 });
 
-test("new proven-dev-only advisories do not block updates", () => {
+test("new proven-dev-only advisories fail until they are reviewed", () => {
   const report = {
     vulnerabilities: {
       mystery: {
@@ -96,7 +96,10 @@ test("new proven-dev-only advisories do not block updates", () => {
     lockFor("node_modules/mystery"),
     new Date("2026-09-05T00:00:00Z"),
   );
-  assert.deepEqual(result.errors, []);
+  assert.match(
+    result.errors.join("\n"),
+    /unreviewed advisory GHSA-2345-6789-CFGH \(mystery\)/,
+  );
   assert.deepEqual(result.unreviewed, [["GHSA-2345-6789-CFGH", "mystery"]]);
 });
 
@@ -117,7 +120,7 @@ test("reviewed exceptions expire without blocking proven-dev-only findings", () 
   const result = evaluateAudit(
     report,
     lockFor("node_modules/serialize-javascript"),
-    new Date("2026-12-01T00:00:00Z"),
+    new Date("2027-01-01T00:00:00Z"),
   );
   assert.deepEqual(result.errors, []);
   assert.equal(result.reviewExpired, true);
