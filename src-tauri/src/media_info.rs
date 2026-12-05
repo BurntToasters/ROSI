@@ -285,7 +285,11 @@ fn fallback_stream_kind(data: &Map<String, Value>) -> Option<StreamKind> {
 fn parse_format_entry(value: &Value) -> Option<FormatEntry> {
     let data = value.as_object()?;
     let format_id = pick_string(data.get("format_id"))?;
-    if !is_format_id(&format_id) || is_non_media_format(data) {
+    let protocol = pick_string(data.get("protocol"))?;
+    if !is_format_id(&format_id)
+        || !crate::command_builders::is_safe_format_protocol(&protocol)
+        || is_non_media_format(data)
+    {
         return None;
     }
     let vcodec_metadata = codec_metadata(data.get("vcodec"));
@@ -462,6 +466,27 @@ pub fn parse_format_list(json: &str) -> Result<FormatList, String> {
     })
 }
 
+/// Deterministic transport metadata for the existing format-picker E2E suite.
+/// The special query is reachable only in E2E builds and avoids contacting a
+/// format URL whose protocol is intentionally unsupported.
+#[cfg(feature = "e2e")]
+fn e2e_protocol_fixture(url: &str) -> Option<&'static str> {
+    let parsed = url::Url::parse(url).ok()?;
+    let requested = parsed
+        .query_pairs()
+        .any(|(key, value)| key == "rosi-e2e-protocol-fixture" && value == "1");
+    requested.then_some(
+        r#"{"formats":[
+          {"format_id":"137","protocol":"https","ext":"mp4","vcodec":"h264","acodec":"none","height":720},
+          {"format_id":"140","protocol":"http_dash_segments","ext":"m4a","vcodec":"none","acodec":"aac"},
+          {"format_id":"18","protocol":"m3u8_native","ext":"mp4","vcodec":"h264","acodec":"aac","height":360},
+          {"format_id":"999","protocol":"rtmp","ext":"flv","vcodec":"h264","acodec":"none","height":720},
+          {"format_id":"1000","protocol":"file","ext":"mp4","vcodec":"h264","acodec":"none","height":720},
+          {"format_id":"1001","protocol":" HTTPS ","ext":"mp4","vcodec":"h264","acodec":"none","height":720}
+        ]}"#,
+    )
+}
+
 fn resolve_playlist_mode(url: &str, requested: Option<&str>) -> &'static str {
     match requested {
         Some("all") => return "all",
@@ -540,6 +565,10 @@ fn fetch_formats(
 ) -> Result<FormatList, FetchError> {
     if reservation.is_cancelled() {
         return Err(FetchError::Cancelled(FORMAT_FETCH_CANCELLED));
+    }
+    #[cfg(feature = "e2e")]
+    if let Some(json) = e2e_protocol_fixture(&url) {
+        return parse_format_list(json).map_err(FetchError::Other);
     }
     let ytdlp = crate::sidecars::ytdlp_path();
     if reservation.is_cancelled() {

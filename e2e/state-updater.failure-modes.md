@@ -147,10 +147,12 @@ replacement rules that cannot be exercised safely against an installed app.
 8. If an update download is cancelled and its captured identity is replaced,
    the old download resolving afterward must not mark the replacement as
    downloaded or installable; the old resource must be closed.
-   While its transfer remains unsettled, retain the updater resource and the
-   single-flight lock: a second download must be refused and a check must not
-   reach the feed. Once the transfer settles and attaches any late bytes,
-   close both resources before checking the replacement target.
+   The cancel resolves the download at once with
+   `{success: false, cancelled: true, error: null}` and drops its transfer, so
+   there is no longer a window where a cancelled transfer is still stopping.
+   The spec releases the fixture's held response after that result only so
+   nothing is left hanging. The old resource and lock must still be closed
+   before checking the replacement target.
 9. If installation is refused because the actual profile queue backup cannot
    be written, the app must stay open and the downloaded bytes must remain
    attached to the same update identity. After removing the disk fault, retry

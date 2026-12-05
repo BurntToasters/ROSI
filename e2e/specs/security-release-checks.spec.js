@@ -60,7 +60,9 @@ async function settleTimeoutDiagnostic({
       completedGetRequests: cancelledStream.completedGetRequests,
       bytesWritten: cancelledStream.bytesWritten,
     },
-    activityForUrl: activityReply.data?.filter((item) => item.url === url),
+    activityForUrl: activityReply.data?.entries?.filter(
+      (item) => item.url === url,
+    ),
     queue,
     rosiLogTail: logTail,
   };
@@ -632,7 +634,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
     await browser.waitUntil(
       async () => {
         const response = await api("getDownloadActivity");
-        activity = response.data?.find(
+        activity = response.data?.entries?.find(
           (item) => item.url === `${baseUrl}/video.mp4`,
         );
         return Boolean(activity?.completedAt);
@@ -666,7 +668,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
     await browser.waitUntil(
       async () => {
         const response = await api("getDownloadActivity");
-        activity = response.data?.find((item) => item.url === url);
+        activity = response.data?.entries?.find((item) => item.url === url);
         return Boolean(activity?.completedAt);
       },
       {
@@ -760,7 +762,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
       await browser.waitUntil(
         async () => {
           const response = await api("getDownloadActivity");
-          activity = response.data?.find((item) => item.url === url);
+          activity = response.data?.entries?.find((item) => item.url === url);
           return Boolean(activity?.completedAt);
         },
         {
@@ -825,7 +827,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
     await browser.waitUntil(
       async () => {
         const response = await api("getDownloadActivity");
-        activity = response.data?.find((item) => item.url === url);
+        activity = response.data?.entries?.find((item) => item.url === url);
         return Boolean(activity?.completedAt);
       },
       {
@@ -943,7 +945,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
     await browser.waitUntil(
       async () => {
         const response = await api("getDownloadActivity");
-        activity = response.data?.find((item) => item.url === target);
+        activity = response.data?.entries?.find((item) => item.url === target);
         return Boolean(activity?.completedAt);
       },
       {
@@ -1054,7 +1056,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
     await browser.waitUntil(
       async () => {
         const response = await api("getDownloadActivity");
-        activity = response.data?.find((item) => item.url === target);
+        activity = response.data?.entries?.find((item) => item.url === target);
         return Boolean(activity?.completedAt);
       },
       {
@@ -1168,7 +1170,9 @@ describe("ROSI URL boundary and release proof repairs", () => {
       await browser.waitUntil(
         async () => {
           const response = await api("getDownloadActivity");
-          item = response.data?.find((candidate) => candidate.url === url);
+          item = response.data?.entries?.find(
+            (candidate) => candidate.url === url,
+          );
           return Boolean(item?.completedAt);
         },
         {
@@ -1558,7 +1562,9 @@ describe("ROSI URL boundary and release proof repairs", () => {
     await browser.waitUntil(
       async () => {
         const response = await api("getDownloadActivity");
-        activity = response.data?.find((item) => item.url === downloadUrl);
+        activity = response.data?.entries?.find(
+          (item) => item.url === downloadUrl,
+        );
         return Boolean(activity?.completedAt);
       },
       {

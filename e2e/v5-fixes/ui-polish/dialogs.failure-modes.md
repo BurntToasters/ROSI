@@ -24,8 +24,9 @@ Test seams used, and what they do not prove:
   Rust. The earlier fetch and postMessage hooks are gone: WKWebView (macOS) sends
   Tauri invokes through `window.ipc.postMessage` and never through `fetch`, so
   those hooks never fired there. The Rust decision is not exercised by these rows (the
-  backend "still stopping" refusal is covered by the updater-engine suite once
-  the backend change lands). A stubbed row fails when the stub was not reached:
+  backend refusal of a download is covered by the updater-engine suite. The old
+  "still stopping" refusal was replaced: a cancel frees the engine at once, see
+  `updater-engine/failure-modes.md` U2). A stubbed row fails when the stub was not reached:
   rows B5-14 to B5-18 assert `calls`, and B5-19 asserts the stub's own message,
   which only the stub can produce. A bypassed stub therefore fails the row
   instead of letting the real backend answer.
@@ -168,7 +169,7 @@ should move it to the same `fetch` interception.
     `#update-banner` `.active` with `aria-busy="true"`. Check: stub
     `download_update` to reject; after the action, the banner is not `.active`,
     `aria-busy` is `false`, and `#modal-title` reads "Update Error".
-15. **Refusal with an error message is silent.** Backend "still stopping" returns
+15. **Refusal with an error message is silent.** Backend refusal (the old "still stopping" text, replaced by U2) returns
     `{ success: false, cancelled: false, error }`; the old code hid the banner
     and showed nothing. Check: stub resolves that shape; the banner is hidden and
     "Update Error" shows the exact message text.

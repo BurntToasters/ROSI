@@ -161,6 +161,80 @@ function blockAfter(text, opening) {
   return null;
 }
 
+function authoredRules(block) {
+  const source = block.replace(/\/\*[\s\S]*?\*\//g, " ");
+  const rules = [];
+  for (const match of source.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+    const selectors = match[1]
+      .split(",")
+      .map((selector) =>
+        selector.replace(/\s+/g, " ").replaceAll("'", '"').trim(),
+      );
+    const props = {};
+    for (const declaration of match[2].matchAll(
+      /([a-z-]+)\s*:\s*([^;]+)\s*;/gi,
+    )) {
+      props[declaration[1].toLowerCase()] = declaration[2].trim().toLowerCase();
+    }
+    const border = props.border ?? props["border-top"];
+    if (border) {
+      const color = border
+        .split(/\s+/)
+        .find((part) => SYSTEM_COLOR_VALUE.test(part));
+      if (color) props["border-top-color"] = color;
+    }
+    const borderColor = props["border-color"];
+    if (borderColor && props["border-top-color"] === undefined) {
+      props["border-top-color"] = borderColor.split(/\s+/)[0];
+    }
+    const outline = props.outline;
+    if (outline) {
+      const color = outline
+        .split(/\s+/)
+        .find((part) => SYSTEM_COLOR_VALUE.test(part));
+      if (color) props["outline-color"] = color;
+    }
+    const background = props.background;
+    if (background) {
+      const color = background
+        .split(/\s+/)
+        .find((part) => SYSTEM_COLOR_VALUE.test(part));
+      if (color) props["background-color"] = color;
+    }
+    rules.push({ selectors, props, cssText: match[2].trim() });
+  }
+  return rules;
+}
+
+function withoutMediaBlocks(text) {
+  const source = text.replace(/\/\*[\s\S]*?\*\//g, " ");
+  const mediaOpening = /@media\b[^{}]*\{/gi;
+  let cursor = 0;
+  let result = "";
+  let match;
+  while ((match = mediaOpening.exec(source))) {
+    if (match.index < cursor) continue;
+    const open = match.index + match[0].lastIndexOf("{");
+    let depth = 0;
+    let close = -1;
+    for (let index = open; index < source.length; index += 1) {
+      if (source[index] === "{") depth += 1;
+      else if (source[index] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          close = index;
+          break;
+        }
+      }
+    }
+    if (close < 0) break;
+    result += source.slice(cursor, match.index);
+    cursor = close + 1;
+    mediaOpening.lastIndex = cursor;
+  }
+  return result + source.slice(cursor);
+}
+
 const SURFACE_TOKENS = [
   "surface-1",
   "surface-2",
@@ -303,15 +377,15 @@ const FORCED_TARGETS = [
   [".flat-ui-toggle-slider::after", { "background-color": "buttontext" }],
   [
     ".toggle-switch input:checked + .toggle-slider",
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     ".wizard-toggle input:checked + .toggle-slider",
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     ".flat-ui-toggle-wrap input:checked + .flat-ui-toggle-slider",
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     ".toggle-switch input:checked + .toggle-slider::after",
@@ -348,21 +422,38 @@ const FORCED_TARGETS = [
   [".wizard-theme-card", { "border-top-color": "buttontext" }],
   [
     ".wizard-theme-option input:checked + .wizard-theme-card",
-    { "border-top-color": "highlight", "background-color": "highlight" },
+    {
+      "border-top-color": "highlight",
+      "background-color": "highlight",
+      color: "highlighttext",
+    },
+  ],
+  [
+    ".wizard-theme-option input:checked + .wizard-theme-card .wizard-theme-label",
+    { color: "highlighttext" },
   ],
   [
     '.segmented__item[aria-pressed="true"]',
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     '.segmented__item[aria-selected="true"]',
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     ".wizard-segment input:checked + .segmented__item",
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
-  [".check input:checked", { "background-color": "highlight" }],
+  ['.segmented__item[aria-pressed="true"] svg', { color: "highlighttext" }],
+  ['.segmented__item[aria-selected="true"] svg', { color: "highlighttext" }],
+  [
+    ".wizard-segment input:checked + .segmented__item svg",
+    { color: "highlighttext" },
+  ],
+  [
+    ".check input:checked",
+    { "background-color": "highlight", color: "highlighttext" },
+  ],
 ];
 
 const SYSTEM_COLOR_VALUE =
@@ -526,18 +617,25 @@ describe("ROSI high contrast, forced colors and reduced transparency", () => {
     sheets = await browser.execute(inspectStylesheets);
     if (sheets.error) throw new Error(sheets.error);
     forcedSupport = await browser.execute(forcedColorsSupport);
+    const responsive = readCss("06-responsive.css");
+    const forcedBlock = blockAfter(
+      responsive,
+      /@media\s*\(forced-colors:\s*active\)\s*\{/,
+    );
+    const sourceRules = authoredRules(forcedBlock ?? "");
 
     await scenario("forced-colors-state-rules", [1, 2, 3, 4], async () => {
-      const unsupported = forcedUnsupportedReason(forcedSupport, ["query"]);
-      if (unsupported)
-        return { notProven: true, reason: unsupported, forcedSupport };
       assert.ok(
-        sheets.mediaTexts.some((text) => /forced-colors:\s*active/i.test(text)),
-        "no @media (forced-colors: active) rule is shipped",
+        forcedBlock,
+        "forced-colors media block is missing from source",
+      );
+      assert.ok(
+        /@media\s*\(forced-colors:\s*active\)/i.test(responsive),
+        "no @media (forced-colors: active) rule is authored",
       );
       const checked = [];
       for (const [selector, expected] of FORCED_TARGETS) {
-        const { matches, props } = propsFor(sheets.forced, selector);
+        const { matches, props } = propsFor(sourceRules, selector);
         assert.ok(
           matches >= 1,
           `forced-colors rule for ${selector} is missing`,
@@ -551,17 +649,15 @@ describe("ROSI high contrast, forced colors and reduced transparency", () => {
         }
         checked.push(selector);
       }
-      return { selectors: checked };
+      return { selectors: checked, forcedSupport };
     });
 
     await scenario("forced-colors-adjust-scope", [5], async () => {
-      const unsupported = forcedUnsupportedReason(forcedSupport, [
-        "query",
-        "adjust",
-      ]);
-      if (unsupported)
-        return { notProven: true, reason: unsupported, forcedSupport };
-      const adjusted = sheets.forced
+      assert.ok(
+        forcedBlock,
+        "forced-colors media block is missing from source",
+      );
+      const adjusted = sourceRules
         .filter((rule) => rule.props["forced-color-adjust"] !== undefined)
         .flatMap((rule) =>
           rule.selectors.map((selector) => ({
@@ -585,15 +681,12 @@ describe("ROSI high contrast, forced colors and reduced transparency", () => {
         [],
         "forced-color-adjust is set on selectors other than the swatches",
       );
-      return { adjusted };
+      return { adjusted, forcedSupport };
     });
 
     await scenario("forced-colors-system-colours-only", [6], async () => {
-      const unsupported = forcedUnsupportedReason(forcedSupport, ["query"]);
-      if (unsupported)
-        return { notProven: true, reason: unsupported, forcedSupport };
       const offenders = [];
-      for (const rule of sheets.forced) {
+      for (const rule of sourceRules) {
         for (const [name, value] of Object.entries(rule.props)) {
           if (name.startsWith("--")) continue;
           if (
@@ -619,22 +712,33 @@ describe("ROSI high contrast, forced colors and reduced transparency", () => {
         }
       }
       assert.deepEqual(offenders, [], "non-system color in the forced block");
-      return { rules: sheets.forced.length };
+      return { rules: sourceRules.length, forcedSupport };
     });
 
     await scenario("forced-colors-confined-to-media", [7], async () => {
-      const unsupported = forcedUnsupportedReason(forcedSupport, [
-        "query",
-        "adjust",
-      ]);
-      if (unsupported)
-        return { notProven: true, reason: unsupported, forcedSupport };
+      const cssFiles = fs
+        .readdirSync(path.join(REPO_ROOT, "src", "css"))
+        .filter((file) => file.endsWith(".css"));
+      const leaks = [];
+      for (const file of cssFiles) {
+        const outsideMedia = withoutMediaBlocks(readCss(file));
+        if (/forced-color-adjust\s*:/i.test(outsideMedia)) {
+          leaks.push(`${file}: forced-color-adjust`);
+        }
+        if (
+          /(?:color|background|border|outline|fill|stroke)[-a-z]*\s*:[^;]*(?:CanvasText|ButtonText|GrayText|HighlightText|Highlight)\b/i.test(
+            outsideMedia,
+          )
+        ) {
+          leaks.push(`${file}: system color`);
+        }
+      }
       assert.deepEqual(
-        sheets.leaks,
+        leaks,
         [],
-        "a system color or forced-color-adjust sits outside a media rule",
+        "a forced-colors declaration is outside a media rule",
       );
-      return { leaks: 0 };
+      return { leaks: 0, forcedSupport, cssFiles };
     });
   });
 

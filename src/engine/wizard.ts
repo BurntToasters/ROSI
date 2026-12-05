@@ -1,8 +1,14 @@
 // First-run setup wizard.
 import { icon } from '../modules/icons';
 import { RosiSettings, isValidSubtitleLangs, logError } from './core';
-import { DENO_INSTALL_DOCS, isLinuxPlatform } from './deno';
+import {
+  DENO_INSTALL_DOCS,
+  isLinuxPlatform,
+  reportDenoInstallFailure,
+  reportDenoInstallResult,
+} from './deno';
 import { UI_MESSAGES } from './messages';
+import type { InstallResult } from '../generated/ipc-types';
 import { newerVersionOwnsSettings, restoreSettingsWithoutRevision } from './settings-store';
 import { openExternalLink } from './ui-helpers';
 import {
@@ -38,7 +44,7 @@ export const WIZARD_SETTING_KEYS = [
 
 export interface WizardOutcome {
   skipped: boolean;
-  /** The user already saw the Deno step, so no follow-up prompt is needed. */
+  /** Deno is installed, or an installation is still responsible for feedback. */
   denoReviewed: boolean;
 }
 
@@ -286,6 +292,11 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
   const denoAction = document.getElementById('wizard-deno-action') as HTMLButtonElement | null;
   let denoChecked = false;
   let denoReviewed = false;
+  let installPending = false;
+
+  function wizardIsActive() {
+    return document.getElementById('setup-wizard')?.classList.contains('active') === true;
+  }
 
   function setDenoStatus(
     state: 'checking' | 'installed' | 'missing' | 'installing' | 'error',
@@ -327,28 +338,41 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
   }
 
   async function installDenoFromWizard() {
+    installPending = true;
     setDenoStatus('installing', UI_MESSAGES.wizard.denoInstalling);
     if (denoAction) denoAction.disabled = true;
+    let result: InstallResult | undefined;
+    let failure: string | null = null;
     try {
-      const result = await api.installDeno();
-      if (result && result.cancelled) {
+      result = await api.installDeno();
+    } catch (error) {
+      failure =
+        (error as { error?: string })?.error ||
+        (error instanceof Error ? error.message : 'Unknown error');
+    }
+    installPending = false;
+    if (!wizardIsActive()) {
+      // Finish closed the wizard first, so the main window reports the outcome.
+      if (failure !== null) reportDenoInstallFailure(failure);
+      else reportDenoInstallResult(result);
+      return;
+    }
+    if (failure !== null || result?.success !== true) {
+      if (result?.cancelled) {
         showDenoMissing();
         return;
       }
-      if (result?.success !== true) {
-        throw new Error(result?.error || 'Deno installation did not complete successfully.');
-      }
-      setDenoStatus('installed', UI_MESSAGES.wizard.denoInstalledRestart);
-      setDenoAction(null, null);
-    } catch (error) {
       const message =
-        (error as { error?: string })?.error ||
-        (error instanceof Error ? error.message : 'Unknown error');
+        failure ?? (result?.error || 'Deno installation did not complete successfully.');
       setDenoStatus('error', UI_MESSAGES.wizard.denoInstallFailed(message));
       setDenoAction(UI_MESSAGES.wizard.installInstructions, () => {
         void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
       });
+      return;
     }
+    denoReviewed = true;
+    setDenoStatus('installed', UI_MESSAGES.wizard.denoInstalledRestart);
+    setDenoAction(null, null);
   }
 
   async function checkDenoForWizard() {
@@ -362,11 +386,13 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
           'yt-dlp uses a small JavaScript runtime for full YouTube support. This Flatpak build includes its own.';
       }
       setDenoStatus('installed', UI_MESSAGES.wizard.flatpakRuntime);
+      denoReviewed = true;
       return;
     }
     setDenoStatus('checking', UI_MESSAGES.wizard.denoChecking);
     try {
       if (await api.checkDenoInstalled()) {
+        denoReviewed = true;
         setDenoStatus('installed', UI_MESSAGES.wizard.denoInstalled);
       } else {
         showDenoMissing();
@@ -384,10 +410,9 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
     stepIndex,
     /** Called each time the Deno step becomes the current step. */
     onShown() {
-      denoReviewed = true;
       void checkDenoForWizard();
     },
-    wasReviewed: () => denoReviewed,
+    wasReviewed: () => denoReviewed || installPending,
   };
 }
 

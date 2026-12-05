@@ -413,6 +413,36 @@
       "allowedSkips": []
     },
     {
+      "name": "compatible-split-download",
+      "feature": "conversion",
+      "owner": "main",
+      "allowedSkips": []
+    },
+    {
+      "name": "custom-split-audio-selection",
+      "feature": "conversion",
+      "owner": "main",
+      "allowedSkips": []
+    },
+    {
+      "name": "compatible-no-supported-format",
+      "feature": "conversion",
+      "owner": "main",
+      "allowedSkips": []
+    },
+    {
+      "name": "multi-audio-conversion",
+      "feature": "conversion",
+      "owner": "main",
+      "allowedSkips": []
+    },
+    {
+      "name": "first-use-recovery-registration",
+      "feature": "downloads",
+      "owner": "main",
+      "allowedSkips": []
+    },
+    {
       "name": "queue-management",
       "feature": "queue",
       "owner": "main",
@@ -716,6 +746,12 @@
       "allowedSkips": []
     },
     {
+      "name": "visible-caption-sidecar",
+      "feature": "downloads",
+      "owner": "main",
+      "allowedSkips": []
+    },
+    {
       "name": "queue-controls",
       "feature": "queue",
       "owner": "main",
@@ -773,6 +809,12 @@
           "reason": "The probes need POSIX helpers (Python 3, sh, SIGKILL process groups) and have no Windows port."
         }
       ]
+    },
+    {
+      "name": "activity-clear-held",
+      "feature": "dock-ui",
+      "owner": "main",
+      "allowedSkips": []
     },
     {
       "name": "activity-clear",
@@ -917,6 +959,42 @@
       "reason": "Linux shows only instructions; no automatic install exists."
     },
     {
+      "scenario": "v5-fixes/deno-installer",
+      "case": "deno-installer/version-floor-fixtures",
+      "platform": "win32",
+      "reason": "Windows needs a PE deno.exe probe; a script fixture cannot stand in for it"
+    },
+    {
+      "scenario": "v5-fixes/deno-installer",
+      "case": "deno-installer/late-failure-retry",
+      "platform": "linux",
+      "reason": "Linux has no automatic install to finish late"
+    },
+    {
+      "scenario": "v5-fixes/deno-installer",
+      "case": "deno-installer/late-success-toast",
+      "platform": "linux",
+      "reason": "Linux has no automatic install to finish late"
+    },
+    {
+      "scenario": "v5-fixes/deno-installer",
+      "case": "deno-installer/late-cancel-modal",
+      "platform": "linux",
+      "reason": "Linux has no automatic install to finish late"
+    },
+    {
+      "scenario": "v5-fixes/deno-installer",
+      "case": "deno-installer/dock-reopen-after-close",
+      "platform": "linux",
+      "reason": "Only macOS keeps the process after a window close; elsewhere the app exits"
+    },
+    {
+      "scenario": "v5-fixes/deno-installer",
+      "case": "deno-installer/dock-reopen-after-close",
+      "platform": "win32",
+      "reason": "Only macOS keeps the process after a window close; elsewhere the app exits"
+    },
+    {
       "scenario": "v5-fixes/ui-polish",
       "case": "preference-live-opaque",
       "platform": "darwin",
@@ -951,18 +1029,6 @@
       "case": "forced-colors-live-state",
       "platform": "win32",
       "reason": "Needs forced colors active, which the gate cannot turn on."
-    },
-    {
-      "scenario": "v5-fixes/ui-polish",
-      "case": "forced-colors-adjust-scope",
-      "platform": "darwin",
-      "reason": "WebKit does not support forced-color-adjust (CSS.supports is false), so the scope check cannot run on macOS."
-    },
-    {
-      "scenario": "v5-fixes/ui-polish",
-      "case": "forced-colors-confined-to-media",
-      "platform": "darwin",
-      "reason": "WebKit does not support forced-color-adjust (CSS.supports is false), so the confinement check cannot run on macOS."
     },
     {
       "scenario": "v5-fixes/ui-polish",
@@ -993,6 +1059,12 @@
       "case": "keyboard-reset-tab-trap",
       "platform": "win32",
       "reason": "WebDriver Tab presses do not move focus in the WebView2 harness, so the reset prompt's Tab trap cannot be proven."
+    },
+    {
+      "scenario": "v5-fixes/ui-polish",
+      "case": "keyboard-reset-tab-trap",
+      "platform": "linux",
+      "reason": "WebDriver Tab presses do not move focus in the WebKitGTK harness, so the reset prompt's Tab trap cannot be proven."
     },
     {
       "scenario": "v5-fixes/ui-polish",

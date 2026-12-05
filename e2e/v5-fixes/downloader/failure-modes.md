@@ -1,5 +1,94 @@
 # Downloader audit fixes: failure modes (written before production code)
 
+## Audit 5.1.0-beta.3 M1-M7: media recovery, discovery and selection
+
+Written before product edits. Add the cases to the existing orphan-sweep,
+typed-formats, and native media E2E flows. Keep each run's input hashes, output
+hashes, selected IDs, stream inventory, activity result, and relevant file
+attributes in its normal evidence report.
+
+### M1: same-stem artwork is not proof that a merge completed
+
+1. Two stale stages each contain distinct, non-empty video and audio format
+   streams. Add a PNG sharing the first pair's stem. Startup must recover all
+   four stream files byte-for-byte; artwork must not make either stream a
+   deletion candidate.
+2. A control stage contains the streams plus a completed, probed media output.
+   Record the output's video/audio streams and hashes. Current recovery keeps
+   the output and both source streams; the probe distinguishes the real-media
+   control from same-stem artwork without treating either as deletion proof.
+3. A same-stem non-media file, corrupt media-looking file, empty file,
+   symlink, or unrelated artwork cannot establish stream completeness.
+4. A recovery-name collision must retain the pre-existing user's bytes and
+   recover each file under a fresh name.
+
+### M2: conversion must not retire a multi-audio source after losing tracks
+
+1. Convert a local MKV containing H.264 video and AAC audio tagged `eng` and
+   `spa` to MP4 with original retention disabled. If the output lacks either
+   language, keep the MKV and show its retained path in Activity.
+2. If conversion can preserve every stream, ffprobe must find both languages in
+   the published result before the source is retired.
+3. A one-audio input converted with original retention disabled still removes
+   its source after a successful, stream-complete output.
+4. Probe failure or incomplete inventory keeps the source and reports its
+   location; a successful process exit alone is not proof of preservation.
+
+### M3: published caption sidecars must be visible to the user
+
+1. Download a page that advertises an English VTT as a sidecar. Confirm the
+   Activity entry succeeds and the VTT appears in the destination.
+2. On Windows, confirm the published VTT/SRT does not retain the Hidden file
+   attribute from its temporary quarantine. On other systems, confirm normal
+   publication and byte identity.
+3. If publication fails, the quarantined caption remains recoverable and is
+   not silently deleted or exposed under a misleading success state.
+
+### M4: Compatible must handle split-only sources
+
+1. For a source with combined MP4/WebM choices, keep the existing preference
+   order and select a combined rendition when available.
+2. For a source exposing only a supported video-only and audio-only pair,
+   Compatible must merge the pair and complete successfully.
+3. If no supported pair can be selected, the failure must tell the user how to
+   use the explicit Best Video profile; do not leave the generic fallback promise
+   misleading.
+
+### M5: format discovery and download execution share transport policy
+
+1. Have yt-dlp return supported HTTP/HLS/DASH formats and at least one format
+   whose protocol is outside the downloader allowlist. Discovery must expose
+   only supported IDs.
+2. Supported formats remain listed in their correct stream group. Unsupported
+   transports must not become selectable or cause any new network access.
+3. A transport value with different case, whitespace, or an unknown name must
+   not bypass the allowlist.
+
+### M6: custom format choices must match the audio the finished file contains
+
+1. A muxed video selection plus a separate audio selection is ambiguous under
+   yt-dlp's default one-audio behavior. The picker must reject/disable the
+   separate audio choice or the backend must explicitly replace the muxed audio.
+2. A split video plus a selected commentary/audio ID must produce an output
+   whose probed audio is the chosen ID's track.
+3. A direct IPC request with a disallowed muxed-video/audio pair cannot report
+   both IDs selected while silently omitting one.
+4. Audio-only selection and muxed-video-only selection continue to work.
+
+### M7: first-use one-time destinations must be discoverable after a crash
+
+1. Start a download to a newly chosen Ask Every Time folder that has no prior
+   Activity or Queue entry. After durable stage registration, interrupt the app
+   before the first history record. The next launch must find and recover the
+   staged media with its original hash.
+2. Completing publication clears the registration. A later launch must not
+   rescan an obsolete destination from that session.
+3. Concurrent registrations survive updates and restart independently; one
+   session cannot erase another session's recovery root.
+4. Corrupt, oversized, stale, non-file or otherwise invalid registration data
+   is bounded and ignored safely. Validation still runs before any path is
+   scanned, and symlinks are never followed.
+
 ## Finding 1: no-replace install on filesystems without rename flags
 
 Fallback is used only when the flagged rename reports Unsupported. ENOTSUP,
@@ -115,12 +204,10 @@ Policy:
   - yt-dlp intermediates are discarded, the same as `.part`: `*.part`,
     `*.ytdl` (yt-dlp resume/control files), `*.part-Frag<N>` (fragment
     temp files) and `*.temp.<ext>` (postprocessor temp output).
-  - `*.f<digits>.<ext>` format streams are discarded ONLY when the same staging
-    directory also holds a complete merged file with the same stem (for example
-    `clip.mp4` beside `clip.f137.mp4`). Without that sibling a stream is the only
-    copy of downloaded media: a merge that failed after both streams completed
-    leaves a playable video-only and audio-only track, and ROSI retained that
-    staging for recovery on purpose. Such streams are recovered, never deleted.
+  - `*.f<digits>.<ext>` format streams are recovered like other non-empty media,
+    even when a same-stem merged file exists. A sibling may be artwork, a
+    truncated output, or a valid merge whose provenance is unknown to recovery;
+    preserving the source streams avoids treating a filename as proof.
   - Empty directories and empty files: deleted.
   - Recoverable media files (non-empty, not an intermediate, not bookkeeping):
     moved to the download folder under a non-overwriting name
@@ -158,14 +245,14 @@ Failure modes:
     logged once, staging still works.
 11. Non-UTF-8 names: compared through OsStr prefix/suffix; non-matching names skipped.
 12. Staging holds `clip.f137.mp4` plus `clip.f251.webm` and a complete `clip.mp4`:
-    both streams discarded; only `clip (recovered).mp4` appears.
+    both streams and the merged file are recovered with identical bytes.
     12a. Staging holds only `song.f137.mp4` and `song.f251.webm` (merge failed, no
-    merged sibling): both streams are recovered with identical bytes; deleting
-    them would destroy the only copy of completed downloads.
+    merged sibling): both streams are also recovered with identical bytes.
 13. Staging holds `clip.temp.mp4` (postprocessor temp) or `clip.mp4.part-Frag2`
     (fragment) or `clip.ytdl`: discarded.
-14. Staging holds a complete `clip.mp4` next to `clip.f137.mp4`: `clip.mp4` is
-    recovered with identical bytes, the stream is discarded.
+14. Staging holds a corrupt same-stem media-looking file next to
+    `clip.f137.mp4`: both non-empty files are recovered; names alone do not
+    establish stream completeness.
 15. A stale `.rosi-path-<session>-<uuid>.txt` whose session part is not digits
     is not bookkeeping and is left in place (name never produced by ROSI).
 16. A top-level `.rosi-path-<session>-<uuid>.txt` that is a real ROSI name (numeric
@@ -176,6 +263,12 @@ stale `.rosi-path-<uuid>.txt`, a stale media file inside a staging dir, and a
 symlink named like staging. After startup, the spec waits for the sweep marker
 and asserts: `.part` and bookkeeping gone, media recovered under a new name with
 identical sha256, symlink target untouched, and fresh entries untouched.
+
+Registered first-use stages are swept by their validated absolute stage path,
+even when younger than 24 hours. This does not disable the age check for other
+staging directories in the same destination. The registration is removed only
+after its own stage is recovered or no longer exists; a retained stage keeps
+its registration for the next launch.
 
 ## Finding 12: split downloader.rs into staging.rs
 
@@ -562,3 +655,54 @@ Written before the staging.rs change. Covers `DownloadStage::drop` and
     the byte, the strict identity path runs again. Check: the focused runner
     passes "no placeholder left behind". Forcing the fallback with the allowance
     still passes, so the fallback itself is not the failing part.
+
+## Audit 5.1.0 pre-stable: recovery record lifecycle
+
+Written before the staging.rs change. Covers `registered_stages` and
+`sweep_registered_stage`. Records live in the private `staging-recovery`
+directory and point at a stage folder inside a download folder. Covered in
+`orphan-sweep.spec.js`; the fixtures are planted by `run.mjs` before launch.
+
+### N2: a missing download folder must not delete its recovery record
+
+A download folder on a removable or network drive can be absent at launch. The
+record is the only route back to the hidden staging files, so it must outlive
+the absence.
+
+1. Stage folder missing, parent download folder missing, marker modified 2 days
+   ago. The record survives the launch and the absent folder is not created.
+   Check: "record survives while its download folder is missing".
+2. Stage folder missing, parent download folder missing, marker modified 45
+   days ago. The record is removed. Check: "expired record with missing folder
+   removed".
+3. Stage folder missing, parent download folder present. The record is removed
+   (existing behavior). Check: "record with missing stage removed".
+4. A removed-drive record that returns is recovered: the record is kept while
+   the folder is absent, and the sweep recovers its stage once the folder
+   exists. This is covered by the first-use recovery flow, not a launch case.
+
+### N3: never-recoverable records must not block registration
+
+`register_recovery_stage` refuses new records at 32 matching records, so dead
+records can block every download. Records that can never be recovered are
+removed at launch.
+
+1. Corrupt JSON, wrong record version (`version: 2`), relative `stagePath`, and
+   an invalid stage name each are removed at launch. Check: "never-recoverable
+   records removed".
+2. A ROSI-named record file larger than 4096 bytes can never be read, so it is
+   removed. Check: the same invariant.
+3. A directory with a record name is not a file. It is left as it is. Check:
+   "non-file record kept".
+4. A record whose parent folder fails `validate_download_path` (here a system
+   folder) is kept while its marker is recent. Check: "recent invalid-parent
+   record kept".
+5. The same invalid-parent record with a marker older than 30 days is removed.
+   Check: "expired invalid-parent record removed".
+6. A zero-length record file is never recoverable and is removed. Unreadable
+   records whose open or read fails with an I/O error are kept, because the
+   error can be transient (for example a Windows sharing violation).
+7. A record with an integer version greater than 1 was written by a newer ROSI.
+   It is kept intact at launch so a downgrade never deletes it. Version 0, a
+   missing version, or a non-integer version is removed. Check: "recent newer-
+   version record kept".

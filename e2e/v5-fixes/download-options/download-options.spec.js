@@ -429,7 +429,10 @@ describe("shared download option resolution", () => {
     await browser.waitUntil(
       async () => {
         const activity = await api("getDownloadActivity");
-        return activity.ok && activity.data.some((entry) => entry.url === url);
+        return (
+          activity.ok &&
+          activity.data.entries.some((entry) => entry.url === url)
+        );
       },
       {
         timeout: 20_000,
@@ -438,7 +441,7 @@ describe("shared download option resolution", () => {
       },
     );
     const activity = await api("getDownloadActivity");
-    const completion = activity.data.find((entry) => entry.url === url);
+    const completion = activity.data.entries.find((entry) => entry.url === url);
     assert.deepEqual(
       completion.request,
       snapshot,

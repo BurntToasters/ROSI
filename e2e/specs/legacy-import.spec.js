@@ -118,7 +118,7 @@ describe("ROSI 4 data import", () => {
     for (const [key, want] of Object.entries(SEED.expected.stats)) {
       assert.equal(stats[key], want, `stats.${key}`);
     }
-    const activity = (await api("getDownloadActivity")).data;
+    const activity = (await api("getDownloadActivity")).data.entries;
     assert.deepEqual(
       activity.map((entry) => entry.id),
       SEED.expected.activityIds,
@@ -142,7 +142,7 @@ describe("ROSI 4 data import", () => {
     let entry = null;
     await browser.waitUntil(
       async () => {
-        const list = (await api("getDownloadActivity")).data ?? [];
+        const list = (await api("getDownloadActivity")).data?.entries ?? [];
         entry = list.find((item) => item.url === url) ?? null;
         return Boolean(entry);
       },
@@ -266,7 +266,7 @@ describe("ROSI 4 data import", () => {
       v5.statsTotalDownloads,
       "stats replaced",
     );
-    const activity = (await api("getDownloadActivity")).data ?? [];
+    const activity = (await api("getDownloadActivity")).data?.entries ?? [];
     assert.deepEqual(
       activity.map((entry) => entry.id),
       v5.activityIds,

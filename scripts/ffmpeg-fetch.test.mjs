@@ -20,6 +20,18 @@
 // F16 the version parser must not accept ffprobe or garbage output.
 // F17 regenerating checksums must keep a known version when it cannot be probed.
 // F21 the FFmpeg notices must name the checksums.json version.
+
+// D3 failure inventory additions (fixtures remain offline and disposable):
+// F22 update without an exact FFmpeg version or authenticated builder source
+//     ref must fail before creating a stage or touching the current install.
+// F23 GitHub attestation verification is unavailable, invalid, or names a
+//     different repository/source ref; fail clearly before executing bytes.
+// F24 every staged ffmpeg and ffprobe for all six targets needs an accepted
+//     independent attestation; one missing member or digest must block promotion.
+// F25 a previous full installation plus any incomplete/unexpected new archive
+//     keeps the old tree and its complete byte/hash inventory unchanged.
+// F26 non-ffmpeg archive files, symlinks, or special files are rejected before
+//     promotion; no archive member beyond the exact 12 expected files is kept.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -684,4 +696,133 @@ test("F21: FFmpeg notices must name the checksums.json version", () => {
     checkFfmpeg.noticeVersionProblems(undefined, notices("no version here")),
     [],
   );
+});
+
+test("D3: an FFmpeg update requires an explicit release version and authenticated provenance for every binary", () => {
+  assert.throws(() => updateFfmpeg.parseUpdateArguments([]), /--version/);
+  assert.equal(
+    updateFfmpeg.parseUpdateArguments(["--version", "9.0.2"]).version,
+    "9.0.2",
+  );
+  assert.throws(
+    () => updateFfmpeg.parseUpdateArguments(["--version", "latest"]),
+    /version/i,
+  );
+  const calls = [];
+  assert.doesNotThrow(() =>
+    updateFfmpeg.verifyBuilderAttestation("/staged/ffmpeg", {
+      version: "9.0.2",
+      run: (command, args) => {
+        calls.push({ command, args });
+        return { status: 0, stdout: "verified", stderr: "" };
+      },
+    }),
+  );
+  assert.deepEqual(calls[0].args, [
+    "attestation",
+    "verify",
+    "/staged/ffmpeg",
+    "--repo",
+    "BurntToasters/ffmpeg-static-builds",
+    "--signer-repo",
+    "BurntToasters/ffmpeg-static-builds",
+    "--source-ref",
+    "refs/tags/ffmpeg-v9.0.2",
+    "--predicate-type",
+    "https://slsa.dev/provenance/v1",
+    "--format",
+    "json",
+  ]);
+  assert.throws(
+    () =>
+      updateFfmpeg.verifyBuilderAttestation("/staged/ffprobe", {
+        version: "9.0.2",
+        run: () => ({ status: 1, stdout: "", stderr: "no attestation" }),
+      }),
+    /attestation.*ffprobe|ffprobe.*attestation/i,
+  );
+});
+
+test("D3: staged FFmpeg tree must contain exactly twelve regular binaries and version-check both host tools", () => {
+  const directory = tempDir("stage-complete");
+  try {
+    const stageRoot = path.join(directory, "stage");
+    for (const platform of ["win", "mac", "linux"]) {
+      const ext = platform === "win" ? ".exe" : "";
+      for (const arch of ["x64", "arm64"]) {
+        const targetDir = path.join(
+          stageRoot,
+          "resources",
+          "ffmpeg",
+          platform,
+          arch,
+        );
+        fs.mkdirSync(targetDir, { recursive: true });
+        fs.writeFileSync(
+          path.join(targetDir, `ffmpeg${ext}`),
+          `${platform}-${arch}-ffmpeg`,
+        );
+        fs.writeFileSync(
+          path.join(targetDir, `ffprobe${ext}`),
+          `${platform}-${arch}-ffprobe`,
+        );
+      }
+    }
+    assert.equal(
+      updateFfmpeg.assertCompleteStagedTargets(stageRoot).length,
+      12,
+    );
+    const macArm = path.join(stageRoot, "resources", "ffmpeg", "mac", "arm64");
+    fs.rmSync(path.join(macArm, "ffprobe"));
+    assert.throws(
+      () => updateFfmpeg.assertCompleteStagedTargets(stageRoot),
+      /mac:arm64.*ffprobe/,
+    );
+    fs.writeFileSync(path.join(macArm, "ffprobe"), "mac-arm64-ffprobe");
+    assert.throws(
+      () =>
+        updateFfmpeg.verifyVersionPair({
+          stageRoot,
+          platform: "mac",
+          arch: "arm64",
+          version: "9.0.2",
+          probe: (file) =>
+            file.endsWith("ffmpeg")
+              ? "ffmpeg version 9.0.2-static"
+              : "ffprobe version 9.0.1-static",
+        }),
+      /ffprobe.*9\.0\.1|9\.0\.1.*ffprobe/i,
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("D3: staging promotion rolls back the previous FFmpeg tree when the second rename fails", () => {
+  const directory = tempDir("stage-rollback");
+  try {
+    const installDir = path.join(directory, "resources", "ffmpeg");
+    const stagedDir = path.join(directory, "staging", "ffmpeg");
+    fs.mkdirSync(installDir, { recursive: true });
+    fs.mkdirSync(stagedDir, { recursive: true });
+    fs.writeFileSync(path.join(installDir, "old-marker"), "previous");
+    fs.writeFileSync(path.join(stagedDir, "new-marker"), "replacement");
+    let renames = 0;
+    const rename = (from, to) => {
+      renames += 1;
+      if (renames === 2) throw new Error("injected promotion failure");
+      fs.renameSync(from, to);
+    };
+    assert.throws(
+      () => updateFfmpeg.promoteStagedTree({ stagedDir, installDir, rename }),
+      /injected promotion failure/,
+    );
+    assert.equal(
+      fs.readFileSync(path.join(installDir, "old-marker"), "utf8"),
+      "previous",
+    );
+    assert.equal(fs.existsSync(path.join(installDir, "new-marker")), false);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

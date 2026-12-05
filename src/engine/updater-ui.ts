@@ -162,6 +162,34 @@ export function isUpdateDownloadActive(): boolean {
   return updateDownloadActive;
 }
 
+// The pulse that shows an unknown download size. Web Animations keep it here, so
+// no stylesheet rule is needed for it.
+let indeterminateAnimation: Animation | null = null;
+
+/** Pulses the banner bar while the size is unknown: full width, no value. */
+function setBannerIndeterminate(
+  bar: HTMLElement | null,
+  wrapper: HTMLElement | null,
+  indeterminate: boolean
+) {
+  if (indeterminate) {
+    if (bar) {
+      bar.style.width = '100%';
+      if (!indeterminateAnimation && typeof bar.animate === 'function') {
+        indeterminateAnimation = bar.animate(
+          [{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }],
+          { duration: 1500, iterations: Infinity, easing: 'ease-in-out' }
+        );
+      }
+    }
+    wrapper?.removeAttribute('aria-valuenow');
+    return;
+  }
+  indeterminateAnimation?.cancel();
+  indeterminateAnimation = null;
+  if (bar) bar.style.opacity = '';
+}
+
 export function showUpdateBanner() {
   const banner = document.getElementById('update-banner');
   const bar = document.getElementById('update-banner-bar') as HTMLElement | null;
@@ -169,11 +197,9 @@ export function showUpdateBanner() {
   const info = document.getElementById('update-banner-info');
   const text = document.getElementById('update-banner-text');
   updateDownloadActive = true;
-  if (bar) bar.style.width = '0%';
-  if (progressWrapper) {
-    progressWrapper.setAttribute('aria-valuenow', '0');
-    progressWrapper.removeAttribute('aria-valuetext');
-  }
+  // The size is unknown until the first progress event, so the bar pulses.
+  setBannerIndeterminate(bar, progressWrapper, true);
+  progressWrapper?.removeAttribute('aria-valuetext');
   if (info) info.textContent = '';
   if (text) text.textContent = 'Downloading update…';
   if (banner) {
@@ -185,6 +211,7 @@ export function showUpdateBanner() {
 
 export function hideUpdateBanner() {
   updateDownloadActive = false;
+  setBannerIndeterminate(null, null, false);
   const banner = document.getElementById('update-banner');
   if (banner) {
     banner.classList.remove('active');
@@ -371,8 +398,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
                       // The cancelled status event owns the message.
                       hideUpdateBanner();
                     } else if (!result.success) {
-                      // Covers a refusal while a cancelled download is still stopping,
-                      // which arrives without a status event.
+                      // Covers a refused download, which arrives without a status event.
                       hideUpdateBanner();
                       showUpdateError(result.error ?? 'The update could not be downloaded.');
                     }
@@ -440,11 +466,18 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
       const progressWrapper = document.getElementById('update-banner-progress');
       const progressInfo = document.getElementById('update-banner-info');
 
-      if (progressBar) {
-        progressBar.style.width = `${data.percent}%`;
-      }
-      if (progressWrapper) {
-        progressWrapper.setAttribute('aria-valuenow', String(Math.round(data.percent)));
+      if (data.total > 0) {
+        // The total is known: a determinate bar, as before.
+        setBannerIndeterminate(progressBar, progressWrapper, false);
+        if (progressBar) {
+          progressBar.style.width = `${data.percent}%`;
+        }
+        if (progressWrapper) {
+          progressWrapper.setAttribute('aria-valuenow', String(Math.round(data.percent)));
+        }
+      } else {
+        // No Content-Length: received bytes and speed only, with a pulsing bar.
+        setBannerIndeterminate(progressBar, progressWrapper, true);
       }
 
       if (progressInfo) {

@@ -1,6 +1,11 @@
 // Download presets: listing, building, and applying.
-import { RosiDownloadPreset, RosiPlaylistSelection } from './core';
-import { clearAdvancedFormatSelections, formatState, invalidateFormatRequest } from './formats';
+import { RosiDownloadPreset, RosiPlaylistSelection, RosiSettings } from './core';
+import {
+  clearAdvancedFormatSelections,
+  formatState,
+  invalidateFormatRequest,
+  syncFormatSelectionConstraints,
+} from './formats';
 import {
   applyPlaylistSelectionToRadios,
   isPlaylistScopeVisible,
@@ -91,8 +96,13 @@ export function applyFormatIdToSelect(selectId: string, formatId: string | null 
 }
 
 /** Snapshot only the safe, user-visible download options. */
-export function buildPresetFromCurrentSettings(id: string, name: string): RosiDownloadPreset {
+export function buildPresetFromCurrentSettings(
+  id: string,
+  name: string
+): RosiDownloadPreset | null {
   const formats = readAdvancedFormatSelections();
+  const playlist = resolvePlaylistSelection();
+  if (!playlist) return null;
   const preset: RosiDownloadPreset = {
     id,
     name,
@@ -113,7 +123,6 @@ export function buildPresetFromCurrentSettings(id: string, name: string): RosiDo
   };
   if (formats.videoFormat) preset.videoFormat = formats.videoFormat;
   if (formats.audioFormat) preset.audioFormatId = formats.audioFormat;
-  const playlist = resolvePlaylistSelection();
   if (playlist && playlist.mode !== 'current') preset.playlist = playlist;
   return preset;
 }
@@ -258,8 +267,18 @@ export function buildRequestOverrides(input: {
     }
     return overrides as Partial<RosiDownloadRequestOptions>;
   }
-  overrides.presetId = selected.id;
   const copied = appliedPreset?.id === selected.id ? appliedPreset.values : null;
+  const clearsAppliedFormat = appliedPresetFormatsWereCleared(selected, current);
+  if (clearsAppliedFormat) {
+    // Apply already saved the preset's other controls. Omitting the preset ID
+    // prevents Rust from restoring a format the user explicitly cleared.
+    for (const key of PER_URL_OPTION_KEYS) {
+      if (current[key] !== undefined) overrides[key] = current[key];
+    }
+    return overrides as Partial<RosiDownloadRequestOptions>;
+  }
+
+  overrides.presetId = selected.id;
   const keys: readonly OptionKey[] = copied
     ? editedOptionKeys(current, copied)
     : PER_URL_OPTION_KEYS;
@@ -267,6 +286,45 @@ export function buildRequestOverrides(input: {
     if (current[key] !== undefined) overrides[key] = current[key];
   }
   return overrides as Partial<RosiDownloadRequestOptions>;
+}
+
+/** Whether the selected request profile requires a chosen custom format. */
+export function currentRequestRequiresFormatSelection(): boolean {
+  const selected = getSelectedPreset();
+  if (!selected) return settingsStore.settings.advancedOptions;
+  const wasApplied = appliedPreset?.id === selected.id;
+  const profile = wasApplied ? settingsStore.settings.downloadMode : selected.profile;
+  if (profile !== 'custom') return false;
+  // An unapplied preset's profile is resolved by Rust, and the Custom controls on
+  // screen show the global profile. When that is not Custom they are hidden, so
+  // they cannot be the choice this request is waiting for.
+  if (!wasApplied && settingsStore.settings.downloadMode !== 'custom') return false;
+  const presetHasFormat = !!(selected.videoFormat || selected.audioFormatId);
+  if (
+    presetHasFormat &&
+    !appliedPresetFormatsWereCleared(selected, readAdvancedFormatSelections())
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/** The profile the next request will use, including an unapplied selection. */
+export function currentRequestProfile(): RosiSettings['downloadMode'] {
+  const selected = getSelectedPreset();
+  return selected && appliedPreset?.id !== selected.id
+    ? selected.profile
+    : settingsStore.settings.downloadMode;
+}
+
+function appliedPresetFormatsWereCleared(selected: RosiDownloadPreset, current: OptionValues) {
+  if (appliedPreset?.id !== selected.id) return false;
+  const currentUrl = refs.urlInput?.value.trim() ?? '';
+  if (!currentUrl || formatState.formatSelectionsUrl !== currentUrl) return false;
+  return (
+    (appliedPreset.values.videoFormat !== undefined && current.videoFormat === undefined) ||
+    (appliedPreset.values.audioFormat !== undefined && current.audioFormat === undefined)
+  );
 }
 
 let presetApplyGeneration = 0;
@@ -327,13 +385,16 @@ export async function applyPresetToControls(preset: RosiDownloadPreset): Promise
   }
   applyPlaylistSelectionToRadios(data.playlist as RosiPlaylistSelection | undefined);
 
-  appliedPreset = {
-    id: preset.id,
-    values: readOnScreenValues(
-      readAdvancedFormatSelections(),
-      isPlaylistScopeVisible() ? (resolvePlaylistSelection() ?? undefined) : undefined
-    ),
-  };
+  // Snapshot the preset's formats before syncFormatSelectionConstraints() clears audio
+  // the chosen video format already contains. After that clear the snapshot matches the
+  // cleared screen, so appliedPresetFormatsWereCleared sees no change and the preset id
+  // goes out with both format ids.
+  const appliedValues = readOnScreenValues(
+    readAdvancedFormatSelections(),
+    isPlaylistScopeVisible() ? (resolvePlaylistSelection() ?? undefined) : undefined
+  );
+  syncFormatSelectionConstraints();
+  appliedPreset = { id: preset.id, values: appliedValues };
   return true;
 }
 

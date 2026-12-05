@@ -146,3 +146,9 @@ vendored updater install entry point and platform-safe cleanup ordering.
     and name the asset.
 40. The draft `target_commitish` is a branch name or otherwise not a 40-hex
     SHA. Refuse the check instead of comparing loosely.
+41. The FFmpeg summary in the licenses viewer names a component listed by the
+    packaged notice as not linked. Derive the linked/not-linked summary from
+    the copied notice instead of maintaining a second component inventory.
+42. Flatpak metadata advertises browser-cookie extraction even though the
+    Flatpak build disables that behavior. Its AppStream description must state
+    the Flatpak-specific limitation.

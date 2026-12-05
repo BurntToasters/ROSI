@@ -1,11 +1,27 @@
 import { copyText } from './clipboard';
 import { formatBytes, hostFromUrl } from './format';
 import { api } from '../api';
+import type { DownloadActivitySnapshot } from '../generated/ipc-types';
 
 // window.rosiMessages is published by engine/messages.ts before any render runs.
 const uiMessages = () => window.rosiMessages as NonNullable<Window['rosiMessages']>;
 
 const HISTORY_KEY = 'rosi-download-history';
+
+// Revision of the last activity snapshot applied. The backend emits snapshots
+// after it releases its lock, so an older one can arrive after a newer one.
+let appliedActivityRevision = 0;
+
+/**
+ * True when a snapshot is not older than the last applied one (equal revisions
+ * are accepted, since they carry the same list and reapplying is harmless).
+ * Rejects strictly lower or non-integer revisions. Accepting it records it.
+ */
+export function acceptActivityRevision(revision: number): boolean {
+  if (!Number.isInteger(revision) || revision < appliedActivityRevision) return false;
+  appliedActivityRevision = revision;
+  return true;
+}
 
 interface LegacyHistoryEntry {
   filename: string;
@@ -512,12 +528,14 @@ export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPane
   }
 
   async function clearActivity(): Promise<boolean> {
+    let cleared: DownloadActivitySnapshot;
     try {
       const result = await api.clearDownloadActivity();
       if (!result || !result.ok) {
         showToast(result?.error?.message || 'Could not clear activity.', { type: 'error' });
         return false;
       }
+      cleared = result.data;
     } catch {
       showToast('Could not clear activity.', { type: 'error' });
       return false;
@@ -527,7 +545,8 @@ export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPane
     } catch {
       /* ignore */
     }
-    setActivityEntries([]);
+    // A late acknowledgment must not hide a completion that arrived after the clear.
+    if (acceptActivityRevision(cleared.revision)) setActivityEntries(cleared.entries);
     return true;
   }
   renderActivity();

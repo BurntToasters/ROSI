@@ -129,6 +129,144 @@ function runSpec(name, profile, env, specDir) {
   };
 }
 
+function runFixtureTool(binary, args, description) {
+  const result = spawnSync(binary, args, {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  if (result.status !== 0) {
+    throw new Error(`${description} failed: ${result.stderr || result.error}`);
+  }
+}
+
+function buildRecoveryMedia(profile) {
+  const ffmpeg = process.env.ROSI_E2E_FFMPEG || "ffmpeg";
+  const ffprobe =
+    process.env.ROSI_E2E_FFPROBE ||
+    path.join(
+      path.dirname(ffmpeg),
+      path.basename(ffmpeg).replace(/ffmpeg/i, "ffprobe"),
+    );
+  const dir = path.join(profile.profileDir, "recovery-media");
+  fs.mkdirSync(dir, { recursive: true });
+  const merged = path.join(dir, "complete.mp4");
+  const video = path.join(dir, "video.mp4");
+  const audio = path.join(dir, "audio.m4a");
+  const cover = path.join(dir, "cover.png");
+  runFixtureTool(
+    ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc=size=160x120:rate=25:duration=1",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=1",
+      "-map",
+      "0:v:0",
+      "-map",
+      "1:a:0",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-shortest",
+      "-y",
+      merged,
+    ],
+    "building the merged recovery control",
+  );
+  runFixtureTool(
+    ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-i",
+      merged,
+      "-map",
+      "0:v:0",
+      "-c:v",
+      "copy",
+      "-an",
+      "-y",
+      video,
+    ],
+    "building the split video stream",
+  );
+  runFixtureTool(
+    ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-i",
+      merged,
+      "-map",
+      "0:a:0",
+      "-c:a",
+      "copy",
+      "-vn",
+      "-y",
+      audio,
+    ],
+    "building the split audio stream",
+  );
+  runFixtureTool(
+    ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "color=c=red:s=32x32",
+      "-frames:v",
+      "1",
+      "-y",
+      cover,
+    ],
+    "building the matching cover art",
+  );
+  const probe = spawnSync(
+    ffprobe,
+    [
+      "-v",
+      "error",
+      "-show_entries",
+      "stream=codec_type,codec_name",
+      "-of",
+      "json",
+      merged,
+    ],
+    { encoding: "utf8", windowsHide: true },
+  );
+  if (probe.status !== 0) {
+    throw new Error(`Probing the merged recovery control failed: ${probe.stderr || probe.error}`);
+  }
+  const streams = JSON.parse(probe.stdout).streams.map(({ codec_type, codec_name }) => ({
+    type: codec_type,
+    codec: codec_name,
+  }));
+  if (
+    !streams.some((stream) => stream.type === "video" && stream.codec === "h264") ||
+    !streams.some((stream) => stream.type === "audio" && stream.codec === "aac")
+  ) {
+    throw new Error(`Recovery control did not contain H.264/AAC: ${JSON.stringify(streams)}`);
+  }
+  return { merged, video, audio, cover, streams };
+}
+
 // Orphan fixtures must exist before the app starts: the sweep runs once at
 // startup and ignores anything planted later.
 function plantOrphans(profile) {
@@ -136,11 +274,15 @@ function plantOrphans(profile) {
   fs.mkdirSync(outside, { recursive: true });
   const uuid = () => crypto.randomUUID();
   const downloads = profile.downloads;
+  const media = buildRecoveryMedia(profile);
   const manifest = {
     downloads,
     outside,
     staleDir: path.join(downloads, `.rosi-download-${uuid()}`),
     staleMediaText: "RECOVERABLE MEDIA BYTES",
+    collisionPath: path.join(downloads, "clip (recovered).mp4"),
+    collisionText: "PRE-EXISTING USER MEDIA MUST STAY BYTE-IDENTICAL",
+    collisionRecoveryName: "clip (recovered 2).mp4",
     partName: path.join(downloads, `.rosi-convert-${uuid()}`),
     pathFile: path.join(downloads, `.rosi-path-7-${uuid()}.txt`),
     freshDir: path.join(downloads, `.rosi-download-${uuid()}`),
@@ -153,11 +295,10 @@ function plantOrphans(profile) {
     path.join(manifest.staleDir, "clip.mp4"),
     manifest.staleMediaText,
   );
+  fs.writeFileSync(manifest.collisionPath, manifest.collisionText);
   fs.writeFileSync(path.join(manifest.staleDir, "partial.part"), "x");
   // yt-dlp bookkeeping and merge intermediates: discarded, never recovered.
   manifest.intermediateNames = [
-    "clip.f137.mp4",
-    "clip.f251.webm",
     "clip.temp.mp4",
     "clip.mp4.part-Frag2",
     "clip.ytdl",
@@ -165,17 +306,170 @@ function plantOrphans(profile) {
   for (const name of manifest.intermediateNames) {
     fs.writeFileSync(path.join(manifest.staleDir, name), "intermediate");
   }
-  // A failed merge leaves only format streams: they are the only copy of the
-  // media and must be recovered, not discarded.
-  manifest.unmergedDir = path.join(downloads, `.rosi-download-${uuid()}`);
-  manifest.unmergedStreams = {
-    "song.f137.mp4": "VIDEO STREAM BYTES",
-    "song.f251.webm": "AUDIO STREAM BYTES",
+  const addStreamSet = (directory, stem, group, includeMerged = false) => {
+    fs.mkdirSync(directory);
+    const entries = [
+      [`${stem}.f137.mp4`, media.video],
+      [`${stem}.f251.m4a`, media.audio],
+    ];
+    if (includeMerged) entries.push([`${stem}.mp4`, media.merged]);
+    for (const [name, source] of entries) {
+      fs.copyFileSync(source, path.join(directory, name));
+    }
+    return entries.map(([name, source]) => ({
+      group,
+      recoveredName: `${path.parse(name).name} (recovered)${path.extname(name)}`,
+      sha256: hash(fs.readFileSync(source)),
+    }));
   };
-  fs.mkdirSync(manifest.unmergedDir);
-  for (const [name, text] of Object.entries(manifest.unmergedStreams)) {
-    fs.writeFileSync(path.join(manifest.unmergedDir, name), text);
-  }
+
+  // The first stale stage has split H.264/AAC streams and matching PNG art.
+  manifest.coverDir = path.join(downloads, `.rosi-download-${uuid()}`);
+  manifest.formatStreams = addStreamSet(manifest.coverDir, "art", "cover-art");
+  fs.copyFileSync(media.cover, path.join(manifest.coverDir, "art.png"));
+  manifest.coverArt = {
+    recoveredName: "art (recovered).png",
+    sha256: hash(fs.readFileSync(media.cover)),
+  };
+  const corruptMediaBytes = Buffer.from("INCOMPLETE MEDIA HEADER");
+  manifest.corruptMergedCandidate = {
+    recoveredName: "art (recovered).mp4",
+    sha256: hash(corruptMediaBytes),
+  };
+  fs.writeFileSync(
+    path.join(manifest.coverDir, "art.mp4"),
+    corruptMediaBytes,
+  );
+
+  // A second failed merge has the same split streams but no merged sibling.
+  manifest.unmergedDir = path.join(downloads, `.rosi-download-${uuid()}`);
+  manifest.formatStreams.push(
+    ...addStreamSet(manifest.unmergedDir, "song", "unmerged"),
+  );
+
+  // A completed, probed merge is a separate control. Recovery preserves its
+  // output and source streams rather than relying on a filename stem.
+  manifest.mergedDir = path.join(downloads, `.rosi-download-${uuid()}`);
+  manifest.formatStreams.push(
+    ...addStreamSet(manifest.mergedDir, "complete", "merged", true),
+  );
+  manifest.mergedProbe = media.streams;
+
+  // First-use one-time destination: its path is absent from settings,
+  // Activity, and Queue. The durable registration is the only discovery path.
+  manifest.oneTimeFolder = path.join(profile.home, "Ask Every Time");
+  fs.mkdirSync(manifest.oneTimeFolder, { recursive: true });
+  manifest.oneTimeStage = path.join(manifest.oneTimeFolder, `.rosi-download-${uuid()}`);
+  fs.mkdirSync(manifest.oneTimeStage);
+  const oneTimeMedia = path.join(manifest.oneTimeStage, "first-use.mp4");
+  fs.copyFileSync(media.merged, oneTimeMedia);
+  manifest.oneTimeMedia = {
+    recoveredName: "first-use (recovered).mp4",
+    sha256: hash(fs.readFileSync(media.merged)),
+  };
+  manifest.secondOneTimeStage = path.join(
+    manifest.oneTimeFolder,
+    `.rosi-download-${uuid()}`,
+  );
+  fs.mkdirSync(manifest.secondOneTimeStage);
+  fs.copyFileSync(
+    media.video,
+    path.join(manifest.secondOneTimeStage, "second-use.f137.mp4"),
+  );
+  manifest.secondOneTimeMedia = {
+    recoveredName: "second-use.f137 (recovered).mp4",
+    sha256: hash(fs.readFileSync(media.video)),
+  };
+  const recoveryDirectory = path.join(profile.dataDir, "staging-recovery");
+  fs.mkdirSync(recoveryDirectory, { recursive: true });
+  manifest.recoveryMarker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+  fs.writeFileSync(
+    manifest.recoveryMarker,
+    JSON.stringify({ version: 1, stagePath: manifest.oneTimeStage }),
+  );
+  manifest.secondRecoveryMarker = path.join(
+    recoveryDirectory,
+    `.rosi-stage-${uuid()}.json`,
+  );
+  fs.writeFileSync(
+    manifest.secondRecoveryMarker,
+    JSON.stringify({ version: 1, stagePath: manifest.secondOneTimeStage }),
+  );
+  manifest.invalidRecoveryMarker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+  const disallowedRoot =
+    process.platform === "win32" ? process.env.SystemRoot || "C:\\Windows" : "/etc";
+  fs.writeFileSync(
+    manifest.invalidRecoveryMarker,
+    JSON.stringify({
+      version: 1,
+      stagePath: path.join(
+        disallowedRoot,
+        `.rosi-download-${uuid()}`,
+      ),
+    }),
+  );
+  manifest.corruptRecoveryMarker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+  fs.writeFileSync(manifest.corruptRecoveryMarker, "{not valid JSON");
+  manifest.oversizedRecoveryMarker = path.join(
+    recoveryDirectory,
+    `.rosi-stage-${uuid()}.json`,
+  );
+  fs.writeFileSync(
+    manifest.oversizedRecoveryMarker,
+    JSON.stringify({
+      version: 1,
+      stagePath: manifest.oneTimeStage,
+      padding: "x".repeat(5000),
+    }),
+  );
+  manifest.nonFileRecoveryMarker = path.join(
+    recoveryDirectory,
+    `.rosi-stage-${uuid()}.json`,
+  );
+  fs.mkdirSync(manifest.nonFileRecoveryMarker);
+  // Download folders absent at launch, as an unplugged drive would be. The app
+  // must not create them, and their records must follow the 30-day rule.
+  const DAY_MS = 86_400_000;
+  const unpluggedRecent = path.join(profile.home, "Unplugged Drive Recent");
+  const unpluggedOld = path.join(profile.home, "Unplugged Drive Old");
+  manifest.missingFolders = [unpluggedRecent, unpluggedOld];
+  const recentRecordTime = new Date(Date.now() - 2 * DAY_MS);
+  const expiredRecordTime = new Date(Date.now() - 45 * DAY_MS);
+  const writeRecord = (contents, mtime = recentRecordTime) => {
+    const marker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+    fs.writeFileSync(marker, contents);
+    fs.utimesSync(marker, mtime, mtime);
+    return marker;
+  };
+  const recordFor = (stagePath, version = 1) =>
+    JSON.stringify({ version, stagePath });
+  manifest.missingRecentStage = path.join(unpluggedRecent, `.rosi-download-${uuid()}`);
+  manifest.missingRecentRecord = writeRecord(recordFor(manifest.missingRecentStage));
+  manifest.missingOldStage = path.join(unpluggedOld, `.rosi-download-${uuid()}`);
+  manifest.missingOldRecord = writeRecord(
+    recordFor(manifest.missingOldStage),
+    expiredRecordTime,
+  );
+  // A stage that is gone from a download folder that still exists.
+  manifest.goneStage = path.join(downloads, `.rosi-download-${uuid()}`);
+  manifest.goneStageRecord = writeRecord(recordFor(manifest.goneStage));
+  // Never-recoverable records. Each one must be removed at launch.
+  manifest.wrongVersionRecord = writeRecord(recordFor(manifest.oneTimeStage, 0));
+  // Written by a newer ROSI: this build must keep it intact.
+  manifest.newerVersionRecord = writeRecord(
+    recordFor(path.join(downloads, `.rosi-download-${uuid()}`), 2),
+  );
+  manifest.relativeRecord = writeRecord(
+    recordFor(path.join("relative", `.rosi-download-${uuid()}`)),
+  );
+  manifest.invalidNameRecord = writeRecord(
+    recordFor(path.join(downloads, ".rosi-download-not-a-uuid")),
+  );
+  manifest.emptyRecord = writeRecord("");
+  manifest.expiredInvalidRecord = writeRecord(
+    recordFor(path.join(disallowedRoot, `.rosi-download-${uuid()}`)),
+    expiredRecordTime,
+  );
   // Leftovers in a folder that only recorded activity points at.
   manifest.recordedFolder = path.join(profile.home, "Videos", "rosi-preset");
   fs.mkdirSync(manifest.recordedFolder, { recursive: true });
@@ -214,7 +508,9 @@ function plantOrphans(profile) {
   const twoDaysAgo = new Date(Date.now() - 2 * 86_400_000);
   for (const target of [
     manifest.staleDir,
+    manifest.coverDir,
     manifest.unmergedDir,
+    manifest.mergedDir,
     manifest.recordedStaleDir,
     manifest.probeFile,
     manifest.partName,

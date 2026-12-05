@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
@@ -24,8 +25,16 @@ function countMatches(text, needle) {
 const itemA = "https://persistence.invalid/a.mp4";
 const itemB = "https://persistence.invalid/b.mp4";
 const itemC = "https://persistence.invalid/c.mp4";
+const dupUrl = "https://persistence.invalid/dup.mp4";
 
 const readBytes = (file) => fs.readFileSync(file);
+const sha256 = (bytes) =>
+  crypto.createHash("sha256").update(bytes).digest("hex");
+/** Queue files are a bare array (v4) or an envelope with `items`. */
+const queueRows = (bytes) => {
+  const raw = JSON.parse(bytes.toString("utf8"));
+  return Array.isArray(raw) ? raw : raw.items;
+};
 const isDirectory = (file) =>
   fs.existsSync(file) && fs.statSync(file).isDirectory();
 const recoveryCopies = (stem) =>
@@ -130,8 +139,8 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
         readBytes(activityPath).equals(before);
     } else if (mode === "activity-legacy-array") {
       const activity = await api("getDownloadActivity");
-      observation.activityCount = activity.data.length;
-      observation.invariantPassed = activity.data.length === 1;
+      observation.activityCount = activity.data.entries.length;
+      observation.invariantPassed = activity.data.entries.length === 1;
     } else if (mode === "queue-legacy-array") {
       const before = await api("getQueue");
       observation.beforeCount = before.length;
@@ -209,6 +218,98 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
         refusedAfterSecond &&
         readBytes(queuePath).equals(before) &&
         observation.userNotices === 1;
+    } else if (mode === "queue-retry-duplicate") {
+      // Q1 reopen: a cancelled row and a pending row for one URL both load,
+      // and a retry of the cancelled row is refused with the queued message.
+      const rows = (await api("getQueue")).filter(
+        (item) => item.url === dupUrl,
+      );
+      const cancelled = rows.find((item) => item.status === "cancelled");
+      observation.loaded = rows.map((item) => ({
+        status: item.status,
+        outputPath: item.request?.outputPath ?? null,
+      }));
+      observation.retry = cancelled
+        ? await attempt("retryQueueItem", cancelled.id)
+        : null;
+      const refusal = observation.retry?.value?.error?.message ?? "";
+      observation.afterRetry = (await api("getQueue")).filter(
+        (item) => item.url === dupUrl,
+      ).length;
+      observation.invariantPassed =
+        rows.length === 2 &&
+        rows[0].status === "cancelled" &&
+        rows[1].status === "pending" &&
+        path.basename(rows[0].request?.outputPath ?? "") === "dup-first" &&
+        path.basename(rows[1].request?.outputPath ?? "") === "dup-second" &&
+        observation.retry?.value?.ok === false &&
+        /already queued/i.test(refusal) &&
+        observation.afterRetry === 2;
+    } else if (mode === "queue-idle-close-backup") {
+      // Q2: the first save rotates the seeded generation A into the backup.
+      // A clean close flushes the unchanged queue again; the backup must keep A.
+      observation.add = await attempt("addToQueue", [itemB]);
+      await waitForPersistedUrl(itemB);
+      assert.ok(
+        await waitForCondition(
+          () =>
+            fs.existsSync(backupPath) &&
+            queueRows(readBytes(backupPath)).some((item) => item.url === itemA),
+          "backup file never held the seeded generation",
+        ),
+        "backup file never held the seeded generation",
+      );
+      const backupBytes = readBytes(backupPath);
+      observation.backupSha256Before = sha256(backupBytes);
+      observation.backupUrlsBeforeClose = queueRows(backupBytes).map(
+        (item) => item.url,
+      );
+      observation.primaryUrlsBeforeClose = queueRows(readBytes(queuePath)).map(
+        (item) => item.url,
+      );
+      // The runner hashes the backup again after the app exits and compares it
+      // with backupSha256Before.
+      // The close exits ROSI on Windows/Linux, so the teardown must not try to
+      // request a graceful shutdown from an app that is already gone.
+      globalThis.rosiMainWindowClosed = true;
+      await browser.execute(() => {
+        void window.__TAURI__.window.getCurrentWindow().close();
+      });
+      observation.closeLogged = await waitForCondition(
+        () => readLog().includes("Main window closed."),
+        "main window never closed",
+        20_000,
+      );
+      observation.invariantPassed =
+        observation.add.ok === true &&
+        observation.closeLogged &&
+        observation.backupUrlsBeforeClose.length === 1 &&
+        observation.backupUrlsBeforeClose[0] === itemA &&
+        observation.primaryUrlsBeforeClose.includes(itemB);
+    } else if (mode === "queue-cancelled-error") {
+      // Q3: a cancelled row keeps its recovery error across the load and the
+      // next save. The loader caps the error at 2,000 characters.
+      const before = await api("getQueue");
+      const shortBefore = before.find((item) => item.id === "cancelled-short");
+      const longBefore = before.find((item) => item.id === "cancelled-long");
+      observation.add = await attempt("addToQueue", [itemB]);
+      await waitForPersistedUrl(itemB);
+      const saved = queueRows(readBytes(queuePath));
+      const shortSaved = saved.find((item) => item.id === "cancelled-short");
+      const longSaved = saved.find((item) => item.id === "cancelled-long");
+      observation.errorLengths = {
+        loadedShort: shortBefore?.error?.length ?? null,
+        loadedLong: longBefore?.error?.length ?? null,
+        savedShort: shortSaved?.error?.length ?? null,
+        savedLong: longSaved?.error?.length ?? null,
+      };
+      observation.invariantPassed =
+        shortBefore?.status === "cancelled" &&
+        shortBefore.error.includes("Staging retained for recovery at ") &&
+        shortSaved?.error === shortBefore.error &&
+        longBefore?.status === "cancelled" &&
+        observation.errorLengths.loadedLong === 2000 &&
+        observation.errorLengths.savedLong === 2000;
     } else if (mode === "settings-unreadable") {
       const before = await api("getSettings");
       const nextTheme = before.theme === "light" ? "dark" : "light";

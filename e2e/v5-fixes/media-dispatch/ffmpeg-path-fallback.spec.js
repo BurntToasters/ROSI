@@ -37,7 +37,7 @@ async function extractWith(ffmpegPath, label) {
   const deadline = Date.now() + 120_000;
   let entry = null;
   while (Date.now() < deadline) {
-    const rows = (await api("getDownloadActivity")).data;
+    const rows = (await api("getDownloadActivity")).data.entries;
     entry = rows.find((item) => item.url === url) ?? null;
     if (entry) break;
     await new Promise((resolve) => setTimeout(resolve, 250));

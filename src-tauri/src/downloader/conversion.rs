@@ -888,7 +888,7 @@ impl ConversionBatch {
                     send_progress(
                         self.id,
                         format!(
-                            "ℹ️ Retained original to preserve artwork or unsupported or unverified captions: {}",
+                            "ℹ️ Retained original because the conversion could not preserve every source stream or verified caption: {}",
                             path.display()
                         ),
                     );

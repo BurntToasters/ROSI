@@ -8,7 +8,9 @@ name: CI
 # checks. The heavy multi-OS native E2E matrix (native-e2e) runs only from a
 # manual workflow_dispatch, so routine branch traffic does not spend hosted
 # minutes on it. ci-gate requires native-e2e to pass on a manual run and to be
-# skipped otherwise.
+# skipped otherwise. Hosted runners cannot reach FFMPEG_DL_SERVER, so the full
+# gate is not run here; release E2E proof comes from local full-gate runs (see
+# docs/RELEASE-STABLE.md).
 #
 # The weekly schedule runs only the security and live-feed jobs. Heavy jobs are
 # skipped on schedule. It reports through scheduled-gate, never ci-gate, so a

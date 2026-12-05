@@ -169,6 +169,57 @@ function buildToneFixture(ffmpeg, destination) {
   }
 }
 
+/** Local conversion input with two AAC language tracks and one H.264 video. */
+function buildMultiAudioFixture(ffmpeg, destination) {
+  const result = spawnSync(
+    ffmpeg,
+    [
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-f",
+      "lavfi",
+      "-i",
+      "testsrc=size=320x240:rate=25:duration=2",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=440:duration=2",
+      "-f",
+      "lavfi",
+      "-i",
+      "sine=frequency=880:duration=2",
+      "-map",
+      "0:v:0",
+      "-map",
+      "1:a:0",
+      "-map",
+      "2:a:0",
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-pix_fmt",
+      "yuv420p",
+      "-c:a",
+      "aac",
+      "-metadata:s:a:0",
+      "language=eng",
+      "-metadata:s:a:1",
+      "language=spa",
+      "-shortest",
+      "-y",
+      destination,
+    ],
+    { encoding: "utf8" },
+  );
+  if (result.status !== 0) {
+    throw new Error(
+      `Could not build the multi-audio fixture: ${result.stderr}`,
+    );
+  }
+}
+
 /**
  * HTML5 pages for yt-dlp's generic extractor: one video with a poster and a
  * subtitle track (thumbnail, subtitle, and metadata embedding), and one page
@@ -219,6 +270,15 @@ function buildPageFixtures(ffmpeg, directory) {
         page(
           "ROSI List",
           '<video src="tone.mp4?item=1"></video><video src="tone.mp4?item=2"></video><video src="tone.mp4?item=3"></video>',
+        ),
+      ),
+      contentType: "text/html; charset=utf-8",
+    },
+    "/unsupported.html": {
+      body: Buffer.from(
+        page(
+          "ROSI Unsupported Transport",
+          '<video src="rtmp://media.invalid/live/stream"></video>',
         ),
       ),
       contentType: "text/html; charset=utf-8",
@@ -306,6 +366,13 @@ export function buildMediaRoutes({ ffmpeg, fixtureDir }) {
     buildToneFixture(ffmpeg.binary, tone);
     routes["/tone.mp4"] = { file: tone };
     fixtures["tone.mp4"] = sha256(fs.readFileSync(tone));
+    const multiAudio = path.join(fixtureDir, "multi-audio.mkv");
+    buildMultiAudioFixture(ffmpeg.binary, multiAudio);
+    routes["/multi-audio.mkv"] = {
+      file: multiAudio,
+      contentType: "video/x-matroska",
+    };
+    fixtures["multi-audio.mkv"] = sha256(fs.readFileSync(multiAudio));
     Object.assign(
       routes,
       buildPageFixtures(ffmpeg.binary, path.join(fixtureDir, "pages")),

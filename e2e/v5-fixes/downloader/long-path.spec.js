@@ -80,7 +80,7 @@ describe("V5 fix A6: long paths on Windows", () => {
       let entry;
       await browser.waitUntil(
         async () => {
-          entry = (await api("getDownloadActivity")).data.find(
+          entry = (await api("getDownloadActivity")).data.entries.find(
             (item) => item.url === url,
           );
           return Boolean(entry);

@@ -15,8 +15,8 @@ export interface Commands {
   import_settings: { args: void; result: Envelope<Ipc.Imported> };
   get_stats: { args: void; result: Ipc.DownloadStats };
   reset_stats: { args: void; result: Envelope<void> };
-  get_download_activity: { args: void; result: Envelope<Ipc.DownloadCompletion[]> };
-  clear_download_activity: { args: void; result: Envelope<void> };
+  get_download_activity: { args: void; result: Envelope<Ipc.DownloadActivitySnapshot> };
+  clear_download_activity: { args: void; result: Envelope<Ipc.DownloadActivitySnapshot> };
   get_formats: {
     args: { url: string; hookBrowser?: boolean; browserChoice?: string };
     result: Envelope<Ipc.FormatList>;

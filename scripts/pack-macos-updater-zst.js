@@ -18,6 +18,7 @@ import { fileURLToPath } from "url";
 import { isDeepStrictEqual } from "util";
 import zlib from "zlib";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
+import { macosRuntimeEntitlementPlan } from "./macos-entitlements.js";
 import { verifyReleaseSession } from "./release-session.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -269,12 +270,28 @@ function assertPerArchBundle(input, arch, { verifySignature = false } = {}) {
       const hostEntitlements = readEntitlementsTemplate(
         path.join(root, "src-tauri", "entitlements.plist"),
       );
-      verifySignedEntitlements(appPath, hostEntitlements);
+      const ytDlpEntitlements = readEntitlementsTemplate(
+        path.join(root, "src-tauri", "entitlements.sidecar.plist"),
+      );
+      const expectedEntitlements = new Map(
+        macosRuntimeEntitlementPlan({
+          host: hostEntitlements,
+          ytDlp: ytDlpEntitlements,
+        }).map(({ name, entitlements }) => [name, entitlements]),
+      );
+      verifySignedEntitlements(
+        path.join(appPath, "Contents", "MacOS", "rosi"),
+        expectedEntitlements.get("rosi"),
+      );
+      verifySignedEntitlements(appPath, expectedEntitlements.get("rosi"));
       for (const member of [...THIN_MEMBERS, ...MULTI_ARCH_MEMBERS].filter(
         (m) => !m.endsWith("/rosi"),
       )) {
         const fullMember = path.join(scratch, member);
-        verifySignedEntitlements(fullMember, hostEntitlements);
+        verifySignedEntitlements(
+          fullMember,
+          expectedEntitlements.get(path.basename(fullMember)),
+        );
         const sidecarTeam = verifyDeveloperIdSignature(
           fullMember,
           `${path.basename(member)} sidecar`,

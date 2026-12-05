@@ -27,7 +27,7 @@ async function activity(url, oldId) {
   await browser.waitUntil(
     async () => {
       const response = await api("getDownloadActivity");
-      completion = response.data.find(
+      completion = response.data.entries.find(
         (item) => item.url === url && item.id !== oldId,
       );
       return Boolean(completion);
@@ -185,7 +185,7 @@ describe("ROSI audit 3 native targeted repairs", () => {
 
     try {
       const url = `${media}/cancel-download-list.html?audit3-ytdlp-cancel=1`;
-      const oldId = (await api("getDownloadActivity")).data[0]?.id;
+      const oldId = (await api("getDownloadActivity")).data.entries[0]?.id;
       const started = await api("downloadVideo", {
         url,
         outputPath: downloads,
@@ -248,7 +248,7 @@ describe("ROSI audit 3 native targeted repairs", () => {
       const ready = process.env.ROSI_REPAIRS_CODEC_PROBE_READY;
       fs.rmSync(ready, { force: true });
       const url = `${media}/cancel-same-extension-list.html?audit3-final-session-path=1`;
-      const oldId = (await api("getDownloadActivity")).data[0]?.id;
+      const oldId = (await api("getDownloadActivity")).data.entries[0]?.id;
       const started = await api("downloadVideo", {
         url,
         outputPath: downloads,

@@ -57,3 +57,56 @@ Rows:
    `target.url`. A read-back that cannot run on Windows or macOS fails the check.
    Platforms without an entry in `OS_CLIPBOARD_TOOLS` (Linux) have no read-back,
    and the report leaves `clipboardOsText` null.
+
+## Activity revisions: Clear acknowledgments and recovery errors
+
+Written before the "keeps a completion that finishes while a Clear acknowledgment
+is held" case and
+before the change to `normalize_record`, `download-activity-update`, and the
+Clear path. The backend emits `download-activity-update` after it releases the
+activity lock, so two snapshots can reach the renderer out of order. The read
+response, the Clear response, and the event carry a `revision` that rises on each
+history change (load, append, clear). The renderer applies a snapshot only when
+its revision is not older than the last applied one: equal revisions are applied
+again (same list, harmless), and only a strictly lower revision is rejected.
+
+Q4 rows (Clear acknowledgment and stale snapshots):
+
+1. **A delayed Clear response removes a newer completion.** The case holds the
+   Clear acknowledgment, lets a download finish, then releases the response. The
+   new row must still be in `#history-list` after release. The check fails if the
+   row is gone.
+2. **The case passes without the race.** If the download finished after the
+   release, the bug never runs. The case must observe the new row and the held
+   acknowledgment before it releases. It fails if the download did not complete
+   while the acknowledgment was held.
+3. **The visible list drifts from persisted history.** After release, the ids in
+   `#history-list .history-item` must equal the ids returned by
+   `getDownloadActivity().data.entries`. A mismatch fails the case.
+4. **The stub leaks into later scenarios.** `api.clearDownloadActivity` is
+   restored in a `finally` block, whether the case passed or failed.
+5. **The payload loses its revision.** The Clear response must carry a positive
+   integer `revision`, and the later read must carry a larger one. A missing or
+   non-advancing revision fails the case. The event payload is not read directly;
+   row 1 exercises the event path through the newer completion.
+6. **Out-of-order snapshots are not covered by E2E.** The renderer gate itself
+   (revision not older than the last applied) cannot be forced from E2E without a
+   backend fault hook. Only the ordering in row 1 is exercised. The report must
+   not claim more.
+
+Q3 rows (recovery error on cancelled entries):
+
+7. **A cancelled entry drops its recovery location on normalization.** The
+   retained-staging message ("Staging retained for recovery at <path>.") must
+   survive `normalize_record` for cancelled entries as it does for failed ones.
+   Without it the row shows no location to copy or open.
+8. **The error is bounded differently from failed entries.** Cancelled entries
+   use the same 2000-character cap as failed entries. A longer message is cut
+   from the end, so the location is lost when the prefix alone exceeds the cap.
+9. **No E2E proves row 7.** A cancelled completion with a recovery error needs
+   a fault in the staging recovery (`downloader.rs`) or a seeded activity file
+   with a relaunch. The E2E harness offers neither for Activity: there is no
+   profile seeding for `download-activity.json` and no relaunch step in
+   `main.spec.js`. The Q3 row is therefore verified only by the static checks
+   until a harness hook exists. A reload is not a relaunch: the backend keeps
+   its in-memory list across a renderer reload.

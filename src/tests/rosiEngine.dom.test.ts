@@ -118,8 +118,8 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
     getStats: vi.fn(() => Promise.resolve({})),
     resetStats: vi.fn(() => ok(undefined)),
     getDefaultSettings: vi.fn(() => ok(defaultSettings())),
-    getDownloadActivity: vi.fn(() => ok([])),
-    clearDownloadActivity: vi.fn(() => ok(undefined)),
+    getDownloadActivity: vi.fn(() => ok({ revision: 1, entries: [] })),
+    clearDownloadActivity: vi.fn(() => ok({ revision: 1, entries: [] })),
     openExternal: vi.fn(() => ok({ opened: true })),
     openFileLocation: vi.fn(() => ok({ opened: true })),
     showNotification: vi.fn(() => ok({ shown: true })),
@@ -633,27 +633,32 @@ describe('rosiEngine DOM wiring', () => {
   });
 
   it('replays activity using the entry url when the stored request omitted it', async () => {
-    let activityCb: ((entries: unknown[]) => void) | null = null;
+    let activityCb: ((snapshot: { revision: number; entries: unknown[] }) => void) | null = null;
     const api = buildMockApi({
-      onDownloadActivityUpdate: ((cb: (entries: unknown[]) => void) => {
+      onDownloadActivityUpdate: ((
+        cb: (snapshot: { revision: number; entries: unknown[] }) => void
+      ) => {
         activityCb = cb;
         return () => {};
       }) as unknown as ReturnType<typeof vi.fn>,
     });
     await loadEngine(api);
-    activityCb!([
-      {
-        id: 'a-replay',
-        owner: 'manual',
-        outcome: 'success',
-        statusMessage: 'Download complete.',
-        url: 'https://example.com/again',
-        request: { outputPath: '/tmp/rosi' },
-        filename: 'again.mp4',
-        startedAt: Date.now() - 1000,
-        completedAt: Date.now(),
-      },
-    ]);
+    activityCb!({
+      revision: 2,
+      entries: [
+        {
+          id: 'a-replay',
+          owner: 'manual',
+          outcome: 'success',
+          statusMessage: 'Download complete.',
+          url: 'https://example.com/again',
+          request: { outputPath: '/tmp/rosi' },
+          filename: 'again.mp4',
+          startedAt: Date.now() - 1000,
+          completedAt: Date.now(),
+        },
+      ],
+    });
     await flush();
 
     const replayBtn = Array.from(document.querySelectorAll('button')).find(
@@ -937,9 +942,11 @@ describe('rosiEngine DOM wiring', () => {
   });
 
   it('renders activity from the main process instead of localStorage', async () => {
-    let activityCb: ((entries: unknown[]) => void) | null = null;
+    let activityCb: ((snapshot: { revision: number; entries: unknown[] }) => void) | null = null;
     const api = buildMockApi({
-      onDownloadActivityUpdate: ((cb: (entries: unknown[]) => void) => {
+      onDownloadActivityUpdate: ((
+        cb: (snapshot: { revision: number; entries: unknown[] }) => void
+      ) => {
         activityCb = cb;
         return () => {};
       }) as unknown as ReturnType<typeof vi.fn>,
@@ -949,20 +956,23 @@ describe('rosiEngine DOM wiring', () => {
     expect(document.querySelector('.history-empty')?.textContent).toContain('No downloads yet');
 
     expect(typeof activityCb).toBe('function');
-    activityCb!([
-      {
-        id: 'a1',
-        owner: 'manual',
-        outcome: 'success',
-        statusMessage: 'Download complete.',
-        url: 'https://example.com/video',
-        request: { url: 'https://example.com/video', outputPath: '/tmp' },
-        filename: 'video.mp4',
-        sizeBytes: 2048,
-        startedAt: Date.now() - 1000,
-        completedAt: Date.now(),
-      },
-    ]);
+    activityCb!({
+      revision: 2,
+      entries: [
+        {
+          id: 'a1',
+          owner: 'manual',
+          outcome: 'success',
+          statusMessage: 'Download complete.',
+          url: 'https://example.com/video',
+          request: { url: 'https://example.com/video', outputPath: '/tmp' },
+          filename: 'video.mp4',
+          sizeBytes: 2048,
+          startedAt: Date.now() - 1000,
+          completedAt: Date.now(),
+        },
+      ],
+    });
     await flush();
 
     expect(document.getElementById('history-count')?.textContent).toBe('1');
@@ -975,30 +985,33 @@ describe('rosiEngine DOM wiring', () => {
       getDownloadActivity: vi.fn(() =>
         Promise.resolve({
           ok: true,
-          data: [
-            {
-              id: 'ok1',
-              owner: 'manual',
-              outcome: 'success',
-              statusMessage: 'done',
-              url: 'https://example.com/a',
-              request: { url: 'https://example.com/a', outputPath: '/tmp' },
-              filename: 'a.mp4',
-              startedAt: 1,
-              completedAt: 2,
-            },
-            {
-              id: 'bad1',
-              owner: 'queue',
-              outcome: 'failed',
-              statusMessage: 'failed',
-              url: 'https://example.com/b',
-              request: { url: 'https://example.com/b', outputPath: '/tmp' },
-              error: 'network unreachable',
-              startedAt: 1,
-              completedAt: 2,
-            },
-          ],
+          data: {
+            revision: 1,
+            entries: [
+              {
+                id: 'ok1',
+                owner: 'manual',
+                outcome: 'success',
+                statusMessage: 'done',
+                url: 'https://example.com/a',
+                request: { url: 'https://example.com/a', outputPath: '/tmp' },
+                filename: 'a.mp4',
+                startedAt: 1,
+                completedAt: 2,
+              },
+              {
+                id: 'bad1',
+                owner: 'queue',
+                outcome: 'failed',
+                statusMessage: 'failed',
+                url: 'https://example.com/b',
+                request: { url: 'https://example.com/b', outputPath: '/tmp' },
+                error: 'network unreachable',
+                startedAt: 1,
+                completedAt: 2,
+              },
+            ],
+          },
         })
       ) as unknown as ReturnType<typeof vi.fn>,
     });
@@ -1102,19 +1115,22 @@ describe('rosiEngine DOM wiring', () => {
       getDownloadActivity: vi.fn(() =>
         Promise.resolve({
           ok: true,
-          data: [
-            {
-              id: 'cancel-recovery',
-              owner: 'manual',
-              outcome: 'cancelled',
-              statusMessage: 'Cancelled',
-              url: 'https://example.com/video',
-              request: {},
-              error: 'Staging retained for recovery at /tmp/recovery',
-              startedAt: 1,
-              completedAt: 2,
-            },
-          ],
+          data: {
+            revision: 1,
+            entries: [
+              {
+                id: 'cancel-recovery',
+                owner: 'manual',
+                outcome: 'cancelled',
+                statusMessage: 'Cancelled',
+                url: 'https://example.com/video',
+                request: {},
+                error: 'Staging retained for recovery at /tmp/recovery',
+                startedAt: 1,
+                completedAt: 2,
+              },
+            ],
+          },
         })
       ),
     });

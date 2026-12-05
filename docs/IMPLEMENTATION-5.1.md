@@ -2,8 +2,8 @@
 
 ## Current state
 
-- Source revision: HEAD `e0e2a0f` on branch `next-5.1.0`, plus uncommitted
-  work in the tree. The statements below were checked against that tree.
+- Source revision: HEAD `aa7012b` ("bump yt-dlp to 2026.11.23") on branch
+  `next-5.1.0`, plus uncommitted stable-readiness fixes in the tree. The statements below were checked against that tree.
 - Version metadata: `5.1.0-beta.3` (package, lockfile, Cargo, Tauri config,
   AppStream release entry). No beta.3 artifact has been built or published, and
   no beta.3 release proof exists.
@@ -12,9 +12,11 @@
   item is in [ROADMAP-5.1.md](ROADMAP-5.1.md).
 
 Evidence is tied to the commit that produced it. Anything recorded at an older
-commit says so, and it is not evidence for HEAD. No platform has a full-gate E2E
-report at `e0e2a0f`. The only full-gate pass recorded for this milestone set is
-macOS arm64 at `9e60f970d2a62d636a019d7b15975c9814364dde`, which predates HEAD.
+commit says so, and it is not evidence for HEAD. No beta.3 artifact has been
+built or published. No platform has a full-gate E2E report for the current tree
+(HEAD `aa7012b` plus the uncommitted fixes). The only full-gate pass recorded for
+this milestone set is macOS arm64 at `9e60f970d2a62d636a019d7b15975c9814364dde`,
+which predates HEAD.
 
 ## Accepted delivery
 
@@ -61,7 +63,10 @@ of them on the draft.
 
 Hosted CI (`.github/workflows/ci.yml`) runs the fast checks on push and pull
 request. The native E2E matrix (`native-e2e`) runs only from a manual
-`workflow_dispatch`. Hosted CI is not proof of a native app run.
+`workflow_dispatch` and is not used: hosted runners have no access to the
+FFmpeg download server, and the matrix costs too many hosted minutes. Hosted CI
+is not proof of a native app run. Full-gate proof comes from local
+`npm run test:e2e` runs on Windows x64 and macOS.
 
 Existing archived reports are recorded as references only. This work does not
 claim that historical baseline runs passed or that their results correspond to

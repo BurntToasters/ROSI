@@ -12,6 +12,7 @@ import { buildRequestOverrides, readAdvancedFormatSelections } from './presets';
 import { refs } from './refs';
 import { persistSettings, settingsStore } from './settings-store';
 import { ToastType, showToast } from './ui-helpers';
+import { redactUrl, redactUrlsInText } from '../modules/format';
 import { api } from '../api';
 
 /**
@@ -325,10 +326,10 @@ export function renderQueue(queue: RosiQueueItem[]) {
       },
       copyDiagnostics: async (item: RosiQueueItem) => {
         const diagnostics = [
-          `URL: ${item.url}`,
+          `URL: ${redactUrl(item.url)}`,
           `Status: ${item.status}`,
           item.filename ? `File: ${item.filename}` : '',
-          item.error ? `Error: ${item.error}` : '',
+          item.error ? `Error: ${redactUrlsInText(item.error)}` : '',
         ]
           .filter(Boolean)
           .join('\n');

@@ -181,3 +181,73 @@ command. The two commands can interleave.
 8. Windows: the queue cancel path has no Windows-specific branch here; the
    Windows yt-dlp kill-order fix lives in `process_util.rs` (downloader row C12)
    and is not covered by this spec.
+
+## Queue fixes Q1: retry obeys the pending-URL rule
+
+Written before the change. Add refuses a URL that another row holds as pending
+or downloading. A failed or cancelled row can be added again with a new
+destination, because its first row is terminal. Retrying the first row then
+makes two pending rows share a URL. The loader keeps only one of them, so the
+second destination is lost on restart.
+
+1. Retry of a terminal row whose URL another row holds as pending is refused
+   with a validation error naming the remedy. Check: `retryQueueItem` returns
+   `ok: false`, the message matches "already queued", and the queue still has
+   one terminal row and one pending row for the URL (`queue-coordinator.spec.js`,
+   "refuses a retry that would duplicate a queued URL").
+2. The refused retry leaves the terminal row unchanged. Check: its status is
+   still `cancelled`, its `outputPath` and `error` are the values before the
+   retry, and the other row keeps its own `outputPath`.
+3. The other row is downloading, not pending. Guard: the same helper that Add
+   uses checks Pending and Downloading. Review check: `nonterminal_url_set` is
+   the only duplicate check in `admit` and `retry`.
+4. The item's own row counts as a duplicate, so a valid retry is refused.
+   Check: the existing "cancels a running item, retries it" case still gets
+   `ok: true` for its retry.
+5. A refused retry commits a revision or publishes `queue-update`. Review check:
+   the refusal returns before `commit`.
+6. Two rows with differing destinations are lost on reopen. Covered by the
+   persistence suite (`queue-retry-duplicate` in
+   `e2e/v5-fixes/persistence/persistence-acceptance.spec.js`): a seeded
+   cancelled row and a pending row for one URL both survive the load, and a
+   retry of the cancelled row is refused.
+7. Add after a terminal row must still work, so the fix does not make the URL
+   unusable. Check: the setup of case 1 adds the URL with a second destination
+   after the first row is cancelled, and that add is accepted.
+8. The refusal text does not tell the user what to do. Check: the message
+   contains "Remove the other entry to retry this one."
+
+## Diagnostics: links are redacted only at diagnostic boundaries (PR1)
+
+Written before the change. A media link's query string can carry a signed
+token (for example a presigned URL), so the diagnostic copies, the console
+and the log must show `?<redacted>` and `#<redacted>` and drop credentials.
+The real yt-dlp request, Replay, Requeue/Retry and the Activity "copy source
+link" action keep the full link. Scenario: `queue-coordinator.spec.js`,
+"copies redacted diagnostics while the real request keeps the link".
+
+1. The Copy Details URL line still holds the token. Check: the copied text
+   has `URL: ` with the media host and `?<redacted>`, and does not contain
+   `rosi_marker` or `blueberry`.
+2. The token appears in the Copy Details error line. Check: `redactUrlsInText`
+   runs on `Error:`. The scenario's failure text is not asserted here because
+   a cancelled row has no error; the TS helper is reviewed against the text
+   rule (any `http(s)://` token in free text is redacted).
+3. The console Command or Starting line shows the token. Check: the `#output`
+   text contains `Command: yt-dlp` and does not contain `blueberry`.
+4. The log keeps the raw link. Covered by review only: the two `queue.rs`
+   warnings fire for a link that fails `build_request` (unsnapshotted add, and
+   settings-derived fallback). The scenario's valid link does not reach them,
+   so no log assertion is made. The spec does not read `logs/rosi.log`.
+5. Redaction also changed the real request, so yt-dlp ran with a wrong link.
+   Check: `waitForProcess("rosi_marker=blueberry", ...)` sees the marker in the
+   yt-dlp command line before cancel.
+6. Credentials survive. Covered by the Rust and TS helper rule (username and
+   password are dropped). Not in the scenario, whose link has no credentials.
+7. The explicit source-link copy gets redacted. Not covered by this scenario:
+   `activity.ts` is out of scope and keeps `copyText(sourceUrl)` unchanged.
+8. Non-URL text is mangled by the text variant. Review check: only
+   `http://` and `https://` tokens are rewritten; the rest of the error text
+   stays the same.
+9. The Copy Details row is not the cancelled item, so the wrong row is
+   checked. Check: the button is found by `data-queue-id` of the item's own id.

@@ -44,7 +44,11 @@ webview, so installers and memory use are much smaller.
   package for Intel or Rosetta, or the universal package for either processor.
   The bundled FFmpeg is built for macOS 15.
 - Windows 10 version 2004 (build 19041) or later, on x64 or ARM64, with the
-  Microsoft Edge WebView2 runtime (installed automatically when missing).
+  Microsoft Edge WebView2 Evergreen Runtime. The NSIS installer downloads
+  Microsoft's WebView2 bootstrapper when needed. Microsoft Store installs and
+  sideloaded builds do not run that installer; ROSI checks that WebView2 is
+  installed before opening its window and offers Microsoft's download page if
+  it is absent.
 - Linux x64 with WebKitGTK 4.1 (Ubuntu 24.04+, Debian 13+, Fedora 43+, or a
   compatible distribution).
 

@@ -355,7 +355,7 @@ async function readProgress() {
 
 async function activityIds() {
   const response = await api("getDownloadActivity");
-  return new Set((response.data ?? []).map((item) => item.id));
+  return new Set((response.data?.entries ?? []).map((item) => item.id));
 }
 
 async function setUpstream(value) {
@@ -382,7 +382,7 @@ async function waitForItem(run, { completed = true, timeout = 90_000 } = {}) {
   await browser.waitUntil(
     async () => {
       const response = await api("getDownloadActivity");
-      item = (response.data ?? []).find(
+      item = (response.data?.entries ?? []).find(
         (candidate) =>
           candidate.url === run.url && !run.before.has(candidate.id),
       );

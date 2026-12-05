@@ -297,6 +297,17 @@ pub struct DownloadCompletion {
     pub completed_at: u64,
 }
 
+/// Download activity with the revision of the change that produced it. The
+/// revision rises on every history change (load, append, clear), so the renderer
+/// can drop a snapshot that arrives after a newer one.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct DownloadActivitySnapshot {
+    pub revision: u64,
+    pub entries: Vec<DownloadCompletion>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -768,6 +779,7 @@ mod ts_bindings {
             Owner::decl(&cfg),
             Outcome::decl(&cfg),
             DownloadCompletion::decl(&cfg),
+            DownloadActivitySnapshot::decl(&cfg),
             Phase::decl(&cfg),
             JobProgressEvent::decl(&cfg),
             QueueStatus::decl(&cfg),

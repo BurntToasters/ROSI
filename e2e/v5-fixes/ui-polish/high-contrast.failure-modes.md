@@ -1,8 +1,9 @@
 # High contrast, forced colors, reduced transparency: failure modes
 
-Written before the CSS changes (finding F4). Each row names a way the change
-could fail or regress and the check in `high-contrast.spec.js` that must catch
-it. The rules live in `src/css/06-responsive.css`.
+The original F4 inventory predates the CSS changes. The beta.3 V6 extension
+below is written before its test and implementation changes. Each row names a
+way the authored rules or their E2E evidence could fail. The rules live in
+`src/css/06-responsive.css`.
 
 What the checks can and cannot show:
 
@@ -12,27 +13,19 @@ What the checks can and cannot show:
   documented launch switch for forced colors, so none is wired. A developer can
   still run the spec under a real Windows contrast theme; the live rows then run
   (rows 12 and 13).
-- Without that, the spec reads the shipped stylesheet through
-  `document.styleSheets`, the way `full-audit-b.spec.js` does for U9, and reads
-  `src/css` source for the token mapping. It proves the rules exist and target
-  the right selectors. It does not prove the painted pixels.
+- Forced-color source checks parse the authored `src/css` rules directly, so
+  engines that omit an unsupported media query or declaration can still prove
+  selector scope and system-color usage. Live painted pixels still require a
+  Windows contrast theme.
 - A row that needs a live media query to match records `not-proven`
   (`invariantPassed: null`), never `passed`. The spec also writes each
   not-proven row to the pass results file as a skipped case with its reason, so
   the gate fails the area unless `e2e/suites.json` allows that case on the
   platform. Rows 12 and 13 need an OS contrast, transparency or forced-colors
   setting that the gate cannot turn on, so their allowances name that reason.
-  Rows 1 to 7 get no allowance on Windows or Linux: a not-proven result there
-  means the engine lacks support and needs a decision. The one exception is
-  darwin (WebKit has no `forced-color-adjust` support), where rows 5
-  (`forced-colors-adjust-scope`) and 7 (`forced-colors-confined-to-media`) have
-  allowances that name that reason.
-- Engine support is checked, not assumed. Rows that read `forced-color-adjust`
-  or `(forced-colors: active)` CSSOM text first run `CSS.supports('forced-color-adjust:
-none')` and a `matchMedia('(forced-colors: active)')` parse. Where either is
-  missing, the row records `not-proven` with the reason (rows 1 to 7 and 13).
-  Row 14 checks the forced-colors pair only where the query parses. On WebView2
-  both checks pass, so the rows run as before.
+  Live rows still record `not-proven` when the OS preference is inactive. The
+  source checks record feature support alongside their results, but do not
+  skip authored-rule checks when the engine lacks the CSS feature.
 
 ## Forced colors: state stays visible
 
@@ -114,3 +107,46 @@ none')` and a `matchMedia('(forced-colors: active)')` parse. Where either is
     screenshot folder with hashes. They are evidence only; nothing compares
     them to a baseline. Under a normal run they show the default look, so they
     do not prove forced-colors rendering.
+
+## Beta.3 V6: source checks and keyboard evidence (written before changes)
+
+16. **WebKit omits `forced-color-adjust` from CSSOM, causing the scope check to
+    skip.** Check `forced-colors-adjust-scope` by parsing the authored source
+    block, recording `CSS.supports` separately, and requiring the sole
+    `forced-color-adjust: none` declaration on `.wizard-theme-preview`.
+17. **An engine's forced-color query support hides a source color regression.**
+    Check `forced-colors-state-rules`, `forced-colors-system-colours-only`, and
+    `forced-colors-confined-to-media` from authored declarations; retain live
+    feature evidence and keep only OS-dependent painted-state checks
+    `not-proven` when the OS feature is inactive.
+18. **The reset prompt trap passes with a synthetic key or focus that never
+    moves.** Check `keyboard-reset-tab-trap` using W3C key actions, trusted Tab
+    events, and at least two distinct focus stops. If any condition is absent,
+    report `not-proven`, never `passed`.
+
+## Beta.3 V6 extension: parser, label colors and Linux evidence
+
+19. **A selected label or icon takes the Highlight fill with a different text
+    color.** Check `forced-colors-state-rules`: each pressed or selected
+    `.segmented__item`, the checked `.wizard-segment` segment and the checked
+    `.wizard-theme-card` set `color: HighlightText` beside `background:
+    Highlight`. The checked toggle and checkbox inputs do too, and the icons in
+    a selected segment use `HighlightText`, so their `currentColor` strokes
+    match the label.
+20. **A single-quoted selector reads as missing.** The stylesheet writes
+    `[aria-pressed='true']` and the table writes `"true"`, so `authoredRules`
+    normalizes quotes the way `inspectStylesheets` already does. A rule that is
+    truly absent still fails as `missing`.
+21. **A `border-color` declaration reads as no top-border color.**
+    `.wizard-theme-card` uses `border-color`, which `authoredRules` did not map
+    to `border-top-color`. It now maps the first value unless `border-top-color`
+    is set. A literal color there is still caught by row 6.
+22. **An `outline` shorthand reads as no outline color.** The
+    `.progress-bar-wrapper` track rows set `outline: 1px solid ButtonText`.
+    `authoredRules` maps the system color in `outline` to `outline-color`, the
+    same way it maps `border`. Missing it made row 2 fail for a parser reason.
+23. **WebKitGTK drops `forced-color-adjust` from computed style and a scope row
+    skips.** `forced-colors-adjust-scope` and `forced-colors-state-rules` read
+    only the authored `06-responsive.css` block (`sourceRules`), never
+    `getComputedStyle` or CSSOM. Neither has a `notProven` path, and no
+    allowance names them, so a later skip on any platform fails the gate.

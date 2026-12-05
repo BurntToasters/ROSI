@@ -30,7 +30,9 @@ use crate::types::{
     DownloadCompletion, DownloadRequestOptions, JobProgressEvent, Outcome, Owner, Phase,
     QueueProgress, Settings,
 };
-use crate::validation::{is_path_within, is_safe_http_url, resolve_path};
+use crate::validation::{
+    is_path_within, is_safe_http_url, redact_url_for_diagnostics, resolve_path,
+};
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -833,6 +835,14 @@ pub fn start_download(
 ) -> Result<u64, OwnerConflict> {
     let request = options.request;
     let effective = options.effective_settings;
+    let compatible_default = request
+        .profile
+        .as_deref()
+        .unwrap_or(effective.download_mode.as_str())
+        == "compatible"
+        && request.video_format.is_none()
+        && request.audio_format.is_none()
+        && !request.audio_only.unwrap_or(effective.audio_only);
     let snapshot = request.clone();
     let plan = progress::resolve_plan(&effective);
     let id = COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
@@ -899,6 +909,7 @@ pub fn start_download(
         child,
         ExitWatch {
             id,
+            compatible_default,
             proxy_url,
             path_output_file,
             stage: download_stage,
@@ -1072,7 +1083,7 @@ fn prepare_download_dir(id: u64, request: &DownloadRequestOptions) -> Option<Pat
 /// Reserve the private staging directory and the path-output file. `None`
 /// once the session has been failed.
 fn reserve_staging(id: u64, download_dir: &Path) -> Option<(DownloadStage, PathBuf)> {
-    let download_stage = match reserve_download_stage(download_dir) {
+    let mut download_stage = match reserve_download_stage(download_dir) {
         Ok(stage) => stage,
         Err(error) => {
             fail_session(
@@ -1096,6 +1107,17 @@ fn reserve_staging(id: u64, download_dir: &Path) -> Option<(DownloadStage, PathB
             return None;
         }
     };
+    if let Err(error) = download_stage.snapshot_owned_contents() {
+        let _ = std::fs::remove_file(&path_output_file);
+        let detail = format!("Could not snapshot initial download staging: {error}");
+        fail_session(
+            id,
+            format!("âŒ Could not prepare private download staging: {detail}"),
+            "âŒ Failed (Initial Setup Error).",
+            error_meta(detail),
+        );
+        return None;
+    }
     Some((download_stage, path_output_file))
 }
 
@@ -1202,17 +1224,22 @@ fn announce_command(id: u64, url: &str, status_messages: Vec<String>, args: &[St
         "Starting download...",
         Some(true),
     );
-    send_progress(id, format!("🚀 Starting download: {url}"));
+    send_progress(
+        id,
+        format!("🚀 Starting download: {}", redact_url_for_diagnostics(url)),
+    );
     let display_args = args
         .iter()
         .enumerate()
         .map(|(index, argument)| {
             if index > 0 && args[index - 1] == "--proxy" {
-                "<ephemeral proxy credentials>"
+                "<ephemeral proxy credentials>".to_string()
             } else if index > 0 && args[index - 1] == "--ffmpeg-location" {
-                "<protected local media tools>"
+                "<protected local media tools>".to_string()
+            } else if argument.starts_with("http://") || argument.starts_with("https://") {
+                redact_url_for_diagnostics(argument)
             } else {
-                argument
+                argument.clone()
             }
         })
         .collect::<Vec<_>>()
@@ -1304,6 +1331,7 @@ fn spawn_and_register(
 /// What the exit watcher thread owns until yt-dlp ends.
 struct ExitWatch {
     id: u64,
+    compatible_default: bool,
     proxy_url: String,
     path_output_file: PathBuf,
     stage: DownloadStage,
@@ -1318,6 +1346,7 @@ struct ExitWatch {
 fn watch_ytdlp(child: Arc<crate::process_util::ManagedChild>, watch: ExitWatch) {
     let ExitWatch {
         id,
+        compatible_default,
         proxy_url,
         path_output_file,
         stage,
@@ -1376,6 +1405,7 @@ fn watch_ytdlp(child: Arc<crate::process_util::ManagedChild>, watch: ExitWatch) 
             .unwrap_or_default();
         on_ytdlp_exit(YtdlpExit {
             id,
+            compatible_default,
             code,
             stdout,
             stdout_cut: stdout_cut.load(Ordering::SeqCst),
@@ -1394,6 +1424,7 @@ fn watch_ytdlp(child: Arc<crate::process_util::ManagedChild>, watch: ExitWatch) 
 
 struct YtdlpExit {
     id: u64,
+    compatible_default: bool,
     code: Option<i32>,
     stdout: String,
     /// Whether the start of `stdout` was dropped, so its first line may be partial.
@@ -1784,10 +1815,19 @@ fn finish_failed_exit(mut exit: YtdlpExit) {
         .collect();
     let tail = tail[tail.len().saturating_sub(12)..].join(" | ");
     crate::logging::warn(&format!("yt-dlp exited with code {code}: {tail}"));
-    let failure = match ytdlp_failure_reason(&exit.stderr) {
+    let mut failure = match ytdlp_failure_reason(&exit.stderr) {
         Some(reason) => format!("{reason} (yt-dlp exited with code {code})"),
         None => format!("yt-dlp process exited with code {code}"),
     };
+    let lower_stderr = exit.stderr.to_ascii_lowercase();
+    if exit.compatible_default
+        && lower_stderr.contains("requested format")
+        && lower_stderr.contains("not available")
+    {
+        failure.push_str(
+            ". Compatible could not find a supported combined or split pair; choose Best Video to download a video-only rendition.",
+        );
+    }
     let (paths, failed, mut errors) = recover_staged_downloads(&mut exit);
     remove_path_file(&exit);
     let (cancelled, cancel_notify) = cancel_state(id);

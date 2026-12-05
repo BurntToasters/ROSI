@@ -120,18 +120,24 @@ mutable `origin/beta` branch tip.
 Do not run `release:preflight` on `next-X.Y.Z`; it deliberately accepts only an
 actual release branch (`beta` for beta versions and `main` for stable versions).
 Open the promotion pull request from `next-X.Y.Z` directly to `main`. The
-pull-request CI jobs for that exact head must be green before merge. Native E2E
-does not run on pull requests. Start it with a manual run on the same head:
+pull-request CI jobs for that exact head must be green before merge.
+
+Hosted CI does not run the full native E2E gate. The full gate needs the real
+FFmpeg distribution from `FFMPEG_DL_SERVER`, which is configured only on the
+maintainer's machines, and a multi-OS run costs too many hosted minutes. Do not
+dispatch the `native-e2e` matrix as release proof. Instead, run the full gate
+locally on the same head on each available platform (Windows x64 and macOS):
 
 ```sh
-gh workflow run ci.yml --ref next-X.Y.Z
+npm run test:e2e
 ```
 
-The `native-e2e` matrix of that run produces the `e2e-*` artifacts. Download them
-and confirm each report lists every scenario as passed. Do not treat a
-platform-local release build as a replacement for cross-platform CI. If the
-production-tree comparison above finds a runtime change, stop: that runtime must
-be beta-tested before stable promotion.
+Each run writes `e2e/artifacts/e2e-report-<platform>-<arch>.json`. Confirm that
+each report sets `passed: true` and `fullSuite: true`, and lists no missing
+scenarios or scenario problems. Record any platform without a local run, such as
+Linux x64 or Windows arm64, as not run; hosted smoke builds do not prove a
+native app run. If the production-tree comparison above finds a runtime change,
+stop: that runtime must be beta-tested before stable promotion.
 
 On a Mac, the local E2E gate runs ROSI in background mode by default
 (`ROSI_E2E_BACKGROUND=1`, see `e2e/README.md`). CI runs in the foreground. The

@@ -47,8 +47,10 @@ const sourceFiles = [
   "e2e/v5-fixes/deno-installer/deno-installer.spec.js",
   "e2e/v5-fixes/deno-installer/failure-modes.md",
   "src-tauri/src/deno.rs",
+  "src-tauri/src/window.rs",
   "src/engine/deno.ts",
   "src/engine/wizard.ts",
+  "src/engine/messages.ts",
 ];
 fs.mkdirSync(artifactRoot, { recursive: true });
 const sources = sourceFiles.map((source) => {

@@ -61,6 +61,16 @@ export function cancelScheduledPreview() {
   setPreviewButtonLabel('Preview');
 }
 
+/** Clear private-context metadata and automatically look up the current URL again. */
+export function invalidatePreviewCookieContext() {
+  refs.previewCache.clear();
+  cancelScheduledPreview();
+  hideVideoPreview();
+  previewController.lastPreviewUrl = null;
+  const url = refs.urlInput?.value.trim() ?? '';
+  if (url && isValidUrl(url)) schedulePreview(url);
+}
+
 export function applyPreviewResult(url: string, info: RosiVideoInfo) {
   previewController.lastPreviewUrl = url;
   renderVideoPreview(info);

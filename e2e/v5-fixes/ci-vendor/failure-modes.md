@@ -33,19 +33,19 @@ advisory-db directly (`crates/tauri-plugin-updater/*.md`, TOML front matter).
 15. An advisory file names another package. Behavior: exit 2. Advisories are read only from `crates/tauri-plugin-updater/`.
 16. Advisory `patched` or `unaffected` uses a range the parser does not understand (e.g. `~2.10`, `*`). Behavior: exit 2 (`unsupported`), never treated as "not patched".
 17. Multi-line `patched = [ ... ]` arrays. Behavior: the array is read to its closing bracket. Verification: `advisory-db-multiline` (second range covers 2.10.1, so no hit).
-18. Advisory affects the vendored version (not in patched and not in unaffected). Behavior: `::error::` naming the advisory id, exit 1. Verification: `advisory-db-unpatched`.
+18. Advisory affects the vendored version (not in patched and not in unaffected). Behavior: `::error::` naming the advisory id, exit 1. Verification: the generated `unpatched` database (row 44).
 19. Advisory fixed in the vendored version. Behavior: no error, exit 0. Verification: `advisory-db-patched`.
-20. Advisory listed as unaffected for the vendored version. Behavior: no error. Verification: `advisory-db-unaffected`.
+20. Advisory listed as unaffected for the vendored version. Behavior: no error. Verification: the generated `unaffected` database (row 44).
 21. Withdrawn advisory. Behavior: ignored. Verification: `advisory-db-withdrawn`.
 22. No advisories for this crate (the current real database). Behavior: exit 0. Verification: `advisory-db-none` and the live run in the verifier.
-23. Vendored version is behind newest stable 2.x. Behavior: `::warning::`, exit 0. Verification: `crates-newer.json`.
+23. Vendored version is behind newest stable 2.x. Behavior: `::warning::`, exit 0. Verification: the generated newer listing (row 44).
 24. Vendored version is newer than crates.io newest (pre-release or local). Behavior: no warning, exit 0.
 25. Prerelease versions (3.0.0-alpha.x) are picked as "newest 2.x". Behavior: only `2.x.y` without a suffix counts.
 26. Multi-line git error text breaks the `::warning::` annotation. Behavior: annotation text is collapsed to one line. Verification: unreachable-database case prints one annotation line.
 
 ## CI workflow (.github/workflows/ci.yml)
 
-27. Schedule run: heavy jobs (quality-gate, rust-check, smoke-build) are skipped, and ci-gate's `test = success` lines fail. Mitigation: ci-gate branches on `EVENT_NAME == schedule` and requires `skipped` for heavy jobs.
+27. Schedule run: heavy jobs (quality-gate, rust-check, smoke-build) are skipped, and ci-gate's `test = success` lines would fail. Mitigation: heavy jobs skip through their own `if` on schedule only; ci-gate has `if: github.event_name != 'schedule'` and never runs there; scheduled-gate requires updater-manifest and security-audit to succeed.
 28. ci-gate on schedule accepts a failing security-audit or updater-manifest. Mitigation: those still require `success`.
 29. workflow_dispatch behaves like push but `github.event.pull_request` is empty. Mitigation: release-promotion checks already treat empty base ref as non-main.
 30. Skipped job dependency: rust-check/smoke-build need quality-gate. A skipped need makes the dependent skip. Mitigation: explicit `if` on each heavy job; verified by reading the gate.
@@ -61,3 +61,8 @@ advisory-db directly (`crates/tauri-plugin-updater/*.md`, TOML front matter).
 40. Bump PR opened with GITHUB_TOKEN gets no CI (GitHub does not start pull_request workflows for token-created events). Mitigation: ytdlp-watch.yml runs `gh workflow run ci.yml --ref <branch>` (workflow_dispatch is the allowed exception) with `actions: write` on that job only; a failed dispatch is a `::warning::`, and build-setup.md tells maintainers to re-run CI.
 41. Watch job checklist still says copy-bundled-licenses.js must change. Mitigation: line removed; the script already reads the manifest.
 42. Windows runner has gpg only under Git's usr/bin, not on PATH for PowerShell. Mitigation: fetch-ytdlp.cjs checks PATH, then `C:\Program Files\Git\usr\bin\gpg.exe`, then ROSI_GPG; a missing gpg still fails closed.
+
+## Verifier (e2e/v5-fixes/ci-vendor/verify-ci-vendor.mjs)
+
+43. GNU tar (Git for Windows) reads a drive-letter archive or `-C` path such as `C:\...` as a remote host, failing with "C: resolve failed" after the digest check has already passed. Behavior: the digest and src/ tree comparison are unchanged; only the tar invocation changes. Mitigation: the verifier passes relative names (`up.crate`, `up`) with `cwd` set to the temp directory, so no tar argument contains a drive letter. Verification: the ROSI.patch check passes on Windows and on Linux.
+44. Checker fixtures pin the vendored version (newest 2.13.2, unaffected below 2.11.0) while the vendored crate is 2.14.1, so the behind, affected and unaffected checks test a state that no longer exists. Behavior: the verifier generates `crates-newer.json` and the `unpatched` and `unaffected` advisory databases in a temp directory from PATCHES.md "Base version": the newer release is base patch + 1 and the advisory boundary is base minor + 1 (`.0`). Verification: the three checks read the generated fixtures, which are removed after each run.

@@ -252,10 +252,12 @@ export function updateUrlButtons() {
 // Owned by the renderer controller; set during startup and updated while it runs.
 export const urlActionState: {
   hasUrlValidationIntent: boolean;
+  inputGeneration: number;
   lastFormatUrl: string | null;
   pendingBatchUrls: string[];
 } = {
   hasUrlValidationIntent: false,
+  inputGeneration: 0,
   lastFormatUrl: null,
   pendingBatchUrls: [],
 };

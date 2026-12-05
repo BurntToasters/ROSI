@@ -75,7 +75,7 @@ const api = new Proxy(
       return ok({ started: true, sessionId: 1 });
     },
     isPackaged: () => Promise.resolve(false),
-    getDownloadActivity: () => ok([]),
+    getDownloadActivity: () => ok({ revision: 1, entries: [] }),
   },
   {
     get: (o, k) =>

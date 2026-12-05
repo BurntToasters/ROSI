@@ -180,7 +180,7 @@ async function runActivityFlow(observed) {
     "completed",
     "seed download did not complete",
   );
-  const seed = (await api("getDownloadActivity")).data.find(
+  const seed = (await api("getDownloadActivity")).data.entries.find(
     (entry) => entry.url === seedUrl,
   );
   assert.ok(seed, "seed download is missing from the activity log");

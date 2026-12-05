@@ -73,7 +73,7 @@ The copies under `resources/ffmpeg/` on the 5.1.0 checkout do not match
 `checksums.json` for Windows x64, Windows arm64, and Linux x64 (their SHA-256
 values differ), and their sizes differ from the table. Only the macOS arm64
 copies match the pinned hashes. Re-fetch those targets from `FFMPEG_DL_SERVER`
-and verify them against `checksums.json` (see [build-setup.md](build-setup.md)),
+and verify them against `checksums.json` (see [build-setup.md](../build-setup.md)),
 then re-measure before citing those rows. Do not regenerate `checksums.json` to
 match local files.
 

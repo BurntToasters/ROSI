@@ -10,7 +10,11 @@ import {
   showManualDownloadRunning,
 } from '../manual-download';
 import { isPlaylistScopeVisible, resolvePlaylistSelection } from '../playlist';
-import { buildRequestOverrides, readAdvancedFormatSelections } from '../presets';
+import {
+  buildRequestOverrides,
+  currentRequestRequiresFormatSelection,
+  readAdvancedFormatSelections,
+} from '../presets';
 import { downloadState, hideProgressBar } from '../progress';
 import { addUrlsToQueue, extractQueueLinks, queueController } from '../queue-controller';
 import { refs } from '../refs';
@@ -75,13 +79,21 @@ export function bindDownloadControls() {
         }
 
         // Multiple links go to the queue instead of the single-download path.
+        const inputGeneration = urlActionState.inputGeneration;
+        const submittedValue = urlInput?.value ?? url;
         const extracted = await extractQueueLinks(url);
         const batch = extracted.ok ? extracted.data : { urls: [], rejectedCount: 0 };
         if (batch.urls.length > 1) {
           failManualDownloadStart(operation);
           downloadState.isDownloading = false;
           const added = await addUrlsToQueue(batch.urls, batch.rejectedCount);
-          if (added && urlInput) {
+          if (
+            added &&
+            urlInput &&
+            inputGeneration === urlActionState.inputGeneration &&
+            urlInput.value === submittedValue
+          ) {
+            urlActionState.inputGeneration += 1;
             urlInput.value = '';
             urlActionState.hasUrlValidationIntent = false;
             updateUrlButtons();
@@ -111,7 +123,7 @@ export function bindDownloadControls() {
 
         const formatSelections = readAdvancedFormatSelections(url.trim());
         if (
-          settingsStore.settings.advancedOptions &&
+          currentRequestRequiresFormatSelection() &&
           !formatSelections.videoFormat &&
           !formatSelections.audioFormat
         ) {

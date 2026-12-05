@@ -165,7 +165,8 @@ async function waitForActivity(predicate, message, timeout = 120_000) {
   let match = null;
   await browser.waitUntil(
     async () => {
-      match = (await api("getDownloadActivity")).data.find(predicate) ?? null;
+      match =
+        (await api("getDownloadActivity")).data.entries.find(predicate) ?? null;
       return Boolean(match);
     },
     { timeout, interval: 500, timeoutMsg: message },

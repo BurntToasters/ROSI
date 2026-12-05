@@ -83,7 +83,7 @@ async function activity(url, oldId) {
   await browser.waitUntil(
     async () => {
       const response = await api("getDownloadActivity");
-      found = response.data.find(
+      found = response.data.entries.find(
         (item) => item.url === url && item.id !== oldId,
       );
       return Boolean(found);
@@ -630,7 +630,7 @@ describe("ROSI downloader and process repairs", () => {
     // in-progress conversion file.
     try {
       const url = `${media}/cancel-between.html?repair-cancel-between=1`;
-      const oldId = (await api("getDownloadActivity")).data[0]?.id;
+      const oldId = (await api("getDownloadActivity")).data.entries[0]?.id;
       const response = await api("downloadVideo", {
         url,
         outputPath: downloads,
@@ -781,7 +781,7 @@ describe("ROSI downloader and process repairs", () => {
     // creating a conversion staging file or completing later.
     try {
       const url = `${media}/cancel-probe.webm?repair-cancel-probe=1`;
-      const oldId = (await api("getDownloadActivity")).data[0]?.id;
+      const oldId = (await api("getDownloadActivity")).data.entries[0]?.id;
       const response = await api("downloadVideo", {
         url,
         outputPath: downloads,
@@ -1585,7 +1585,7 @@ describe("ROSI downloader and process repairs", () => {
     // has a live .part file. The completion must report the published member.
     try {
       const url = `${media}/cancel-download-list.html?audit3-ytdlp-cancel=1`;
-      const oldId = (await api("getDownloadActivity")).data[0]?.id;
+      const oldId = (await api("getDownloadActivity")).data.entries[0]?.id;
       const started = await api("downloadVideo", {
         url,
         outputPath: downloads,
@@ -1657,7 +1657,7 @@ describe("ROSI downloader and process repairs", () => {
     try {
       fs.rmSync(process.env.ROSI_REPAIRS_CODEC_PROBE_READY, { force: true });
       const url = `${media}/cancel-same-extension-list.html?audit3-final-session-path=1`;
-      const oldId = (await api("getDownloadActivity")).data[0]?.id;
+      const oldId = (await api("getDownloadActivity")).data.entries[0]?.id;
       const started = await api("downloadVideo", {
         url,
         outputPath: downloads,

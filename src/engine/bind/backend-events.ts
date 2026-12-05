@@ -1,5 +1,6 @@
 // Startup bindings for backend events.
 import { noteActivityUpdate } from './activity';
+import { acceptActivityRevision } from '../../modules/activity';
 import { logError } from '../core';
 import {
   handleManualDownloadCompletion,
@@ -141,9 +142,10 @@ export function bindBackendEvents() {
   );
 
   ipcCleanupFunctions.push(
-    api.onDownloadActivityUpdate((activity) => {
+    api.onDownloadActivityUpdate((snapshot) => {
       noteActivityUpdate();
-      activityPanel?.setEntries(activity);
+      if (!acceptActivityRevision(snapshot.revision)) return;
+      activityPanel?.setEntries(snapshot.entries);
     })
   );
 

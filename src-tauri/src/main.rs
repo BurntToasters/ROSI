@@ -62,6 +62,91 @@ fn report_missing_ytdlp(app: &tauri::AppHandle) -> bool {
     true
 }
 
+#[cfg(target_os = "windows")]
+fn webview2_runtime_present() -> bool {
+    const CLIENT_ID: &str = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
+    let windows_root = std::env::var_os("SystemRoot")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    let reg_exe = windows_root.join("System32").join("reg.exe");
+    let keys = [
+        format!(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{CLIENT_ID}"),
+        format!(r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{CLIENT_ID}"),
+        format!(r"HKCU\Software\Microsoft\EdgeUpdate\Clients\{CLIENT_ID}"),
+    ];
+    use std::os::windows::process::CommandExt;
+    keys.iter().any(|key| {
+        let Ok(output) = std::process::Command::new(&reg_exe)
+            .args(["query", key, "/v", "pv", "/reg:64"])
+            .creation_flags(crate::process_util::CREATE_NO_WINDOW)
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let Some(version) = stdout.lines().find_map(|line| {
+            let fields = line.split_whitespace().collect::<Vec<_>>();
+            if fields.len() >= 3 && fields[0].eq_ignore_ascii_case("pv") {
+                Some(fields[2])
+            } else {
+                None
+            }
+        }) else {
+            return false;
+        };
+        let mut found_nonzero = false;
+        let valid = version.split('.').all(|part| {
+            let Ok(value) = part.parse::<u64>() else {
+                return false;
+            };
+            found_nonzero |= value != 0;
+            true
+        });
+        valid && found_nonzero
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn webview2_runtime_present() -> bool {
+    true
+}
+
+fn report_missing_webview2(app: &tauri::AppHandle) -> bool {
+    if webview2_runtime_present() {
+        return false;
+    }
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use tauri_plugin_opener::OpenerExt;
+
+    const RUNTIME_URL: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+    logging::error("Microsoft Edge WebView2 Evergreen Runtime is not installed.");
+    let handle = app.clone();
+    app.dialog()
+        .message(
+            "ROSI needs the Microsoft Edge WebView2 Runtime to open its window. Install the Evergreen Runtime, then start ROSI again.",
+        )
+        .title("WebView2 Runtime Required")
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Open download page".to_string(),
+            "Exit".to_string(),
+        ))
+        .show(move |open_download| {
+            if open_download {
+                if let Err(error) = handle.opener().open_url(RUNTIME_URL, None::<&str>) {
+                    logging::error(&format!(
+                        "Could not open the Microsoft WebView2 Runtime download page: {error}"
+                    ));
+                }
+            }
+            handle.exit(1);
+        });
+    true
+}
+
 #[cfg(feature = "e2e")]
 #[tauri::command]
 fn e2e_emit_stale_download_events(
@@ -290,6 +375,11 @@ fn main() {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ));
+            // The main window is configured with create=false, so this native
+            // recovery dialog runs before WebView2 can be initialized.
+            if report_missing_webview2(app.handle()) {
+                return Ok(());
+            }
             #[cfg(target_os = "linux")]
             if repaired_gdk_backend {
                 logging::info("No X display for the AppImage's forced X11 backend; using Wayland.");

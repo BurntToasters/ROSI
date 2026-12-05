@@ -1382,9 +1382,9 @@ impl Update {
         #[cfg(not(feature = "zip"))]
         let payload = bytes.to_vec();
 
-        // Keep the recovery copy beside the installed image when possible so
-        // it survives ordinary `/tmp` cleanup and remains on the install
-        // filesystem for an atomic replacement.
+        // The new image is staged beside the installed one, so the replacement
+        // is one rename. The recovery copy goes beside it too when possible, so
+        // it survives ordinary `/tmp` cleanup; a hard link or a copy serves.
         let mut temporary_roots = Vec::new();
         if let Some(parent) = self.extract_path.parent() {
             temporary_roots.push(parent.to_path_buf());
@@ -1661,8 +1661,8 @@ impl Update {
     fn install_inner_locked(&self, bytes: &[u8]) -> Result<()> {
         use crate::install_safety::{
             is_cross_device, macos_app_bundle_complete, macos_app_bundle_identity,
-            macos_update_backup_path, move_dir_replacing, MacosBundleIdentity,
-            MACOS_PRIVILEGED_INSTALL_SCRIPT,
+            macos_update_backup_path, move_dir_replacing, swap_dirs_atomically,
+            MacosBundleIdentity, MACOS_PRIVILEGED_INSTALL_SCRIPT,
         };
 
         let app_parent = self
@@ -1760,6 +1760,7 @@ impl Update {
                 &self.extract_path,
                 &backup_path,
                 &expected_identity,
+                swap_dirs_atomically,
                 move_dir_replacing,
             )
         };
@@ -1945,22 +1946,52 @@ fn remove_validated_macos_backup(
 /// Dock keep a second, stale icon after restart. `backup` holds the old
 /// `Contents`, so it passes the same identity checks as a whole bundle.
 /// Failure modes: e2e/macos-update-dock.failure-modes.md.
+/// `swap_contents` exchanges both `Contents` in one step, so a crash never leaves
+/// the app without `Contents`. When it reports the step unavailable, the two-step
+/// move runs instead (U1-1 to U1-3 in e2e/v5-fixes/updater-engine/failure-modes.md).
 #[cfg(target_os = "macos")]
 fn swap_macos_app_contents(
     staged: &Path,
     live: &Path,
     backup: &Path,
     expected: &crate::install_safety::MacosBundleIdentity,
+    swap_contents: impl Fn(&Path, &Path) -> std::io::Result<bool>,
     move_contents: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     // Recovery has already removed any earlier backup; create_dir refuses to
     // overwrite one that appeared since.
     std::fs::create_dir(backup)?;
-    if let Err(error) = std::fs::rename(live.join("Contents"), backup.join("Contents")) {
-        let _ = std::fs::remove_dir(backup);
-        return Err(error);
-    }
-    let installed = move_contents(&staged.join("Contents"), &live.join("Contents")).and_then(|()| {
+    let staged_contents = staged.join("Contents");
+    let live_contents = live.join("Contents");
+    let backup_contents = backup.join("Contents");
+    let swapped = match swap_contents(&staged_contents, &live_contents) {
+        Ok(swapped) => swapped,
+        Err(error) => {
+            let _ = std::fs::remove_dir(backup);
+            return Err(error);
+        }
+    };
+    let installed = if swapped {
+        // The live path holds the new Contents and the old ones sit at the staged
+        // path, so only the old Contents move to the backup.
+        match std::fs::rename(&staged_contents, &backup_contents) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                if let Err(undo) = swap_contents(&staged_contents, &live_contents) {
+                    log::warn!("could not undo the app Contents swap: {undo}");
+                }
+                let _ = std::fs::remove_dir(backup);
+                return Err(error);
+            }
+        }
+    } else {
+        if let Err(error) = std::fs::rename(&live_contents, &backup_contents) {
+            let _ = std::fs::remove_dir(backup);
+            return Err(error);
+        }
+        move_contents(&staged_contents, &live_contents)
+    };
+    let installed = installed.and_then(|()| {
         if macos_bundle_matches(live, expected) {
             Ok(())
         } else {
@@ -3606,13 +3637,23 @@ mod macos_dock_identity_tests {
         let stage = tempfile::tempdir().unwrap();
         write_bundle(stage.path(), "new");
         let inode_before = inode(&app);
-        let error = swap_macos_app_contents(stage.path(), &app, &backup, &identity(), |_, dest| {
-            std::fs::create_dir(dest)?;
-            std::fs::write(dest.join("partial"), "incomplete")?;
-            Err(std::io::Error::other("injected copy failure"))
-        })
+        let error = swap_macos_app_contents(
+            stage.path(),
+            &app,
+            &backup,
+            &identity(),
+            |_, _| Ok(false),
+            |_, dest| {
+                std::fs::create_dir(dest)?;
+                std::fs::write(dest.join("partial"), "incomplete")?;
+                Err(std::io::Error::other("injected copy failure"))
+            },
+        )
         .unwrap_err();
-        assert!(error.to_string().contains("injected copy failure"), "{error}");
+        assert!(
+            error.to_string().contains("injected copy failure"),
+            "{error}"
+        );
         assert_eq!(version(&app), "old");
         assert!(!app.join("Contents/partial").exists());
         assert!(!app.join("Contents/Contents").exists());
@@ -3628,10 +3669,17 @@ mod macos_dock_identity_tests {
         let stage = tempfile::tempdir().unwrap();
         write_bundle(stage.path(), "new");
         let app_for_lock = app.clone();
-        let error = swap_macos_app_contents(stage.path(), &app, &backup, &identity(), move |_, _| {
-            std::fs::set_permissions(&app_for_lock, std::fs::Permissions::from_mode(0o555))?;
-            Err(std::io::Error::other("injected move failure"))
-        })
+        let error = swap_macos_app_contents(
+            stage.path(),
+            &app,
+            &backup,
+            &identity(),
+            |_, _| Ok(false),
+            move |_, _| {
+                std::fs::set_permissions(&app_for_lock, std::fs::Permissions::from_mode(0o555))?;
+                Err(std::io::Error::other("injected move failure"))
+            },
+        )
         .unwrap_err();
         std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
         let message = error.to_string();

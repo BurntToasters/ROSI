@@ -824,7 +824,7 @@ describe("state and updater repair E2E", () => {
       await browser.waitUntil(
         async () => {
           const activity = await api("getDownloadActivity");
-          firstCompletion = activity.data.find(
+          firstCompletion = activity.data.entries.find(
             (entry) =>
               entry.sessionId === firstSessionId && entry.outcome === "success",
           );
@@ -939,7 +939,7 @@ describe("state and updater repair E2E", () => {
       await browser.waitUntil(
         async () => {
           const activity = await api("getDownloadActivity");
-          secondCompletion = activity.data.find(
+          secondCompletion = activity.data.entries.find(
             (entry) =>
               entry.sessionId === secondSessionId &&
               entry.outcome === "cancelled",
@@ -954,7 +954,7 @@ describe("state and updater repair E2E", () => {
       );
       const activity = await api("getDownloadActivity");
       assert.ok(
-        activity.data.some(
+        activity.data.entries.some(
           (entry) =>
             entry.sessionId === firstSessionId && entry.outcome === "success",
         ),
@@ -967,7 +967,7 @@ describe("state and updater repair E2E", () => {
         secondSessionId,
         secondOutcome: secondCompletion.outcome,
         activeUi,
-        activityEntries: activity.data.filter((entry) =>
+        activityEntries: activity.data.entries.filter((entry) =>
           [firstSessionId, secondSessionId].includes(entry.sessionId),
         ).length,
       });
@@ -1122,7 +1122,9 @@ describe("state and updater repair E2E", () => {
         "a check during download requested a feed",
       );
 
-      // Channel change and cancel while B is in flight; B settles after the cancel.
+      // Channel change and cancel while B is in flight. The cancel alone resolves
+      // B at once and drops its transfer; B's held response is released only after
+      // that, so the fixture server is not left hanging.
       fixture.server.publish({
         target: stableTarget,
         route: platformOs,
@@ -1133,21 +1135,20 @@ describe("state and updater repair E2E", () => {
       await setUpdateChannel("stable");
       await engineInvoke("cancel_update_download");
       await waitForCancelToast();
-      // Compared in the page: WebDriver returns an undefined value as null.
-      assert.equal(
-        await browser.execute(() => window.auditDownloadBResult === undefined),
-        true,
-        "cancelled download resolved before it settled",
-      );
-      releaseB();
+      // Released by the cancel, not by releaseB(), so this proves the cancel ended B.
       await browser.waitUntil(
         () => browser.execute(() => window.auditDownloadBResult !== undefined),
-        { timeout: 20_000, interval: 100, timeoutMsg: "B did not settle" },
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "B did not settle after cancel",
+        },
       );
       assert.deepEqual(
         await browser.execute(() => window.auditDownloadBResult),
         { success: false, cancelled: true, error: null },
       );
+      releaseB();
       assert.ok(
         !(await statusesNow()).some(
           (event) =>

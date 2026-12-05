@@ -99,11 +99,15 @@ export const UI_MESSAGES = {
     folderFailed: 'ROSI could not open the folder picker. Try again or ask before each download.',
     saveFailed: 'ROSI could not save setup. Your choices are still here; try Finish again.',
     defaultsFailed: 'ROSI could not load default settings, so setup was not skipped. Try again.',
-    denoMissing: "Deno isn't installed. Some YouTube videos may not download until it is.",
+    denoMissing:
+      'Deno is missing or older than 2.3.0. Some YouTube videos may not download until it is installed or updated.',
     denoChecking: 'Checking for Deno…',
     denoInstalling: 'Installing Deno. This may take a moment…',
     denoInstalled: 'Deno is installed. YouTube downloads are fully supported.',
     denoInstalledRestart: 'Deno is installed. Restart ROSI after setup to use it.',
+    denoInstalledLater: 'Deno is installed. Restart ROSI to use it.',
+    denoCancelled:
+      'Deno installation was cancelled. You can install it later with the official instructions.',
     denoCheckFailed: 'Could not check for Deno. Open the official install instructions for help.',
     denoInstallFailed: (reason: string) => `Automatic install failed: ${reason}`,
     flatpakRuntime:

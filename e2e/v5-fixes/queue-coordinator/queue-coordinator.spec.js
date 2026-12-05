@@ -182,6 +182,74 @@ describe("queue and session coordinator behaviour", () => {
     );
   });
 
+  it("refuses a retry that would duplicate a queued URL", async () => {
+    const url = `${MEDIA}/slow.mp4?coord=retry-dup`;
+    const first = path.join(DOWNLOADS, "dup-first");
+    const second = path.join(DOWNLOADS, "dup-second");
+    fs.mkdirSync(first, { recursive: true });
+    fs.mkdirSync(second, { recursive: true });
+    assert.equal(
+      (await api("addToQueue", [url], { outputPath: first })).data.added,
+      1,
+    );
+    assert.equal((await api("startQueue")).ok, true);
+    await waitForItemStatus(
+      url,
+      "downloading",
+      "duplicate-retry item never started",
+    );
+    await waitForProcess(
+      "coord=retry-dup",
+      "yt-dlp never started for the item",
+    );
+    assert.equal((await api("cancelQueue")).ok, true);
+    await waitForItemStatus(url, "cancelled", "cancel did not land");
+    await waitForNoProcess("coord=retry-dup", "cancelled yt-dlp survived");
+    await waitForActivityCount(url, 1, "cancelled item was never recorded");
+
+    const terminal = (await api("getQueue")).find((entry) => entry.url === url);
+    assert.equal(terminal.request?.outputPath, first, "first destination lost");
+    // A terminal row does not block Add, so the URL is queued again elsewhere.
+    assert.equal(
+      (await api("addToQueue", [url], { outputPath: second })).data.added,
+      1,
+      "Add refused a URL whose only row is terminal",
+    );
+
+    const refused = await api("retryQueueItem", terminal.id);
+    assert.equal(refused.ok, false, "retry duplicated a queued URL");
+    assert.match(refused.error.message, /already queued/i);
+    assert.match(
+      refused.error.message,
+      /Remove the other entry to retry this one\./,
+    );
+
+    const rows = (await api("getQueue")).filter((entry) => entry.url === url);
+    assert.deepEqual(
+      rows.map((row) => row.status),
+      ["cancelled", "pending"],
+      JSON.stringify(rows),
+    );
+    assert.equal(rows[0].id, terminal.id);
+    assert.equal(rows[0].request?.outputPath, first, "terminal row changed");
+    assert.equal(rows[1].request?.outputPath, second, "pending row changed");
+
+    // Both destinations reach the queue file, so a relaunch keeps both rows.
+    await browser.waitUntil(
+      () => {
+        if (!fs.existsSync(path.join(DATA_DIR, "download-queue.json"))) {
+          return false;
+        }
+        const raw = JSON.parse(
+          fs.readFileSync(path.join(DATA_DIR, "download-queue.json"), "utf8"),
+        );
+        const persisted = Array.isArray(raw) ? raw : raw.items;
+        return persisted.filter((item) => item.url === url).length === 2;
+      },
+      { timeout: 10_000, interval: 250, timeoutMsg: "queue file lost a row" },
+    );
+  });
+
   it("rejects reorder and removal of the active item while the run continues", async () => {
     const slow = `${MEDIA}/slow.mp4?coord=mutate`;
     const second = `${MEDIA}/clip-two.mp4?coord=mutate`;
@@ -370,7 +438,7 @@ describe("queue and session coordinator behaviour", () => {
       window.__rosiActivityUnsubscribe =
         window.__ROSI_E2E__.api.onDownloadActivityUpdate((snapshot) => {
           window.__rosiActivityUpdates.push(
-            snapshot
+            snapshot.entries
               .map((entry) => entry.url)
               .filter((url) => url.includes("coord=cancelbatch")),
           );
@@ -441,8 +509,8 @@ describe("queue and session coordinator behaviour", () => {
       });
     }
 
-    const rows = (await api("getDownloadActivity")).data.filter((entry) =>
-      entry.url.includes("coord=cancelbatch"),
+    const rows = (await api("getDownloadActivity")).data.entries.filter(
+      (entry) => entry.url.includes("coord=cancelbatch"),
     );
     for (const url of urls) {
       const matches = rows.filter((entry) => entry.url === url);
@@ -454,5 +522,100 @@ describe("queue and session coordinator behaviour", () => {
       [...urls].reverse(),
       "activity rows are not newest first",
     );
+  });
+
+  it("copies redacted diagnostics while the real request keeps the link", async () => {
+    // The marker stands in for a signed token. Diagnostics must drop it; the
+    // yt-dlp command line must keep it.
+    const url = `${MEDIA}/slow.mp4?coord=redact&rosi_marker=blueberry`;
+    const outputPath = path.join(DOWNLOADS, "redact");
+    fs.mkdirSync(outputPath, { recursive: true });
+    assert.equal(
+      (await api("addToQueue", [url], { outputPath })).data.added,
+      1,
+    );
+    assert.equal((await api("startQueue")).ok, true);
+    await waitForItemStatus(url, "downloading", "redact item never started");
+    await waitForProcess(
+      "rosi_marker=blueberry",
+      "yt-dlp never received the real link",
+    );
+    await browser.waitUntil(
+      () =>
+        browser.execute(() =>
+          (document.getElementById("output")?.textContent ?? "").includes(
+            "Command: yt-dlp",
+          ),
+        ),
+      {
+        timeout: 30_000,
+        interval: 250,
+        timeoutMsg: "console never showed the yt-dlp command",
+      },
+    );
+    assert.equal((await api("cancelQueue")).ok, true);
+    await waitForItemStatus(url, "cancelled", "redact cancel did not land");
+    await waitForNoProcess("rosi_marker=blueberry", "redact yt-dlp survived");
+    await waitForActivityCount(url, 1, "cancelled redact item not recorded");
+
+    const row = (await api("getQueue")).find((entry) => entry.url === url);
+    assert.equal(row.url, url, "queue row lost the full link");
+
+    const consoleText = await browser.execute(
+      () => document.getElementById("output")?.textContent ?? "",
+    );
+    assert.ok(consoleText.includes("Command: yt-dlp"), "console lost Command");
+    assert.ok(!consoleText.includes("blueberry"), "console showed the token");
+
+    // Capture-only clipboard; the original descriptor is restored in finally.
+    await browser.execute(() => {
+      window.__rosiClipboardOwn =
+        Object.getOwnPropertyDescriptor(navigator, "clipboard") ?? null;
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (value) => {
+            window.__copiedDiagnostics = value;
+          },
+        },
+      });
+      document.getElementById("dockTabQueue")?.click();
+    });
+    try {
+      const copyButton = await browser.$(
+        `.queue-item[data-queue-id="${row.id}"] .queue-item-copy`,
+      );
+      await copyButton.click();
+      await browser.waitUntil(
+        () =>
+          browser.execute(() => typeof window.__copiedDiagnostics === "string"),
+        {
+          timeout: 10_000,
+          interval: 100,
+          timeoutMsg: "Copy Details never wrote to the clipboard",
+        },
+      );
+      const copied = await browser.execute(() => window.__copiedDiagnostics);
+      const host = new URL(url).hostname;
+      assert.match(copied, /^URL: https?:\/\//m, copied);
+      assert.ok(copied.includes(host), `host missing: ${copied}`);
+      assert.ok(copied.includes("?<redacted>"), `query kept: ${copied}`);
+      assert.ok(!copied.includes("rosi_marker"), `marker copied: ${copied}`);
+      assert.ok(!copied.includes("blueberry"), `token copied: ${copied}`);
+    } finally {
+      await browser.execute(() => {
+        if (window.__rosiClipboardOwn) {
+          Object.defineProperty(
+            navigator,
+            "clipboard",
+            window.__rosiClipboardOwn,
+          );
+        } else {
+          delete navigator.clipboard;
+        }
+        delete window.__rosiClipboardOwn;
+        delete window.__copiedDiagnostics;
+      });
+    }
   });
 });

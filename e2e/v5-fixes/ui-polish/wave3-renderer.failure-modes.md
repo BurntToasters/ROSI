@@ -163,3 +163,89 @@ failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
   `bind/presets.ts` restores `previous` when `saved` is false.
 - **The wizard Finish path (not Skip) on save failure.** Same code path as
   Skip through `closeWizard`. Source review only.
+
+## Beta.3 renderer repairs (written before implementation)
+
+27. **An invalid playlist range still overwrites a saved preset.** Check
+    `audit-r1-invalid-range-does-not-overwrite`: save range 2–4, submit an
+    invalid same-name 8–2 overwrite, and assert no settings save, no success
+    status, and the original range after reload.
+28. **A selected Compatible preset still inherits the global Custom format
+    guard.** Check `audit-r2-readiness-and-submit-use-selected-preset`: without
+    Apply, readiness must resolve, manual Download must reach the bridge, and
+    Queue must resolve the same preset id and effective profile.
+29. **Clearing an applied preset format falls back to its stored id.** Check
+    `audit-r3-cleared-format-stays-absent`: clear video and audio selections
+    separately and assert both effective-options results and the queued
+    snapshot omit the cleared format while retaining the other selection.
+30. **A delayed batch acknowledgment clears a newer URL edit.** Check
+    `audit-r4-new-url-survives-batch-ack`: hold Add to Queue for A+B, type C,
+    release the response, and verify C remains with its own preview metadata.
+31. **Cookie changes reuse private preview metadata or allow an older reply to
+    repaint it.** Check `audit-pr2-preview-follows-cookie-context`: hold one
+    lookup, change the browser-cookie setting, and assert the stale result is
+    ignored and the current URL is previewed with the new controlled response.
+32. **Finishing onboarding hides a pending Deno failure or silently suppresses
+    its reminder.** Check `audit-r5-deno-feedback-survives-finish`: hold the
+    installer across Finish, fail it, and assert a visible recovery action; on
+    systems without automatic install, finishing after a missing check must
+    show the normal startup reminder.
+33. **License notices load before the user opens Licenses, or reopening causes
+    a second document load.** Check `audit-r6-license-frame-loads-on-demand`:
+    before first open there are no package cards or notice source; first open
+    loads the notice document; close/reopen reuses it and preserves theme,
+    search, and keyboard access.
+34. **The checkbox rest state is still below 3:1 in one Flat UI theme.** Check
+    `audit-a1-checkbox-rest-contrast`: with the pointer moved away and the
+    control unchecked, resolve border/adjacent colors in dark, purple, and
+    light themes and assert the lowest channel ratio is at least 3:1.
+35. **The Copy Details control's computed name does not start with its visible
+    label or loses its host.** Check `audit-a2-copy-details-name` with a real
+    failed queue row and WebDriver's computed accessible label.
+36. **Settings heading navigation focuses a hidden section after filtering.**
+    Check `audit-a3-filtered-heading-navigation`: find a query that leaves two
+    nonadjacent sections, then use keyboard ArrowDown, ArrowUp, Home, and End;
+    every focus stop must be one of the visible headings.
+37. **NVENC search assumes the prior settings profile.** The existing
+    `wave3-a11y-settings-search` case must first record a hidden/no-hit state,
+    enable conversion and GPU acceleration through the visible controls on
+    Windows/Linux, and then record a visible hit. macOS must retain its
+    always-hidden/no-hit assertion.
+38. **The wizard case's Deno reminder setting contaminates later UI cases.**
+    Check `wave3-wizard-save-failure-recovers`: restore explicit test
+    preconditions before the scenario exits, even after a failure; the suite's
+    after hook still restores the user's original settings.
+
+## Audit 5.1.0 pre-stable: preset gating and preview context
+
+39. **An unapplied Custom preset with no format IDs blocks manual Download while
+    Add to Queue accepts it.** With the global profile Compatible, the Custom
+    format controls are hidden, so the block points at a control the user
+    cannot see. Check `audit-pre-unapplied-custom-preset-not-blocked`: with the
+    preset selected and not applied, the readiness summary resolves, Download
+    reaches `downloadVideo` with `presetId` and no other option key, and Add to
+    Queue stores the same preset id. The same case keeps the block where it
+    belongs: with the global profile Custom, empty format controls, and the
+    preset supplying no formats, Download shows "Choose a video or audio quality
+    first" and the bridge records 0 calls.
+40. **An applied older preset with a muxed video ID and an audio ID sends the
+    audio ID.** Apply runs `syncFormatSelectionConstraints()`, which clears the
+    audio select when the video format already has audio, before the applied
+    snapshot is taken. The snapshot then has no audio, so the preset ID is sent
+    with both IDs and Rust reports "requested format is not available". Check
+    `audit-pre-muxed-preset-omits-audio-id`: after Apply with a stubbed format
+    list whose video ID is `audioVideo`, the download request carries no
+    `presetId` and no `audioFormat`, and `videoFormat` is the chosen video ID.
+41. **Resetting the Browser section leaves a private-context preview in the
+    cache.** `applySectionReset` saves the cookie keys but does not call
+    `invalidatePreviewCookieContext()`. Check
+    `audit-pre-browser-reset-refreshes-preview`: with a cached private-context
+    preview for the current URL, a confirmed Browser section reset starts a new
+    lookup with browser cookies off, and the preview shows "Public title".
+42. **Importing settings leaves a private-context preview in the cache.** The
+    Import handler does not call `invalidatePreviewCookieContext()` after an
+    import that reports `imported: true`. Check
+    `audit-pre-import-refreshes-preview`: with the same cached preview, an
+    import reply of `imported: true` starts a new lookup for the current URL
+    (the `getVideoInfo` call count grows). The import reply is stubbed at the
+    bridge, so the native file dialog is not driven here.

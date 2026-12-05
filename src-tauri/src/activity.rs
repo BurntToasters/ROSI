@@ -2,16 +2,21 @@
 
 use crate::constants::{MAX_DOWNLOAD_ACTIVITY, MAX_PLAYLIST_ITEM_INDEX};
 use crate::ipc::{self, IpcResult, INTERNAL_ERROR};
-use crate::types::{DownloadCompletion, DownloadRequestOptions, Outcome, Owner};
+use crate::types::{
+    DownloadActivitySnapshot, DownloadCompletion, DownloadRequestOptions, Outcome, Owner,
+};
 use crate::validation::{normalize_queue_url, validate_download_request, validate_file_location};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 static ACTIVITY: OnceLock<Mutex<Vec<DownloadCompletion>>> = OnceLock::new();
 /// True while the in-memory list is newer than the file because a save failed.
 /// Written only under the `ACTIVITY` lock, so `flush_pending` sees it exactly.
 static PENDING: AtomicBool = AtomicBool::new(false);
+/// Rises on every history change. It is bumped and read under the `ACTIVITY`
+/// lock, so a snapshot always carries the revision of the list it copies.
+static REVISION: AtomicU64 = AtomicU64::new(0);
 const ACTIVITY_READ_LIMIT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ACTIVITY_DETAIL_PATHS: usize = 16;
 
@@ -127,7 +132,9 @@ pub fn normalize_record(value: &Value) -> Option<DownloadCompletion> {
         .or_else(|| request.profile.clone());
     let error = match outcome {
         Outcome::Failed => Some(string("error", 2000).unwrap_or_else(|| status_message.clone())),
-        _ => None,
+        // A cancelled entry keeps its own error, such as the retained staging location.
+        Outcome::Cancelled => string("error", 2000),
+        Outcome::Success => None,
     };
     Some(DownloadCompletion {
         id,
@@ -193,7 +200,25 @@ fn load() -> Vec<DownloadCompletion> {
 }
 
 fn state() -> &'static Mutex<Vec<DownloadCompletion>> {
-    ACTIVITY.get_or_init(|| Mutex::new(load()))
+    ACTIVITY.get_or_init(|| {
+        let entries = load();
+        // Loading is the first history change, so the first read is newer than the default.
+        bump_revision();
+        Mutex::new(entries)
+    })
+}
+
+/// Advances the revision. Callers hold the `ACTIVITY` lock.
+fn bump_revision() -> u64 {
+    REVISION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Copies the list with its revision. Callers hold the `ACTIVITY` lock.
+fn activity_snapshot(entries: &[DownloadCompletion]) -> DownloadActivitySnapshot {
+    DownloadActivitySnapshot {
+        revision: REVISION.load(Ordering::SeqCst),
+        entries: entries.to_vec(),
+    }
 }
 
 fn encode(entries: &[DownloadCompletion]) -> Result<Vec<u8>, String> {
@@ -365,7 +390,8 @@ pub fn record_batch(completions: &[DownloadCompletion]) {
                 PENDING.store(true, Ordering::SeqCst);
             }
         }
-        entries.clone()
+        bump_revision();
+        activity_snapshot(&entries)
     };
     crate::app_state::emit("download-activity-update", snapshot);
 }
@@ -423,20 +449,21 @@ pub fn recorded_output_folders() -> Vec<std::path::PathBuf> {
 }
 
 #[tauri::command]
-pub async fn get_download_activity() -> IpcResult<Vec<DownloadCompletion>> {
+pub async fn get_download_activity() -> IpcResult<DownloadActivitySnapshot> {
     // The lock is held across disk writes elsewhere.
     crate::queue::run_blocking(|| {
-        ipc::ok(state().lock().unwrap_or_else(|p| p.into_inner()).clone())
+        let entries = state().lock().unwrap_or_else(|p| p.into_inner());
+        ipc::ok(activity_snapshot(&entries))
     })
     .await
 }
 
 #[tauri::command]
-pub async fn clear_download_activity() -> IpcResult<()> {
+pub async fn clear_download_activity() -> IpcResult<DownloadActivitySnapshot> {
     crate::queue::run_blocking(clear_download_activity_blocking).await
 }
 
-fn clear_download_activity_blocking() -> IpcResult<()> {
+fn clear_download_activity_blocking() -> IpcResult<DownloadActivitySnapshot> {
     let mut entries = state().lock().unwrap_or_else(|p| p.into_inner());
     if let Err(error) = persist(&[]) {
         crate::logging::error(&format!("Failed to clear download activity: {error}"));
@@ -444,7 +471,9 @@ fn clear_download_activity_blocking() -> IpcResult<()> {
     }
     entries.clear();
     PENDING.store(false, Ordering::SeqCst);
+    bump_revision();
+    let snapshot = activity_snapshot(&entries);
     drop(entries);
-    crate::app_state::emit("download-activity-update", Vec::<DownloadCompletion>::new());
-    ipc::ok(())
+    crate::app_state::emit("download-activity-update", snapshot.clone());
+    ipc::ok(snapshot)
 }

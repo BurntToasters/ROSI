@@ -10,6 +10,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import * as pack from "./msstore-pack.js";
+import {
+  createStoreBuildIdentity,
+  assertStoreBuildIdentity,
+} from "./store-build-identity.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.join(here, "..");
@@ -55,6 +59,88 @@ const VALUES = {
 
 test("F6: a prerelease version is refused for Store packages", () => {
   assert.throws(() => pack.toStoreVersion("5.0.0-beta.4"), /must be stable/);
+});
+
+test("D7: Store build identity binds Cargo output, target, channel, and current executable bytes", () => {
+  withTemp((dir) => {
+    const customExe = path.join(
+      dir,
+      "custom-target",
+      RUST_X64,
+      "release",
+      "rosi.exe",
+    );
+    fs.mkdirSync(path.dirname(customExe), { recursive: true });
+    fs.writeFileSync(customExe, "fresh compiler artifact");
+    const stdout = `${JSON.stringify({
+      reason: "compiler-artifact",
+      target: { name: "rosi", kind: ["bin"] },
+      executable: customExe,
+    })}\n${JSON.stringify({ reason: "build-finished", success: true })}\n`;
+    const identity = createStoreBuildIdentity({
+      stdout,
+      rustTarget: RUST_X64,
+      channel: "msstore",
+    });
+    assert.equal(identity.executable, customExe);
+    assert.equal(identity.channel, "msstore");
+    assert.doesNotThrow(() =>
+      assertStoreBuildIdentity({
+        identity,
+        exe: customExe,
+        rustTarget: RUST_X64,
+      }),
+    );
+    assert.throws(
+      () =>
+        assertStoreBuildIdentity({
+          identity: { ...identity, rustTarget: "aarch64-pc-windows-msvc" },
+          exe: customExe,
+          rustTarget: RUST_X64,
+        }),
+      /target/,
+    );
+    fs.writeFileSync(customExe, "replaced executable");
+    assert.throws(
+      () =>
+        assertStoreBuildIdentity({
+          identity,
+          exe: customExe,
+          rustTarget: RUST_X64,
+        }),
+      /SHA-256|hash/i,
+    );
+    assert.throws(
+      () =>
+        createStoreBuildIdentity({
+          stdout: "",
+          rustTarget: RUST_X64,
+          channel: "msstore",
+        }),
+      /compiler-artifact|executable/i,
+    );
+  });
+});
+
+test("D4: NSIS installs WebView2 when needed and native startup recovers for Store and sideloaded installs", () => {
+  const config = readJson(TAURI_CONF);
+  assert.deepEqual(config.bundle.windows.webviewInstallMode, {
+    type: "downloadBootstrapper",
+    silent: true,
+  });
+  const main = fs.readFileSync(
+    path.join(root, "src-tauri", "src", "main.rs"),
+    "utf8",
+  );
+  assert.match(main, /report_missing_webview2\(app\.handle\(\)\)/);
+  assert.ok(
+    main.indexOf("report_missing_webview2(app.handle())") <
+      main.indexOf("window::show_main_window(app.handle())"),
+  );
+  assert.match(main, /Microsoft WebView2 Runtime/);
+  const readme = fs.readFileSync(path.join(root, "README.md"), "utf8");
+  assert.match(readme, /NSIS[\s\S]*WebView2/i);
+  assert.match(readme, /Store[\s\S]*WebView2/i);
 });
 
 test("F7: --allow-prerelease maps a prerelease to X.Y.Z.0 for local tests", () => {

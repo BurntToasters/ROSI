@@ -35,7 +35,7 @@ describe("audit four native repair acceptance", () => {
     await browser.waitUntil(
       async () => {
         const activity = await api("getDownloadActivity");
-        completion = activity.data.find((item) => item.url === url);
+        completion = activity.data.entries.find((item) => item.url === url);
         return Boolean(completion);
       },
       { timeout: 45000, interval: 100 },

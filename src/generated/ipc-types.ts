@@ -32,6 +32,8 @@ export type Outcome = "success" | "failed" | "cancelled";
 
 export type DownloadCompletion = { id: string, sessionId?: number | null, owner: Owner, queueItemId?: string | null, outcome: Outcome, statusMessage: string, url: string, profile?: DownloadProfile | null, presetId?: string | null, presetName?: string | null, request: DownloadRequestOptions, filename?: string | null, outputPath?: string | null, outputPaths?: Array<string> | null, failedPaths?: Array<string> | null, sizeBytes?: number | null, format?: string | null, error?: string | null, startedAt: number, completedAt: number, };
 
+export type DownloadActivitySnapshot = { revision: number, entries: Array<DownloadCompletion>, };
+
 export type Phase = "download" | "merge" | "convert" | "idle";
 
 export type JobProgressEvent = { phase: Phase, sessionId?: number | null, 

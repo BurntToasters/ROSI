@@ -32,6 +32,7 @@ export function bindUrlInput() {
   } = refs;
   if (clearUrlBtn && urlInput) {
     clearUrlBtn.addEventListener('click', () => {
+      urlActionState.inputGeneration += 1;
       urlInput.value = '';
       urlInput.focus();
       urlActionState.hasUrlValidationIntent = false;
@@ -40,6 +41,7 @@ export function bindUrlInput() {
       refreshEffectiveOptionsSummary();
     });
     urlInput.addEventListener('input', () => {
+      urlActionState.inputGeneration += 1;
       urlActionState.hasUrlValidationIntent = true;
       // A new link means a new download, not the last one's result.
       clearDownloadResult();

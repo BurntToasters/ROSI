@@ -39,6 +39,15 @@ import {
   verifyGpgDetachedSignature,
 } from "./verify-release-draft.js";
 import { parseShimTarget, resolveChocolateyTarget } from "./e2e/fixtures.js";
+import { resolveWindowsSigningArtifacts } from "./windows-signing-artifacts.js";
+import {
+  npmInstallIdentityProblems,
+  readNpmInstallIdentity,
+} from "./npm-install-identity.js";
+import {
+  macosRuntimeEntitlementPlan,
+  macosSigningPlan,
+} from "./macos-entitlements.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const now = Date.parse("2026-10-03T12:00:00Z");
@@ -300,6 +309,7 @@ function writeFullE2eFixture(directory, mutate = () => {}) {
   fs.mkdirSync(path.dirname(binaryPath), { recursive: true });
   fs.mkdirSync(path.dirname(reportPath), { recursive: true });
   fs.mkdirSync(path.dirname(screenshotPath), { recursive: true });
+  writeNpmInstallFixture(directory);
   fs.writeFileSync(binaryPath, "fixture app binary");
   const screenshotBytes = Buffer.from("fixture screenshot bytes");
   fs.writeFileSync(screenshotPath, screenshotBytes);
@@ -347,11 +357,13 @@ function writeFullE2eFixture(directory, mutate = () => {}) {
     node: expected.node,
     packageLockSha256: expected.packageLockSha256,
     cargoLockSha256: expected.cargoLockSha256,
+    npmInstallIdentity: readNpmInstallIdentity(directory),
   };
   const reportBody = {
     app: "ROSI",
     fullSuite: true,
     ...identity,
+    npmInstallIdentityAtEnd: readNpmInstallIdentity(directory),
     startedAt,
     finishedAt,
     passed: true,
@@ -477,6 +489,46 @@ test("full E2E proof checks the canonical suite, successful outcomes, and exact 
   }
 });
 
+test("V3: full E2E proof rejects a stale or missing installed build tool", () => {
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "rosi-full-e2e-npm-"),
+  );
+  try {
+    const fixture = writeFullE2eFixture(directory);
+    assert.doesNotThrow(() =>
+      verifyFullE2eEvidence(fixture.proof, fixture.root, fixture.identity),
+    );
+    fs.writeFileSync(
+      path.join(directory, "node_modules", "vite", "package.json"),
+      JSON.stringify({ name: "vite", version: "7.0.0" }),
+    );
+    assert.throws(
+      () =>
+        verifyFullE2eEvidence(fixture.proof, fixture.root, fixture.identity),
+      /vite.*package lock|package lock.*vite/i,
+    );
+    fs.rmSync(directory, { recursive: true, force: true });
+    fs.mkdirSync(directory, { recursive: true });
+    const missing = writeFullE2eFixture(directory);
+    fs.rmSync(
+      path.join(
+        directory,
+        "node_modules",
+        "@tauri-apps",
+        "cli",
+        "package.json",
+      ),
+    );
+    assert.throws(
+      () =>
+        verifyFullE2eEvidence(missing.proof, missing.root, missing.identity),
+      /@tauri-apps\/cli/,
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test("a skipped-E2E build-VM proof is bound to the local Cargo config it was gated with", () => {
   const directory = fs.mkdtempSync(
     path.join(os.tmpdir(), "rosi-build-vm-cargo-config-"),
@@ -589,6 +641,81 @@ test("the two beta-2 unreviewed dev advisories no longer resolve to affected loc
   assert.match(audit, /GHSA-VFJ7-8CJW-P6XM/);
   assert.match(audit, /deeply nested brace|stack overflow/i);
   assert.match(audit, /2026-12-01/);
+});
+
+test("D8: every locked tar package uses the currently patched development release", () => {
+  const packageJson = JSON.parse(
+    fs.readFileSync(path.join(root, "package.json"), "utf8"),
+  );
+  const lock = JSON.parse(
+    fs.readFileSync(path.join(root, "package-lock.json"), "utf8"),
+  );
+  assert.equal(packageJson.overrides.tar, "8.0.2");
+  const tarNodes = Object.entries(lock.packages)
+    .filter(
+      ([name]) =>
+        name === "node_modules/tar" || name.endsWith("/node_modules/tar"),
+    )
+    .map(([name, info]) => ({ name, version: info.version }));
+  assert.ok(tarNodes.length > 0, "the current development graph includes tar");
+  for (const node of tarNodes) {
+    assert.equal(node.version, "8.0.2", `${node.name} must be patched`);
+  }
+});
+
+test("D6: only yt-dlp receives the hardened-runtime exceptions and release rebuilds signed outputs", () => {
+  const host = {};
+  const ytDlp = {
+    "com.apple.security.cs.disable-library-validation": true,
+    "com.apple.security.cs.allow-unsigned-executable-memory": true,
+  };
+  assert.deepEqual(macosRuntimeEntitlementPlan({ host, ytDlp }), [
+    { name: "rosi", entitlements: host },
+    { name: "rosi-yt-dlp", entitlements: ytDlp },
+    { name: "rosi-ffmpeg", entitlements: host },
+    { name: "rosi-ffprobe", entitlements: host },
+  ]);
+  assert.deepEqual(
+    macosSigningPlan({
+      appPath: "Fixture.app",
+      identity: "Developer ID Application: Fixture",
+      hostEntitlementsPath: "host.plist",
+      ytDlpEntitlementsPath: "sidecar.plist",
+    }).map(({ target, entitlementsPath }) => ({
+      target: path.basename(target),
+      entitlementsPath,
+    })),
+    [
+      { target: "rosi-yt-dlp", entitlementsPath: "sidecar.plist" },
+      { target: "rosi-ffmpeg", entitlementsPath: "host.plist" },
+      { target: "rosi-ffprobe", entitlementsPath: "host.plist" },
+      { target: "rosi", entitlementsPath: "host.plist" },
+      { target: "Fixture.app", entitlementsPath: "host.plist" },
+    ],
+  );
+  const hostPlist = fs.readFileSync(
+    path.join(root, "src-tauri", "entitlements.plist"),
+    "utf8",
+  );
+  assert.match(hostPlist, /<dict>\s*<\/dict>/);
+  assert.doesNotMatch(
+    hostPlist,
+    /disable-library-validation|allow-unsigned-executable-memory/,
+  );
+  const scripts = JSON.parse(
+    fs.readFileSync(path.join(root, "package.json"), "utf8"),
+  ).scripts;
+  assert.match(scripts["release:mac:continue"], /macos-entitlements-finalize/);
+  const zipSource = fs.readFileSync(
+    path.join(root, "scripts", "zip-macos.js"),
+    "utf8",
+  );
+  assert.match(zipSource, /entitlements\.sidecar\.plist/);
+  const updaterSource = fs.readFileSync(
+    path.join(root, "scripts", "pack-macos-updater-zst.js"),
+    "utf8",
+  );
+  assert.match(updaterSource, /entitlements\.sidecar\.plist/);
 });
 
 const BUILD_COMMIT = "c".repeat(40);
@@ -891,6 +1018,151 @@ test("R2: the draft shape gate fails when a platform build record is absent", ()
       }),
     (error) => error.message.includes(dropped),
   );
+});
+
+test("D1: Windows signing selects only the fixed ROSI runtime executables", () => {
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "rosi-windows-signing-selection-"),
+  );
+  try {
+    for (const name of [
+      "rosi.exe",
+      "rosi-yt-dlp.exe",
+      "rosi-ffmpeg.exe",
+      "rosi-ffprobe.exe",
+      "unrelated.exe",
+    ]) {
+      fs.writeFileSync(path.join(directory, name), name);
+    }
+    assert.deepEqual(
+      resolveWindowsSigningArtifacts(directory).map((file) =>
+        path.basename(file),
+      ),
+      ["rosi.exe", "rosi-yt-dlp.exe", "rosi-ffmpeg.exe", "rosi-ffprobe.exe"],
+    );
+    fs.rmSync(path.join(directory, "rosi-ffprobe.exe"));
+    assert.throws(
+      () => resolveWindowsSigningArtifacts(directory),
+      /rosi-ffprobe\.exe/,
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("D2: release draft rejects duplicate and unmanaged assets and incomplete optional ARM64 set", () => {
+  const base = {
+    release: {
+      draft: true,
+      prerelease: true,
+      target_commitish: BUILD_COMMIT,
+    },
+    version: BUILD_VERSION,
+    headCommit: BUILD_COMMIT,
+  };
+  const complete = requiredDraftAssetNames();
+  assert.throws(
+    () =>
+      assertDraftReleaseShape({
+        ...base,
+        assetNames: [...complete, "mystery.exe"],
+      }),
+    /unmanaged.*mystery\.exe/i,
+  );
+  assert.throws(
+    () =>
+      assertDraftReleaseShape({
+        ...base,
+        assetNames: [...complete, complete[0]],
+      }),
+    /duplicate.*asset/i,
+  );
+  const withOptionalArm = requiredDraftAssetNames({
+    requireLinuxAarch64: true,
+  });
+  assert.throws(
+    () =>
+      assertDraftReleaseShape({
+        ...base,
+        assetNames: [...complete, "ROSI-Linux-arm64.AppImage"],
+      }),
+    /missing required assets.*arm64/i,
+  );
+  assert.doesNotThrow(() =>
+    assertDraftReleaseShape({
+      ...base,
+      assetNames: withOptionalArm,
+      requireLinuxAarch64: true,
+    }),
+  );
+});
+
+function writeNpmInstallFixture(directory, { viteInstalled = "8.3.6" } = {}) {
+  const packageJson = {
+    dependencies: {},
+    devDependencies: { vite: "8.3.6", "@tauri-apps/cli": "2.12.4" },
+  };
+  const packageLock = {
+    name: "fixture",
+    lockfileVersion: 3,
+    packages: {
+      "": { devDependencies: packageJson.devDependencies },
+      "node_modules/vite": { version: "8.3.6", dev: true },
+      "node_modules/@tauri-apps/cli": { version: "2.12.4", dev: true },
+    },
+  };
+  fs.writeFileSync(
+    path.join(directory, "package.json"),
+    JSON.stringify(packageJson),
+  );
+  fs.writeFileSync(
+    path.join(directory, "package-lock.json"),
+    JSON.stringify(packageLock),
+  );
+  for (const [name, version] of Object.entries({
+    vite: viteInstalled,
+    "@tauri-apps/cli": "2.12.4",
+  })) {
+    const packageDirectory = path.join(
+      directory,
+      "node_modules",
+      ...name.split("/"),
+    );
+    fs.mkdirSync(packageDirectory, { recursive: true });
+    fs.writeFileSync(
+      path.join(packageDirectory, "package.json"),
+      JSON.stringify({ name, version }),
+    );
+  }
+}
+
+test("V3: installed npm build tools are recorded and compared with the lock", () => {
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "rosi-npm-identity-"),
+  );
+  try {
+    writeNpmInstallFixture(directory);
+    const matching = readNpmInstallIdentity(directory);
+    assert.equal(matching.packages.vite.installed, "8.3.6");
+    assert.deepEqual(npmInstallIdentityProblems(matching), []);
+    writeNpmInstallFixture(directory, { viteInstalled: "7.0.0" });
+    const stale = readNpmInstallIdentity(directory);
+    assert.ok(
+      npmInstallIdentityProblems(stale).some((problem) => /vite/.test(problem)),
+    );
+    fs.rmSync(
+      path.join(
+        directory,
+        "node_modules",
+        "@tauri-apps",
+        "cli",
+        "package.json",
+      ),
+    );
+    assert.throws(() => readNpmInstallIdentity(directory), /@tauri-apps\/cli/);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("R2: the type declarations export the build-record API", () => {

@@ -317,12 +317,12 @@ export async function activityFor(url) {
     throw new TypeError("activityFor needs a non-empty url");
   }
   const envelope = await api("getDownloadActivity");
-  if (envelope?.ok !== true || !Array.isArray(envelope.data)) {
+  if (envelope?.ok !== true || !Array.isArray(envelope.data?.entries)) {
     throw new Error(
       `getDownloadActivity failed: ${JSON.stringify(envelope)?.slice(0, 300)}`,
     );
   }
-  return envelope.data.filter((entry) => entry.url === url);
+  return envelope.data.entries.filter((entry) => entry.url === url);
 }
 
 // RUNNER_EXIT_WAIT in src-tauri/src/coordinator.rs: with nothing pending,

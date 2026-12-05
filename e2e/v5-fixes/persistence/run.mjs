@@ -63,6 +63,9 @@ const hashProfile = (dataDir) =>
   );
 
 const itemA = "https://persistence.invalid/a.mp4";
+const itemD = "https://persistence.invalid/d.mp4";
+const itemE = "https://persistence.invalid/e.mp4";
+const dupUrl = "https://persistence.invalid/dup.mp4";
 const legacyQueue = [
   { id: "legacy-a", url: itemA, status: "pending", addedAt: 1 },
 ];
@@ -132,6 +135,64 @@ const seeds = {
       JSON.stringify(legacyQueue),
     );
   },
+  "queue-idle-close-backup": (dir) =>
+    fs.writeFileSync(
+      path.join(dir, "download-queue.json"),
+      JSON.stringify(legacyQueue),
+    ),
+  "queue-retry-duplicate": (dir, profile) =>
+    fs.writeFileSync(
+      path.join(dir, "download-queue.json"),
+      JSON.stringify([
+        {
+          id: "dup-cancelled",
+          url: dupUrl,
+          status: "cancelled",
+          addedAt: 1,
+          startedAt: 2,
+          completedAt: 3,
+          request: {
+            url: dupUrl,
+            outputPath: path.join(profile.downloads, "dup-first"),
+          },
+          error: "Cancelled before the download finished.",
+        },
+        {
+          id: "dup-pending",
+          url: dupUrl,
+          status: "pending",
+          addedAt: 4,
+          request: {
+            url: dupUrl,
+            outputPath: path.join(profile.downloads, "dup-second"),
+          },
+        },
+      ]),
+    ),
+  "queue-cancelled-error": (dir, profile) =>
+    fs.writeFileSync(
+      path.join(dir, "download-queue.json"),
+      JSON.stringify([
+        {
+          id: "cancelled-short",
+          url: itemD,
+          status: "cancelled",
+          addedAt: 1,
+          startedAt: 2,
+          completedAt: 3,
+          error: `Download cancelled. Staging retained for recovery at ${path.join(profile.downloads, "recovery-staging")}.`,
+        },
+        {
+          id: "cancelled-long",
+          url: itemE,
+          status: "cancelled",
+          addedAt: 4,
+          startedAt: 5,
+          completedAt: 6,
+          error: "z".repeat(2500),
+        },
+      ]),
+    ),
   "queue-newer-schema": (dir) =>
     fs.writeFileSync(
       path.join(dir, "download-queue.json"),
@@ -184,11 +245,21 @@ for (const mode of Object.keys(seeds)) {
         invariantPassed: false,
         error: result.error?.message || "No observation produced",
       };
+  const after = hashProfile(profile.dataDir);
+  // The idle close must leave the backup as it was before the window closed.
+  if (observation.backupSha256Before !== undefined) {
+    observation.backupSha256After = sha256(
+      path.join(profile.dataDir, "download-queue.backup.json"),
+    );
+    observation.invariantPassed =
+      observation.invariantPassed === true &&
+      observation.backupSha256After === observation.backupSha256Before;
+  }
   observations.push({
     ...observation,
     runnerExitCode: result.status,
     dataBefore: before,
-    dataAfter: hashProfile(profile.dataDir),
+    dataAfter: after,
   });
   cleanupProfile(profile.profileDir);
   console.log(

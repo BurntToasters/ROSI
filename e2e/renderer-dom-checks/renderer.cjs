@@ -192,7 +192,7 @@ const api = new Proxy(
       return ok({ added: urls.length, skipped: 0 });
     },
     isPackaged: () => Promise.resolve(false),
-    getDownloadActivity: () => ok([]),
+    getDownloadActivity: () => ok({ revision: 1, entries: [] }),
   },
   {
     get: (o, k) =>

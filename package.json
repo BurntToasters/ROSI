@@ -110,14 +110,15 @@
     "build:msstore:x64": "npm run sync-version && npm run release:licenses && npm run prepare:sidecars && npm run build:msstore:win:x64 && dotenv -e .env -- node scripts/msstore-pack.js x64",
     "build:msstore:arm64": "npm run sync-version && npm run release:licenses && npm run prepare:sidecars && npm run build:msstore:win:arm64 && dotenv -e .env -- node scripts/msstore-pack.js arm64",
     "build:msstore": "npm run sync-version && npm run release:licenses && npm run prepare:sidecars && npm run build:msstore:win && dotenv -e .env -- node scripts/msstore-pack.js",
-    "build:mac:universal:prepared": "dotenv -e .env -- tauri build --target universal-apple-darwin --bundles dmg,app -- --locked",
-    "build:mac:universal": "npm run sync-version && npm run licenses && npm run prepare:sidecars && npm run build:mac:universal:prepared",
-    "build:mac:arm64:prepared": "dotenv -e .env -- tauri build --target aarch64-apple-darwin --bundles dmg,app -- --locked",
-    "build:mac:x64:prepared": "dotenv -e .env -- tauri build --target x86_64-apple-darwin --bundles dmg,app -- --locked",
+    "macos-entitlements-finalize": "dotenv -e .env -- node scripts/macos-entitlements-finalize.js",
+    "build:mac:universal:prepared": "dotenv -e .env -- tauri build --no-sign --target universal-apple-darwin --bundles dmg,app -- --locked",
+    "build:mac:universal": "npm run sync-version && npm run licenses && npm run prepare:sidecars && npm run build:mac:universal:prepared && npm run macos-entitlements-finalize -- --target universal-apple-darwin",
+    "build:mac:arm64:prepared": "dotenv -e .env -- tauri build --no-sign --target aarch64-apple-darwin --bundles dmg,app -- --locked",
+    "build:mac:x64:prepared": "dotenv -e .env -- tauri build --no-sign --target x86_64-apple-darwin --bundles dmg,app -- --locked",
     "build:mac:native:prepared": "npm run build:mac:arm64:prepared && npm run build:mac:x64:prepared",
-    "build:mac:arm64": "npm run sync-version && npm run licenses && npm run prepare:sidecars && npm run build:mac:arm64:prepared && node scripts/zip-macos.js --target aarch64-apple-darwin",
-    "build:mac:x64": "npm run sync-version && npm run licenses && npm run prepare:sidecars && npm run build:mac:x64:prepared && node scripts/zip-macos.js --target x86_64-apple-darwin",
-    "build:mac:native": "npm run sync-version && npm run licenses && npm run prepare:sidecars && npm run build:mac:native:prepared && npm run build:mac:zip:native",
+    "build:mac:arm64": "npm run sync-version && npm run licenses && npm run prepare:sidecars && npm run build:mac:arm64:prepared && npm run macos-entitlements-finalize -- --target aarch64-apple-darwin && node scripts/zip-macos.js --target aarch64-apple-darwin",
+    "build:mac:x64": "npm run sync-version && npm run licenses && npm run prepare:sidecars && npm run build:mac:x64:prepared && npm run macos-entitlements-finalize -- --target x86_64-apple-darwin && node scripts/zip-macos.js --target x86_64-apple-darwin",
+    "build:mac:native": "npm run sync-version && npm run licenses && npm run prepare:sidecars && npm run build:mac:native:prepared && npm run macos-entitlements-finalize -- --target aarch64-apple-darwin --target x86_64-apple-darwin && npm run build:mac:zip:native",
     "build:mac:zip": "node scripts/zip-macos.js --target universal-apple-darwin",
     "build:mac:zip:arm64": "node scripts/zip-macos.js --target aarch64-apple-darwin",
     "build:mac:zip:x64": "node scripts/zip-macos.js --target x86_64-apple-darwin",
@@ -157,7 +158,7 @@
     "release:win:continue": "npm run release:session:verify && npm run release:licenses && npm run release:draft && npm run release:legacy-v4-feed && npm run rust:targets:win && npm run prepare:sidecars && npm run build:win:prepared && npm run release:sign:gpg && npm run release:finalize",
     "release:win:resume": "npm run prerelease:prepare && npm run release:win:continue",
     "release:win": "node scripts/run-release.js win",
-    "release:mac:continue": "npm run release:session:verify && npm run release:licenses && npm run release:wait-draft && npm run rust:targets:mac && npm run prepare:sidecars && npm run build:mac:universal:prepared && npm run build:mac:zip && npm run build:mac:updater-arches:prepared && npm run build:mac:zip:native && npm run build:mac:dmg:ulmo && npm run build:mac:updater-zst && npm run test:e2e:macos-native-packages -- --require-real-builds && node scripts/e2e-updater-zst.mjs --require-real-builds && npm run test:e2e:macos-update-dock && npm run release:sign:gpg && npm run release:finalize",
+    "release:mac:continue": "npm run release:session:verify && npm run release:licenses && npm run release:wait-draft && npm run rust:targets:mac && npm run prepare:sidecars && npm run build:mac:universal:prepared && npm run build:mac:updater-arches:prepared && npm run macos-entitlements-finalize -- --target universal-apple-darwin --target aarch64-apple-darwin --target x86_64-apple-darwin && npm run build:mac:zip && npm run build:mac:zip:native && npm run build:mac:dmg:ulmo && npm run build:mac:updater-zst && npm run test:e2e:macos-native-packages -- --require-real-builds && node scripts/e2e-updater-zst.mjs --require-real-builds && npm run test:e2e:macos-update-dock && npm run release:sign:gpg && npm run release:finalize",
     "release:mac:resume": "npm run prerelease:prepare && npm run release:mac:continue",
     "release:mac": "node scripts/run-release.js mac",
     "release:mac:ssh": "npm run mac:ssh:keychain && node scripts/run-release.js mac",
@@ -209,10 +210,20 @@
     "vitest": "5.1.0"
   },
   "overrides": {
+    "@eslint/config-array": {
+      "minimatch": "11.0.10"
+    },
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "11.0.10"
+    },
+    "eslint": {
+      "minimatch": "11.0.10"
+    },
     "get-uri": {
       "basic-ftp": "6.2.6"
     },
-    "cross-spawn": "7.1.0",
+    "cross-spawn": "7.1.1",
+    "tar": "8.0.2",
     "ws": "8.23.1"
   }
 }

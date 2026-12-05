@@ -225,9 +225,8 @@ async function waitForHeldCheck(message) {
 }
 
 /**
- * A cancelled transfer holds the engine until it ends. A download of its
- * candidate answers "still stopping" until then, and "cancelled" once the
- * candidate is released.
+ * A cancelled transfer releases the engine at once, with its candidate. A
+ * download of that candidate answers "cancelled" from then on.
  */
 async function waitForTransferEnded(candidateId, message) {
   await browser.waitUntil(

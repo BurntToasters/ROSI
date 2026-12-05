@@ -71,7 +71,7 @@ async function waitForActivity(predicate, timeoutMsg, timeout = 120_000) {
   await browser.waitUntil(
     async () => {
       const activity = await api("getDownloadActivity");
-      match = (activity?.data ?? []).find(predicate) ?? null;
+      match = (activity?.data?.entries ?? []).find(predicate) ?? null;
       return Boolean(match);
     },
     { timeout, interval: 500, timeoutMsg },
@@ -618,7 +618,7 @@ function probeMedia(file) {
       "-v",
       "error",
       "-show_entries",
-      "format_tags=title:stream=codec_type,codec_name:stream_disposition=attached_pic",
+      "format_tags=title:stream=codec_type,codec_name:stream_disposition=attached_pic:stream_tags=language",
       "-of",
       "json",
       file,
@@ -1873,6 +1873,286 @@ describe("ROSI main window", () => {
     });
   });
 
+  it("Compatible merges a split-only source after its combined-format preferences", async function () {
+    if (skipWithoutFfmpeg(this, "compatible-split-download")) return;
+    const url = `${MEDIA}/dash/manifest.mpd?compatible-split=1`;
+    const formats = await api("getFormats", url);
+    assert.equal(formats.ok, true, formats.error?.message);
+    assert.ok(
+      formats.data.formats.some((format) => format.streamKind === "video"),
+      "split-only source has no video rendition",
+    );
+    assert.ok(
+      formats.data.formats.some((format) => format.streamKind === "audio"),
+      "split-only source has no audio rendition",
+    );
+    assert.ok(
+      formats.data.formats.every(
+        (format) => format.streamKind !== "audioVideo",
+      ),
+      "the split-only fixture unexpectedly exposes a combined rendition",
+    );
+
+    const startedAt = Date.now();
+    const started = await api("downloadVideo", {
+      url,
+      outputPath: DOWNLOADS,
+      profile: "compatible",
+    });
+    assert.equal(started.ok, true, started.error?.message);
+    const entry = await waitForActivity(
+      (item) => item.url === url && item.completedAt >= startedAt,
+      "Compatible did not finish the split-only source",
+    );
+    assert.equal(entry.outcome, "success", entry.error ?? entry.statusMessage);
+    const streams = probeMedia(entry.outputPath).streams;
+    assert.deepEqual(streams.map((stream) => stream.codec_type).sort(), [
+      "audio",
+      "video",
+    ]);
+    assert.ok(
+      streams.some(
+        (stream) =>
+          stream.codec_type === "video" && stream.codec_name === "h264",
+      ),
+      JSON.stringify(streams),
+    );
+    assert.ok(
+      streams.some(
+        (stream) =>
+          stream.codec_type === "audio" && stream.codec_name === "aac",
+      ),
+      JSON.stringify(streams),
+    );
+    record("compatible-split-download", {
+      output: path.basename(entry.outputPath),
+      formatIds: formats.data.formats.map((format) => format.formatId),
+      streams: streams.map(({ codec_type, codec_name }) => ({
+        type: codec_type,
+        codec: codec_name,
+      })),
+    });
+  });
+
+  // yt-dlp reports acodec in its own naming (e.g. "mp4a.40.2"), while ffprobe
+  // reports the decoder name (e.g. "aac"). Map the former onto the latter.
+  function ffprobeAudioCodecName(acodec) {
+    if (acodec === "mp4a.40.34" || acodec === "mp3") return "mp3";
+    if (acodec.startsWith("mp4a.")) return "aac";
+    if (acodec === "opus") return "opus";
+    if (acodec === "vorbis") return "vorbis";
+    if (acodec === "ac-3") return "ac3";
+    if (acodec === "ec-3") return "eac3";
+    if (acodec === "flac") return "flac";
+    return acodec;
+  }
+
+  it("custom split selection merges the selected audio format ID", async function () {
+    if (skipWithoutFfmpeg(this, "custom-split-audio-selection")) return;
+    const url = `${MEDIA}/dash/manifest.mpd?custom-split-audio=1`;
+    const formats = await api("getFormats", url);
+    assert.equal(formats.ok, true, formats.error?.message);
+    const video = formats.data.formats.find(
+      (format) => format.streamKind === "video",
+    );
+    const audio = formats.data.formats.find(
+      (format) => format.streamKind === "audio",
+    );
+    assert.ok(video, "split-only source has no selectable video ID");
+    assert.ok(audio?.acodec, "split-only source has no selectable audio codec");
+
+    const outputDirectory = path.join(DOWNLOADS, "custom-split-audio");
+    fs.mkdirSync(outputDirectory, { recursive: true });
+    const startedAt = Date.now();
+    const started = await api("downloadVideo", {
+      url,
+      outputPath: outputDirectory,
+      profile: "custom",
+      videoFormat: video.formatId,
+      audioFormat: audio.formatId,
+    });
+    assert.equal(started.ok, true, started.error?.message);
+    const entry = await waitForActivity(
+      (item) => item.url === url && item.completedAt >= startedAt,
+      "custom split selection did not finish",
+    );
+    assert.equal(entry.outcome, "success", entry.error ?? entry.statusMessage);
+    const streams = probeMedia(entry.outputPath).streams;
+    assert.ok(
+      streams.some((stream) => stream.codec_type === "video"),
+      JSON.stringify(streams),
+    );
+    const expectedAudioCodec = ffprobeAudioCodecName(audio.acodec);
+    assert.ok(
+      streams.some(
+        (stream) =>
+          stream.codec_type === "audio" &&
+          stream.codec_name === expectedAudioCodec,
+      ),
+      `selected audio ${audio.formatId} (${audio.acodec}, ffprobe ${expectedAudioCodec}) was not merged: ${JSON.stringify(streams)}`,
+    );
+    record("custom-split-audio-selection", {
+      videoFormatId: video.formatId,
+      audioFormatId: audio.formatId,
+      selectedAudioCodec: audio.acodec,
+      streams: streams.map(({ codec_type, codec_name }) => ({
+        type: codec_type,
+        codec: codec_name,
+      })),
+      output: path.basename(entry.outputPath),
+    });
+  });
+
+  it("Compatible explains the video-only fallback when no supported format exists", async function () {
+    if (skipWithoutFfmpeg(this, "compatible-no-supported-format")) return;
+    const url = `${MEDIA}/unsupported.html?compatible-fallback=1`;
+    const startedAt = Date.now();
+    const started = await api("downloadVideo", {
+      url,
+      outputPath: DOWNLOADS,
+      profile: "compatible",
+    });
+    assert.equal(started.ok, true, started.error?.message);
+    const entry = await waitForActivity(
+      (item) => item.url === url && item.completedAt >= startedAt,
+      "unsupported Compatible source did not finish",
+    );
+    assert.equal(entry.outcome, "failed", JSON.stringify(entry));
+    assert.match(
+      entry.error ?? entry.statusMessage,
+      /choose Best Video to download a video-only rendition/i,
+    );
+    record("compatible-no-supported-format", {
+      error: entry.error,
+      outcome: entry.outcome,
+    });
+  });
+
+  it("retains and lists a two-language source when MP4 conversion maps only one audio stream", async function () {
+    if (skipWithoutFfmpeg(this, "multi-audio-conversion")) return;
+    const original = settingsOnDisk();
+    const setAndSave = async (control, key, value) => {
+      await setControl(control, value);
+      await waitForSavedSetting(key, value, `${key} setting was not saved`);
+    };
+    let entry;
+    try {
+      await setAndSave("convertToggle", "convertEnabled", true);
+      await setAndSave("convertFormat", "convertFormat", "mp4");
+      await setAndSave("keepOriginalToggle", "keepOriginalAfterConvert", false);
+      const url = `${MEDIA}/multi-audio.mkv?preserve-streams=1`;
+      const startedAt = Date.now();
+      const started = await api("downloadVideo", {
+        url,
+        outputPath: DOWNLOADS,
+        profile: "compatible",
+      });
+      assert.equal(started.ok, true, started.error?.message);
+      entry = await waitForActivity(
+        (item) => item.url === url && item.completedAt >= startedAt,
+        "multi-audio conversion never completed",
+      );
+      assert.equal(
+        entry.outcome,
+        "success",
+        entry.error ?? entry.statusMessage,
+      );
+      assert.ok(entry.outputPath.endsWith(".mp4"), entry.outputPath);
+
+      // Outputs are named "<title> [<id>].<ext>", so match the retained .mkv by extension.
+      const retainedPath = (entry.outputPaths ?? []).find((output) =>
+        output.toLowerCase().endsWith(".mkv"),
+      );
+      assert.ok(
+        retainedPath && fs.existsSync(retainedPath),
+        `Activity did not list the retained source: ${JSON.stringify(entry.outputPaths)}`,
+      );
+      assert.equal(
+        sha256File(retainedPath),
+        FIXTURES["multi-audio.mkv"],
+        "retained source bytes changed",
+      );
+      const retainedLanguages = probeMedia(retainedPath)
+        .streams.filter((stream) => stream.codec_type === "audio")
+        .map((stream) => stream.tags?.language)
+        .sort();
+      assert.deepEqual(retainedLanguages, ["eng", "spa"]);
+      record("multi-audio-conversion", {
+        converted: path.basename(entry.outputPath),
+        retained: path.basename(retainedPath),
+        retainedLanguages,
+        outputPaths: entry.outputPaths,
+      });
+    } finally {
+      await setAndSave(
+        "convertToggle",
+        "convertEnabled",
+        original.convertEnabled,
+      );
+      await setAndSave(
+        "convertFormat",
+        "convertFormat",
+        original.convertFormat,
+      );
+      await setAndSave(
+        "keepOriginalToggle",
+        "keepOriginalAfterConvert",
+        original.keepOriginalAfterConvert,
+      );
+    }
+  });
+
+  it("registers and clears a first-use output folder around publication", async () => {
+    const recoveryDirectory = path.join(DATA_DIR, "staging-recovery");
+    fs.mkdirSync(recoveryDirectory, { recursive: true });
+    const before = new Set(
+      fs
+        .readdirSync(recoveryDirectory)
+        .filter((name) => name.startsWith(".rosi-stage-")),
+    );
+    const outputDirectory = path.join(DATA_DIR, "one-time-output");
+    fs.mkdirSync(outputDirectory, { recursive: true });
+    const url = `${MEDIA}/clip-one.mp4?m7-first-use=${Date.now()}`;
+    const startedAt = Date.now();
+    const started = await api("downloadVideo", {
+      url,
+      outputPath: outputDirectory,
+      profile: "compatible",
+    });
+    assert.equal(started.ok, true, started.error?.message);
+    const entry = await waitForActivity(
+      (item) => item.url === url && item.completedAt >= startedAt,
+      "first-use destination download never completed",
+    );
+    assert.equal(entry.outcome, "success", entry.error ?? entry.statusMessage);
+    assert.equal(sha256File(entry.outputPath), FIXTURES["clip-one.mp4"]);
+    await browser.waitUntil(
+      () =>
+        fs
+          .readdirSync(recoveryDirectory)
+          .filter(
+            (name) => name.startsWith(".rosi-stage-") && !before.has(name),
+          ).length === 0,
+      {
+        timeout: 10_000,
+        interval: 100,
+        timeoutMsg: "published download retained its recovery registration",
+      },
+    );
+    const remaining = fs
+      .readdirSync(recoveryDirectory)
+      .filter((name) => name.startsWith(".rosi-stage-") && !before.has(name));
+    assert.deepEqual(
+      remaining,
+      [],
+      "completed publication left a stale recovery registration",
+    );
+    record("first-use-recovery-registration", {
+      output: entry.outputPath,
+      newMarkersRemaining: remaining,
+    });
+  });
+
   it("reorders, retries, and removes queue items", async () => {
     await api("clearQueue");
     const good = `${MEDIA}/clip-two.mp4?queue=manage`;
@@ -1975,7 +2255,7 @@ describe("ROSI main window", () => {
     );
     // A duplicate from the runner's own result is recorded before it exits.
     await waitForQueueRunnerExit("the cancelled queue runner never exited");
-    const activity = (await api("getDownloadActivity")).data;
+    const activity = (await api("getDownloadActivity")).data.entries;
     const slowEntries = activity.filter((item) => item.url === slow);
     const nextEntries = activity.filter((item) => item.url === next);
     assert.equal(slowEntries.length, 1, "running item recorded more than once");
@@ -2254,12 +2534,32 @@ describe("ROSI main window", () => {
       browser.execute(() => {
         const dock = document.getElementById("dock");
         const stage = document.querySelector(".main-stage");
+        const dockBox = dock.getBoundingClientRect();
+        const scroll = Array.from(dock.querySelectorAll(".dock-scroll")).find(
+          (el) => el.getBoundingClientRect().height > 0,
+        );
+        const isShown = (el) => {
+          const box = el.getBoundingClientRect();
+          return (
+            box.width > 0 &&
+            box.height > 0 &&
+            getComputedStyle(el).visibility !== "hidden" &&
+            box.bottom > dockBox.top &&
+            box.top < dockBox.bottom
+          );
+        };
+        const message = scroll?.querySelector(
+          ".queue-empty-message, .history-empty",
+        );
+        const rows = Array.from(scroll?.children ?? []).filter(
+          (el) => !el.matches(".queue-empty-message, .history-empty"),
+        );
         return {
           empty: dock.classList.contains("is-empty"),
-          height: dock.getBoundingClientRect().height,
-          gapBelow:
-            stage.getBoundingClientRect().bottom -
-            dock.getBoundingClientRect().bottom,
+          height: dockBox.height,
+          gapBelow: stage.getBoundingClientRect().bottom - dockBox.bottom,
+          messageVisible: Boolean(message) && isShown(message),
+          contentVisible: rows.some(isShown),
         };
       });
     const waitForEmpty = async (want, timeoutMsg) => {
@@ -2279,10 +2579,7 @@ describe("ROSI main window", () => {
       true,
       "empty queue did not shrink the dock",
     );
-    assert.ok(
-      empty.gapBelow > 150,
-      `empty dock still fills the stage (${empty.gapBelow}px left)`,
-    );
+    assert.ok(empty.messageVisible, "empty dock message is not visible");
 
     const added = await api("addToQueue", [`${MEDIA}/clip-one.mp4?empty=1`]);
     assert.equal(added.ok, true, added.error?.message);
@@ -2291,6 +2588,7 @@ describe("ROSI main window", () => {
       filled.height > empty.height,
       `dock did not grow (${empty.height}px to ${filled.height}px)`,
     );
+    assert.ok(filled.contentVisible, "queued item is not visible in the dock");
     assert.ok(filled.gapBelow < 40, `full dock left ${filled.gapBelow}px`);
 
     await api("clearQueue");
@@ -2299,6 +2597,7 @@ describe("ROSI main window", () => {
       window.__ROSI_E2E__.modules.dock.selectTab("activity"),
     );
     const activity = await waitForEmpty(false, "activity with rows is empty");
+    assert.ok(activity.contentVisible, "activity rows are not visible");
     await browser.execute(
       (tab) => window.__ROSI_E2E__.modules.dock.selectTab(tab),
       originalTab,
@@ -2672,7 +2971,7 @@ describe("ROSI main window", () => {
       () => document.querySelector("#history-list .history-item") !== null,
       "Activity tab showed no rows",
     );
-    const activity = (await api("getDownloadActivity")).data;
+    const activity = (await api("getDownloadActivity")).data.entries;
     const target = activity.find(
       (item) => item.outcome === "success" && item.outputPath,
     );
@@ -4361,6 +4660,106 @@ describe("ROSI main window", () => {
     });
   });
 
+  it("publishes sidecar captions without a hidden Windows file attribute", async function () {
+    const original = settingsOnDisk();
+    const setAndSave = async (control, key, value) => {
+      await setControl(control, value);
+      await waitForSavedSetting(key, value, `${key} setting was not saved`);
+    };
+    let caption;
+    let attributes = null;
+    try {
+      await setAndSave("convertToggle", "convertEnabled", false);
+      await setAndSave("embedMetadataToggle", "embedMetadata", false);
+      await setAndSave("embedThumbnailToggle", "embedThumbnail", false);
+      await setAndSave("writeSubtitlesToggle", "writeSubtitles", true);
+      await browser.execute(() => {
+        const input = document.getElementById("subtitleLangsInput");
+        input.value = "en";
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await waitForSavedSetting(
+        "subtitleLangs",
+        "en",
+        "English subtitle language was not saved",
+      );
+      const before = new Set(fs.readdirSync(DOWNLOADS));
+      const entry = await downloadThroughUi(
+        `${MEDIA}/page.html?sidecar-caption=1`,
+        "caption sidecar download never finished",
+      );
+      assert.equal(
+        entry.outcome,
+        "success",
+        entry.error ?? entry.statusMessage,
+      );
+      caption = fs
+        .readdirSync(DOWNLOADS)
+        .filter(
+          (name) => !before.has(name) && name.toLowerCase().endsWith(".vtt"),
+        )
+        .map((name) => path.join(DOWNLOADS, name))[0];
+      assert.ok(
+        caption && fs.existsSync(caption),
+        "the VTT sidecar was not published",
+      );
+      assert.deepEqual(
+        fs.readFileSync(caption),
+        Buffer.from("WEBVTT\n\n00:00.000 --> 00:01.500\nHello from ROSI\n"),
+      );
+      if (process.platform === "win32") {
+        const result = spawnSync(
+          "powershell.exe",
+          [
+            "-NoProfile",
+            "-Command",
+            "(Get-Item -LiteralPath $env:ROSI_E2E_FILE -Force).Attributes.ToString()",
+          ],
+          { encoding: "utf8", env: { ...env, ROSI_E2E_FILE: caption } },
+        );
+        assert.equal(result.status, 0, result.stderr);
+        attributes = result.stdout.trim();
+        assert.doesNotMatch(attributes, /Hidden/, attributes);
+      }
+      record("visible-caption-sidecar", {
+        caption: path.basename(caption),
+        sha256: sha256File(caption),
+        windowsAttributes: attributes,
+      });
+    } finally {
+      await setAndSave(
+        "convertToggle",
+        "convertEnabled",
+        original.convertEnabled,
+      );
+      await setAndSave(
+        "embedMetadataToggle",
+        "embedMetadata",
+        original.embedMetadata,
+      );
+      await setAndSave(
+        "embedThumbnailToggle",
+        "embedThumbnail",
+        original.embedThumbnail,
+      );
+      await setAndSave(
+        "writeSubtitlesToggle",
+        "writeSubtitles",
+        original.writeSubtitles,
+      );
+      await browser.execute((value) => {
+        const input = document.getElementById("subtitleLangsInput");
+        input.value = value;
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }, original.subtitleLangs);
+      await waitForSavedSetting(
+        "subtitleLangs",
+        original.subtitleLangs,
+        "subtitle languages were not restored",
+      );
+    }
+  });
+
   it("runs the queue entirely from its controls", async () => {
     await api("clearQueue");
     await browser.execute(() =>
@@ -5051,11 +5450,121 @@ describe("ROSI main window", () => {
     record("download-again-quickly");
   });
 
+  it("keeps a completion that finishes while a Clear acknowledgment is held", async () => {
+    // The backend clears the log, then the Clear response is held. A download
+    // that finishes meanwhile must stay visible after the response is released.
+    const newer = `${MEDIA}/tone.mp4?held-clear=1`;
+    await browser.execute(() => {
+      const hook = window.__ROSI_E2E__.api;
+      const state = {
+        original: hook.clearDownloadActivity,
+        reached: false,
+        settled: false,
+        release: null,
+      };
+      window.__rosiHeldClear = state;
+      hook.clearDownloadActivity = async () => {
+        const result = await state.original();
+        state.revision = result?.data?.revision;
+        state.reached = true;
+        await new Promise((resolve) => {
+          state.release = resolve;
+        });
+        state.settled = true;
+        return result;
+      };
+    });
+    try {
+      await browser.execute(() =>
+        window.__ROSI_E2E__.modules.dock.selectTab("activity"),
+      );
+      await clickById("clearHistory");
+      await waitForModal("Clear Activity");
+      await clickModalButton("Clear");
+      await browser.waitUntil(
+        () => browser.execute(() => window.__rosiHeldClear?.reached === true),
+        {
+          timeout: 30_000,
+          interval: 100,
+          timeoutMsg: "Clear never reached the held acknowledgment",
+        },
+      );
+      const entry = await downloadThroughUi(
+        newer,
+        "download finished during the held Clear never reached the activity log",
+      );
+      await browser.waitUntil(
+        () =>
+          browser.execute(
+            (id) =>
+              [
+                ...document.querySelectorAll("#history-list .history-item"),
+              ].some((row) => row.dataset.activityId === id),
+            entry.id,
+          ),
+        {
+          timeout: 15_000,
+          interval: 250,
+          timeoutMsg: "the new completion was not shown while Clear was held",
+        },
+      );
+      await browser.execute(() => window.__rosiHeldClear.release());
+      await browser.waitUntil(
+        () => browser.execute(() => window.__rosiHeldClear.settled === true),
+        {
+          timeout: 15_000,
+          interval: 100,
+          timeoutMsg: "the held Clear response was not released",
+        },
+      );
+      const clearRevision = await browser.execute(
+        () => window.__rosiHeldClear.revision,
+      );
+      assert.ok(
+        Number.isInteger(clearRevision) && clearRevision > 0,
+        `Clear response carried no revision: ${JSON.stringify(clearRevision)}`,
+      );
+      const persisted = await api("getDownloadActivity");
+      assert.equal(persisted.ok, true, persisted.error?.message);
+      assert.ok(
+        Number.isInteger(persisted.data.revision) &&
+          persisted.data.revision > clearRevision,
+        `activity read revision ${JSON.stringify(persisted.data.revision)} did not pass the Clear revision ${clearRevision}`,
+      );
+      assert.ok(
+        persisted.data.entries.some((item) => item.id === entry.id),
+        "the newer completion is missing from persisted history",
+      );
+      const visible = await browser.execute(() =>
+        [...document.querySelectorAll("#history-list .history-item")].map(
+          (row) => row.dataset.activityId,
+        ),
+      );
+      assert.deepEqual(
+        visible,
+        persisted.data.entries.map((item) => item.id),
+        "visible Activity rows differ from persisted history after Clear",
+      );
+      record("activity-clear-held", {
+        revision: persisted.data.revision,
+        visibleRows: visible.length,
+      });
+    } finally {
+      await browser.execute(() => {
+        const state = window.__rosiHeldClear;
+        if (!state) return;
+        window.__ROSI_E2E__.api.clearDownloadActivity = state.original;
+        if (state.release) state.release();
+      });
+    }
+  });
+
   it("clears download activity", async () => {
     const cleared = await api("clearDownloadActivity");
     assert.equal(cleared.ok, true);
+    assert.deepEqual(cleared.data.entries, []);
     const activity = await api("getDownloadActivity");
-    assert.deepEqual(activity.data, []);
+    assert.deepEqual(activity.data.entries, []);
     const onDisk = readListFile(path.join(DATA_DIR, "download-activity.json"));
     assert.deepEqual(onDisk, []);
     record("activity-clear");

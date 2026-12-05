@@ -411,7 +411,7 @@ select option {
   height: 16px;
   margin: 0;
   background: var(--button-neutral-bg);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--text-primary);
   border-radius: 4px;
   box-shadow: var(--button-neutral-shadow);
   cursor: pointer;

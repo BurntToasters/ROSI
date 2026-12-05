@@ -5,7 +5,7 @@
 use std::{
     fs::{self, Metadata, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -575,8 +575,69 @@ fn create_private_work_directory(root: &Path) -> io::Result<PathBuf> {
     ))
 }
 
-/// Stage and validate the payload before moving the current executable. The
-/// returned path names the retained previous AppImage on successful replacement.
+/// Writes `bytes` to a new file beside `extract_path`, so the final rename stays
+/// on one filesystem. The file is synced, given `mode` and validated first.
+fn write_stage_beside(extract_path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
+    let parent = extract_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "AppImage path has no parent directory",
+        )
+    })?;
+    for _ in 0..128 {
+        let sequence = WORK_DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(
+            ".tauri-appimage-stage-{}-{sequence}",
+            std::process::id()
+        ));
+        let written = (|| -> io::Result<()> {
+            let mut staged = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(mode)
+                .open(&path)?;
+            staged.write_all(bytes)?;
+            staged.sync_all()?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+            validate_appimage_file(&path)?;
+            Ok(())
+        })();
+        match written {
+            Ok(()) => return Ok(path),
+            // Another process owns this name; try the next sequence number.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                let _ = fs::remove_file(&path);
+                return Err(error);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not allocate an AppImage stage path",
+    ))
+}
+
+/// Keeps the current image at `backup_path` for recovery: a hard link when the
+/// filesystem allows it, otherwise a synced copy.
+fn retain_recovery_copy(extract_path: &Path, backup_path: &Path, mode: u32) -> io::Result<()> {
+    if fs::hard_link(extract_path, backup_path).is_ok() {
+        return Ok(());
+    }
+    let mut source = fs::File::open(extract_path)?;
+    let mut copy = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(mode)
+        .open(backup_path)?;
+    io::copy(&mut source, &mut copy)?;
+    copy.sync_all()?;
+    fs::set_permissions(backup_path, fs::Permissions::from_mode(mode))
+}
+
+/// Stage and validate the payload before touching the current executable. The
+/// stage is written beside the live image, so the replacement is one rename.
+/// The returned path names the retained previous AppImage on successful replacement.
 pub(crate) fn install_appimage_at(
     extract_path: &Path,
     bytes: &[u8],
@@ -589,8 +650,11 @@ pub(crate) fn install_appimage_at(
         return Err(invalid_appimage("current AppImage is not executable"));
     }
 
+    let staged_path = write_stage_beside(extract_path, bytes, live_mode)?;
     let mut last_error = None;
     for root in temporary_roots {
+        // The recovery copy lives in a private work directory under the first
+        // root that accepts one; a hard link or a copy fills it.
         let work_directory = match create_private_work_directory(root) {
             Ok(path) => path,
             Err(error) => {
@@ -598,69 +662,34 @@ pub(crate) fn install_appimage_at(
                 continue;
             }
         };
-        let work_metadata = match fs::metadata(&work_directory) {
-            Ok(metadata) => metadata,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&work_directory);
-                last_error = Some(error);
-                continue;
-            }
-        };
-        if work_metadata.dev() != live_metadata.dev() {
-            let _ = fs::remove_dir_all(&work_directory);
-            last_error = Some(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "temporary AppImage directory is not on the install filesystem",
-            ));
-            continue;
-        }
-
-        let staged_path = work_directory.join("next_app.AppImage");
-        let staged_result = (|| -> io::Result<()> {
-            let mut staged = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged_path)?;
-            staged.write_all(bytes)?;
-            staged.sync_all()?;
-            fs::set_permissions(&staged_path, fs::Permissions::from_mode(live_mode))?;
-            validate_appimage_file(&staged_path)?;
-            Ok(())
-        })();
-        if let Err(error) = staged_result {
-            let _ = fs::remove_dir_all(&work_directory);
-            last_error = Some(error);
-            continue;
-        }
-
-        match replace_appimage_with_backup(
+        let replaced = replace_appimage_with_backup(
             extract_path,
             &staged_path,
             &work_directory,
             |from, to| fs::rename(from, to),
-        ) {
-            Ok(backup_path) => return Ok(backup_path),
-            Err(error) => {
-                let retained_backup = work_directory.join("current_app.AppImage");
-                if !retained_backup.exists() {
-                    let _ = fs::remove_dir_all(&work_directory);
-                }
-                return Err(error);
+        );
+        if replaced.is_err() {
+            let _ = fs::remove_file(&staged_path);
+            if !work_directory.join("current_app.AppImage").exists() {
+                let _ = fs::remove_dir_all(&work_directory);
             }
         }
+        return replaced;
     }
 
+    let _ = fs::remove_file(&staged_path);
     Err(last_error.unwrap_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "no temporary AppImage directory is on the install filesystem",
+            "no temporary AppImage directory could hold the recovery copy",
         )
     }))
 }
 
-/// Move the already-validated old image to a recoverable path, then atomically
-/// rename the already-validated stage into place. `rename` is injectable for
-/// deterministic rollback-failure verification.
+/// Keeps the already-validated old image as a recovery copy, then replaces the
+/// live path with the already-validated stage in one rename. The live path is
+/// never removed first, so the image there is always a complete AppImage.
+/// `rename` is injectable for deterministic failure verification.
 pub(crate) fn replace_appimage_with_backup(
     extract_path: &Path,
     staged_path: &Path,
@@ -669,13 +698,13 @@ pub(crate) fn replace_appimage_with_backup(
 ) -> io::Result<PathBuf> {
     let live_metadata = validate_appimage_file(extract_path)?;
     let staged_metadata = validate_appimage_file(staged_path)?;
-    let work_metadata = fs::metadata(work_directory)?;
-    if live_metadata.dev() != staged_metadata.dev() || live_metadata.dev() != work_metadata.dev() {
+    if live_metadata.dev() != staged_metadata.dev() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "AppImage stage and recovery copy must share the install filesystem",
+            "AppImage stage must share the install filesystem",
         ));
     }
+    let live_mode = live_metadata.permissions().mode() & 0o777;
 
     let backup_path = work_directory.join("current_app.AppImage");
     if backup_path.exists() {
@@ -684,22 +713,12 @@ pub(crate) fn replace_appimage_with_backup(
             "private AppImage recovery path already exists",
         ));
     }
-    rename(extract_path, &backup_path)?;
+    retain_recovery_copy(extract_path, &backup_path, live_mode)?;
 
     if let Err(swap_error) = rename(staged_path, extract_path) {
-        if fs::symlink_metadata(extract_path).is_ok() {
-            return Err(io::Error::other(format!(
-                "AppImage replacement failed ({swap_error}); live path is occupied and the previous image backup is retained at {}",
-                backup_path.display()
-            )));
-        }
-        return match rename(&backup_path, extract_path) {
-            Ok(()) => Err(swap_error),
-            Err(restore_error) => Err(io::Error::other(format!(
-                "AppImage replacement failed ({swap_error}); restoring the previous image failed ({restore_error}); backup retained at {}",
-                backup_path.display()
-            ))),
-        };
+        // The live path was not touched, so the old image is still in place.
+        let _ = fs::remove_file(&backup_path);
+        return Err(swap_error);
     }
 
     match validate_appimage_file(extract_path) {
@@ -714,24 +733,35 @@ pub(crate) fn replace_appimage_with_backup(
                 Ok(_) => invalid_appimage("installed AppImage changed during replacement"),
                 Err(error) => error,
             };
-            let live_after = fs::symlink_metadata(extract_path).ok();
-            if live_after.as_ref().is_some_and(|metadata| {
+            let live_after = fs::symlink_metadata(extract_path);
+            let ours = live_after.as_ref().is_ok_and(|metadata| {
                 metadata.dev() == staged_metadata.dev() && metadata.ino() == staged_metadata.ino()
-            }) {
-                if let Err(remove_error) = fs::remove_file(extract_path) {
-                    return Err(io::Error::other(format!(
-                        "installed AppImage validation failed ({primary_error}); removing it failed ({remove_error}); backup retained at {}",
-                        backup_path.display()
-                    )));
-                }
-            } else if live_after.is_some() {
+            });
+            let absent = live_after
+                .as_ref()
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+            if !ours && !absent {
                 return Err(io::Error::other(format!(
                     "installed AppImage validation failed ({primary_error}); live path changed and backup retained at {}",
                     backup_path.display()
                 )));
             }
-            match rename(&backup_path, extract_path) {
-                Ok(()) => Err(primary_error),
+            // Put the recovery copy back with one rename as well, so the path is
+            // never left empty.
+            let restored = fs::read(&backup_path)
+                .and_then(|previous| write_stage_beside(extract_path, &previous, live_mode))
+                .and_then(|restore_path| match rename(&restore_path, extract_path) {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let _ = fs::remove_file(&restore_path);
+                        Err(error)
+                    }
+                });
+            match restored {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup_path);
+                    Err(primary_error)
+                }
                 Err(restore_error) => Err(io::Error::other(format!(
                     "installed AppImage validation failed ({primary_error}); restoring the previous image failed ({restore_error}); backup retained at {}",
                     backup_path.display()
@@ -1040,7 +1070,7 @@ mod tests {
     }
 
     #[test]
-    fn swap_failure_restores_live_image_and_failed_restore_keeps_reported_backup() {
+    fn swap_failure_keeps_live_image_and_drops_recovery_copy() {
         let directory = temporary_directory("rollback");
         let live = directory.join("ROSI.AppImage");
         let stage = directory.join("next.AppImage");
@@ -1051,49 +1081,18 @@ mod tests {
         fs::write(&stage, &new).unwrap();
         fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).unwrap();
 
-        let backup_directory = directory.join("work-restore");
+        let backup_directory = directory.join("work-swap");
         fs::create_dir(&backup_directory).unwrap();
-        let mut renames = 0;
         let error = super::replace_appimage_with_backup(
             &live,
             &stage,
             &backup_directory,
-            |from: &Path, to: &Path| {
-                renames += 1;
-                if renames == 2 {
-                    return Err(std::io::Error::other("forced staged rename failure"));
-                }
-                fs::rename(from, to)
-            },
+            |_: &Path, _: &Path| Err(std::io::Error::other("forced swap failure")),
         )
         .unwrap_err();
-        assert!(error.to_string().contains("forced staged rename failure"));
+        assert!(error.to_string().contains("forced swap failure"));
         assert_eq!(fs::read(&live).unwrap(), old);
-
-        let backup_directory = directory.join("work-retain");
-        fs::create_dir(&backup_directory).unwrap();
-        let mut renames = 0;
-        let error = super::replace_appimage_with_backup(
-            &live,
-            &stage,
-            &backup_directory,
-            |from: &Path, to: &Path| {
-                renames += 1;
-                if renames == 2 || renames == 3 {
-                    return Err(std::io::Error::other("forced swap and restore failure"));
-                }
-                fs::rename(from, to)
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("backup retained at "));
-        let backup = error
-            .to_string()
-            .split("backup retained at ")
-            .nth(1)
-            .expect("retained backup path is part of the failure")
-            .to_owned();
-        assert_eq!(fs::read(backup).unwrap(), old);
+        assert!(!backup_directory.join("current_app.AppImage").exists());
         fs::remove_dir_all(directory).unwrap();
     }
 }

@@ -45,7 +45,7 @@ patch -p1 -d <pristine-2.14.1-dir> -i ROSI.patch
 | File | Status | Why the patch exists |
 | --- | --- | --- |
 | `src/install_safety.rs` | new | Shared install checks. macOS: bundle identity and completeness, Mach-O architecture validation (`macos_bundle_executable_supports_host_arch`, checking both native execution and Rosetta 2 translation), a sibling backup path, a process-wide install lock, and a privileged replacement script whose arguments are shell-quoted. Windows: `ShellExecuteW` result check (values `<= 32` are failures). Archives: confined tar member, parent-directory and symlink-target checks, so an update cannot write outside the extract root. Linux: helper binaries (`pkexec`, `sudo`, `zenity`, `kdialog`, `sh`) are resolved only from fixed root-owned system directories and never through `PATH`; the privileged environment is an allowlist (session display, D-Bus, locale vars) and sets `PATH` to fixed system directories. Also cross-device move and copy fallback. Its `#[cfg(test)]` module runs with `cargo test`. |
-| `src/appimage_install.rs` | new | Validates an AppImage before it replaces the live file: ELF class, machine and entrypoint checks, squashfs and ISO9660 structure for Type 2 images. Stages in a private work directory, moves the old image aside, then renames the stage into place, restoring the old image if that fails. Used on Linux and BSD only. |
+| `src/appimage_install.rs` | new | Validates an AppImage before it replaces the live file: ELF class, machine and entrypoint checks, squashfs and ISO9660 structure for Type 2 images. Stages the new image beside the live one, keeps a recovery copy (hard link, else copy), then replaces the live image with one `rename`. The live path is never removed first. Used on Linux and BSD only. |
 | `src/appimage_archive.rs` | new | Bounded `.tar.gz` extraction for AppImage updates: entry-count limit, total decompressed-byte limit, exactly one regular `.AppImage` member, no links, truncation detection. Used on Linux and BSD. Its `BoundedArchiveReader` (decompressed-byte cap, tar end-block and trailing-data check) also bounds macOS app extraction. The module is compiled on macOS without the `zip` feature, because its `flate2` and `tar` dependencies are unconditional there. On Linux and BSD it still needs `zip`. |
 | `src/updater.rs` | modified | See details below. |
 | `src/lib.rs` | modified | Adds `mod install_safety;`. Plumbs the fallible `on_before_exit` hook and a new `on_windows_installer_launched` hook into the updater state. Windows cleanup now runs from the launched hook, not before launch. |
@@ -70,6 +70,10 @@ patch -p1 -d <pristine-2.14.1-dir> -i ROSI.patch
   and bundled sidecars, including Rosetta 2 migration to native Apple Silicon). Then
   `swap_macos_app_contents` moves the live `Contents` into the sibling backup directory and the
   new `Contents` into the live `.app`, and removes the backup only after the identity check passes.
+  The new `Contents` and the live one are exchanged with `renamex_np(RENAME_SWAP)`
+  (`install_safety::swap_dirs_atomically`), so no crash leaves the app without `Contents`. The old
+  `Contents` then moves to the backup. ENOTSUP, EINVAL and EXDEV fall back to the two-step move
+  (U1-1 to U1-3 in `e2e/v5-fixes/updater-engine/failure-modes.md`).
   The outer `.app` directory never moves, so the Dock tile keeps pointing at it (upstream renames
   the whole bundle, which leaves a second Dock icon after restart; failure modes:
   `e2e/macos-update-dock.failure-modes.md`). `restore_macos_live_bundle` and
@@ -103,6 +107,12 @@ patch -p1 -d <pristine-2.14.1-dir> -i ROSI.patch
     (`set_permissions` from `metadata(src)`) after the copy and before the rename.
 - Tests: `#[cfg(test)]` modules in `updater.rs`, `install_safety.rs`, `appimage_install.rs` and
   `appimage_archive.rs` are ROSI additions. They run under `cargo test` in the `rust-check` CI job.
+- Self-update hardening (2026-12, U1 in `e2e/v5-fixes/updater-engine/failure-modes.md`). The
+  macOS swap is described above. Linux AppImage replacement: `install_appimage_at` writes the stage
+  beside the installed image and fsyncs it. The recovery copy is a hard link, or a synced copy when
+  linking fails. A single `rename(stage, live)` replaces the image, so the live path is never
+  removed first. A failed rename keeps the old image. A failed post-rename validation restores the
+  recovery copy with one more rename.
 - Rebased onto 2.14.1 (2026-11-18). 2.14.1 changes only `Cargo.toml`: `base64` 0.22 to 0.23
   and `zip` 4 to 9, which clears RUSTSEC-2026-0429, -0545 and -0548 against zip 4.6.1. Its `src/`
   is byte-identical to 2.14.0. `extract_zip` uses only `ZipArchive::new`, `extract` and
@@ -159,6 +169,11 @@ more in test code (`appimage_install.rs`, `appimage_archive.rs`, `install_safety
   `https://rustsec.org/packages/tauri-plugin-updater.html` by hand when rebasing.
 - Only the macOS clippy result was checked locally. Linux-only code paths are covered
   by the `rust-check` and `smoke-build` CI jobs, not by a local run.
+- The U1 changes (macOS `renamex_np` swap, AppImage single-rename replacement) were written
+  on Windows, where only the x86_64 MSVC target is installed. Their macOS and Linux code is
+  uncompiled and unrun. The existing `appimage_install` and `updater` tests on macOS and Linux
+  need a run on those platforms. The `swap_macos_app_contents` tests pass `|_, _| Ok(false)`
+  so they keep the two-step path. The privileged AppleScript path still moves `Contents` in two steps.
 - The 2.14.0 rebase was checked on Windows only. Cross-target checks for Linux and macOS
   need a C toolchain (`ring`, `libdbus-sys`, `objc2-exception-helper`), which the rebase host
   lacked. The Linux and macOS code was merged by hand and needs CI (`rust-check`, `smoke-build`).

@@ -681,6 +681,33 @@ pub fn move_dir_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Swaps two existing paths in one `renamex_np(RENAME_SWAP)` call, so no
+/// reader sees either side missing. Returns `Ok(false)` without changing
+/// anything when the swap is unavailable for these paths (ENOTSUP, EINVAL or
+/// EXDEV), so the caller can use the two-step move instead.
+#[cfg(target_os = "macos")]
+pub fn swap_dirs_atomically(first: &Path, second: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(first.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })?;
+    let to = CString::new(second.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })?;
+    // SAFETY: both pointers come from live NUL-terminated CStrings for the call.
+    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if status == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::EXDEV) => Ok(false),
+        _ => Err(error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

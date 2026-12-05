@@ -25,11 +25,22 @@ const manifest = JSON.parse(
 const downloads = manifest.downloads;
 const sha = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 const base = (file) => path.basename(file);
+// Records that can never be recovered, plus an expired record whose parent
+// folder fails validation. The sweep removes each of them at launch.
+const neverRecoverable = [
+  manifest.corruptRecoveryMarker,
+  manifest.wrongVersionRecord,
+  manifest.relativeRecord,
+  manifest.invalidNameRecord,
+  manifest.emptyRecord,
+  manifest.oversizedRecoveryMarker,
+  manifest.expiredInvalidRecord,
+];
 
 describe("V5 fix: orphaned staging sweep", () => {
   it("sweeps stale entries and never follows symlinks", async () => {
     await waitForAppReady();
-    const report = { finding: 5, checks: [] };
+    const report = { finding: 5, auditFindings: ["M1", "M7"], checks: [] };
     // Wait for the sweep to remove the stale dirs. A timeout falls through so
     // the checks below record which invariant failed.
     try {
@@ -38,8 +49,17 @@ describe("V5 fix: orphaned staging sweep", () => {
           const entries = fs.readdirSync(downloads);
           return (
             !entries.includes(base(manifest.staleDir)) &&
+            !entries.includes(base(manifest.coverDir)) &&
             !entries.includes(base(manifest.unmergedDir)) &&
-            !fs.existsSync(manifest.recordedStaleDir)
+            !entries.includes(base(manifest.mergedDir)) &&
+            !fs.existsSync(manifest.oneTimeStage) &&
+            !fs.existsSync(manifest.secondOneTimeStage) &&
+            !fs.existsSync(manifest.recoveryMarker) &&
+            !fs.existsSync(manifest.secondRecoveryMarker) &&
+            !fs.existsSync(manifest.recordedStaleDir) &&
+            !fs.existsSync(manifest.goneStageRecord) &&
+            !fs.existsSync(manifest.missingOldRecord) &&
+            neverRecoverable.every((marker) => !fs.existsSync(marker))
           );
         },
         {
@@ -55,20 +75,32 @@ describe("V5 fix: orphaned staging sweep", () => {
     const recovered = names.filter(
       (name) => name.startsWith("clip") && name.endsWith(".mp4"),
     );
-    const recoveredStreams = Object.entries(manifest.unmergedStreams).map(
-      ([name, text]) => {
-        const extension = path.extname(name);
-        const stem = name.slice(0, -extension.length);
-        const recoveredName = `${stem} (recovered)${extension}`;
-        const target = path.join(downloads, recoveredName);
-        return {
-          recoveredName,
-          identical:
-            fs.existsSync(target) &&
-            sha(fs.readFileSync(target)) === sha(Buffer.from(text)),
-        };
-      },
+    const formatStreams = manifest.formatStreams.map((stream) => {
+      const target = path.join(downloads, stream.recoveredName);
+      return {
+        ...stream,
+        identical:
+          fs.existsSync(target) &&
+          sha(fs.readFileSync(target)) === stream.sha256,
+      };
+    });
+    const recoveredCover = path.join(
+      downloads,
+      manifest.coverArt.recoveredName,
     );
+    const recoveredCorruptCandidate = path.join(
+      downloads,
+      manifest.corruptMergedCandidate.recoveredName,
+    );
+    const oneTimeRecovered = path.join(
+      manifest.oneTimeFolder,
+      manifest.oneTimeMedia.recoveredName,
+    );
+    const secondOneTimeRecovered = path.join(
+      manifest.oneTimeFolder,
+      manifest.secondOneTimeMedia.recoveredName,
+    );
+    const oneTimeNames = fs.readdirSync(manifest.oneTimeFolder);
     const recoveredBytes = recovered.map((name) =>
       fs.readFileSync(path.join(downloads, name)),
     );
@@ -87,22 +119,81 @@ describe("V5 fix: orphaned staging sweep", () => {
         recovered,
       },
       {
-        name: "yt-dlp intermediates discarded, not recovered",
-        // Only the complete clip is recovered; no stream, temp, fragment or
-        // control file appears in the download folder under any name.
+        name: "recovery collision preserves the existing user file",
         invariantPassed:
-          recovered.length === 1 &&
-          recovered[0] === "clip (recovered).mp4" &&
-          manifest.intermediateNames.every((name) => !names.includes(name)),
-        intermediateNames: manifest.intermediateNames,
-        recovered,
+          fs.existsSync(manifest.collisionPath) &&
+          sha(fs.readFileSync(manifest.collisionPath)) ===
+            sha(Buffer.from(manifest.collisionText)) &&
+          fs.existsSync(path.join(downloads, manifest.collisionRecoveryName)) &&
+          sha(
+            fs.readFileSync(
+              path.join(downloads, manifest.collisionRecoveryName),
+            ),
+          ) === sha(staleMedia),
+        collision: base(manifest.collisionPath),
+        recovered: manifest.collisionRecoveryName,
       },
       {
-        name: "unmerged format streams recovered, never deleted",
+        name: "yt-dlp intermediates discarded, not recovered",
         invariantPassed:
-          recoveredStreams.every((stream) => stream.identical) &&
+          manifest.intermediateNames.every((name) => !names.includes(name)) &&
+          !names.includes("partial (recovered).part"),
+        intermediateNames: manifest.intermediateNames,
+      },
+      {
+        name: "cover art cannot cause split streams to be deleted",
+        invariantPassed:
+          formatStreams.filter((stream) => stream.group === "cover-art")
+            .length === 2 &&
+          formatStreams
+            .filter((stream) => stream.group === "cover-art")
+            .every((stream) => stream.identical) &&
+          fs.existsSync(recoveredCover) &&
+          sha(fs.readFileSync(recoveredCover)) === manifest.coverArt.sha256 &&
+          fs.existsSync(recoveredCorruptCandidate) &&
+          sha(fs.readFileSync(recoveredCorruptCandidate)) ===
+            manifest.corruptMergedCandidate.sha256 &&
+          !names.includes(base(manifest.coverDir)),
+        recoveredStreams: formatStreams.filter(
+          (stream) => stream.group === "cover-art",
+        ),
+        corruptCandidatePreserved:
+          fs.existsSync(recoveredCorruptCandidate) &&
+          sha(fs.readFileSync(recoveredCorruptCandidate)) ===
+            manifest.corruptMergedCandidate.sha256,
+      },
+      {
+        name: "unmerged H.264/AAC streams recovered byte-for-byte",
+        invariantPassed:
+          formatStreams.filter((stream) => stream.group === "unmerged")
+            .length === 2 &&
+          formatStreams
+            .filter((stream) => stream.group === "unmerged")
+            .every((stream) => stream.identical) &&
           !names.includes(base(manifest.unmergedDir)),
-        recoveredStreams,
+        recoveredStreams: formatStreams.filter(
+          (stream) => stream.group === "unmerged",
+        ),
+      },
+      {
+        name: "completed probed merge control and source streams preserved",
+        invariantPassed:
+          manifest.mergedProbe.some(
+            (stream) => stream.type === "video" && stream.codec === "h264",
+          ) &&
+          manifest.mergedProbe.some(
+            (stream) => stream.type === "audio" && stream.codec === "aac",
+          ) &&
+          formatStreams.filter((stream) => stream.group === "merged").length ===
+            3 &&
+          formatStreams
+            .filter((stream) => stream.group === "merged")
+            .every((stream) => stream.identical) &&
+          !names.includes(base(manifest.mergedDir)),
+        probe: manifest.mergedProbe,
+        recoveredFiles: formatStreams.filter(
+          (stream) => stream.group === "merged",
+        ),
       },
       {
         name: "recorded download folder swept",
@@ -127,6 +218,69 @@ describe("V5 fix: orphaned staging sweep", () => {
         invariantPassed:
           fs.lstatSync(manifest.symlink).isSymbolicLink() &&
           sha(fs.readFileSync(manifest.outsideFile)) === sha(outsideBytes),
+      },
+      {
+        name: "fresh first-use destination recovered through its durable registration",
+        invariantPassed:
+          !fs.existsSync(manifest.oneTimeStage) &&
+          fs.existsSync(oneTimeRecovered) &&
+          oneTimeNames.includes(manifest.oneTimeMedia.recoveredName) &&
+          sha(fs.readFileSync(oneTimeRecovered)) ===
+            manifest.oneTimeMedia.sha256 &&
+          !fs.existsSync(manifest.recoveryMarker) &&
+          !fs.existsSync(manifest.secondOneTimeStage) &&
+          fs.existsSync(secondOneTimeRecovered) &&
+          oneTimeNames.includes(manifest.secondOneTimeMedia.recoveredName) &&
+          sha(fs.readFileSync(secondOneTimeRecovered)) ===
+            manifest.secondOneTimeMedia.sha256 &&
+          !fs.existsSync(manifest.secondRecoveryMarker),
+        recovered: [
+          manifest.oneTimeMedia.recoveredName,
+          manifest.secondOneTimeMedia.recoveredName,
+        ],
+      },
+      {
+        name: "record survives while its download folder is missing",
+        invariantPassed:
+          fs.existsSync(manifest.missingRecentRecord) &&
+          manifest.missingFolders.every((folder) => !fs.existsSync(folder)),
+        record: base(manifest.missingRecentRecord),
+      },
+      {
+        name: "expired record with missing download folder removed",
+        invariantPassed: !fs.existsSync(manifest.missingOldRecord),
+        record: base(manifest.missingOldRecord),
+      },
+      {
+        name: "record with missing stage in an existing folder removed",
+        invariantPassed: !fs.existsSync(manifest.goneStageRecord),
+        record: base(manifest.goneStageRecord),
+      },
+      {
+        name: "never-recoverable and oversized recovery records removed",
+        invariantPassed: neverRecoverable.every(
+          (marker) => !fs.existsSync(marker),
+        ),
+        removed: neverRecoverable.map(base),
+      },
+      {
+        name: "recent invalid-parent recovery record kept",
+        invariantPassed:
+          fs.existsSync(manifest.invalidRecoveryMarker) &&
+          sha(fs.readFileSync(manifest.outsideFile)) === sha(outsideBytes),
+        record: base(manifest.invalidRecoveryMarker),
+      },
+      {
+        name: "recent newer-version recovery record kept",
+        invariantPassed: fs.existsSync(manifest.newerVersionRecord),
+        record: base(manifest.newerVersionRecord),
+      },
+      {
+        name: "non-file recovery record kept",
+        invariantPassed: fs
+          .lstatSync(manifest.nonFileRecoveryMarker)
+          .isDirectory(),
+        record: base(manifest.nonFileRecoveryMarker),
       },
     );
     fs.writeFileSync(
