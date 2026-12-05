@@ -243,7 +243,7 @@ fn protocol_guarded_format(format: &str) -> String {
 }
 
 fn protocol_guarded_video_only_format(format: &str) -> String {
-    format!("{format}[acodec=none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
+    format!("{format}[acodec=?none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
 }
 
 fn default_video_format(best_quality: bool) -> String {

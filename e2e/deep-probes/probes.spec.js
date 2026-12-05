@@ -191,7 +191,7 @@ async function waitForManualDone(url, sinceMs, timeoutMs) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const activity = await api("getDownloadActivity");
-    const entry = activity?.data?.find(
+    const entry = activity?.data?.entries?.find(
       (item) =>
         item.owner === "manual" &&
         item.url === url &&
@@ -338,7 +338,7 @@ async function proxyPoolExhaustion(observation) {
   let entry = null;
   while (Date.now() - startedAt < windowMs) {
     const activity = await api("getDownloadActivity");
-    entry = activity?.data?.find(
+    entry = activity?.data?.entries?.find(
       (item) => item.url === manifest && item.completedAt >= startedAt,
     );
     if (entry) break;
@@ -353,7 +353,7 @@ async function proxyPoolExhaustion(observation) {
     try {
       await browser.waitUntil(
         async () =>
-          (await api("getDownloadActivity"))?.data?.some(
+          (await api("getDownloadActivity"))?.data?.entries?.some(
             (item) => item.url === manifest && item.completedAt >= startedAt,
           ) === true,
         {

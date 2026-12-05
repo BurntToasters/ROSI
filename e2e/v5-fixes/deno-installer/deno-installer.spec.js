@@ -1,12 +1,17 @@
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { browser } from "@wdio/globals";
 import {
   api,
   clickById,
   clickModalButton,
+  releaseHeldStubs,
   reloadRenderer,
+  restoreBridge,
+  stubBridge,
+  stubCalls,
   waitForAppReady,
 } from "../../helpers/ui.js";
 
@@ -26,7 +31,7 @@ function requiredEnv(name) {
 }
 const directory = requiredEnv("ROSI_V5_FIX_ARTIFACTS");
 requiredEnv("ROSI_E2E_DENO_INSTALLER_DIR");
-requiredEnv("ROSI_E2E_DENO_PROBE_DIR");
+const PROBE_DIR = requiredEnv("ROSI_E2E_DENO_PROBE_DIR");
 
 const DOCS_URL = "https://docs.deno.com/runtime/getting_started/installation/";
 const OFFICIAL_SENTENCE = "Install Deno with the official instructions";
@@ -287,6 +292,335 @@ describe("V5 fix: Deno installer fails before any dialog and offers instructions
         actionLabel: failed.action,
         externalUrls: external,
       };
+    });
+  });
+});
+
+// Version fixtures. On POSIX the probe file is a shell script that prints its
+// text as `deno --version` output. Windows needs a PE deno.exe, which a script
+// cannot stand in for, so version checks are recorded as skipped there.
+const DENO_REMINDER_TITLE = "Deno Required for Full YouTube Functionality";
+const IS_WINDOWS = process.platform === "win32";
+const probeFile = path.join(PROBE_DIR, "deno");
+const INSTALLED = { success: true, output: "fixture install" };
+const FAILED = { success: false, error: "winget exited with code 1 (fixture)" };
+const CANCELLED = { cancelled: true };
+const WINDOWS_SKIP =
+  "Windows needs a PE deno.exe probe; a script fixture cannot stand in for it";
+const VERSION_CASES = [
+  ["deno 2.2.9 (stable, release)", false],
+  ["deno 2.3.0 (stable, release)", true],
+  ["deno 2.10.0 (stable, release)", true],
+  ["deno 2.3.0-rc.1 (canary)", false],
+  ["deno 2.4.0-rc.1 (canary)", true],
+  ["deno 2.3.0+build.7 (stable)", true],
+  ["deno 2.3.0 (stable)\nv8 13.0\ntypescript 5.9", true],
+  ["v8 13.0\ndeno 2.3.0 (stable)", false],
+  ["", false],
+  ["deno", false],
+  ["deno 2.3", false],
+  ["deno 2.3.x", false],
+  ["deno 2.3.-1", false],
+  ["deno 2.3.0-", false],
+  ["deno 99999999999999999999.0.0", false],
+  ["2.3.0 (stable)", false],
+  ["unrelated 9.9.9", false],
+];
+
+function writeProbe(text) {
+  fs.writeFileSync(
+    probeFile,
+    `#!/bin/sh\ncat <<'ROSI_EOF'\n${text}\nROSI_EOF\n`,
+  );
+  fs.chmodSync(probeFile, 0o755);
+}
+
+function removeProbe() {
+  fs.rmSync(probeFile, { force: true });
+}
+
+function modalTitleIs(title) {
+  return browser.execute((wanted) => {
+    const modal = document.getElementById("app-modal");
+    return (
+      modal.classList.contains("active") &&
+      document.getElementById("modal-title").textContent.trim() === wanted
+    );
+  }, title);
+}
+
+async function waitForModal(title) {
+  await browser.waitUntil(() => modalTitleIs(title), {
+    timeout: 30_000,
+    timeoutMsg: `modal "${title}" never appeared`,
+  });
+  return modalView();
+}
+
+function toastTexts() {
+  return browser.execute(() =>
+    [...document.querySelectorAll(".toast .toast-message")].map((node) =>
+      node.textContent.trim(),
+    ),
+  );
+}
+
+async function waitForToast(fragment) {
+  let texts = [];
+  await browser.waitUntil(
+    async () => {
+      texts = await toastTexts();
+      return texts.some((text) => text.includes(fragment));
+    },
+    {
+      timeout: 15_000,
+      timeoutMsg: `no toast contains "${fragment}"`,
+    },
+  );
+  return texts;
+}
+
+describe("V5 fix: a Deno older than 2.3.0 is not installed (N1)", () => {
+  after(() => removeProbe());
+
+  it("accepts only 2.3.0 or newer, compared as numbers, first line only", async () => {
+    await scenario("version-floor-fixtures", async () => {
+      if (IS_WINDOWS) {
+        return { skipped: true, invariantPassed: null, reason: WINDOWS_SKIP };
+      }
+      const outcomes = [];
+      for (const [text, expected] of VERSION_CASES) {
+        writeProbe(text);
+        const installed = await api("checkDenoInstalled");
+        outcomes.push({ text, expected, installed });
+        assert.equal(
+          installed,
+          expected,
+          `probe ${JSON.stringify(text)} gave ${installed}`,
+        );
+      }
+      return { outcomes };
+    });
+  });
+
+  it("startup reminder says Deno is missing or older than 2.3.0", async () => {
+    await scenario("old-deno-reminder-wording", async () => {
+      // Windows has no script fixture, so there the probe stays empty and the
+      // same wording is checked for a missing Deno.
+      if (!IS_WINDOWS) writeProbe("deno 2.2.9 (stable, release)");
+      const saved = await api("saveSettings", {
+        denoReminderDismissed: false,
+        firstLaunch: false,
+      });
+      assert.equal(saved.ok, true, saved.error?.message);
+      await reloadRenderer();
+      const view = await waitForModal(DENO_REMINDER_TITLE);
+      assert.match(view.message, /missing or older than 2\.3\.0/);
+      await clickModalButton("Later");
+      return { title: view.title, message: view.message };
+    });
+  });
+});
+
+describe("V5 fix: a Deno install outliving the setup wizard reports back (R5)", () => {
+  after(async () => {
+    await restoreBridge();
+    removeProbe();
+  });
+
+  async function openWizardFresh() {
+    removeProbe();
+    const saved = await api("saveSettings", {
+      denoReminderDismissed: false,
+      firstLaunch: true,
+    });
+    assert.equal(saved.ok, true, saved.error?.message);
+    await reloadRenderer();
+    await browser.waitUntil(async () => (await wizardState()).open, {
+      timeout: 15_000,
+      timeoutMsg: "setup wizard did not open",
+    });
+  }
+
+  // The Deno step is data-step 4 of 7; Finish is only on the last step (6).
+  async function goToDenoStep() {
+    for (let i = 0; i < 4; i += 1) await clickById("wizard-next");
+    assert.equal(
+      (await wizardState()).step,
+      4,
+      "wizard did not reach the Deno step",
+    );
+    return waitForDenoState("missing");
+  }
+
+  function readNextLabel() {
+    return browser.execute(() =>
+      document.getElementById("wizard-next").textContent.trim(),
+    );
+  }
+
+  // Advances with Next, one step at a time, until the button reads Finish. The
+  // Deno install stays pending: Next is only locked while settings are saving.
+  async function finishWizard() {
+    for (let i = 0; i < 4; i += 1) {
+      if ((await readNextLabel()) === "Finish") break;
+      const before = (await wizardState()).step;
+      await clickById("wizard-next");
+      await browser.waitUntil(
+        async () => (await wizardState()).step !== before,
+        {
+          timeout: 10_000,
+          timeoutMsg: `wizard did not leave step ${before}`,
+        },
+      );
+    }
+    const label = await readNextLabel();
+    assert.equal(label, "Finish", `wizard next button reads ${label}`);
+    await clickById("wizard-next");
+    await browser.waitUntil(async () => !(await wizardState()).open, {
+      timeout: 10_000,
+      timeoutMsg: "setup wizard did not close",
+    });
+  }
+
+  // Starts the wizard's install, holds the backend answer, and presses Finish
+  // while it is pending. The held answer is released by the caller.
+  async function finishWhileInstalling(answer) {
+    await openWizardFresh();
+    await stubBridge("installDeno", answer, { hold: true });
+    await goToDenoStep();
+    await clickById("wizard-deno-action");
+    await waitForDenoState("installing");
+    await finishWizard();
+    // Negative wait: a startup Deno prompt would open right after Finish.
+    await browser.pause(1_000);
+    assert.equal(
+      (await modalView()).active,
+      false,
+      "a Deno prompt opened while the wizard's install was pending",
+    );
+    assert.equal(await releaseHeldStubs(), 1, "no install was held");
+  }
+
+  it("a late failure offers a retry, and the retry reports success", async () => {
+    await scenario("late-failure-retry", async () => {
+      if (IS_LINUX) {
+        return {
+          skipped: true,
+          invariantPassed: null,
+          reason: "Linux has no automatic install to finish late",
+        };
+      }
+      try {
+        await finishWhileInstalling(FAILED);
+        const failed = await waitForModal("Installation Failed");
+        assert.match(failed.message, /winget exited with code 1 \(fixture\)/);
+        assert.deepEqual(
+          failed.buttons.map((button) => button.label),
+          ["Install Deno", "Open Install Instructions", "OK"],
+        );
+        await stubBridge("installDeno", INSTALLED);
+        await clickModalButton("Install Deno");
+        const toasts = await waitForToast("Deno is installed");
+        const calls = await stubCalls("installDeno");
+        assert.equal(calls.length, 2, `installDeno ran ${calls.length} times`);
+        return { buttons: failed.buttons, installCalls: calls.length, toasts };
+      } finally {
+        await restoreBridge();
+      }
+    });
+  });
+
+  it("a late success shows a toast and no Deno prompt", async () => {
+    await scenario("late-success-toast", async () => {
+      if (IS_LINUX) {
+        return {
+          skipped: true,
+          invariantPassed: null,
+          reason: "Linux has no automatic install to finish late",
+        };
+      }
+      try {
+        await finishWhileInstalling(INSTALLED);
+        const toasts = await waitForToast("Deno is installed");
+        assert.equal(
+          (await modalView()).active,
+          false,
+          "a modal opened after the late success",
+        );
+        return { toasts };
+      } finally {
+        await restoreBridge();
+      }
+    });
+  });
+
+  it("a late cancellation is shown in the main window", async () => {
+    await scenario("late-cancel-modal", async () => {
+      if (IS_LINUX) {
+        return {
+          skipped: true,
+          invariantPassed: null,
+          reason: "Linux has no automatic install to finish late",
+        };
+      }
+      try {
+        await finishWhileInstalling(CANCELLED);
+        const view = await waitForModal("Installation Cancelled");
+        await clickModalButton("OK");
+        return { message: view.message };
+      } finally {
+        await restoreBridge();
+      }
+    });
+  });
+
+  it("visiting the Deno step alone leaves the startup prompt for Finish", async () => {
+    await scenario("visit-keeps-startup-prompt", async () => {
+      await openWizardFresh();
+      await goToDenoStep();
+      await finishWizard();
+      const view = await waitForModal(DENO_REMINDER_TITLE);
+      await clickModalButton("Later");
+      return { title: view.title };
+    });
+  });
+});
+
+describe("V5 fix: a macOS Dock reopen clears the shutdown marker (N2)", () => {
+  it("a window reopened from the Dock after close gives a usable renderer", async () => {
+    await scenario("dock-reopen-after-close", async () => {
+      if (process.platform !== "darwin") {
+        return {
+          skipped: true,
+          invariantPassed: null,
+          reason:
+            "Only macOS keeps the process after a window close; elsewhere the app exits",
+        };
+      }
+      await browser.execute(() => {
+        void window.__TAURI__.window.getCurrentWindow().close();
+      });
+      await browser.waitUntil(
+        async () => (await browser.getWindowHandles()).length === 0,
+        { timeout: 20_000, timeoutMsg: "main window did not close" },
+      );
+      // The Apple Event that the Dock sends when the app is clicked.
+      execFileSync(
+        "osascript",
+        ["-e", 'tell application id "run.rosie.rosi" to reopen'],
+        { timeout: 10_000 },
+      );
+      await browser.waitUntil(
+        async () => (await browser.getWindowHandles()).length > 0,
+        { timeout: 20_000, timeoutMsg: "Dock reopen did not show the window" },
+      );
+      const [handle] = await browser.getWindowHandles();
+      await browser.switchToWindow(handle);
+      await waitForAppReady();
+      const installed = await api("checkDenoInstalled");
+      assert.equal(typeof installed, "boolean", "renderer did not answer");
+      return { reopened: true, denoInstalled: installed };
     });
   });
 });

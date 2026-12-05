@@ -20,6 +20,7 @@
 // F16 the version parser must not accept ffprobe or garbage output.
 // F17 regenerating checksums must keep a known version when it cannot be probed.
 // F21 the FFmpeg notices must name the checksums.json version.
+
 // D3 failure inventory additions (fixtures remain offline and disposable):
 // F22 update without an exact FFmpeg version or authenticated builder source
 //     ref must fail before creating a stage or touching the current install.

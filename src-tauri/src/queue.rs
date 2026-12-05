@@ -15,7 +15,8 @@ use crate::types::{
     QueueProgress, QueueReorderInput, QueueStatus, QueueTextInput, Settings,
 };
 use crate::validation::{
-    normalize_queue_url, validate_file_location, validate_queue_item_id, validate_queue_reorder,
+    normalize_queue_url, redact_url_for_diagnostics, redact_urls_in_text, validate_file_location,
+    validate_queue_item_id, validate_queue_reorder,
 };
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -48,6 +49,8 @@ pub(crate) struct QueueState {
 }
 
 const MAX_QUEUE_FILE_BYTES: usize = 32 * 1024 * 1024;
+// Longest error kept on a failed or cancelled row, on save and on load.
+const MAX_QUEUE_ERROR_CHARS: usize = 2000;
 // Reserve space for completion paths, filenames, and error messages.
 pub(crate) const MAX_QUEUE_ADMISSION_BYTES: usize = 24 * 1024 * 1024;
 struct RunnerFinished;
@@ -147,6 +150,22 @@ fn persist_queue_files(
         |value| crate::fs_util::ensure_schema_not_newer(value, "Download queue"),
     )
     .map_err(|error| format!("Queue file {} was not replaced: {error}", primary.display()))?;
+    // An unchanged snapshot keeps the existing backup. Rotating it would copy the
+    // primary over the previous generation. A missing or damaged backup is rebuilt.
+    let unchanged = crate::fs_util::read_bounded_bytes(primary, MAX_QUEUE_FILE_BYTES as u64)
+        .ok()
+        .flatten()
+        .is_some_and(|raw| raw == encoded);
+    if unchanged {
+        let backup_is_good = crate::fs_util::read_bounded(backup, MAX_QUEUE_FILE_BYTES as u64)
+            .ok()
+            .flatten()
+            .is_some_and(|raw| parses_as_list(&raw));
+        if backup_is_good {
+            return Ok(());
+        }
+        return write_backup(backup, &encoded);
+    }
     // The previous good generation is read before the primary is replaced.
     let previous = previous_generation(primary, backup);
     crate::fs_util::atomic_write(primary, &encoded).map_err(|error| {
@@ -183,7 +202,8 @@ fn previous_generation(primary: &Path, backup: &Path) -> Option<Vec<u8>> {
     good_primary.or(good_backup).map(String::into_bytes)
 }
 
-/// Every flush writes the backup, and a failed backup write fails the flush.
+/// A flush that changes the queue writes the backup, and a failed backup write
+/// fails the flush. An unchanged flush writes it only when it is not good.
 /// The backup holds the previous good generation, or the latest snapshot when
 /// no good generation exists yet.
 fn write_backup(backup: &Path, contents: &[u8]) -> Result<(), String> {
@@ -279,11 +299,11 @@ fn normalize_item(value: &Value, used_ids: &mut HashSet<String>) -> Option<Queue
             .and_then(Value::as_f64)
             .filter(|n| n.is_finite() && *n >= 0.0)
             .map(|n| n as u64);
-        if status == QueueStatus::Failed {
+        if matches!(status, QueueStatus::Failed | QueueStatus::Cancelled) {
             item.error = object
                 .get("error")
                 .and_then(Value::as_str)
-                .map(|error| error.chars().take(2000).collect());
+                .map(|error| error.chars().take(MAX_QUEUE_ERROR_CHARS).collect());
         }
     }
     Some(item)
@@ -491,7 +511,7 @@ fn resolve_request(item: &QueueItem) -> DownloadRequestOptions {
             // still confines the finished file to the target directory.
             crate::logging::warn(&format!(
                 "Running queued {} from unvalidated settings-derived options.",
-                item.url
+                redact_url_for_diagnostics(&item.url)
             ));
             crate::download_options::request_from_settings(&item.url, &settings)
         }
@@ -549,9 +569,14 @@ pub(crate) fn apply_completion(item: &mut QueueItem, completion: &DownloadComple
     item.filename = completion.filename.clone();
     item.output_path = completion.output_path.clone();
     item.size_bytes = completion.size_bytes;
-    item.error = completion.error.clone().or_else(|| {
-        (completion.outcome == Outcome::Failed).then(|| completion.status_message.clone())
-    });
+    // Capped here as well as on load, so a saved row reads back the same as the live one.
+    item.error = completion
+        .error
+        .clone()
+        .or_else(|| {
+            (completion.outcome == Outcome::Failed).then(|| completion.status_message.clone())
+        })
+        .map(|error| error.chars().take(MAX_QUEUE_ERROR_CHARS).collect());
 }
 
 /// Apply a completion to the matching item (if still present). Returns true
@@ -1079,7 +1104,8 @@ mod persistence_tests {
                     "startedAt": 10,
                     "completedAt": 20,
                     "filename": "video.mp4",
-                    "sizeBytes": 5
+                    "sizeBytes": 5,
+                    "error": "boom"
                 },
                 {
                     "id": "q_waiting",
@@ -1339,8 +1365,9 @@ fn add_to_queue_blocking(
             Err(error) if overrides.is_some() => return ipc::from_error(error),
             Err(error) => {
                 crate::logging::warn(&format!(
-                    "Queued {url} without a request snapshot: {}",
-                    error.message
+                    "Queued {} without a request snapshot: {}",
+                    redact_url_for_diagnostics(&url),
+                    redact_urls_in_text(&error.message)
                 ));
                 None
             }

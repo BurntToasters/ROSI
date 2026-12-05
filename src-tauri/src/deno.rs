@@ -11,6 +11,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
+/// Oldest Deno that yt-dlp accepts for its JavaScript challenges. An older
+/// Deno is treated as not installed, so the install path is offered.
+const MIN_DENO_VERSION: (u64, u64, u64) = (2, 3, 0);
+
 fn search_paths() -> Vec<PathBuf> {
     #[cfg(feature = "e2e")]
     if let Some(directory) = std::env::var_os("ROSI_E2E_DENO_PROBE_DIR") {
@@ -83,29 +87,54 @@ fn installed() -> bool {
         else {
             continue;
         };
-        if !output.timed_out && output.code == Some(0) && has_version_line(&output.stdout) {
+        if !output.timed_out && output.code == Some(0) && has_supported_version(&output.stdout) {
             return true;
         }
     }
     false
 }
 
-fn has_version_line(stdout: &str) -> bool {
-    stdout.lines().any(|line| {
-        let mut words = line.split_whitespace();
-        let Some(runtime) = words.next() else {
-            return false;
-        };
-        let Some(version) = words.next() else {
-            return false;
-        };
-        runtime.eq_ignore_ascii_case("deno")
-            && version.split(['.', '-', '+']).take(3).count() == 3
-            && version
-                .split(['.', '-', '+'])
-                .take(3)
-                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
-    })
+fn numeric_part(part: Option<&str>) -> Option<u64> {
+    let part = part?;
+    if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    part.parse().ok()
+}
+
+/// Reads `deno X.Y.Z[-pre][+build]` from the first line of `deno --version`.
+/// Returns the numeric core and whether a prerelease tag follows it. Build
+/// metadata does not affect precedence, so it is dropped, as in semver.
+fn parse_version_line(stdout: &str) -> Option<((u64, u64, u64), bool)> {
+    let line = stdout.lines().next()?;
+    let mut words = line.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("deno") {
+        return None;
+    }
+    let version = words.next()?.split('+').next()?;
+    let (core, prerelease) = match version.split_once('-') {
+        Some((core, tag)) if !tag.is_empty() => (core, true),
+        Some(_) => return None,
+        None => (version, false),
+    };
+    let mut parts = core.split('.');
+    let numbers = (
+        numeric_part(parts.next())?,
+        numeric_part(parts.next())?,
+        numeric_part(parts.next())?,
+    );
+    parts.next().is_none().then_some((numbers, prerelease))
+}
+
+/// True when the first line is a Deno at or above `MIN_DENO_VERSION`. A
+/// prerelease of the minimum itself sorts before it, as in semver.
+fn has_supported_version(stdout: &str) -> bool {
+    match parse_version_line(stdout) {
+        Some((version, prerelease)) => {
+            version > MIN_DENO_VERSION || (version == MIN_DENO_VERSION && !prerelease)
+        }
+        None => false,
+    }
 }
 
 #[tauri::command]

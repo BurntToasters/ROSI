@@ -42,7 +42,7 @@ async function completedActivity(url) {
   await browser.waitUntil(
     async () => {
       const response = await api("getDownloadActivity");
-      found = response.data.find((entry) => entry.url === url);
+      found = response.data.entries.find((entry) => entry.url === url);
       return Boolean(found);
     },
     { timeout: 90_000, interval: 150, timeoutMsg: `No completion for ${url}` },
@@ -513,7 +513,7 @@ describe("ROSI round 2 native repairs", () => {
     );
     const retried = await completedActivity(retryUrl);
     await waitForNoStaging();
-    const retryHistory = (await api("getDownloadActivity")).data.filter(
+    const retryHistory = (await api("getDownloadActivity")).data.entries.filter(
       (entry) => entry.url === retryUrl,
     );
     const retryPaths = retried.outputPaths ?? [];
@@ -676,8 +676,9 @@ describe("ROSI round 2 native repairs", () => {
 
     const activityPath = path.join(dataDirectory, "download-activity.json");
     const beforeClear = await api("getDownloadActivity");
+    const beforeClearEntries = beforeClear.data.entries;
     assert.ok(
-      beforeClear.data.length >= 2,
+      beforeClearEntries.length >= 2,
       "Completed native downloads are missing from Activity",
     );
     const activityBytes = fs.statSync(activityPath).size;
@@ -685,7 +686,7 @@ describe("ROSI round 2 native repairs", () => {
     const remainingSeedRecords = persistedActivity.filter((entry) =>
       entry.id.startsWith("round2-seed-"),
     ).length;
-    const latestNativeEntries = beforeClear.data.filter((entry) =>
+    const latestNativeEntries = beforeClearEntries.filter((entry) =>
       [
         arrivingUrl,
         `${mediaUrl}/replace-source.mp4?round2-replacement=1`,
@@ -693,7 +694,7 @@ describe("ROSI round 2 native repairs", () => {
     );
     const budgetPassed =
       activityBytes <= 16 * 1024 * 1024 &&
-      persistedActivity.length === beforeClear.data.length &&
+      persistedActivity.length === beforeClearEntries.length &&
       persistedActivity.length <= 100 &&
       remainingSeedRecords < 99 &&
       latestNativeEntries.length >= 1 &&
@@ -706,7 +707,7 @@ describe("ROSI round 2 native repairs", () => {
       diskBytes: activityBytes,
       readLimitBytes: 16 * 1024 * 1024,
       diskRecordCount: persistedActivity.length,
-      memoryRecordCount: beforeClear.data.length,
+      memoryRecordCount: beforeClearEntries.length,
       remainingSeedRecords,
       latestNativeUrls: latestNativeEntries.map((entry) => entry.url),
       invariantPassed: budgetPassed,
@@ -723,12 +724,12 @@ describe("ROSI round 2 native repairs", () => {
     const retained = await api("getDownloadActivity");
     const failurePreserved =
       failedClear.ok === false &&
-      retained.data.map((entry) => entry.id).join(",") ===
-        beforeClear.data.map((entry) => entry.id).join(",");
+      retained.data.entries.map((entry) => entry.id).join(",") ===
+        beforeClearEntries.map((entry) => entry.id).join(",");
     record("activity-clear-persist-failure-preserves-memory", {
       clearOk: failedClear.ok,
-      priorEntryCount: beforeClear.data.length,
-      retainedEntryCount: retained.data.length,
+      priorEntryCount: beforeClearEntries.length,
+      retainedEntryCount: retained.data.entries.length,
       invariantPassed: failurePreserved,
     });
     assert.equal(
@@ -743,7 +744,7 @@ describe("ROSI round 2 native repairs", () => {
     const diskActivity = readListFile(activityPath);
     const clearPassed =
       successfulClear.ok === true &&
-      cleared.data.length === 0 &&
+      cleared.data.entries.length === 0 &&
       diskActivity.length === 0 &&
       fs
         .readdirSync(dataDirectory)

@@ -1,8 +1,14 @@
 // First-run setup wizard.
 import { icon } from '../modules/icons';
 import { RosiSettings, isValidSubtitleLangs, logError } from './core';
-import { DENO_INSTALL_DOCS, isLinuxPlatform } from './deno';
+import {
+  DENO_INSTALL_DOCS,
+  isLinuxPlatform,
+  reportDenoInstallFailure,
+  reportDenoInstallResult,
+} from './deno';
 import { UI_MESSAGES } from './messages';
+import type { InstallResult } from '../generated/ipc-types';
 import { newerVersionOwnsSettings, restoreSettingsWithoutRevision } from './settings-store';
 import { openExternalLink } from './ui-helpers';
 import {
@@ -292,22 +298,6 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
     return document.getElementById('setup-wizard')?.classList.contains('active') === true;
   }
 
-  function showDenoRecovery(title: string, message: string) {
-    showModal({
-      title,
-      message,
-      priority: true,
-      buttons: [
-        {
-          label: UI_MESSAGES.wizard.installInstructions,
-          primary: true,
-          action: () => void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions'),
-        },
-        { label: 'OK' },
-      ],
-    });
-  }
-
   function setDenoStatus(
     state: 'checking' | 'installed' | 'missing' | 'installing' | 'error',
     text: string
@@ -351,44 +341,38 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
     installPending = true;
     setDenoStatus('installing', UI_MESSAGES.wizard.denoInstalling);
     if (denoAction) denoAction.disabled = true;
+    let result: InstallResult | undefined;
+    let failure: string | null = null;
     try {
-      const result = await api.installDeno();
-      if (result && result.cancelled) {
-        installPending = false;
-        showDenoMissing();
-        if (!wizardIsActive()) {
-          denoReviewed = true;
-          showDenoRecovery(
-            'Installation Cancelled',
-            'Deno installation was cancelled. You can install it later with the official instructions.'
-          );
-        }
-        return;
-      }
-      if (result?.success !== true) {
-        throw new Error(result?.error || 'Deno installation did not complete successfully.');
-      }
-      installPending = false;
-      denoReviewed = true;
-      setDenoStatus('installed', UI_MESSAGES.wizard.denoInstalledRestart);
-      setDenoAction(null, null);
+      result = await api.installDeno();
     } catch (error) {
-      installPending = false;
-      const message =
+      failure =
         (error as { error?: string })?.error ||
         (error instanceof Error ? error.message : 'Unknown error');
+    }
+    installPending = false;
+    if (!wizardIsActive()) {
+      // Finish closed the wizard first, so the main window reports the outcome.
+      if (failure !== null) reportDenoInstallFailure(failure);
+      else reportDenoInstallResult(result);
+      return;
+    }
+    if (failure !== null || result?.success !== true) {
+      if (result?.cancelled) {
+        showDenoMissing();
+        return;
+      }
+      const message =
+        failure ?? (result?.error || 'Deno installation did not complete successfully.');
       setDenoStatus('error', UI_MESSAGES.wizard.denoInstallFailed(message));
       setDenoAction(UI_MESSAGES.wizard.installInstructions, () => {
         void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
       });
-      if (!wizardIsActive()) {
-        denoReviewed = true;
-        showDenoRecovery(
-          'Installation Failed',
-          `Deno could not be installed automatically.\n\n${message}\n\nInstall Deno with the official instructions, then restart ROSI.`
-        );
-      }
+      return;
     }
+    denoReviewed = true;
+    setDenoStatus('installed', UI_MESSAGES.wizard.denoInstalledRestart);
+    setDenoAction(null, null);
   }
 
   async function checkDenoForWizard() {

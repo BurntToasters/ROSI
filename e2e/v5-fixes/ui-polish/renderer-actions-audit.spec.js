@@ -316,7 +316,7 @@ function ensureSeedEntry() {
     await browser.waitUntil(
       async () => {
         entry =
-          (await api("getDownloadActivity")).data.find(
+          (await api("getDownloadActivity")).data.entries.find(
             (candidate) =>
               candidate.url === seed && candidate.outcome === "success",
           ) ?? null;
@@ -792,7 +792,7 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
       await reloadRenderer();
       await installProbe();
       await showActivityRow(entry);
-      const backendIds = (await api("getDownloadActivity")).data
+      const backendIds = (await api("getDownloadActivity")).data.entries
         .map((item) => item.id)
         .sort();
       assert.ok(

@@ -427,6 +427,49 @@ function plantOrphans(profile) {
     `.rosi-stage-${uuid()}.json`,
   );
   fs.mkdirSync(manifest.nonFileRecoveryMarker);
+  // Download folders absent at launch, as an unplugged drive would be. The app
+  // must not create them, and their records must follow the 30-day rule.
+  const DAY_MS = 86_400_000;
+  const unpluggedRecent = path.join(profile.home, "Unplugged Drive Recent");
+  const unpluggedOld = path.join(profile.home, "Unplugged Drive Old");
+  manifest.missingFolders = [unpluggedRecent, unpluggedOld];
+  const recentRecordTime = new Date(Date.now() - 2 * DAY_MS);
+  const expiredRecordTime = new Date(Date.now() - 45 * DAY_MS);
+  const writeRecord = (contents, mtime = recentRecordTime) => {
+    const marker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+    fs.writeFileSync(marker, contents);
+    fs.utimesSync(marker, mtime, mtime);
+    return marker;
+  };
+  const recordFor = (stagePath, version = 1) =>
+    JSON.stringify({ version, stagePath });
+  manifest.missingRecentStage = path.join(unpluggedRecent, `.rosi-download-${uuid()}`);
+  manifest.missingRecentRecord = writeRecord(recordFor(manifest.missingRecentStage));
+  manifest.missingOldStage = path.join(unpluggedOld, `.rosi-download-${uuid()}`);
+  manifest.missingOldRecord = writeRecord(
+    recordFor(manifest.missingOldStage),
+    expiredRecordTime,
+  );
+  // A stage that is gone from a download folder that still exists.
+  manifest.goneStage = path.join(downloads, `.rosi-download-${uuid()}`);
+  manifest.goneStageRecord = writeRecord(recordFor(manifest.goneStage));
+  // Never-recoverable records. Each one must be removed at launch.
+  manifest.wrongVersionRecord = writeRecord(recordFor(manifest.oneTimeStage, 0));
+  // Written by a newer ROSI: this build must keep it intact.
+  manifest.newerVersionRecord = writeRecord(
+    recordFor(path.join(downloads, `.rosi-download-${uuid()}`), 2),
+  );
+  manifest.relativeRecord = writeRecord(
+    recordFor(path.join("relative", `.rosi-download-${uuid()}`)),
+  );
+  manifest.invalidNameRecord = writeRecord(
+    recordFor(path.join(downloads, ".rosi-download-not-a-uuid")),
+  );
+  manifest.emptyRecord = writeRecord("");
+  manifest.expiredInvalidRecord = writeRecord(
+    recordFor(path.join(disallowedRoot, `.rosi-download-${uuid()}`)),
+    expiredRecordTime,
+  );
   // Leftovers in a folder that only recorded activity points at.
   manifest.recordedFolder = path.join(profile.home, "Videos", "rosi-preset");
   fs.mkdirSync(manifest.recordedFolder, { recursive: true });

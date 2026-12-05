@@ -655,3 +655,54 @@ Written before the staging.rs change. Covers `DownloadStage::drop` and
     the byte, the strict identity path runs again. Check: the focused runner
     passes "no placeholder left behind". Forcing the fallback with the allowance
     still passes, so the fallback itself is not the failing part.
+
+## Audit 5.1.0 pre-stable: recovery record lifecycle
+
+Written before the staging.rs change. Covers `registered_stages` and
+`sweep_registered_stage`. Records live in the private `staging-recovery`
+directory and point at a stage folder inside a download folder. Covered in
+`orphan-sweep.spec.js`; the fixtures are planted by `run.mjs` before launch.
+
+### N2: a missing download folder must not delete its recovery record
+
+A download folder on a removable or network drive can be absent at launch. The
+record is the only route back to the hidden staging files, so it must outlive
+the absence.
+
+1. Stage folder missing, parent download folder missing, marker modified 2 days
+   ago. The record survives the launch and the absent folder is not created.
+   Check: "record survives while its download folder is missing".
+2. Stage folder missing, parent download folder missing, marker modified 45
+   days ago. The record is removed. Check: "expired record with missing folder
+   removed".
+3. Stage folder missing, parent download folder present. The record is removed
+   (existing behavior). Check: "record with missing stage removed".
+4. A removed-drive record that returns is recovered: the record is kept while
+   the folder is absent, and the sweep recovers its stage once the folder
+   exists. This is covered by the first-use recovery flow, not a launch case.
+
+### N3: never-recoverable records must not block registration
+
+`register_recovery_stage` refuses new records at 32 matching records, so dead
+records can block every download. Records that can never be recovered are
+removed at launch.
+
+1. Corrupt JSON, wrong record version (`version: 2`), relative `stagePath`, and
+   an invalid stage name each are removed at launch. Check: "never-recoverable
+   records removed".
+2. A ROSI-named record file larger than 4096 bytes can never be read, so it is
+   removed. Check: the same invariant.
+3. A directory with a record name is not a file. It is left as it is. Check:
+   "non-file record kept".
+4. A record whose parent folder fails `validate_download_path` (here a system
+   folder) is kept while its marker is recent. Check: "recent invalid-parent
+   record kept".
+5. The same invalid-parent record with a marker older than 30 days is removed.
+   Check: "expired invalid-parent record removed".
+6. A zero-length record file is never recoverable and is removed. Unreadable
+   records whose open or read fails with an I/O error are kept, because the
+   error can be transient (for example a Windows sharing violation).
+7. A record with an integer version greater than 1 was written by a newer ROSI.
+   It is kept intact at launch so a downgrade never deletes it. Version 0, a
+   missing version, or a non-integer version is removed. Check: "recent newer-
+   version record kept".

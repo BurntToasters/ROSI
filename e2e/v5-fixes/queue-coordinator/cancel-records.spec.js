@@ -21,7 +21,7 @@ const RUN = `${Date.now()}`;
 const ATTEMPT_SAMPLES = 6;
 
 const rowsFor = async (urls) => {
-  const rows = (await api("getDownloadActivity")).data;
+  const rows = (await api("getDownloadActivity")).data.entries;
   return urls.map((url) => rows.filter((entry) => entry.url === url));
 };
 

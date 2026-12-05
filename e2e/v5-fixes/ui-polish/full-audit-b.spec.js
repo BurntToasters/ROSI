@@ -286,9 +286,13 @@ async function emitActivity(entries) {
     window.__auditBActivityRows =
       document.getElementById("history-list")?.firstElementChild ?? null;
   });
+  // The renderer applies a snapshot only when its revision is not lower than
+  // the last applied one, so the revision comes from a fresh backend read.
+  const latest = await api("getDownloadActivity");
+  const snapshot = { revision: latest.data.revision, entries };
   await browser.execute(
-    (list) => window.__TAURI__.event.emit("download-activity-update", list),
-    entries,
+    (next) => window.__TAURI__.event.emit("download-activity-update", next),
+    snapshot,
   );
   await waitFor(
     () => {
@@ -679,7 +683,7 @@ describe("ROSI full audit B renderer fixes", () => {
           return { selectedMarked: false };
         });
       } finally {
-        await emitActivity(real.data ?? []);
+        await emitActivity(real.data.entries ?? []);
         await selectDockTab(originalTab ?? "dockTabQueue");
       }
     });

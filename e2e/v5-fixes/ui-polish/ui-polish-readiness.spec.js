@@ -853,29 +853,34 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         "activity panel did not open",
         5_000,
       );
+      const activityReply = await api("getDownloadActivity");
       await browser.execute(
-        (outputPath, longTitle, longError) => {
-          window.__TAURI__.event.emit("download-activity-update", [
-            {
-              id: "ui-readiness-long-content",
-              owner: "manual",
-              outcome: "failed",
-              statusMessage: longError,
-              url: longTitle,
-              request: { url: longTitle, outputPath },
-              filename: longTitle,
-              outputPath,
-              outputPaths: [outputPath],
-              error: longError,
-              startedAt: Date.now() - 2000,
-              completedAt: Date.now(),
-            },
-          ]);
+        (outputPath, longTitle, longError, revision) => {
+          window.__TAURI__.event.emit("download-activity-update", {
+            revision,
+            entries: [
+              {
+                id: "ui-readiness-long-content",
+                owner: "manual",
+                outcome: "failed",
+                statusMessage: longError,
+                url: longTitle,
+                request: { url: longTitle, outputPath },
+                filename: longTitle,
+                outputPath,
+                outputPaths: [outputPath],
+                error: longError,
+                startedAt: Date.now() - 2000,
+                completedAt: Date.now(),
+              },
+            ],
+          });
           window.__TAURI__.event.emit("progress", `${"c".repeat(400)}`);
         },
         path.join(longFolder, `${"o".repeat(200)}.mkv`),
         `https://example.test/${"t".repeat(380)}`,
         "E".repeat(400),
+        activityReply.data.revision,
       );
       await waitFor(
         () =>

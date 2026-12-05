@@ -2,6 +2,7 @@
 import { RosiSettings } from '../core';
 import { UI_MESSAGES } from '../messages';
 import { showModal } from '../overlays';
+import { invalidatePreviewCookieContext } from '../preview-controller';
 import { byId, refs } from '../refs';
 import { loadDefaultSettings, persistSettings, settingsStore } from '../settings-store';
 import {
@@ -135,6 +136,10 @@ async function applySectionReset(keys: string[]) {
   if (saved) {
     // Same notice as the channel select, so the updater retires a candidate from the old channel.
     notifyChannelIfChanged(previousChannel, settingsStore.settings.updateChannel);
+    // A cached preview may hold metadata fetched with the browser cookies just reset.
+    if (keys.includes('hookBrowser') || keys.includes('browserChoice')) {
+      invalidatePreviewCookieContext();
+    }
   }
   showToast(saved ? UI_MESSAGES.settings.resetSaved : UI_MESSAGES.settings.resetFailed, {
     type: saved ? 'success' : 'error',

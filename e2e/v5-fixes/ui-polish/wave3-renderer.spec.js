@@ -32,6 +32,14 @@ const REQUEST_BASE_KEYS = ["url", "outputPath"];
 const PRESET_PER_URL_KEYS = ["videoFormat", "audioFormat", "playlist"];
 const NOTICE_BODY = /^(\d+) completed, (\d+) failed\.$/;
 
+// WebDriver key codes for browser.action("key"). Named keys such as "Escape"
+// are not accepted there, so each one is written as its private-use code point.
+const KEY_ESCAPE = "\uE00C";
+const KEY_END = "\uE010";
+const KEY_HOME = "\uE011";
+const KEY_ARROW_UP = "\uE013";
+const KEY_ARROW_DOWN = "\uE015";
+
 const stamp = new Date()
   .toISOString()
   .replaceAll(":", "-")
@@ -235,6 +243,71 @@ async function waitForButtonReady(message) {
     },
     message,
     15_000,
+  );
+}
+
+// Waits in the page for `predicate`. A timeout is rethrown with the output
+// summary's state and text and the readiness line, so the failure names the
+// state the summary was stuck in.
+async function waitForSummary(predicate, message, timeout, argument) {
+  try {
+    await waitFor(predicate, message, timeout, argument);
+  } catch (error) {
+    const seen = await browser.execute(() => ({
+      state:
+        document.getElementById("downloadOutputSummary")?.dataset.state ?? null,
+      summary:
+        document.getElementById("downloadOutputSummary")?.textContent ?? null,
+      readiness:
+        document.getElementById("downloadReadiness")?.textContent ?? null,
+    }));
+    throw new Error(
+      `${error.message}; summary state=${JSON.stringify(seen.state)}; summary text=${JSON.stringify(seen.summary)}; readiness=${JSON.stringify(seen.readiness)}`,
+    );
+  }
+}
+
+// Clicks Next until the last .wizard-step (found in the DOM) is active and the
+// Next button reads "Finish". The step count is not hard-coded.
+async function advanceWizardToFinish() {
+  const lastStep = await browser.execute(
+    () =>
+      [...document.querySelectorAll(".wizard-step")]
+        .at(-1)
+        ?.getAttribute("data-step") ?? null,
+  );
+  assert.ok(lastStep !== null, "the setup wizard has no steps");
+  const activeStep = () =>
+    browser.execute(
+      () =>
+        document
+          .querySelector(".wizard-step.active")
+          ?.getAttribute("data-step") ?? null,
+    );
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const active = await activeStep();
+    if (active === lastStep) break;
+    await clickById("wizard-next");
+    await waitFor(
+      (previous) =>
+        (document
+          .querySelector(".wizard-step.active")
+          ?.getAttribute("data-step") ?? null) !== previous,
+      `the wizard did not advance past step ${active}`,
+      10_000,
+      active,
+    );
+  }
+  assert.equal(
+    await activeStep(),
+    lastStep,
+    "the wizard did not reach its last step",
+  );
+  await waitFor(
+    () =>
+      document.getElementById("wizard-next")?.textContent.trim() === "Finish",
+    `the wizard's last step (data-step ${lastStep}) did not show a Finish button`,
+    10_000,
   );
 }
 
@@ -468,7 +541,37 @@ async function setSidebar(open) {
   );
 }
 
-// ── Spec ────────────────────────────────────────────────────────────────────
+// Answers preview lookups from a controlled fixture and records each call's
+// arguments. A lookup whose cookie choice has hookBrowser true is private.
+async function wrapPreviewLookups() {
+  await browser.execute(() => {
+    const bridge = window.__ROSI_E2E__.api;
+    const state = (window.__wave3 ??= { originals: {}, calls: {} });
+    if (!("getVideoInfo" in state.originals))
+      state.originals.getVideoInfo = bridge.getVideoInfo;
+    state.calls.getVideoInfo = [];
+    bridge.getVideoInfo = (...args) => {
+      state.calls.getVideoInfo.push(JSON.parse(JSON.stringify(args)));
+      const privateContext = args[2]?.hookBrowser === true;
+      return Promise.resolve({
+        ok: true,
+        data: {
+          title: privateContext ? "Private title" : "Public title",
+          uploader: "Controlled cookie fixture",
+          durationSeconds: 5,
+          thumbnail: null,
+          ext: "mp4",
+          viewCount: null,
+          isPlaylist: false,
+          playlistCount: null,
+          webpageUrl: null,
+        },
+      });
+    };
+  });
+}
+
+// ── Spec────────────────────────────────────────────────────────────────────
 
 describe("ROSI Wave 3 renderer and UI fixes", () => {
   before(async () => {
@@ -1696,12 +1799,6 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       assert.deepEqual(saved?.playlist, { mode: "range", start: 2, end: 4 });
 
       await setPlaylistRange(8, 2);
-      await waitFor(
-        () =>
-          (document.getElementById("playlistScopeError")?.textContent ?? "")
-            .length > 0,
-        "the invalid range was not reported in the form",
-      );
       await browser.execute((name) => {
         const input = document.getElementById("presetNameInput");
         input.value = name;
@@ -1709,6 +1806,14 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       }, "Audit Chapter Range");
       await wrapBridge("saveSettings");
       await clickById("savePresetBtn");
+      // Save is the action that validates the range: it fills the inline error
+      // and shows a warning, so the report is awaited only after that click.
+      await waitFor(
+        () =>
+          (document.getElementById("playlistScopeError")?.textContent ?? "")
+            .length > 0,
+        "the invalid range was not reported in the form",
+      );
       const invalidSaveCalls = await bridgeCalls("saveSettings");
       assert.equal(
         invalidSaveCalls.length,
@@ -1741,6 +1846,8 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         const id = "audit-compatible-profile";
         const preset = { id, name: "Audit Compatible", profile: "compatible" };
         await applySettings({
+          askDownloadLocation: false,
+          downloadFolder: scratchFolder(),
           downloadMode: "custom",
           advancedOptions: true,
           bestQuality: false,
@@ -1751,7 +1858,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         const url = `${MEDIA}/clip-one.mp4?ui=audit-r2-effective-preset`;
         await setUrl(url);
         await setControl("downloadPresetSelect", id);
-        await waitFor(
+        await waitForSummary(
           () =>
             document.getElementById("downloadOutputSummary")?.dataset.state ===
             "resolved",
@@ -1818,6 +1925,8 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         audioFormatId: "140",
       };
       await applySettings({
+        askDownloadLocation: false,
+        downloadFolder: scratchFolder(),
         downloadMode: "custom",
         advancedOptions: true,
         downloadPresets: [preset],
@@ -1841,14 +1950,17 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       const resolvedRequestAfterClear = async (field, value) => {
         const before = (await bridgeCalls("resolveDownloadOptions")).length;
         await setControl(field, "");
-        await waitFor(
-          () =>
+        // `before` is a Node-side count, so it is passed in as the argument: the
+        // predicate runs in the page, where the variable does not exist.
+        await waitForSummary(
+          (previousCount) =>
             document.getElementById("downloadOutputSummary")?.dataset.state ===
               "resolved" &&
             (window.__wave3?.calls?.resolveDownloadOptions?.length ?? 0) >
-              before,
+              previousCount,
           `${field} clear did not resolve effective options`,
           30_000,
+          before,
         );
         const calls = await bridgeCalls("resolveDownloadOptions");
         const request = calls
@@ -2121,14 +2233,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       );
 
       if (platform === "linux") {
-        await clickById("wizard-next");
-        await waitFor(
-          () =>
-            document
-              .querySelector(".wizard-step.active")
-              ?.getAttribute("data-step") === "5",
-          "the wizard did not advance past Deno",
-        );
+        await advanceWizardToFinish();
         await clickById("wizard-next");
         await waitFor(
           () =>
@@ -2171,21 +2276,14 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         "the controlled Deno installer did not start",
         15_000,
       );
-      await clickById("wizard-next");
-      await waitFor(
-        () =>
-          document
-            .querySelector(".wizard-step.active")
-            ?.getAttribute("data-step") === "5",
-        "the wizard did not advance to its final step",
-      );
+      await advanceWizardToFinish();
       await clickById("wizard-next");
       await waitFor(
         () =>
           !document
             .getElementById("setup-wizard")
             ?.classList.contains("active"),
-        "Finish did not close the setup wizard during installation",
+        "Finish did not close the setup wizard during installation (after advancing to the last wizard step and clicking Finish)",
         20_000,
       );
       await browser.execute(() =>
@@ -2308,7 +2406,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         ),
         "the opened viewer did not fetch Cargo license notices",
       );
-      await browser.action("key").down("Escape").up("Escape").perform();
+      await browser.action("key").down(KEY_ESCAPE).up(KEY_ESCAPE).perform();
       await waitFor(
         () =>
           !document
@@ -2357,7 +2455,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       assert.equal(reopened.theme, "purple");
       assert.equal(reopened.documentReused, true);
       assert.equal(reopened.closeFocused, true);
-      await browser.action("key").down("Escape").up("Escape").perform();
+      await browser.action("key").down(KEY_ESCAPE).up(KEY_ESCAPE).perform();
       await waitFor(
         () =>
           !document
@@ -2572,13 +2670,21 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           (id) => document.getElementById(id)?.focus(),
           first,
         );
-        await browser.action("key").down("ArrowDown").up("ArrowDown").perform();
+        await browser
+          .action("key")
+          .down(KEY_ARROW_DOWN)
+          .up(KEY_ARROW_DOWN)
+          .perform();
         await assertFocus(second, "Arrow Down");
-        await browser.action("key").down("ArrowUp").up("ArrowUp").perform();
+        await browser
+          .action("key")
+          .down(KEY_ARROW_UP)
+          .up(KEY_ARROW_UP)
+          .perform();
         await assertFocus(first, "Arrow Up");
-        await browser.action("key").down("End").up("End").perform();
+        await browser.action("key").down(KEY_END).up(KEY_END).perform();
         await assertFocus(last, "End");
-        await browser.action("key").down("Home").up("Home").perform();
+        await browser.action("key").down(KEY_HOME).up(KEY_HOME).perform();
         await assertFocus(first, "Home");
         const keys = await browser.execute(
           () => window.__filteredHeadingKeys ?? [],
@@ -2587,14 +2693,16 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           keys.map((event) => event.key),
           ["ArrowDown", "ArrowUp", "End", "Home"],
         );
-        assert.ok(keys.every((event) => event.trusted));
+        // WebDriver-delivered keys can report isTrusted false on Windows. That is
+        // recorded as evidence rather than asserted, as in ui-polish.spec.js.
         return {
           search,
           arrowDown: second,
           arrowUp: first,
           home: first,
           end: last,
-          trustedKeys: keys,
+          keys,
+          keysTrusted: keys.every((event) => event.trusted),
         };
       } finally {
         await browser.execute(() => {
@@ -2603,6 +2711,366 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           input.dispatchEvent(new Event("input", { bubbles: true }));
         });
         await setSidebar(false);
+      }
+    }));
+
+  // E-pre (39): an unapplied Custom preset with no format IDs is not gated by
+  // Custom controls the selected profile hides, and Queue agrees with Download.
+  it("does not block manual Download on an unapplied Custom preset without format IDs", async () =>
+    scenario(
+      "audit-pre-unapplied-custom-preset-not-blocked",
+      [39],
+      async () => {
+        assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+        await resetQueue();
+        const id = "audit-pre-custom-no-formats";
+        const preset = {
+          id,
+          name: "Audit Custom No Formats",
+          profile: "custom",
+          advancedOptions: true,
+          bestQuality: false,
+          audioOnly: false,
+        };
+        const refusal = {
+          ok: false,
+          error: { code: "STUB", message: "wave3 stub start refusal" },
+        };
+        const url = `${MEDIA}/clip-one.mp4?ui=audit-pre-unapplied-custom`;
+
+        // Global profile Compatible: the Custom controls are hidden.
+        await applySettings({
+          askDownloadLocation: false,
+          downloadFolder: scratchFolder(),
+          downloadPresets: [preset],
+        });
+        await wrapBridge("downloadVideo", refusal);
+        await setUrl(url);
+        await setControl("downloadPresetSelect", id);
+        await waitForButtonReady(
+          "Download was not ready for the unapplied Custom preset",
+        );
+        await clickById("downloadBtn");
+        await browser.waitUntil(
+          async () => (await bridgeCalls("downloadVideo")).length === 1,
+          {
+            timeout: 15_000,
+            interval: 100,
+            timeoutMsg:
+              "manual Download was blocked before reaching the bridge",
+          },
+        );
+        const [[manual]] = await bridgeCalls("downloadVideo");
+        const manualExtra = Object.keys(manual).filter(
+          (key) =>
+            ![
+              ...REQUEST_BASE_KEYS,
+              "presetId",
+              ...PRESET_PER_URL_KEYS,
+            ].includes(key),
+        );
+        assert.deepEqual(
+          manualExtra,
+          [],
+          `unapplied Custom preset sent option keys: ${manualExtra.join(", ")}`,
+        );
+        assert.equal(
+          manual.presetId,
+          id,
+          "manual Download did not send presetId",
+        );
+        await waitForToast(
+          "wave3 stub start refusal",
+          "the manual refusal was not shown",
+        );
+        await waitForButtonReady("Download did not settle after the refusal");
+
+        await setControl("queueUrlInput", url, { input: true });
+        await clickById("addToQueueBtn");
+        await browser.waitUntil(
+          async () => (await api("getQueue")).some((item) => item.url === url),
+          {
+            timeout: 30_000,
+            interval: 200,
+            timeoutMsg: "Queue did not admit the unapplied Custom preset",
+          },
+        );
+        const queued = (await api("getQueue")).find((item) => item.url === url);
+        assert.equal(
+          queued?.request?.presetId,
+          id,
+          "Add to Queue did not carry the preset id Download sent",
+        );
+        await resetQueue();
+
+        // Global profile Custom with empty controls: the block still applies.
+        await applySettings({
+          downloadMode: "custom",
+          advancedOptions: true,
+          askDownloadLocation: false,
+          downloadFolder: scratchFolder(),
+          downloadPresets: [preset],
+        });
+        await wrapBridge("downloadVideo", refusal);
+        await setUrl(url);
+        await setControl("downloadPresetSelect", id);
+        await waitForButtonReady(
+          "Download was not ready under the global Custom profile",
+        );
+        await clickById("downloadBtn");
+        await waitForToast(
+          "Choose a video or audio quality first",
+          "empty visible Custom controls did not block Download",
+        );
+        assert.equal(
+          (await bridgeCalls("downloadVideo")).length,
+          0,
+          "empty visible Custom controls still sent a download",
+        );
+        await restoreWrappers();
+        return {
+          manualPresetId: manual.presetId,
+          queuedPresetId: queued.request.presetId,
+          manualKeys: Object.keys(manual).sort(),
+          blockedWhenControlsVisible: true,
+        };
+      },
+    ));
+
+  // E-pre (40): an applied preset whose video ID already carries audio must not
+  // send its audio ID, so Rust does not receive both IDs.
+  it("does not send an applied preset's audio ID alongside a muxed video ID", async () =>
+    scenario("audit-pre-muxed-preset-omits-audio-id", [40], async () => {
+      assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
+      await resetQueue();
+      const id = "audit-pre-muxed-plus-audio";
+      const preset = {
+        id,
+        name: "Audit Muxed Plus Audio",
+        profile: "custom",
+        advancedOptions: true,
+        bestQuality: false,
+        audioOnly: false,
+        videoFormat: "18",
+        audioFormatId: "140",
+      };
+      const refusal = {
+        ok: false,
+        error: { code: "STUB", message: "wave3 stub start refusal" },
+      };
+      await applySettings({
+        downloadMode: "custom",
+        advancedOptions: true,
+        askDownloadLocation: false,
+        downloadFolder: scratchFolder(),
+        downloadPresets: [preset],
+      });
+      const url = `${MEDIA}/clip-one.mp4?ui=audit-pre-muxed-preset`;
+      await setUrl(url);
+      // The format list marks "18" as carrying audio, so the picker clears audio.
+      await wrapBridge("getFormats", {
+        ok: true,
+        data: {
+          formats: [
+            {
+              formatId: "18",
+              streamKind: "audioVideo",
+              displayLabel: "18 - muxed 360p",
+            },
+            {
+              formatId: "140",
+              streamKind: "audio",
+              displayLabel: "140 - audio only",
+            },
+          ],
+        },
+      });
+      await clickById("fetchFormatsBtn");
+      await waitFor(
+        () =>
+          [...(document.getElementById("videoFormat")?.options ?? [])].some(
+            (option) => option.value === "18",
+          ),
+        "the stubbed format list did not populate the video picker",
+        20_000,
+      );
+
+      await openPresetPopover();
+      await setControl("downloadPresetSelect", id);
+      await clickById("applyPresetBtn");
+      await waitFor(
+        () =>
+          document
+            .getElementById("presetStatus")
+            ?.textContent.startsWith("Applied "),
+        "Apply did not confirm the muxed preset",
+        20_000,
+      );
+      const audioAfterApply = await browser.execute(
+        () => document.getElementById("audioFormat")?.value ?? null,
+      );
+      assert.ok(
+        !audioAfterApply,
+        "the muxed video ID did not clear the audio select after Apply",
+      );
+
+      await wrapBridge("downloadVideo", refusal);
+      await startDownloadUi(url);
+      await browser.waitUntil(
+        async () => (await bridgeCalls("downloadVideo")).length === 1,
+        {
+          timeout: 15_000,
+          interval: 100,
+          timeoutMsg: "the muxed preset download never reached the bridge",
+        },
+      );
+      const [[request]] = await bridgeCalls("downloadVideo");
+      const requestKeys = Object.keys(request).sort();
+      assert.equal(
+        request.presetId,
+        undefined,
+        `the muxed preset still sent its id with both formats: ${requestKeys.join(", ")}`,
+      );
+      assert.equal(
+        request.audioFormat,
+        undefined,
+        "the preset's audio ID was sent with a muxed video ID",
+      );
+      assert.equal(
+        request.videoFormat,
+        "18",
+        "the muxed video ID was not sent",
+      );
+      await waitForToast(
+        "wave3 stub start refusal",
+        "the muxed refusal was not shown",
+      );
+      await waitForButtonReady("Download did not settle after the refusal");
+      await restoreWrappers();
+      return { requestKeys, videoFormat: request.videoFormat };
+    }));
+
+  // E-pre (41): resetting the Browser section re-looks-up the current URL, so a
+  // private-context preview cached for it is not reused.
+  it("refreshes a cached private-context preview after the Browser section is reset", async () =>
+    scenario("audit-pre-browser-reset-refreshes-preview", [41], async () => {
+      const url = "https://private.example.test/audit-pre-browser-reset";
+      await applySettings({ hookBrowser: true, browserChoice: "chrome" });
+      await wrapPreviewLookups();
+      try {
+        await setUrl(url);
+        await waitFor(
+          () =>
+            document.getElementById("preview-title")?.textContent ===
+            "Private title",
+          "the private-context preview did not load",
+          20_000,
+        );
+        const lookupsBefore = (await bridgeCalls("getVideoInfo")).length;
+
+        await setSidebar(true);
+        await browser.execute(() =>
+          document
+            .querySelector(
+              '.settings-section-reset[data-reset-section="browser"]',
+            )
+            .click(),
+        );
+        await waitForModal(true, {
+          timeoutMsg: "the Browser reset did not ask for confirmation",
+        });
+        await clickModalButton("Reset Section");
+        await waitForModal(false, {
+          timeoutMsg: "the Browser reset confirmation did not close",
+        });
+        await waitForBackendSetting(
+          "hookBrowser",
+          false,
+          "the Browser reset did not save the default cookie setting",
+        );
+        await setSidebar(false);
+        await waitFor(
+          () =>
+            document.getElementById("preview-title")?.textContent ===
+            "Public title",
+          "the Browser reset kept the cached private-context preview",
+          20_000,
+        );
+        const calls = await bridgeCalls("getVideoInfo");
+        const fresh = calls.slice(lookupsBefore);
+        assert.ok(
+          fresh.some(
+            (args) => args[0] === url && args[2]?.hookBrowser !== true,
+          ),
+          "the Browser reset did not start a lookup without browser cookies",
+        );
+        return {
+          lookupsAfterReset: fresh.length,
+          previewTitle: "Public title",
+        };
+      } finally {
+        await restoreWrappers();
+        await applySettings({ hookBrowser: false });
+      }
+    }));
+
+  // E-pre (42): an import that reports imported re-looks-up the current URL.
+  it("refreshes a cached private-context preview after settings are imported", async () =>
+    scenario("audit-pre-import-refreshes-preview", [42], async () => {
+      const url = "https://private.example.test/audit-pre-import";
+      await applySettings({ hookBrowser: true, browserChoice: "chrome" });
+      await wrapPreviewLookups();
+      try {
+        await setUrl(url);
+        await waitFor(
+          () =>
+            document.getElementById("preview-title")?.textContent ===
+            "Private title",
+          "the private-context preview did not load",
+          20_000,
+        );
+        const lookupsBefore = (await bridgeCalls("getVideoInfo")).length;
+
+        // The native file dialog is not driven. The reply reports an import.
+        await wrapBridge("importSettings", {
+          ok: true,
+          data: { imported: true },
+        });
+        await setSidebar(true);
+        await clickById("importSettingsBtn");
+        await waitForModal("Import Settings", {
+          timeoutMsg: "Import Settings did not ask for confirmation",
+        });
+        await clickModalButton("Import");
+        await waitForModal(false, {
+          timeoutMsg: "the import confirmation did not close",
+        });
+        await waitForBackendSetting(
+          "hookBrowser",
+          true,
+          "the import changed the saved browser-cookie setting",
+        );
+        await setSidebar(false);
+        await browser.waitUntil(
+          async () =>
+            (await bridgeCalls("getVideoInfo")).length > lookupsBefore,
+          {
+            timeout: 20_000,
+            interval: 150,
+            timeoutMsg: "the import kept the cached private-context preview",
+          },
+        );
+        const calls = await bridgeCalls("getVideoInfo");
+        const fresh = calls.slice(lookupsBefore);
+        assert.ok(
+          fresh.some((args) => args[0] === url),
+          "the import did not re-look-up the current URL",
+        );
+        await restoreWrappers();
+        return { lookupsAfterImport: fresh.length };
+      } finally {
+        await restoreWrappers();
+        await applySettings({ hookBrowser: false });
       }
     }));
 });

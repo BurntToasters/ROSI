@@ -657,6 +657,8 @@ export function bindSettingsActions() {
                 if (result && result.ok) {
                   if (result.data.imported) {
                     showToast('Settings imported successfully.', { type: 'success' });
+                    // Imported settings can change the browser cookies a cached preview used.
+                    invalidatePreviewCookieContext();
                   }
                 } else {
                   showToast(result?.error?.message || 'Import failed.', {

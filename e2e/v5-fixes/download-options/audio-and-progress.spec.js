@@ -13,7 +13,7 @@ const HAS_FFMPEG = process.env.ROSI_E2E_HAS_FFMPEG === "1";
 async function waitForEntry(url, message) {
   const deadline = Date.now() + 120_000;
   for (;;) {
-    const rows = (await api("getDownloadActivity")).data;
+    const rows = (await api("getDownloadActivity")).data.entries;
     const entry = rows.find((item) => item.url === url);
     if (entry) return entry;
     if (Date.now() > deadline) throw new Error(message);

@@ -15,6 +15,9 @@ import {
 } from "../../helpers/ui.js";
 import { e2eBinaryPath, REPO_ROOT } from "../../helpers/profile.js";
 
+// WebDriver key actions take single key codes, not key names.
+const KEY_TAB = "\uE004";
+
 const stamp = new Date()
   .toISOString()
   .replaceAll(":", "-")
@@ -639,7 +642,7 @@ describe("ROSI full-app UI polish", () => {
       const focusStops = [];
       try {
         for (let press = 0; press < 6; press += 1) {
-          await browser.action("key").down("Tab").up("Tab").perform();
+          await browser.action("key").down(KEY_TAB).up(KEY_TAB).perform();
           // waitForModal fails the check if Tab dismissed the prompt.
           await waitForModal(true);
           const stop = await browser.execute(() => {
@@ -672,7 +675,9 @@ describe("ROSI full-app UI polish", () => {
         return {
           notProven:
             "W3C keyboard actions did not produce six trusted Tab events across two distinct focus stops. The native trap was not proven, and it is not claimed to hold.",
+          platform: process.platform,
           focusStops,
+          distinctStops,
           trustedTabEvents,
         };
       }
@@ -941,34 +946,42 @@ describe("ROSI full-app UI polish", () => {
   it("renders partial failure actions from the native activity event", async () =>
     scenario("activity-partial-success-output-action", async () => {
       const outputPath = "C:/rosi-e2e/partial-output.mkv";
-      await browser.execute((filePath) => {
-        window.__uiPolishOpenedPaths = [];
-        window.__uiPolishOriginalOpenFileLocation =
-          window.__ROSI_E2E__.api.openFileLocation;
-        window.__ROSI_E2E__.api.openFileLocation = async (target) => {
-          window.__uiPolishOpenedPaths.push(target);
-          return { ok: true, data: { opened: true } };
-        };
-        const entry = {
-          id: "ui-polish-partial-outcome",
-          owner: "manual",
-          outcome: "failed",
-          statusMessage: "One playlist item failed after another was saved.",
-          url: "https://www.youtube.com/playlist?list=ui-polish",
-          request: {
+      const activityReply = await api("getDownloadActivity");
+      await browser.execute(
+        (filePath, revision) => {
+          window.__uiPolishOpenedPaths = [];
+          window.__uiPolishOriginalOpenFileLocation =
+            window.__ROSI_E2E__.api.openFileLocation;
+          window.__ROSI_E2E__.api.openFileLocation = async (target) => {
+            window.__uiPolishOpenedPaths.push(target);
+            return { ok: true, data: { opened: true } };
+          };
+          const entry = {
+            id: "ui-polish-partial-outcome",
+            owner: "manual",
+            outcome: "failed",
+            statusMessage: "One playlist item failed after another was saved.",
             url: "https://www.youtube.com/playlist?list=ui-polish",
+            request: {
+              url: "https://www.youtube.com/playlist?list=ui-polish",
+              outputPath: filePath,
+            },
+            filename: "ui-polish-playlist",
             outputPath: filePath,
-          },
-          filename: "ui-polish-playlist",
-          outputPath: filePath,
-          outputPaths: [filePath, `${filePath}.part`],
-          failedPaths: [`${filePath}.part`],
-          error: "One item could not be converted.",
-          startedAt: Date.now() - 2000,
-          completedAt: Date.now(),
-        };
-        window.__TAURI__.event.emit("download-activity-update", [entry]);
-      }, outputPath);
+            outputPaths: [filePath, `${filePath}.part`],
+            failedPaths: [`${filePath}.part`],
+            error: "One item could not be converted.",
+            startedAt: Date.now() - 2000,
+            completedAt: Date.now(),
+          };
+          window.__TAURI__.event.emit("download-activity-update", {
+            revision,
+            entries: [entry],
+          });
+        },
+        outputPath,
+        activityReply.data.revision,
+      );
       await waitFor(
         () =>
           [...document.querySelectorAll("#history-list .history-item")].some(

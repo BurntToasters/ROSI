@@ -2,9 +2,10 @@
 import { RosiSettings, logError } from './core';
 import { UI_MESSAGES, setRuntimeCheckFailed } from './messages';
 import { showModal } from './overlays';
-import { openExternalLink } from './ui-helpers';
+import { openExternalLink, showToast } from './ui-helpers';
 import { showRestartFailure } from './updater-ui';
 import { api } from '../api';
+import type { InstallResult } from '../generated/ipc-types';
 
 // Automatic Deno install uses winget (Windows) or Homebrew (macOS) only when found.
 export function isLinuxPlatform() {
@@ -12,6 +13,66 @@ export function isLinuxPlatform() {
 }
 
 export const DENO_INSTALL_DOCS = 'https://docs.deno.com/runtime/getting_started/installation/';
+
+function installErrorMessage(error: unknown) {
+  return (
+    (error as { error?: string })?.error ||
+    (error instanceof Error ? error.message : 'Unknown error')
+  );
+}
+
+/**
+ * Shows the outcome of a Deno install that ended after the setup wizard closed:
+ * a toast on success, a cancellation notice, or a failure modal with a retry.
+ */
+export function reportDenoInstallResult(result: InstallResult | undefined) {
+  if (result?.cancelled) {
+    showModal({
+      title: 'Installation Cancelled',
+      message: UI_MESSAGES.wizard.denoCancelled,
+      buttons: [{ label: 'OK', primary: true }],
+      priority: true,
+    });
+    return;
+  }
+  if (result?.success === true) {
+    showToast(UI_MESSAGES.wizard.denoInstalledLater, { type: 'success' });
+    return;
+  }
+  reportDenoInstallFailure(result?.error || 'Deno installation did not complete successfully.');
+}
+
+/** Failure modal for a late install. Its retry button reuses the install action. */
+export function reportDenoInstallFailure(message: string) {
+  showModal({
+    title: 'Installation Failed',
+    message: `Deno could not be installed automatically.\n\n${message}\n\nInstall Deno with the official instructions, then restart ROSI.`,
+    buttons: [
+      {
+        label: UI_MESSAGES.wizard.installDeno,
+        primary: true,
+        action: () => retryDenoInstall(),
+      },
+      {
+        label: UI_MESSAGES.wizard.installInstructions,
+        action: () => {
+          void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
+        },
+      },
+      { label: 'OK' },
+    ],
+    priority: true,
+  });
+}
+
+function retryDenoInstall() {
+  showToast(UI_MESSAGES.wizard.denoInstalling, { type: 'info' });
+  void api
+    .installDeno()
+    .then(reportDenoInstallResult, (error: unknown) =>
+      reportDenoInstallFailure(installErrorMessage(error))
+    );
+}
 
 // check for Deno
 export async function checkDenoInstallation(
@@ -34,7 +95,7 @@ export async function checkDenoInstallation(
       showModal({
         title: 'Deno Required for Full YouTube Functionality',
         message:
-          'Recent updates to yt-dlp require Deno for full YouTube functionality.\n\nInstall Deno with the official instructions (or your package manager), then restart ROSI.',
+          'Recent updates to yt-dlp require Deno for full YouTube functionality. Deno is missing or older than 2.3.0.\n\nInstall Deno with the official instructions (or your package manager), then restart ROSI.',
         buttons: [
           {
             label: UI_MESSAGES.wizard.installInstructions,
@@ -57,7 +118,7 @@ export async function checkDenoInstallation(
       showModal({
         title: 'Deno Required for Full YouTube Functionality',
         message:
-          'Recent updates to yt-dlp require Deno for full YouTube functionality.\n\nWould you like to install Deno now?\n\nDeno is the default JS interpreter for yt-dlp and is recommended due to its lightweight nature.',
+          'Recent updates to yt-dlp require Deno for full YouTube functionality. Deno is missing or older than 2.3.0.\n\nWould you like to install Deno now?\n\nDeno is the default JS interpreter for yt-dlp and is recommended due to its lightweight nature.',
         buttons: [
           {
             label: 'Install',

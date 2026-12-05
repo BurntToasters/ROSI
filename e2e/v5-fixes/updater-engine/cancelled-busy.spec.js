@@ -5,7 +5,6 @@ import path from "node:path";
 import { browser } from "@wdio/globals";
 import {
   clickModalButton,
-  modalState,
   reloadRenderer,
   waitForAppReady,
   waitForModal,
@@ -18,22 +17,21 @@ import {
   startUpdaterFixture,
 } from "../../helpers/updater-engine-fixture.js";
 
-// Cancelled download still stopping (e2e/v5-fixes/updater-engine/cancelled-busy.failure-modes.md).
-// The update plugin cannot abort a transfer, so a cancelled one holds the engine
-// until it ends. While it does, check and download answer at once with the stopping
-// message, and a live (not cancelled) transfer keeps its old answers.
-const EXPECTED_CHECKS = 9;
+// Cancelled download (e2e/v5-fixes/updater-engine/cancelled-busy.failure-modes.md,
+// U2 rows in failure-modes.md). Cancel aborts the transfer and releases the engine
+// at once: a check starts, a stale candidate is refused silently, the aborted
+// transfer settles as cancelled, and a fresh download completes. A live (not
+// cancelled) transfer keeps its old answers.
+const EXPECTED_CHECKS = 7;
 const VERSION = "9.0.7";
-const STOPPING = "still stopping";
 const ALREADY_IN_PROGRESS = "A download is already in progress.";
 // Wave 2: a check while a live transfer holds the engine is refused with reason
-// "busy" (src-tauri/src/updater.rs CHECK_BUSY_MESSAGE). A cancelled transfer that
-// is still stopping keeps the "message" refusal above.
+// "busy" (src-tauri/src/updater.rs CHECK_BUSY_MESSAGE).
 const CHECK_BUSY_TEXT =
   "Another update action is running. Check again when it finishes.";
 const ANSWER_LIMIT_MS = 5_000;
 // A refused check or download emits no status, and the engine gives no signal
-// that it did not. This is how long a stray emit gets to arrive before CB3
+// that it did not. This is how long a stray emit gets to arrive before CB8
 // counts events.
 const STATUS_EMIT_WINDOW_MS = 500;
 
@@ -134,6 +132,13 @@ async function latestCandidate() {
     .at(-1);
 }
 
+/** The `available` events that arrived after the given status count. */
+async function availableSince(baseline) {
+  return (await statuses())
+    .slice(baseline)
+    .filter((event) => event.status === "available");
+}
+
 async function startScenario(options) {
   if (fixture) await fixture.close();
   await reloadRenderer();
@@ -160,14 +165,14 @@ async function waitForCancelToast() {
   );
 }
 
-describe("Updater engine: cancelled download still stopping", () => {
+describe("Updater engine: cancelled download releases the engine", () => {
   before(waitForAppReady);
   after(async () => {
     if (fixture) await fixture.close();
     writeReport();
   });
 
-  it("refuses a check and a download while a cancelled transfer is still stopping, then recovers", async () => {
+  it("releases the engine at cancel: a check and a fresh download proceed, and the cancelled transfer settles silently", async () => {
     await startScenario({});
     // The artifact response is held until releaseArtifact runs.
     let releaseArtifact = () => {};
@@ -246,7 +251,8 @@ describe("Updater engine: cancelled download still stopping", () => {
         };
       });
 
-      // Cancel: the held transfer cannot be aborted, so it keeps the engine busy.
+      // Cancel: the transfer is aborted and the engine is free as soon as the
+      // cancelled status is emitted.
       await invoke("cancel_update_download");
       await waitForCancelToast();
       await waitForModal(false, { timeoutMsg: "cancel opened a modal" });
@@ -257,82 +263,73 @@ describe("Updater engine: cancelled download still stopping", () => {
       const checkStarted = Date.now();
       const check = await invoke("check_for_updates");
       const checkMs = Date.now() - checkStarted;
-      const downloadStarted = Date.now();
-      const download = await invoke("download_update", { candidateId });
-      const downloadMs = Date.now() - downloadStarted;
-      await new Promise((resolve) =>
-        setTimeout(resolve, STATUS_EMIT_WINDOW_MS),
-      );
 
       await recordRow("CB1", async () => {
         assert.equal(check.ok, true, JSON.stringify(check));
-        assert.equal(check.data?.reason, "message", JSON.stringify(check));
+        assert.equal(
+          check.data,
+          null,
+          `a check right after cancel was refused: ${JSON.stringify(check)}`,
+        );
         assert.ok(checkMs < ANSWER_LIMIT_MS, `check took ${checkMs} ms`);
-        return { reason: check.data.reason, checkMs };
+        await browser.waitUntil(() => requestCount("/latest-") > feedBaseline, {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the check after cancel did not request the feed",
+        });
+        return { refusal: check.data, checkMs };
       });
 
       await recordRow("CB2", async () => {
-        assert.ok(
-          check.data?.message?.includes(STOPPING),
-          JSON.stringify(check),
+        await browser.waitUntil(
+          async () =>
+            (await availableSince(statusBaseline)).some(
+              (event) => event.version === VERSION,
+            ),
+          {
+            timeout: 20_000,
+            interval: 100,
+            timeoutMsg: "the check after cancel offered no update",
+          },
         );
-        assert.ok(
-          download.data?.error?.includes(STOPPING),
-          JSON.stringify(download),
+        const offered = (await availableSince(statusBaseline)).at(-1);
+        assert.notEqual(
+          offered.candidateId,
+          candidateId,
+          "the check reused the cancelled candidate",
         );
         return {
-          checkMessage: check.data.message,
-          downloadError: download.data.error,
+          offeredVersion: offered.version,
+          candidateId: offered.candidateId,
         };
       });
 
       await recordRow("CB3", async () => {
-        const events = (await statuses()).slice(statusBaseline);
-        assert.deepEqual(events, [], "a refused answer emitted a status");
-        assert.equal(
-          requestCount("/latest-"),
-          feedBaseline,
-          "a refused check requested a feed",
-        );
-        return { newStatusEvents: events.length };
-      });
-
-      await recordRow("CB4", async () => {
-        assert.equal(download.ok, true, JSON.stringify(download));
-        assert.equal(download.data?.success, false, JSON.stringify(download));
-        assert.equal(download.data?.cancelled, false, JSON.stringify(download));
-        assert.ok(
-          download.data?.error?.includes(STOPPING) &&
-            !download.data.error.includes(ALREADY_IN_PROGRESS),
-          JSON.stringify(download),
-        );
-        assert.ok(
-          downloadMs < ANSWER_LIMIT_MS,
-          `download took ${downloadMs} ms`,
-        );
-        return { downloadMs, error: download.data.error };
-      });
-
-      await recordRow("CB5", async () => {
+        // The cancelled candidate was released with the transfer, so a download
+        // for it is refused silently: cancelled, no error, no transfer.
+        const stale = await invoke("download_update", { candidateId });
+        assert.equal(stale.ok, true, JSON.stringify(stale));
+        assert.equal(stale.data?.success, false, JSON.stringify(stale));
+        assert.equal(stale.data?.cancelled, true, JSON.stringify(stale));
+        assert.equal(stale.data?.error, null, JSON.stringify(stale));
         assert.equal(
           requestCount("/artifacts/"),
           artifactBaseline,
           "a refused download started another transfer",
         );
-        return { artifactRequests: artifactBaseline };
+        return { result: stale.data };
       });
 
-      // Release the held response: the transfer settles as cancelled and discarded.
-      releaseArtifact();
-      await browser.waitUntil(
-        () => browser.execute(() => window.cbHeldResult !== undefined),
-        {
-          timeout: 20_000,
-          interval: 100,
-          timeoutMsg: "the held transfer did not settle",
-        },
-      );
-      await recordRow("CB6", async () => {
+      await recordRow("CB4", async () => {
+        // The aborted transfer reports back as cancelled, with no bytes kept.
+        await browser.waitUntil(
+          () => browser.execute(() => window.cbHeldResult !== undefined),
+          {
+            timeout: 20_000,
+            interval: 100,
+            timeoutMsg: "the cancelled transfer did not settle",
+          },
+        );
         const held = await browser.execute(() => window.cbHeldResult);
         assert.deepEqual(held, {
           success: false,
@@ -341,34 +338,37 @@ describe("Updater engine: cancelled download still stopping", () => {
         });
         const events = (await statuses()).slice(statusBaseline);
         assert.ok(
-          !events.some((event) => event.status === "downloaded"),
+          !events.some(
+            (event) =>
+              event.status === "downloaded" &&
+              event.candidateId === candidateId,
+          ),
           JSON.stringify(events),
-        );
-        assert.equal(
-          (await modalState()).active,
-          false,
-          "a late transfer opened a prompt",
         );
         return { held };
       });
+      releaseArtifact();
 
-      await recordRow("CB7", async () => {
-        await clickManualCheck();
-        await waitForModal("Update Available!", { timeout: 20_000 });
-        const offered = await latestCandidate();
-        assert.equal(offered.version, VERSION, JSON.stringify(offered));
-        assert.ok(
-          requestCount("/latest-") > feedBaseline,
-          "the recovered check did not request the feed",
+      await recordRow("CB5", async () => {
+        // The fresh candidate downloads through one new transfer.
+        const fresh = (await availableSince(statusBaseline)).at(-1);
+        const download = await invoke("download_update", {
+          candidateId: fresh.candidateId,
+        });
+        assert.equal(download.ok, true, JSON.stringify(download));
+        assert.equal(download.data?.success, true, JSON.stringify(download));
+        assert.equal(
+          requestCount("/artifacts/"),
+          artifactBaseline + 1,
+          "the fresh download did not start exactly one transfer",
         );
-        await clickModalButton("Later");
         return {
-          offeredVersion: offered.version,
-          feedRequests: requestCount("/latest-"),
+          candidateId: fresh.candidateId,
+          artifactRequests: requestCount("/artifacts/"),
         };
       });
     } finally {
-      // Never leave the held response open: the engine would stay busy.
+      // Never leave the held response open.
       releaseArtifact();
     }
   });

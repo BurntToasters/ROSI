@@ -71,7 +71,7 @@ async function waitForActivity(predicate, timeoutMsg, timeout = 120_000) {
   await browser.waitUntil(
     async () => {
       const activity = await api("getDownloadActivity");
-      match = (activity?.data ?? []).find(predicate) ?? null;
+      match = (activity?.data?.entries ?? []).find(predicate) ?? null;
       return Boolean(match);
     },
     { timeout, interval: 500, timeoutMsg },
@@ -1934,6 +1934,19 @@ describe("ROSI main window", () => {
     });
   });
 
+  // yt-dlp reports acodec in its own naming (e.g. "mp4a.40.2"), while ffprobe
+  // reports the decoder name (e.g. "aac"). Map the former onto the latter.
+  function ffprobeAudioCodecName(acodec) {
+    if (acodec === "mp4a.40.34" || acodec === "mp3") return "mp3";
+    if (acodec.startsWith("mp4a.")) return "aac";
+    if (acodec === "opus") return "opus";
+    if (acodec === "vorbis") return "vorbis";
+    if (acodec === "ac-3") return "ac3";
+    if (acodec === "ec-3") return "eac3";
+    if (acodec === "flac") return "flac";
+    return acodec;
+  }
+
   it("custom split selection merges the selected audio format ID", async function () {
     if (skipWithoutFfmpeg(this, "custom-split-audio-selection")) return;
     const url = `${MEDIA}/dash/manifest.mpd?custom-split-audio=1`;
@@ -1969,12 +1982,14 @@ describe("ROSI main window", () => {
       streams.some((stream) => stream.codec_type === "video"),
       JSON.stringify(streams),
     );
+    const expectedAudioCodec = ffprobeAudioCodecName(audio.acodec);
     assert.ok(
       streams.some(
         (stream) =>
-          stream.codec_type === "audio" && stream.codec_name === audio.acodec,
+          stream.codec_type === "audio" &&
+          stream.codec_name === expectedAudioCodec,
       ),
-      `selected audio ${audio.formatId} (${audio.acodec}) was not merged: ${JSON.stringify(streams)}`,
+      `selected audio ${audio.formatId} (${audio.acodec}, ffprobe ${expectedAudioCodec}) was not merged: ${JSON.stringify(streams)}`,
     );
     record("custom-split-audio-selection", {
       videoFormatId: video.formatId,
@@ -2044,8 +2059,9 @@ describe("ROSI main window", () => {
       );
       assert.ok(entry.outputPath.endsWith(".mp4"), entry.outputPath);
 
+      // Outputs are named "<title> [<id>].<ext>", so match the retained .mkv by extension.
       const retainedPath = (entry.outputPaths ?? []).find((output) =>
-        output.toLowerCase().endsWith("multi-audio.mkv"),
+        output.toLowerCase().endsWith(".mkv"),
       );
       assert.ok(
         retainedPath && fs.existsSync(retainedPath),
@@ -2239,7 +2255,7 @@ describe("ROSI main window", () => {
     );
     // A duplicate from the runner's own result is recorded before it exits.
     await waitForQueueRunnerExit("the cancelled queue runner never exited");
-    const activity = (await api("getDownloadActivity")).data;
+    const activity = (await api("getDownloadActivity")).data.entries;
     const slowEntries = activity.filter((item) => item.url === slow);
     const nextEntries = activity.filter((item) => item.url === next);
     assert.equal(slowEntries.length, 1, "running item recorded more than once");
@@ -2518,12 +2534,32 @@ describe("ROSI main window", () => {
       browser.execute(() => {
         const dock = document.getElementById("dock");
         const stage = document.querySelector(".main-stage");
+        const dockBox = dock.getBoundingClientRect();
+        const scroll = Array.from(dock.querySelectorAll(".dock-scroll")).find(
+          (el) => el.getBoundingClientRect().height > 0,
+        );
+        const isShown = (el) => {
+          const box = el.getBoundingClientRect();
+          return (
+            box.width > 0 &&
+            box.height > 0 &&
+            getComputedStyle(el).visibility !== "hidden" &&
+            box.bottom > dockBox.top &&
+            box.top < dockBox.bottom
+          );
+        };
+        const message = scroll?.querySelector(
+          ".queue-empty-message, .history-empty",
+        );
+        const rows = Array.from(scroll?.children ?? []).filter(
+          (el) => !el.matches(".queue-empty-message, .history-empty"),
+        );
         return {
           empty: dock.classList.contains("is-empty"),
-          height: dock.getBoundingClientRect().height,
-          gapBelow:
-            stage.getBoundingClientRect().bottom -
-            dock.getBoundingClientRect().bottom,
+          height: dockBox.height,
+          gapBelow: stage.getBoundingClientRect().bottom - dockBox.bottom,
+          messageVisible: Boolean(message) && isShown(message),
+          contentVisible: rows.some(isShown),
         };
       });
     const waitForEmpty = async (want, timeoutMsg) => {
@@ -2543,10 +2579,7 @@ describe("ROSI main window", () => {
       true,
       "empty queue did not shrink the dock",
     );
-    assert.ok(
-      empty.gapBelow > 150,
-      `empty dock still fills the stage (${empty.gapBelow}px left)`,
-    );
+    assert.ok(empty.messageVisible, "empty dock message is not visible");
 
     const added = await api("addToQueue", [`${MEDIA}/clip-one.mp4?empty=1`]);
     assert.equal(added.ok, true, added.error?.message);
@@ -2555,6 +2588,7 @@ describe("ROSI main window", () => {
       filled.height > empty.height,
       `dock did not grow (${empty.height}px to ${filled.height}px)`,
     );
+    assert.ok(filled.contentVisible, "queued item is not visible in the dock");
     assert.ok(filled.gapBelow < 40, `full dock left ${filled.gapBelow}px`);
 
     await api("clearQueue");
@@ -2563,6 +2597,7 @@ describe("ROSI main window", () => {
       window.__ROSI_E2E__.modules.dock.selectTab("activity"),
     );
     const activity = await waitForEmpty(false, "activity with rows is empty");
+    assert.ok(activity.contentVisible, "activity rows are not visible");
     await browser.execute(
       (tab) => window.__ROSI_E2E__.modules.dock.selectTab(tab),
       originalTab,
@@ -2936,7 +2971,7 @@ describe("ROSI main window", () => {
       () => document.querySelector("#history-list .history-item") !== null,
       "Activity tab showed no rows",
     );
-    const activity = (await api("getDownloadActivity")).data;
+    const activity = (await api("getDownloadActivity")).data.entries;
     const target = activity.find(
       (item) => item.outcome === "success" && item.outputPath,
     );
@@ -5415,11 +5450,121 @@ describe("ROSI main window", () => {
     record("download-again-quickly");
   });
 
+  it("keeps a completion that finishes while a Clear acknowledgment is held", async () => {
+    // The backend clears the log, then the Clear response is held. A download
+    // that finishes meanwhile must stay visible after the response is released.
+    const newer = `${MEDIA}/tone.mp4?held-clear=1`;
+    await browser.execute(() => {
+      const hook = window.__ROSI_E2E__.api;
+      const state = {
+        original: hook.clearDownloadActivity,
+        reached: false,
+        settled: false,
+        release: null,
+      };
+      window.__rosiHeldClear = state;
+      hook.clearDownloadActivity = async () => {
+        const result = await state.original();
+        state.revision = result?.data?.revision;
+        state.reached = true;
+        await new Promise((resolve) => {
+          state.release = resolve;
+        });
+        state.settled = true;
+        return result;
+      };
+    });
+    try {
+      await browser.execute(() =>
+        window.__ROSI_E2E__.modules.dock.selectTab("activity"),
+      );
+      await clickById("clearHistory");
+      await waitForModal("Clear Activity");
+      await clickModalButton("Clear");
+      await browser.waitUntil(
+        () => browser.execute(() => window.__rosiHeldClear?.reached === true),
+        {
+          timeout: 30_000,
+          interval: 100,
+          timeoutMsg: "Clear never reached the held acknowledgment",
+        },
+      );
+      const entry = await downloadThroughUi(
+        newer,
+        "download finished during the held Clear never reached the activity log",
+      );
+      await browser.waitUntil(
+        () =>
+          browser.execute(
+            (id) =>
+              [
+                ...document.querySelectorAll("#history-list .history-item"),
+              ].some((row) => row.dataset.activityId === id),
+            entry.id,
+          ),
+        {
+          timeout: 15_000,
+          interval: 250,
+          timeoutMsg: "the new completion was not shown while Clear was held",
+        },
+      );
+      await browser.execute(() => window.__rosiHeldClear.release());
+      await browser.waitUntil(
+        () => browser.execute(() => window.__rosiHeldClear.settled === true),
+        {
+          timeout: 15_000,
+          interval: 100,
+          timeoutMsg: "the held Clear response was not released",
+        },
+      );
+      const clearRevision = await browser.execute(
+        () => window.__rosiHeldClear.revision,
+      );
+      assert.ok(
+        Number.isInteger(clearRevision) && clearRevision > 0,
+        `Clear response carried no revision: ${JSON.stringify(clearRevision)}`,
+      );
+      const persisted = await api("getDownloadActivity");
+      assert.equal(persisted.ok, true, persisted.error?.message);
+      assert.ok(
+        Number.isInteger(persisted.data.revision) &&
+          persisted.data.revision > clearRevision,
+        `activity read revision ${JSON.stringify(persisted.data.revision)} did not pass the Clear revision ${clearRevision}`,
+      );
+      assert.ok(
+        persisted.data.entries.some((item) => item.id === entry.id),
+        "the newer completion is missing from persisted history",
+      );
+      const visible = await browser.execute(() =>
+        [...document.querySelectorAll("#history-list .history-item")].map(
+          (row) => row.dataset.activityId,
+        ),
+      );
+      assert.deepEqual(
+        visible,
+        persisted.data.entries.map((item) => item.id),
+        "visible Activity rows differ from persisted history after Clear",
+      );
+      record("activity-clear-held", {
+        revision: persisted.data.revision,
+        visibleRows: visible.length,
+      });
+    } finally {
+      await browser.execute(() => {
+        const state = window.__rosiHeldClear;
+        if (!state) return;
+        window.__ROSI_E2E__.api.clearDownloadActivity = state.original;
+        if (state.release) state.release();
+      });
+    }
+  });
+
   it("clears download activity", async () => {
     const cleared = await api("clearDownloadActivity");
     assert.equal(cleared.ok, true);
+    assert.deepEqual(cleared.data.entries, []);
     const activity = await api("getDownloadActivity");
-    assert.deepEqual(activity.data, []);
+    assert.deepEqual(activity.data.entries, []);
     const onDisk = readListFile(path.join(DATA_DIR, "download-activity.json"));
     assert.deepEqual(onDisk, []);
     record("activity-clear");

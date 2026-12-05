@@ -289,6 +289,11 @@ describe("typed format discovery", () => {
     try {
       const url = `${server.baseUrl}/master.m3u8`;
       const formats = await api("getFormats", url);
+      // Format extraction legitimately fetches some playlists (the bundled
+      // yt-dlp reads one variant while listing formats). Record that baseline
+      // so the download can be held to exactly the same set of fetches.
+      const extractionCount = server.requests.length;
+      const extractionRequests = server.requests.slice(0, extractionCount);
       assert.equal(formats.ok, true, formats.error?.message);
       assert.equal(
         formats.data.formats.find((format) => format.formatId === "1200")
@@ -314,7 +319,7 @@ describe("typed format discovery", () => {
       await browser.waitUntil(
         async () => {
           const activity = await api("getDownloadActivity");
-          entry = (activity?.data ?? []).find(
+          entry = (activity?.data?.entries ?? []).find(
             (item) => item.url === url && item.startedAt >= startedAt,
           );
           return Boolean(entry?.completedAt);
@@ -330,14 +335,12 @@ describe("typed format discovery", () => {
         entry.error ?? entry.statusMessage,
         /requested format is not available/i,
       );
-      assert.ok(
-        server.requests.every(
-          (request) =>
-            !["/hi.m3u8", "/mid.m3u8", "/lo.m3u8", "/aud.m3u8"].includes(
-              request,
-            ),
-        ),
-        `a rendition was fetched despite the ambiguous selection: ${server.requests.join(", ")}`,
+      // The download must add no fetch beyond what format extraction made.
+      const downloadRequests = server.requests.slice(extractionCount);
+      assert.deepEqual(
+        [...downloadRequests].sort(),
+        [...extractionRequests].sort(),
+        `the download fetched requests beyond format extraction despite the ambiguous selection. extraction: [${extractionRequests.join(", ")}]; download: [${downloadRequests.join(", ")}]`,
       );
     } finally {
       await server.close();

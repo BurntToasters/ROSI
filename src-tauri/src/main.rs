@@ -74,9 +74,11 @@ fn webview2_runtime_present() -> bool {
         format!(r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{CLIENT_ID}"),
         format!(r"HKCU\Software\Microsoft\EdgeUpdate\Clients\{CLIENT_ID}"),
     ];
+    use std::os::windows::process::CommandExt;
     keys.iter().any(|key| {
         let Ok(output) = std::process::Command::new(&reg_exe)
             .args(["query", key, "/v", "pv", "/reg:64"])
+            .creation_flags(crate::process_util::CREATE_NO_WINDOW)
             .output()
         else {
             return false;

@@ -25,6 +25,17 @@ const manifest = JSON.parse(
 const downloads = manifest.downloads;
 const sha = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
 const base = (file) => path.basename(file);
+// Records that can never be recovered, plus an expired record whose parent
+// folder fails validation. The sweep removes each of them at launch.
+const neverRecoverable = [
+  manifest.corruptRecoveryMarker,
+  manifest.wrongVersionRecord,
+  manifest.relativeRecord,
+  manifest.invalidNameRecord,
+  manifest.emptyRecord,
+  manifest.oversizedRecoveryMarker,
+  manifest.expiredInvalidRecord,
+];
 
 describe("V5 fix: orphaned staging sweep", () => {
   it("sweeps stale entries and never follows symlinks", async () => {
@@ -45,7 +56,10 @@ describe("V5 fix: orphaned staging sweep", () => {
             !fs.existsSync(manifest.secondOneTimeStage) &&
             !fs.existsSync(manifest.recoveryMarker) &&
             !fs.existsSync(manifest.secondRecoveryMarker) &&
-            !fs.existsSync(manifest.recordedStaleDir)
+            !fs.existsSync(manifest.recordedStaleDir) &&
+            !fs.existsSync(manifest.goneStageRecord) &&
+            !fs.existsSync(manifest.missingOldRecord) &&
+            neverRecoverable.every((marker) => !fs.existsSync(marker))
           );
         },
         {
@@ -226,19 +240,47 @@ describe("V5 fix: orphaned staging sweep", () => {
         ],
       },
       {
-        name: "invalid path, corrupt, oversized and non-file recovery records were ignored",
+        name: "record survives while its download folder is missing",
+        invariantPassed:
+          fs.existsSync(manifest.missingRecentRecord) &&
+          manifest.missingFolders.every((folder) => !fs.existsSync(folder)),
+        record: base(manifest.missingRecentRecord),
+      },
+      {
+        name: "expired record with missing download folder removed",
+        invariantPassed: !fs.existsSync(manifest.missingOldRecord),
+        record: base(manifest.missingOldRecord),
+      },
+      {
+        name: "record with missing stage in an existing folder removed",
+        invariantPassed: !fs.existsSync(manifest.goneStageRecord),
+        record: base(manifest.goneStageRecord),
+      },
+      {
+        name: "never-recoverable and oversized recovery records removed",
+        invariantPassed: neverRecoverable.every(
+          (marker) => !fs.existsSync(marker),
+        ),
+        removed: neverRecoverable.map(base),
+      },
+      {
+        name: "recent invalid-parent recovery record kept",
         invariantPassed:
           fs.existsSync(manifest.invalidRecoveryMarker) &&
-          fs.existsSync(manifest.corruptRecoveryMarker) &&
-          fs.existsSync(manifest.oversizedRecoveryMarker) &&
-          fs.lstatSync(manifest.nonFileRecoveryMarker).isDirectory() &&
           sha(fs.readFileSync(manifest.outsideFile)) === sha(outsideBytes),
-        invalidRecords: [
-          manifest.invalidRecoveryMarker,
-          manifest.corruptRecoveryMarker,
-          manifest.oversizedRecoveryMarker,
-          manifest.nonFileRecoveryMarker,
-        ].map(base),
+        record: base(manifest.invalidRecoveryMarker),
+      },
+      {
+        name: "recent newer-version recovery record kept",
+        invariantPassed: fs.existsSync(manifest.newerVersionRecord),
+        record: base(manifest.newerVersionRecord),
+      },
+      {
+        name: "non-file recovery record kept",
+        invariantPassed: fs
+          .lstatSync(manifest.nonFileRecoveryMarker)
+          .isDirectory(),
+        record: base(manifest.nonFileRecoveryMarker),
       },
     );
     fs.writeFileSync(

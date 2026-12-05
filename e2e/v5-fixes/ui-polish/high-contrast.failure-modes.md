@@ -123,3 +123,30 @@ What the checks can and cannot show:
     moves.** Check `keyboard-reset-tab-trap` using W3C key actions, trusted Tab
     events, and at least two distinct focus stops. If any condition is absent,
     report `not-proven`, never `passed`.
+
+## Beta.3 V6 extension: parser, label colors and Linux evidence
+
+19. **A selected label or icon takes the Highlight fill with a different text
+    color.** Check `forced-colors-state-rules`: each pressed or selected
+    `.segmented__item`, the checked `.wizard-segment` segment and the checked
+    `.wizard-theme-card` set `color: HighlightText` beside `background:
+    Highlight`. The checked toggle and checkbox inputs do too, and the icons in
+    a selected segment use `HighlightText`, so their `currentColor` strokes
+    match the label.
+20. **A single-quoted selector reads as missing.** The stylesheet writes
+    `[aria-pressed='true']` and the table writes `"true"`, so `authoredRules`
+    normalizes quotes the way `inspectStylesheets` already does. A rule that is
+    truly absent still fails as `missing`.
+21. **A `border-color` declaration reads as no top-border color.**
+    `.wizard-theme-card` uses `border-color`, which `authoredRules` did not map
+    to `border-top-color`. It now maps the first value unless `border-top-color`
+    is set. A literal color there is still caught by row 6.
+22. **An `outline` shorthand reads as no outline color.** The
+    `.progress-bar-wrapper` track rows set `outline: 1px solid ButtonText`.
+    `authoredRules` maps the system color in `outline` to `outline-color`, the
+    same way it maps `border`. Missing it made row 2 fail for a parser reason.
+23. **WebKitGTK drops `forced-color-adjust` from computed style and a scope row
+    skips.** `forced-colors-adjust-scope` and `forced-colors-state-rules` read
+    only the authored `06-responsive.css` block (`sourceRules`), never
+    `getComputedStyle` or CSSOM. Neither has a `notProven` path, and no
+    allowance names them, so a later skip on any platform fails the gate.

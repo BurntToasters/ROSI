@@ -104,6 +104,7 @@
   .wizard-toggle input:checked + .toggle-slider,
   .flat-ui-toggle-wrap input:checked + .flat-ui-toggle-slider {
     background: Highlight;
+    color: HighlightText;
     border-color: Highlight;
     box-shadow: none;
   }
@@ -140,6 +141,7 @@
 
   .check input:checked {
     background: Highlight;
+    color: HighlightText;
     border-color: Highlight;
   }
 
@@ -206,6 +208,14 @@
   .segmented__item[aria-selected='true']::after,
   .wizard-segment input:checked + .segmented__item::after {
     background: HighlightText;
+  }
+
+  /* Lucide icons draw in currentColor, so icons in a selected segment
+     take the same HighlightText as its label. */
+  .segmented__item[aria-pressed='true'] svg,
+  .segmented__item[aria-selected='true'] svg,
+  .wizard-segment input:checked + .segmented__item svg {
+    color: HighlightText;
   }
 
   .wizard-theme-card {

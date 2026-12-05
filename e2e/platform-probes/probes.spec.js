@@ -29,7 +29,7 @@ async function activity(url, oldId) {
   await browser.waitUntil(
     async () => {
       const response = await api("getDownloadActivity");
-      found = response.data.find(
+      found = response.data.entries.find(
         (item) => item.url === url && item.id !== oldId,
       );
       return Boolean(found);

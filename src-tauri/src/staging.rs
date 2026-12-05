@@ -16,6 +16,9 @@ const RECOVERY_ATTEMPTS: u32 = 100;
 const MAX_SWEEP_FOLDERS: usize = 32;
 const MAX_REGISTERED_STAGES: usize = 32;
 const MAX_RECOVERY_RECORD_BYTES: u64 = 4096;
+/// A record whose download folder is absent may belong to a drive that is only
+/// unplugged or offline, so it is kept until it has gone unmodified this long.
+const RECOVERY_RECORD_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const RECOVERY_RECORD_DIRECTORY: &str = "staging-recovery";
 const STAGING_PREFIXES: [&str; 5] = [
     ".rosi-download-",
@@ -128,67 +131,90 @@ fn registered_stages() -> Result<Vec<RegisteredStage>, String> {
         let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
             continue;
         };
-        if !metadata.file_type().is_file()
-            || metadata.len() == 0
-            || metadata.len() > MAX_RECOVERY_RECORD_BYTES
-        {
+        if !metadata.file_type().is_file() {
             crate::logging::warn(&format!(
                 "Ignoring invalid staging recovery record {}",
                 marker.display()
             ));
             continue;
         }
+        // Empty and oversized files are ROSI records that can never be parsed.
+        if metadata.len() == 0 || metadata.len() > MAX_RECOVERY_RECORD_BYTES {
+            discard_unrecoverable_record(&marker, "empty or oversized");
+            continue;
+        }
         let Ok(file) = std::fs::File::open(&marker) else {
             continue;
         };
         let mut contents = Vec::new();
+        // A read error can be transient (for example a sharing violation), so
+        // the record is kept for the next launch.
         if file
             .take(MAX_RECOVERY_RECORD_BYTES + 1)
             .read_to_end(&mut contents)
             .is_err()
-            || contents.len() as u64 > MAX_RECOVERY_RECORD_BYTES
         {
-            crate::logging::warn(&format!(
-                "Ignoring oversized staging recovery record {}",
-                marker.display()
-            ));
+            continue;
+        }
+        if contents.len() as u64 > MAX_RECOVERY_RECORD_BYTES {
+            discard_unrecoverable_record(&marker, "oversized");
             continue;
         }
         let Ok(record) = serde_json::from_slice::<serde_json::Value>(&contents) else {
-            crate::logging::warn(&format!(
-                "Ignoring unreadable staging recovery record {}",
-                marker.display()
-            ));
+            discard_unrecoverable_record(&marker, "unreadable JSON");
             continue;
         };
-        if record.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
-            continue;
+        match record.get("version").and_then(serde_json::Value::as_u64) {
+            Some(1) => {}
+            // A newer ROSI wrote this record. Keep it intact so a downgrade
+            // never deletes it.
+            Some(version) if version > 1 => {
+                crate::logging::warn(&format!(
+                    "Keeping staging recovery record {} written by a newer version ({version})",
+                    marker.display()
+                ));
+                continue;
+            }
+            _ => {
+                discard_unrecoverable_record(&marker, "unsupported version");
+                continue;
+            }
         }
         let Some(stage_path) = record.get("stagePath").and_then(serde_json::Value::as_str) else {
+            discard_unrecoverable_record(&marker, "no stage path");
             continue;
         };
         let raw_stage = PathBuf::from(stage_path);
         if !raw_stage.is_absolute() {
+            discard_unrecoverable_record(&marker, "relative stage path");
             continue;
         }
         let Some(stage_name) = raw_stage.file_name().and_then(|name| name.to_str()) else {
+            discard_unrecoverable_record(&marker, "invalid stage name");
             continue;
         };
         if !stage_name
             .strip_prefix(".rosi-download-")
             .is_some_and(is_uuid_like)
         {
+            discard_unrecoverable_record(&marker, "invalid stage name");
             continue;
         }
         let Some(raw_parent) = raw_stage.parent().and_then(Path::to_str) else {
+            discard_unrecoverable_record(&marker, "no parent folder");
             continue;
         };
-        let Ok(valid_parent) = crate::validation::validate_download_path(raw_parent) else {
-            continue;
+        let valid_parent = match crate::validation::validate_download_path(raw_parent) {
+            Ok(valid) if !valid.is_empty() => valid,
+            _ => {
+                // The folder may belong to a drive that is absent right now, so
+                // the record is removed only after it has expired.
+                if recovery_record_expired(&marker) {
+                    discard_unrecoverable_record(&marker, "download folder not allowed");
+                }
+                continue;
+            }
         };
-        if valid_parent.is_empty() {
-            continue;
-        }
         let directory = PathBuf::from(valid_parent).join(stage_name);
         stages.push(RegisteredStage { directory, marker });
     }
@@ -210,7 +236,9 @@ fn sweep_registered_stages() {
         let Some(folder) = stage.directory.parent() else {
             continue;
         };
-        if sweep_registered_stage(folder, &stage.directory) && !crate::downloader::is_busy() {
+        if sweep_registered_stage(folder, &stage.directory, &stage.marker)
+            && !crate::downloader::is_busy()
+        {
             remove_recovery_record(&stage.marker);
         }
     }
@@ -219,11 +247,19 @@ fn sweep_registered_stages() {
 /// Recover only the directory named by this registration. A destination may
 /// already contain another live download, so registration must not disable
 /// the normal age check for every staging directory in that folder.
-fn sweep_registered_stage(folder: &Path, directory: &Path) -> bool {
+fn sweep_registered_stage(folder: &Path, directory: &Path, marker: &Path) -> bool {
     match std::fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.file_type().is_dir() => {}
         Ok(_) => return false,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing download folder (an unplugged drive, for example) may
+            // return, so its record is kept until it expires.
+            return match folder.try_exists() {
+                Ok(true) => true,
+                Ok(false) => recovery_record_expired(marker),
+                Err(_) => false,
+            };
+        }
         Err(error) => {
             crate::logging::warn(&format!(
                 "Could not inspect registered staging directory {}: {error}",
@@ -242,11 +278,13 @@ fn sweep_registered_stage(folder: &Path, directory: &Path) -> bool {
     )
 }
 
+/// Removes a record file. Callers have already classified the entry as a ROSI
+/// record, so the size is not checked here; only non-files are refused.
 fn remove_recovery_record(marker: &Path) {
     let Ok(metadata) = std::fs::symlink_metadata(marker) else {
         return;
     };
-    if !metadata.file_type().is_file() || metadata.len() > MAX_RECOVERY_RECORD_BYTES {
+    if !metadata.file_type().is_file() {
         return;
     }
     match std::fs::remove_file(marker) {
@@ -266,6 +304,28 @@ fn remove_recovery_record(marker: &Path) {
             marker.display()
         )),
     }
+}
+
+/// Removes a record that can never be recovered, so it cannot fill the
+/// registration limit.
+fn discard_unrecoverable_record(marker: &Path, reason: &str) {
+    crate::logging::warn(&format!(
+        "Removing unrecoverable staging recovery record {} ({reason})",
+        marker.display()
+    ));
+    remove_recovery_record(marker);
+}
+
+/// Whether a record's marker has gone unmodified for longer than the retention
+/// window. An unknown or future modification time keeps the record.
+fn recovery_record_expired(marker: &Path) -> bool {
+    let modified = std::fs::symlink_metadata(marker).and_then(|metadata| metadata.modified());
+    let Ok(modified) = modified else {
+        return false;
+    };
+    SystemTime::now()
+        .duration_since(modified)
+        .is_ok_and(|age| age > RECOVERY_RECORD_RETENTION)
 }
 
 /// The default folder plus folders that recorded activity and queued requests

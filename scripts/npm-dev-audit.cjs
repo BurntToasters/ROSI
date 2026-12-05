@@ -27,6 +27,11 @@ const REVIEWED_ADVISORIES = new Map([
   // 2026-12-01) are fixed through the get-uri-scoped basic-ftp 6.2.6 override
   // in package.json. cross-spawn (GHSA-GHV9-86VM-4V8M) and ws
   // (GHSA-37G9-W4HG-H9QR) are fixed through the 7.1.0 and 8.23.1 overrides.
+  // glob GHSA-C6WH-W8C3-CV3G: dev-only test tooling (WebdriverIO, mocha and
+  // npm tooling), not shipped in the app. glob is fixed only in 14.0.6, and
+  // the dependents accept only ^8, ^10 or ^13, so no fixed release exists
+  // within the accepted major versions.
+  ["GHSA-C6WH-W8C3-CV3G", "glob"],
 ]);
 const REVIEWED_ADVISORY_RATIONALES = new Map([
   [

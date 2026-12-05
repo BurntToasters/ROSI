@@ -433,7 +433,7 @@ describe("renderer round-two repairs", () => {
           timeoutMsg: "legacy activity remained after a successful clear",
         },
       );
-      assert.deepEqual((await api("getDownloadActivity")).data, []);
+      assert.deepEqual((await api("getDownloadActivity")).data.entries, []);
       record("activity-clear-commits-after-backend", {
         legacyRetainedOnFailure: true,
         failureToast: afterFailure.visible,

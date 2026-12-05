@@ -295,6 +295,10 @@ export function currentRequestRequiresFormatSelection(): boolean {
   const wasApplied = appliedPreset?.id === selected.id;
   const profile = wasApplied ? settingsStore.settings.downloadMode : selected.profile;
   if (profile !== 'custom') return false;
+  // An unapplied preset's profile is resolved by Rust, and the Custom controls on
+  // screen show the global profile. When that is not Custom they are hidden, so
+  // they cannot be the choice this request is waiting for.
+  if (!wasApplied && settingsStore.settings.downloadMode !== 'custom') return false;
   const presetHasFormat = !!(selected.videoFormat || selected.audioFormatId);
   if (
     presetHasFormat &&
@@ -375,20 +379,22 @@ export async function applyPresetToControls(preset: RosiDownloadPreset): Promise
   const audioFormat = typeof data.audioFormat === 'string' ? data.audioFormat : undefined;
   applyFormatIdToSelect('videoFormat', videoFormat);
   applyFormatIdToSelect('audioFormat', audioFormat);
-  syncFormatSelectionConstraints();
   if (videoFormat || audioFormat) {
     formatState.formatSelectionsUrl =
       (document.getElementById('url') as HTMLInputElement | null)?.value.trim() || null;
   }
   applyPlaylistSelectionToRadios(data.playlist as RosiPlaylistSelection | undefined);
 
-  appliedPreset = {
-    id: preset.id,
-    values: readOnScreenValues(
-      readAdvancedFormatSelections(),
-      isPlaylistScopeVisible() ? (resolvePlaylistSelection() ?? undefined) : undefined
-    ),
-  };
+  // Snapshot the preset's formats before syncFormatSelectionConstraints() clears audio
+  // the chosen video format already contains. After that clear the snapshot matches the
+  // cleared screen, so appliedPresetFormatsWereCleared sees no change and the preset id
+  // goes out with both format ids.
+  const appliedValues = readOnScreenValues(
+    readAdvancedFormatSelections(),
+    isPlaylistScopeVisible() ? (resolvePlaylistSelection() ?? undefined) : undefined
+  );
+  syncFormatSelectionConstraints();
+  appliedPreset = { id: preset.id, values: appliedValues };
   return true;
 }
 

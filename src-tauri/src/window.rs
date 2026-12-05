@@ -385,6 +385,11 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
     }
     MAIN_READY.store(false, Ordering::SeqCst);
     REVEAL_CLAIMED.store(false, Ordering::SeqCst);
+    // Only a successful shutdown destroys the main window, so a window built
+    // here follows finished shutdown work. A quit keeps its marker.
+    if !APP_QUITTING.load(Ordering::SeqCst) {
+        SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+    }
     let window = build_main(app)?;
     let generation = CLOSE_GENERATION.load(Ordering::SeqCst);
     let handle = app.clone();
@@ -880,7 +885,8 @@ fn shutdown_with_close_generation(generation: Option<u64>) -> Result<(), String>
 }
 
 /// Set while shutdown runs. A Deno install confirmed after this point does not
-/// start its package manager.
+/// start its package manager. Cleared again when the main window is reopened
+/// (macOS Dock) without a quit, since the process keeps running.
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub fn shutdown_started() -> bool {

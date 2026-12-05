@@ -164,6 +164,7 @@ the files that defined a local copy when the helpers were created.
 
 - Copies read `.data` without checking `ok`. A failed `getDownloadActivity`
   gives `undefined.filter` or, worse, an empty list that looks like "no
-  activity". The helper asserts the envelope is `ok` with an array `data`.
+  activity". The helper asserts the envelope is `ok` with an array
+  `data.entries` (the snapshot shape `{ revision, entries }`).
 - An empty `url` filters nothing and returns every entry. The helper rejects a
   non-string or empty url.

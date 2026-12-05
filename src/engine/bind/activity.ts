@@ -3,10 +3,11 @@ import { logError } from '../core';
 import { showModal } from '../overlays';
 import { refs } from '../refs';
 import { showToast } from '../ui-helpers';
+import { acceptActivityRevision } from '../../modules/activity';
 import { api } from '../../api';
 
-// Activity events received so far. The startup read carries no revision, so it
-// is applied only if no event arrived while it was in flight.
+// Activity events received so far. Only the failure toast checks this; each
+// snapshot's revision decides whether it is applied.
 let activityUpdatesSeen = 0;
 
 /** Called for every activity event, so a slower startup read cannot overwrite it. */
@@ -35,7 +36,8 @@ export function bindActivityControls() {
         reportLoadFailure();
         return;
       }
-      if (activityUpdatesSeen === updatesBeforeRead) activityPanel?.setEntries(result.data);
+      if (acceptActivityRevision(result.data.revision))
+        activityPanel?.setEntries(result.data.entries);
     })
     .catch((error: unknown) => {
       logError('Could not load download activity', error);

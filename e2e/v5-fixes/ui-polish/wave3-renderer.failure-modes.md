@@ -215,3 +215,37 @@ failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
     Check `wave3-wizard-save-failure-recovers`: restore explicit test
     preconditions before the scenario exits, even after a failure; the suite's
     after hook still restores the user's original settings.
+
+## Audit 5.1.0 pre-stable: preset gating and preview context
+
+39. **An unapplied Custom preset with no format IDs blocks manual Download while
+    Add to Queue accepts it.** With the global profile Compatible, the Custom
+    format controls are hidden, so the block points at a control the user
+    cannot see. Check `audit-pre-unapplied-custom-preset-not-blocked`: with the
+    preset selected and not applied, the readiness summary resolves, Download
+    reaches `downloadVideo` with `presetId` and no other option key, and Add to
+    Queue stores the same preset id. The same case keeps the block where it
+    belongs: with the global profile Custom, empty format controls, and the
+    preset supplying no formats, Download shows "Choose a video or audio quality
+    first" and the bridge records 0 calls.
+40. **An applied older preset with a muxed video ID and an audio ID sends the
+    audio ID.** Apply runs `syncFormatSelectionConstraints()`, which clears the
+    audio select when the video format already has audio, before the applied
+    snapshot is taken. The snapshot then has no audio, so the preset ID is sent
+    with both IDs and Rust reports "requested format is not available". Check
+    `audit-pre-muxed-preset-omits-audio-id`: after Apply with a stubbed format
+    list whose video ID is `audioVideo`, the download request carries no
+    `presetId` and no `audioFormat`, and `videoFormat` is the chosen video ID.
+41. **Resetting the Browser section leaves a private-context preview in the
+    cache.** `applySectionReset` saves the cookie keys but does not call
+    `invalidatePreviewCookieContext()`. Check
+    `audit-pre-browser-reset-refreshes-preview`: with a cached private-context
+    preview for the current URL, a confirmed Browser section reset starts a new
+    lookup with browser cookies off, and the preview shows "Public title".
+42. **Importing settings leaves a private-context preview in the cache.** The
+    Import handler does not call `invalidatePreviewCookieContext()` after an
+    import that reports `imported: true`. Check
+    `audit-pre-import-refreshes-preview`: with the same cached preview, an
+    import reply of `imported: true` starts a new lookup for the current URL
+    (the `getVideoInfo` call count grows). The import reply is stubbed at the
+    bridge, so the native file dialog is not driven here.

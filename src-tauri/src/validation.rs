@@ -171,6 +171,67 @@ pub fn normalize_queue_url(value: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// Link form for diagnostics: no credentials, and any query or fragment is
+/// replaced by a marker, since it can carry a signed token.
+pub(crate) fn redact_url_for_diagnostics(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw.trim()) else {
+        return redact_unparsed_url(raw);
+    };
+    let has_query = parsed.query().is_some();
+    let has_fragment = parsed.fragment().is_some();
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let mut redacted = parsed.to_string();
+    if has_query {
+        redacted.push_str("?<redacted>");
+    }
+    if has_fragment {
+        redacted.push_str("#<redacted>");
+    }
+    redacted
+}
+
+/// A string that does not parse loses everything after its first `?` or `#`.
+fn redact_unparsed_url(raw: &str) -> String {
+    match raw.find(['?', '#']) {
+        Some(index) if raw[index..].starts_with('?') => format!("{}?<redacted>", &raw[..index]),
+        Some(index) => format!("{}#<redacted>", &raw[..index]),
+        None => raw.to_string(),
+    }
+}
+
+fn starts_with_http_scheme(text: &str) -> bool {
+    ["https://", "http://"].iter().any(|scheme| {
+        text.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// Redacts each http(s) link in free text; trailing `)`, `]`, `,`, `.`, `;` stay outside.
+pub(crate) fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest
+        .char_indices()
+        .find(|(index, _)| starts_with_http_scheme(&rest[*index..]))
+        .map(|(index, _)| index)
+    {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(tail.len());
+        let token = tail[..end].trim_end_matches([')', ']', ',', '.', ';']);
+        out.push_str(&redact_url_for_diagnostics(token));
+        // The token is at least "http://", so this always advances.
+        rest = &tail[token.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Paths
 

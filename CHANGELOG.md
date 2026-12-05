@@ -75,6 +75,29 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 - **Interface:** In the light theme, toggles that are off, inactive progress steps, Activity row buttons and green status borders are easier to see. A valid URL keeps its focus ring, the console shows "No output yet." when empty, long URLs wrap in toasts, and the URL field's busy button says "Cancel Preview".
 - **Interface:** The console stays where you scrolled instead of jumping to the newest line, a failed download says so on the progress card, and sizes just under a unit show as the next unit (1 MB, not 1024 KB).
 - **Setup:** If saving setup fails, your earlier settings are kept instead of being saved later on close.
+- **yt-dlp:** Updated the bundled yt-dlp to 2026.11.23.
+- **Downloads:** Startup recovery no longer discards separate video and audio files when cover art with the same name sits beside them.
+- **Downloads:** Converting a video with original retention off no longer discards alternate-language audio tracks.
+- **Downloads:** Staging files left by a crash during a download to a one-time "Ask Every Time" folder are now found and recovered at the next launch, including when that folder is on a drive that was unplugged at launch.
+- **Downloads:** Unreadable or expired recovery records are cleaned up, so they can no longer block new downloads.
+- **Subtitles:** On Windows, published subtitle files are no longer left hidden.
+- **Formats:** Compatible falls back to separate video and audio when a site has no combined format. The format picker lists only formats ROSI can download, and choosing a video format that already includes audio disables the audio picker.
+- **Presets:** Saving a preset with an invalid range is refused instead of saving it without the range. Clearing audio or video from an applied preset is respected by the download. An unapplied Custom preset without formats no longer blocks Download.
+- **Queue:** A link typed while several pasted links are being queued is no longer erased.
+- **Preview:** Changing, resetting or importing browser cookie settings refreshes the preview instead of showing the previous result.
+- **Accessibility:** The unchecked "Ask Every Time" checkbox meets contrast targets, the queue's Copy Details button is announced by its visible name, and arrow keys in a filtered settings list skip hidden sections.
+- **Performance:** The Licenses page loads its data only when opened.
+- **Windows:** ROSI explains when the Microsoft Edge WebView2 runtime is missing instead of failing silently, without flashing a console window.
+- **Updater:** If a macOS or AppImage update is interrupted while it installs, ROSI can still launch. macOS swaps the app's contents in one step where the disk supports it, and the AppImage is replaced in one rename with a recovery copy kept until it succeeds.
+- **Updater:** Cancelling an update download stops the transfer at once. When the server does not report a size, the progress bar moves without a percentage and shows the amount received and the speed.
+- **Deno:** ROSI requires Deno 2.3.0 or later. An older Deno is reported as missing or outdated, so it can be installed again.
+- **Deno:** A Deno install that finishes after the setup wizard closes now reports its result in the main window.
+- **macOS:** After closing the window and reopening ROSI from the Dock, installing Deno works again.
+- **Queue:** Retrying a failed or cancelled entry is refused while the same link is already queued, instead of downloading it twice.
+- **Queue:** Closing ROSI with an unchanged queue no longer overwrites the queue's backup copy. Cancelled entries keep their message, such as where recovery files were kept, after a restart.
+- **Activity:** Clearing Activity while a download finishes no longer hides the new entry.
+- **Accessibility:** In Windows High Contrast, selected toggles, checkboxes and segmented buttons use the theme's highlight text colour so their labels stay readable.
+- **Privacy:** Copy Details, the download console and the log no longer include a link's query string, fragment or sign-in details, which can grant access to private media. Replaying a download and copying its source link still use the full link.
 
 ## Changes in `v5.1.0-beta.2:`
 

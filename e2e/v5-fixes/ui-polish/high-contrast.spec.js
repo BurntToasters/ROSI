@@ -167,7 +167,9 @@ function authoredRules(block) {
   for (const match of source.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
     const selectors = match[1]
       .split(",")
-      .map((selector) => selector.replace(/\s+/g, " ").trim());
+      .map((selector) =>
+        selector.replace(/\s+/g, " ").replaceAll("'", '"').trim(),
+      );
     const props = {};
     for (const declaration of match[2].matchAll(
       /([a-z-]+)\s*:\s*([^;]+)\s*;/gi,
@@ -180,6 +182,17 @@ function authoredRules(block) {
         .split(/\s+/)
         .find((part) => SYSTEM_COLOR_VALUE.test(part));
       if (color) props["border-top-color"] = color;
+    }
+    const borderColor = props["border-color"];
+    if (borderColor && props["border-top-color"] === undefined) {
+      props["border-top-color"] = borderColor.split(/\s+/)[0];
+    }
+    const outline = props.outline;
+    if (outline) {
+      const color = outline
+        .split(/\s+/)
+        .find((part) => SYSTEM_COLOR_VALUE.test(part));
+      if (color) props["outline-color"] = color;
     }
     const background = props.background;
     if (background) {
@@ -364,15 +377,15 @@ const FORCED_TARGETS = [
   [".flat-ui-toggle-slider::after", { "background-color": "buttontext" }],
   [
     ".toggle-switch input:checked + .toggle-slider",
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     ".wizard-toggle input:checked + .toggle-slider",
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     ".flat-ui-toggle-wrap input:checked + .flat-ui-toggle-slider",
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     ".toggle-switch input:checked + .toggle-slider::after",
@@ -409,21 +422,38 @@ const FORCED_TARGETS = [
   [".wizard-theme-card", { "border-top-color": "buttontext" }],
   [
     ".wizard-theme-option input:checked + .wizard-theme-card",
-    { "border-top-color": "highlight", "background-color": "highlight" },
+    {
+      "border-top-color": "highlight",
+      "background-color": "highlight",
+      color: "highlighttext",
+    },
+  ],
+  [
+    ".wizard-theme-option input:checked + .wizard-theme-card .wizard-theme-label",
+    { color: "highlighttext" },
   ],
   [
     '.segmented__item[aria-pressed="true"]',
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     '.segmented__item[aria-selected="true"]',
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
   [
     ".wizard-segment input:checked + .segmented__item",
-    { "background-color": "highlight" },
+    { "background-color": "highlight", color: "highlighttext" },
   ],
-  [".check input:checked", { "background-color": "highlight" }],
+  ['.segmented__item[aria-pressed="true"] svg', { color: "highlighttext" }],
+  ['.segmented__item[aria-selected="true"] svg', { color: "highlighttext" }],
+  [
+    ".wizard-segment input:checked + .segmented__item svg",
+    { color: "highlighttext" },
+  ],
+  [
+    ".check input:checked",
+    { "background-color": "highlight", color: "highlighttext" },
+  ],
 ];
 
 const SYSTEM_COLOR_VALUE =

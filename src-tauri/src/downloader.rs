@@ -30,7 +30,9 @@ use crate::types::{
     DownloadCompletion, DownloadRequestOptions, JobProgressEvent, Outcome, Owner, Phase,
     QueueProgress, Settings,
 };
-use crate::validation::{is_path_within, is_safe_http_url, resolve_path};
+use crate::validation::{
+    is_path_within, is_safe_http_url, redact_url_for_diagnostics, resolve_path,
+};
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -1222,17 +1224,22 @@ fn announce_command(id: u64, url: &str, status_messages: Vec<String>, args: &[St
         "Starting download...",
         Some(true),
     );
-    send_progress(id, format!("🚀 Starting download: {url}"));
+    send_progress(
+        id,
+        format!("🚀 Starting download: {}", redact_url_for_diagnostics(url)),
+    );
     let display_args = args
         .iter()
         .enumerate()
         .map(|(index, argument)| {
             if index > 0 && args[index - 1] == "--proxy" {
-                "<ephemeral proxy credentials>"
+                "<ephemeral proxy credentials>".to_string()
             } else if index > 0 && args[index - 1] == "--ffmpeg-location" {
-                "<protected local media tools>"
+                "<protected local media tools>".to_string()
+            } else if argument.starts_with("http://") || argument.starts_with("https://") {
+                redact_url_for_diagnostics(argument)
             } else {
-                argument
+                argument.clone()
             }
         })
         .collect::<Vec<_>>()

@@ -58,7 +58,7 @@ const ENV_ALLOWLIST: &[&str] = &[
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
 const CREATE_SUSPENDED: u32 = 0x0000_0004;
 

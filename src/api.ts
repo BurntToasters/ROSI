@@ -69,9 +69,15 @@ export interface RosiRendererApi {
   importSettings: () => Promise<RosiIpcResult<{ imported: boolean }>>;
   getStats: () => Promise<RosiDownloadStats>;
   resetStats: () => Promise<RosiIpcResult<void>>;
-  getDownloadActivity: () => Promise<RosiIpcResult<RosiDownloadActivity[]>>;
-  clearDownloadActivity: () => Promise<RosiIpcResult<void>>;
-  onDownloadActivityUpdate: (callback: (activity: RosiDownloadActivity[]) => void) => () => void;
+  getDownloadActivity: () => Promise<
+    RosiIpcResult<import('./generated/ipc-types').DownloadActivitySnapshot>
+  >;
+  clearDownloadActivity: () => Promise<
+    RosiIpcResult<import('./generated/ipc-types').DownloadActivitySnapshot>
+  >;
+  onDownloadActivityUpdate: (
+    callback: (activity: import('./generated/ipc-types').DownloadActivitySnapshot) => void
+  ) => () => void;
   logError: (message: string) => void;
   setWindowTheme: (theme: 'light' | 'dark') => void;
   notifySettingsFlushed: (generation: number) => Promise<void>;

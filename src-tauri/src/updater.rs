@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
+use tokio::sync::oneshot;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 // Bundles carry yt-dlp and FFmpeg, so allow slow connections to finish.
@@ -39,9 +40,6 @@ const CHANNEL_NOT_SAVED: &str =
 const DEV_MODE_MESSAGE: &str = "Update checking is not available in development mode.";
 const MSSTORE_MESSAGE: &str =
     "Updates for the Microsoft Store version are managed through the Microsoft Store app.";
-/// The plugin cannot abort a transfer, so a cancelled one holds the engine until it ends.
-const DOWNLOAD_STOPPING_MESSAGE: &str =
-    "The previous update download is still stopping. Try again when it finishes.";
 const CHECK_BUSY_MESSAGE: &str = "Another update action is running. Check again when it finishes.";
 /// Ticket source for channel changes. Each call takes the next ticket on arrival.
 static CHANNEL_TICKETS: AtomicU64 = AtomicU64::new(0);
@@ -62,10 +60,11 @@ struct Candidate {
 struct ActiveDownload {
     candidate: u64,
     generation: u64,
-    cancelled: bool,
-    recheck_target: bool,
     started_at: Instant,
     last_emit: Option<Instant>,
+    /// Wakes the transfer worker, which drops its download future and so closes
+    /// the connection. Sent once, by a cancel or a channel change.
+    stop: oneshot::Sender<()>,
 }
 
 #[derive(Default)]
@@ -96,13 +95,13 @@ enum DownloadStart {
     Start {
         generation: u64,
         update: Box<Update>,
+        stopped: oneshot::Receiver<()>,
     },
 }
 
 enum CheckStart {
     Started(u64),
-    /// The engine is held: by a live download or install (`Busy`), or only by a
-    /// cancelled transfer (`Message`). The caller is told why.
+    /// The engine is held by a live download or install. The caller is told why.
     Refused(CheckRefusal),
 }
 
@@ -346,21 +345,24 @@ impl State {
         self.installed = None;
     }
 
-    /// True when the only thing holding the engine is a cancelled transfer that
-    /// has not ended yet.
-    fn only_stopping_download(&self) -> bool {
-        !self.installing && self.active.as_ref().is_some_and(|active| active.cancelled)
+    /// Stops the active transfer and releases the engine and its candidate at
+    /// once. The worker drops the transfer when it sees the stop; its report
+    /// carries a stale generation, so it changes nothing.
+    fn stop_active_download(&mut self) -> bool {
+        let Some(active) = self.active.take() else {
+            return false;
+        };
+        let _ = active.stop.send(());
+        self.downloads += 1;
+        if self.pending_sequence() == Some(active.candidate) {
+            self.release();
+        }
+        true
     }
 
     fn begin_check(&mut self, origin: CheckOrigin) -> CheckStart {
         self.checks += 1;
         self.check_origin = Some(origin);
-        if self.only_stopping_download() {
-            return CheckStart::Refused(CheckRefusal {
-                reason: CheckRefusalReason::Message,
-                message: DOWNLOAD_STOPPING_MESSAGE.into(),
-            });
-        }
         if self.busy() {
             return CheckStart::Refused(CheckRefusal {
                 reason: CheckRefusalReason::Busy,
@@ -508,13 +510,10 @@ impl State {
         if pending.sequence != candidate_id {
             return DownloadStart::Refused(DownloadOutcome::cancelled());
         }
-        if let Some(active) = self.active.as_ref() {
-            let message = if active.cancelled {
-                DOWNLOAD_STOPPING_MESSAGE
-            } else {
-                "A download is already in progress."
-            };
-            return DownloadStart::Refused(DownloadOutcome::error(message));
+        if self.active.is_some() {
+            return DownloadStart::Refused(DownloadOutcome::error(
+                "A download is already in progress.",
+            ));
         }
         if self.installing || self.installed == Some(pending.sequence) {
             return DownloadStart::Refused(DownloadOutcome::error(
@@ -526,17 +525,18 @@ impl State {
         self.checks += 1;
         self.downloads += 1;
         let generation = self.downloads;
+        let (stop, stopped) = oneshot::channel();
         self.active = Some(ActiveDownload {
             candidate: sequence,
             generation,
-            cancelled: false,
-            recheck_target: false,
             started_at: Instant::now(),
             last_emit: None,
+            stop,
         });
         DownloadStart::Start {
             generation,
             update: Box::new(update),
+            stopped,
         }
     }
 
@@ -574,27 +574,33 @@ impl State {
         } else {
             0.0
         };
+        // `total` stays 0 when the server sent no Content-Length; the renderer
+        // then shows received bytes and speed instead of a percentage.
         emit_progress(UpdaterProgressEvent {
             percent,
             bytes_per_second: transferred as f64 / elapsed,
             transferred,
-            total: if total > 0 { total } else { transferred },
+            total,
         });
     }
 
-    /// Decides the outcome of a download that finished, failed, or was cancelled.
+    /// Decides the outcome of a download that finished or failed. A transfer
+    /// stopped by a cancel or a channel change has already released the engine,
+    /// so its late report matches no active download and is dropped here.
     fn finish_download(
         &mut self,
         generation: u64,
         result: Result<Vec<u8>, String>,
         confirmed: Option<Result<Option<String>, String>>,
     ) -> DownloadOutcome {
-        let Some(active) = self.active.take() else {
+        let Some(active) = self
+            .active
+            .take_if(|active| active.generation == generation)
+        else {
             return DownloadOutcome::cancelled();
         };
         let sequence = active.candidate;
-        let current =
-            generation == active.generation && self.download_is_current(generation, sequence);
+        let current = self.download_is_current(generation, sequence);
         let mut recheck = false;
         let outcome = match result {
             Err(message) => {
@@ -640,29 +646,23 @@ impl State {
                 _ => DownloadOutcome::cancelled(),
             },
         };
-        // The finally block: a download that was cancelled or saw a target change
-        // releases its candidate; a recheck starts once nothing else runs.
-        if self.pending_sequence() == Some(sequence)
-            && (active.cancelled || active.recheck_target || recheck)
-        {
-            self.release();
-        }
-        if (recheck || active.recheck_target) && !self.installing {
-            spawn_check();
+        // The finally block: a download that saw a target change releases its
+        // candidate; a recheck starts once nothing else runs.
+        if recheck {
+            if self.pending_sequence() == Some(sequence) {
+                self.release();
+            }
+            if !self.installing {
+                spawn_check();
+            }
         }
         outcome
     }
 
     fn cancel_download(&mut self) {
-        let Some(active) = self.active.as_mut() else {
-            return;
-        };
-        if active.cancelled {
+        if !self.stop_active_download() {
             return;
         }
-        // The plugin cannot abort a transfer; its result is discarded instead.
-        active.cancelled = true;
-        self.downloads += 1;
         self.checks += 1;
         emit_status(UpdaterStatusEvent::Cancelled);
     }
@@ -684,16 +684,11 @@ impl State {
             }
             return;
         }
-        if let Some(active) = self.active.as_mut() {
-            active.recheck_target = true;
-            if !active.cancelled {
-                active.cancelled = true;
-                self.downloads += 1;
-                emit_status(UpdaterStatusEvent::Cancelled);
-            }
-            return;
-        }
-        if self.pending.is_some() {
+        // A transfer for the old channel stops at once, as a cancel stops it, and
+        // the check for the new channel starts without waiting for it.
+        if self.stop_active_download() {
+            emit_status(UpdaterStatusEvent::Cancelled);
+        } else if self.pending.is_some() {
             self.release();
         }
         spawn_check();
@@ -1087,15 +1082,19 @@ fn download_flow(candidate_id: u64) -> DownloadOutcome {
         candidate_id,
         reply,
     });
-    let (generation, mut update) = match start {
+    let (generation, mut update, stopped) = match start {
         None => return DownloadOutcome::error("The update engine is not running."),
         Some(DownloadStart::Refused(outcome)) => return outcome,
-        Some(DownloadStart::Start { generation, update }) => (generation, update),
+        Some(DownloadStart::Start {
+            generation,
+            update,
+            stopped,
+        }) => (generation, update, stopped),
     };
     update.timeout = Some(download_timeout());
     let mut transferred: u64 = 0;
     let mut total: u64 = 0;
-    let result = tauri::async_runtime::block_on(update.download(
+    let transfer = update.download(
         |chunk, content_length| {
             transferred += chunk as u64;
             total = content_length.unwrap_or(0);
@@ -1106,8 +1105,18 @@ fn download_flow(candidate_id: u64) -> DownloadOutcome {
             });
         },
         || {},
-    ))
-    .map_err(|error| error.to_string());
+    );
+    // A stop drops the transfer future, which closes its connection. The state
+    // thread released the engine when it sent the stop, so nothing is reported.
+    let outcome = tauri::async_runtime::block_on(async {
+        tokio::select! {
+            finished = transfer => Some(finished.map_err(|error| error.to_string())),
+            _ = stopped => None,
+        }
+    });
+    let Some(result) = outcome else {
+        return DownloadOutcome::cancelled();
+    };
     let confirmed = result.is_ok().then(|| resolve_target(&app));
     request(|reply| Command::FinishDownload {
         generation,

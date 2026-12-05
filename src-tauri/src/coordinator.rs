@@ -372,17 +372,21 @@ fn evaluate_start(queue: &mut QueueState, timed_out: bool) -> Option<IpcResult<S
     Some(ipc::ok(Started { started: true }))
 }
 
+/// URLs held by a pending or downloading row. Add and retry both refuse these.
+fn nonterminal_url_set(items: &[QueueItem]) -> HashSet<String> {
+    items
+        .iter()
+        .filter(|item| matches!(item.status, QueueStatus::Pending | QueueStatus::Downloading))
+        .map(|item| item.url.clone())
+        .collect()
+}
+
 fn admit(
     queue: &mut QueueState,
     pending: Vec<QueueItem>,
     mut skipped: usize,
 ) -> IpcResult<AddResult> {
-    let nonterminal: HashSet<String> = queue
-        .items
-        .iter()
-        .filter(|item| matches!(item.status, QueueStatus::Pending | QueueStatus::Downloading))
-        .map(|item| item.url.clone())
-        .collect();
+    let nonterminal = nonterminal_url_set(&queue.items);
     let mut batch = HashSet::new();
     let mut accepted = Vec::with_capacity(pending.len());
     for item in pending {
@@ -439,15 +443,24 @@ fn remove(queue: &mut QueueState, id: &str) -> IpcResult<()> {
 }
 
 fn retry(queue: &mut QueueState, id: &str) -> IpcResult<()> {
-    let Some(item) = queue.items.iter_mut().find(|item| item.id == id) else {
+    let Some(index) = queue.items.iter().position(|item| item.id == id) else {
         return ipc::err(NOT_AVAILABLE, "Queue item not found.");
     };
-    if item.status != QueueStatus::Failed && item.status != QueueStatus::Cancelled {
+    let row = &queue.items[index];
+    if row.status != QueueStatus::Failed && row.status != QueueStatus::Cancelled {
         return ipc::err(
             VALIDATION_ERROR,
             "Only failed or cancelled queue items can be retried.",
         );
     }
+    // A retry makes the row pending, so it is held to the same URL rule as Add.
+    if nonterminal_url_set(&queue.items).contains(&row.url) {
+        return ipc::err(
+            VALIDATION_ERROR,
+            "This link is already queued. Remove the other entry to retry this one.",
+        );
+    }
+    let item = &mut queue.items[index];
     queue::clear_attempt(item);
     item.status = QueueStatus::Pending;
     commit(queue);
