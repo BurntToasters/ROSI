@@ -1,8 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { readdirSync } from "node:fs";
+import { rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
+import { resolveWindowsSigningArtifacts } from "./windows-signing-artifacts.js";
+import {
+  resolveCargoTargetDirectory,
+  storeBuildIdentityPath,
+  writeStoreBuildIdentity,
+} from "./store-build-identity.js";
 
 const rawArgs = process.argv.slice(2);
 // `--msstore` bakes the Microsoft Store distribution channel into both the
@@ -46,13 +52,6 @@ const target = valueAfter("--target");
 if (!target.includes("windows"))
   throw new Error("A Windows --target is required.");
 const root = fileURLToPath(new URL("..", import.meta.url));
-const targetReleaseDir = path.join(
-  root,
-  "src-tauri",
-  "target",
-  target,
-  "release",
-);
 const signScript = fileURLToPath(
   new URL("./windows-artifact-sign.ps1", import.meta.url),
 );
@@ -82,26 +81,47 @@ if (msStore) {
 } else {
   delete buildEnv.ROSI_DISTRIBUTION_CHANNEL;
 }
+const cargoTargetDirectory = resolveCargoTargetDirectory(root, buildEnv);
+const targetReleaseDir = path.join(cargoTargetDirectory, target, "release");
+let storeCargoOutput = null;
 
 const tauriCli = fileURLToPath(
   new URL("../node_modules/@tauri-apps/cli/tauri.js", import.meta.url),
 );
-execFileSync(process.execPath, [tauriCli, "build", ...args, "--", "--locked"], {
-  stdio: "inherit",
-  env: buildEnv,
-});
+if (msStore) {
+  const identityFile = storeBuildIdentityPath(
+    path.join(targetReleaseDir, "rosi.exe"),
+  );
+  rmSync(identityFile, { force: true });
+  const cargoOutput = execFileSync(
+    process.execPath,
+    [
+      tauriCli,
+      "build",
+      ...args,
+      "--",
+      "--locked",
+      "--message-format=json-render-diagnostics",
+    ],
+    {
+      cwd: root,
+      encoding: "utf8",
+      stdio: ["inherit", "pipe", "inherit"],
+      maxBuffer: 32 * 1024 * 1024,
+      env: buildEnv,
+    },
+  );
+  process.stdout.write(cargoOutput);
+  storeCargoOutput = cargoOutput;
+} else {
+  execFileSync(
+    process.execPath,
+    [tauriCli, "build", ...args, "--", "--locked"],
+    { cwd: root, stdio: "inherit", env: buildEnv },
+  );
+}
 if (!skipWindowsCodeSigning) {
-  const runtimeExecutables = readdirSync(targetReleaseDir, {
-    withFileTypes: true,
-  })
-    .filter(
-      (entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".exe"),
-    )
-    .map((entry) => path.join(targetReleaseDir, entry.name));
-  if (!runtimeExecutables.length)
-    throw new Error(
-      `No final Windows runtime executables found under ${targetReleaseDir}`,
-    );
+  const runtimeExecutables = resolveWindowsSigningArtifacts(targetReleaseDir);
   for (const executable of runtimeExecutables) {
     console.log(
       `[tauri-windows-build] Finalizing Authenticode signature: ${executable}`,
@@ -123,5 +143,15 @@ if (!skipWindowsCodeSigning) {
       targetReleaseDir,
     ],
     { stdio: "inherit", env: process.env },
+  );
+}
+if (msStore) {
+  const { identity, file } = writeStoreBuildIdentity({
+    stdout: storeCargoOutput,
+    rustTarget: target,
+    channel: "msstore",
+  });
+  console.log(
+    `[tauri-windows-build] Store build identity recorded after signing: ${identity.sha256} (${identity.executable}, ${file})`,
   );
 }

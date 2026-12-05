@@ -540,10 +540,34 @@ export function assertDraftReleaseShape({
       `Release tag ${tag} resolves to commit ${tagCommit}, not HEAD ${headCommit}.`,
     );
   }
-  const present = new Set(assetNames);
-  const missing = requiredDraftAssetNames({ requireLinuxAarch64 }).filter(
-    (name) => !present.has(name),
+  const duplicates = assetNames.filter(
+    (name, index) => assetNames.indexOf(name) !== index,
   );
+  if (duplicates.length > 0) {
+    throw new Error(
+      `Draft ${tag} contains duplicate asset name(s): ${[...new Set(duplicates)].join(", ")}.`,
+    );
+  }
+  const baseNames = new Set(requiredDraftAssetNames());
+  const optionalLinuxAarch64Names = requiredDraftAssetNames({
+    requireLinuxAarch64: true,
+  }).filter((name) => !baseNames.has(name));
+  const hasOptionalLinuxAarch64 = assetNames.some((name) =>
+    optionalLinuxAarch64Names.includes(name),
+  );
+  const includeLinuxAarch64 = requireLinuxAarch64 || hasOptionalLinuxAarch64;
+  const expectedNames = requiredDraftAssetNames({
+    requireLinuxAarch64: includeLinuxAarch64,
+  });
+  const expected = new Set(expectedNames);
+  const unmanaged = assetNames.filter((name) => !expected.has(name));
+  if (unmanaged.length > 0) {
+    throw new Error(
+      `Draft ${tag} contains unmanaged assets without a verification rule: ${unmanaged.join(", ")}.`,
+    );
+  }
+  const present = new Set(assetNames);
+  const missing = expectedNames.filter((name) => !present.has(name));
   if (missing.length > 0) {
     throw new Error(
       `Draft ${tag} is missing required assets: ${missing.join(", ")}.`,
@@ -557,7 +581,7 @@ export function assertDraftReleaseShape({
       `Draft ${tag} contains retired DEB/RPM assets: ${retired.join(", ")}.`,
     );
   }
-  return { tag, missing };
+  return { tag, missing, requireLinuxAarch64: includeLinuxAarch64 };
 }
 
 export function selectDraftRelease(releases, tag) {
@@ -1074,9 +1098,7 @@ async function main() {
   const tag = `v${version}`;
   const repoOwner = process.env.GH_REPO_OWNER || "BurntToasters";
   const repoName = process.env.GH_REPO_NAME || "ROSI";
-  const requireLinuxAarch64 = isExplicitTruthy(
-    process.env.REQUIRE_LINUX_AARCH64,
-  );
+  let requireLinuxAarch64 = isExplicitTruthy(process.env.REQUIRE_LINUX_AARCH64);
   assertGitHubCliAuthenticated();
   const headCommit = currentHeadCommit();
   const release = await loadDraftRelease(repoOwner, repoName, tag);
@@ -1096,6 +1118,13 @@ async function main() {
   );
   const snapshot = buildDraftAssetSnapshot(release.id, listedAssets);
   const assets = listedAssets.map((asset) => asset?.name).filter(Boolean);
+  if (!requireLinuxAarch64) {
+    const baseNames = new Set(requiredDraftAssetNames());
+    const optionalNames = requiredDraftAssetNames({
+      requireLinuxAarch64: true,
+    }).filter((name) => !baseNames.has(name));
+    requireLinuxAarch64 = assets.some((name) => optionalNames.includes(name));
+  }
   assertDraftReleaseShape({
     release,
     assetNames: assets,

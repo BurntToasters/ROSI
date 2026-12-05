@@ -147,6 +147,18 @@ export function initSettingsSections() {
     document.querySelectorAll<HTMLElement>('.settings-section-header')
   ).filter((header) => header instanceof HTMLElement);
 
+  const visibleSettingsHeaders = () =>
+    settingsHeaders.filter((header) => {
+      const section = header.closest('.settings-section');
+      return (
+        section instanceof HTMLElement &&
+        !section.hidden &&
+        !section.classList.contains('search-hidden') &&
+        getComputedStyle(section).display !== 'none' &&
+        getComputedStyle(header).visibility !== 'hidden'
+      );
+    });
+
   settingsHeaders.forEach((header, index) => {
     const section = header.closest('.settings-section');
     if (!(section instanceof HTMLElement)) return;
@@ -188,23 +200,27 @@ export function initSettingsSections() {
         return;
       }
 
-      const currentIndex = settingsHeaders.indexOf(header);
-      if (currentIndex === -1) return;
+      const visibleHeaders = visibleSettingsHeaders();
+      if (visibleHeaders.length === 0) return;
+      const currentIndex = visibleHeaders.indexOf(header);
 
       if (e.key === 'ArrowDown') {
         e.preventDefault();
-        const nextIndex = (currentIndex + 1) % settingsHeaders.length;
-        settingsHeaders[nextIndex]?.focus();
+        const nextIndex = currentIndex < 0 ? 0 : (currentIndex + 1) % visibleHeaders.length;
+        visibleHeaders[nextIndex]?.focus();
       } else if (e.key === 'ArrowUp') {
         e.preventDefault();
-        const nextIndex = (currentIndex - 1 + settingsHeaders.length) % settingsHeaders.length;
-        settingsHeaders[nextIndex]?.focus();
+        const nextIndex =
+          currentIndex < 0
+            ? visibleHeaders.length - 1
+            : (currentIndex - 1 + visibleHeaders.length) % visibleHeaders.length;
+        visibleHeaders[nextIndex]?.focus();
       } else if (e.key === 'Home') {
         e.preventDefault();
-        settingsHeaders[0]?.focus();
+        visibleHeaders[0]?.focus();
       } else if (e.key === 'End') {
         e.preventDefault();
-        settingsHeaders[settingsHeaders.length - 1]?.focus();
+        visibleHeaders[visibleHeaders.length - 1]?.focus();
       }
     });
   });

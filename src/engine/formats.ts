@@ -11,6 +11,11 @@ export let fetchFormatsAbort: (() => void) | null = null;
 export let formatRequestGeneration = 0;
 export let formatRequestUrl: string | null = null;
 
+const discoveredFormatsById = new Map<string, RosiFormatEntry>();
+const constraintListeners = new WeakSet<HTMLSelectElement>();
+let discoveredFormatUrl: string | null = null;
+const INCLUDED_AUDIO_MESSAGE = 'Audio is included in the selected video format';
+
 /**
  * The browser-cookie choice the next download would use. Rust resolves it from
  * the same preset the download sends (the selected preset id), so listings and
@@ -58,6 +63,46 @@ function appendFormatOption(select: HTMLSelectElement | null, format: RosiFormat
   select.appendChild(option);
 }
 
+/** Keep the custom audio picker consistent with the selected video stream. */
+export function syncFormatSelectionConstraints() {
+  const videoSelect = document.getElementById('videoFormat') as HTMLSelectElement | null;
+  const audioSelect = document.getElementById('audioFormat') as HTMLSelectElement | null;
+  if (!videoSelect || !audioSelect) return;
+
+  const currentUrl = (document.getElementById('url') as HTMLInputElement | null)?.value.trim();
+  const format =
+    currentUrl === discoveredFormatUrl ? discoveredFormatsById.get(videoSelect.value) : undefined;
+  const videoContainsAudio = format?.streamKind === 'audioVideo';
+  const hasAudioFormats =
+    currentUrl === discoveredFormatUrl &&
+    [...discoveredFormatsById.values()].some((entry) => entry.streamKind === 'audio');
+  const placeholder = audioSelect.options[0];
+  if (placeholder?.value === '') {
+    if (videoContainsAudio) {
+      placeholder.textContent = INCLUDED_AUDIO_MESSAGE;
+    } else if (
+      currentUrl === discoveredFormatUrl &&
+      discoveredFormatUrl !== null &&
+      !hasAudioFormats
+    ) {
+      placeholder.textContent = 'No audio formats found';
+    } else if (
+      [...audioSelect.options].some((option) => option.value) ||
+      placeholder.textContent === INCLUDED_AUDIO_MESSAGE
+    ) {
+      placeholder.textContent = 'Select Audio Format';
+    }
+  }
+  if (videoContainsAudio) audioSelect.value = '';
+  audioSelect.disabled = videoContainsAudio;
+}
+
+function watchVideoFormatSelection(select: HTMLSelectElement | null) {
+  if (!select || constraintListeners.has(select)) return;
+  select.addEventListener('change', syncFormatSelectionConstraints);
+  constraintListeners.add(select);
+}
+
 export function clearAdvancedFormatSelections() {
   setSelectMessage(
     document.getElementById('videoFormat') as HTMLSelectElement | null,
@@ -68,6 +113,7 @@ export function clearAdvancedFormatSelections() {
     'Select Audio Format'
   );
   formatState.formatSelectionsUrl = null;
+  syncFormatSelectionConstraints();
 }
 
 export function invalidateFormatRequest() {
@@ -108,6 +154,10 @@ export async function fetchFormats() {
     const requestGeneration = ++formatRequestGeneration;
     formatRequestUrl = videoUrl;
     formatState.formatSelectionsUrl = null;
+    discoveredFormatsById.clear();
+    discoveredFormatUrl = null;
+    watchVideoFormatSelection(videoSelect);
+    if (audioSelect) audioSelect.disabled = false;
     const isCurrentRequest = () =>
       requestGeneration === formatRequestGeneration && formatRequestUrl === videoUrl;
     let wasCancelled = false;
@@ -159,6 +209,8 @@ export async function fetchFormats() {
 
       const formats = formatResult.data.formats;
       if (!Array.isArray(formats)) throw new Error('Format metadata did not contain a list.');
+      formats.forEach((format) => discoveredFormatsById.set(format.formatId, format));
+      discoveredFormatUrl = videoUrl;
       const videoFormats = formats.filter((format) => format.streamKind !== 'audio');
       const audioFormats = formats.filter((format) => format.streamKind === 'audio');
       setSelectMessage(videoSelect, 'Select Video Format');
@@ -168,6 +220,7 @@ export async function fetchFormats() {
       if (videoFormats.length === 0) setSelectMessage(videoSelect, 'No video formats found');
       if (audioFormats.length === 0) setSelectMessage(audioSelect, 'No audio formats found');
       formatState.formatSelectionsUrl = formats.length > 0 ? videoUrl : null;
+      syncFormatSelectionConstraints();
     } catch (e) {
       if (!isCurrentRequest()) return;
       const errorMessage = typeof e === 'string' ? e : (e as Error)?.message || 'Unknown error';

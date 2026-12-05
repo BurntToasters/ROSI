@@ -6,6 +6,7 @@ import path from "path";
 import { execFileSync, spawnSync } from "child_process";
 import { fileURLToPath, pathToFileURL } from "url";
 import { isDeepStrictEqual } from "util";
+import { macosRuntimeEntitlementPlan } from "./macos-entitlements.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -302,11 +303,22 @@ export function verifyAppBundle(
   const hostEntitlements = readEntitlementsTemplate(
     path.join(repositoryRoot, "src-tauri", "entitlements.plist"),
   );
-  verifySignedEntitlements(appPath, hostEntitlements);
-  // Tauri signs externalBin sidecars with the app's entitlements; the
-  // PyInstaller yt-dlp runtime needs disable-library-validation to load.
+  const ytDlpEntitlements = readEntitlementsTemplate(
+    path.join(repositoryRoot, "src-tauri", "entitlements.sidecar.plist"),
+  );
+  const expectedEntitlements = new Map(
+    macosRuntimeEntitlementPlan({
+      host: hostEntitlements,
+      ytDlp: ytDlpEntitlements,
+    }).map(({ name, entitlements }) => [name, entitlements]),
+  );
+  verifySignedEntitlements(hostBinary, expectedEntitlements.get("rosi"));
+  verifySignedEntitlements(appPath, expectedEntitlements.get("rosi"));
   for (const { filePath } of sidecars) {
-    verifySignedEntitlements(filePath, hostEntitlements);
+    verifySignedEntitlements(
+      filePath,
+      expectedEntitlements.get(path.basename(filePath)),
+    );
     const sidecarTeam = verifyDeveloperIdSignature(
       filePath,
       `${path.basename(filePath)} sidecar`,

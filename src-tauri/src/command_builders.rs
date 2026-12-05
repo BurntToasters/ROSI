@@ -12,6 +12,9 @@ pub struct SourceCodecs {
     pub subtitles: Vec<String>,
     pub has_attached_pictures: bool,
     pub duration_seconds: Option<f64>,
+    pub video_stream_count: usize,
+    pub audio_stream_count: usize,
+    pub other_stream_count: usize,
 }
 
 fn codec_after(stderr: &str, marker: &str, exclude_attached_pictures: bool) -> Option<String> {
@@ -36,15 +39,19 @@ fn codec_after(stderr: &str, marker: &str, exclude_attached_pictures: bool) -> O
 }
 
 pub fn parse_codecs(stderr: &str) -> SourceCodecs {
+    let streams = stderr
+        .lines()
+        .filter(|line| line.contains("Stream #"))
+        .collect::<Vec<_>>();
     SourceCodecs {
         video: codec_after(stderr, ": Video: ", true),
         has_attached_pictures: stderr
             .lines()
             .any(|line| line.contains("Stream #") && line.contains("(attached pic)")),
         audio: codec_after(stderr, ": Audio: ", false),
-        subtitles: stderr
-            .lines()
-            .filter(|line| line.contains("Stream #"))
+        subtitles: streams
+            .iter()
+            .copied()
             .filter_map(|line| line.split_once(": Subtitle: ").map(|(_, codec)| codec))
             .filter_map(|codec| {
                 let codec = codec
@@ -55,6 +62,22 @@ pub fn parse_codecs(stderr: &str) -> SourceCodecs {
             })
             .collect(),
         duration_seconds: crate::progress::parse_ffmpeg_duration(stderr),
+        video_stream_count: streams
+            .iter()
+            .filter(|line| line.contains(": Video: ") && !line.contains("(attached pic)"))
+            .count(),
+        audio_stream_count: streams
+            .iter()
+            .filter(|line| line.contains(": Audio: "))
+            .count(),
+        other_stream_count: streams
+            .iter()
+            .filter(|line| {
+                !line.contains(": Video: ")
+                    && !line.contains(": Audio: ")
+                    && !line.contains(": Subtitle: ")
+            })
+            .count(),
     }
 }
 
@@ -96,8 +119,12 @@ pub fn target_subtitle_codec(target_format: &str, source: &SourceCodecs) -> Opti
 /// Conversion currently maps primary media and supported captions, not artwork.
 /// Keep a recoverable original whenever any source content would be omitted.
 pub fn must_preserve_original(target: &str, source: &SourceCodecs, probe_complete: bool) -> bool {
+    let audio_only = matches!(target.to_ascii_lowercase().as_str(), "mp3" | "m4a");
     !probe_complete
         || source.has_attached_pictures
+        || source.audio_stream_count > 1
+        || (!audio_only && source.video_stream_count > 1)
+        || source.other_stream_count > 0
         || (!source.subtitles.is_empty() && target_subtitle_codec(target, source).is_none())
 }
 
@@ -134,17 +161,14 @@ fn is_runnable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
 }
 
@@ -207,8 +231,19 @@ const OUTPUT_TEMPLATE: &str = "%(title).150B [%(id)s].%(ext)s";
 
 const SAFE_FORMAT_PROTOCOLS: &str = "^(https?|m3u8|m3u8_native|http_dash_segments)$";
 
+pub(crate) fn is_safe_format_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol,
+        "http" | "https" | "m3u8" | "m3u8_native" | "http_dash_segments"
+    )
+}
+
 fn protocol_guarded_format(format: &str) -> String {
     format!("{format}[protocol~='{SAFE_FORMAT_PROTOCOLS}']")
+}
+
+fn protocol_guarded_video_only_format(format: &str) -> String {
+    format!("{format}[acodec=none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
 }
 
 fn default_video_format(best_quality: bool) -> String {
@@ -217,8 +252,10 @@ fn default_video_format(best_quality: bool) -> String {
             "bestvideo[protocol~='{SAFE_FORMAT_PROTOCOLS}']+bestaudio[protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[protocol~='{SAFE_FORMAT_PROTOCOLS}']"
         )
     } else {
+        // Keep the existing combined MP4/WebM/general order, then merge a
+        // separate supported pair for sources without a combined rendition.
         format!(
-            "best[ext=mp4][protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[ext=webm][protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[protocol~='{SAFE_FORMAT_PROTOCOLS}']"
+            "best[ext=mp4][protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[ext=webm][protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[protocol~='{SAFE_FORMAT_PROTOCOLS}']/bestvideo[protocol~='{SAFE_FORMAT_PROTOCOLS}']+bestaudio[protocol~='{SAFE_FORMAT_PROTOCOLS}']"
         )
     }
 }
@@ -467,7 +504,7 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         (Some(video), Some(audio)) => {
             args[format_index + 1] = format!(
                 "{}+{}",
-                protocol_guarded_format(video),
+                protocol_guarded_video_only_format(video),
                 protocol_guarded_format(audio)
             );
             status.push(format!("📹 Using formats: video={video}, audio={audio}"));

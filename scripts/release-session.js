@@ -4,6 +4,10 @@ import path from "path";
 import { execFileSync } from "child_process";
 import { fileURLToPath, pathToFileURL } from "url";
 import {
+  npmInstallIdentityProblems,
+  readNpmInstallIdentity,
+} from "./npm-install-identity.js";
+import {
   discoverV5Fixes,
   e2eRunPlan,
   SCREENSHOT_SCENARIO_NAMES,
@@ -229,6 +233,29 @@ export function verifyFullE2eEvidence(proof, root, identity) {
   }
   const cargoConfigProblem = localCargoConfigProblem(report, root);
   if (cargoConfigProblem) throw new Error(cargoConfigProblem);
+  let installedNpmIdentity;
+  try {
+    installedNpmIdentity = readNpmInstallIdentity(root);
+  } catch (error) {
+    throw new Error(
+      `Installed npm package identity is missing or unreadable: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  const npmProblems = npmInstallIdentityProblems(installedNpmIdentity);
+  if (
+    npmProblems.length > 0 ||
+    JSON.stringify(report.npmInstallIdentity) !==
+      JSON.stringify(installedNpmIdentity) ||
+    JSON.stringify(report.npmInstallIdentityAtEnd) !==
+      JSON.stringify(installedNpmIdentity)
+  ) {
+    const details = npmProblems.length
+      ? npmProblems.join("; ")
+      : "the E2E report does not match the currently installed package versions";
+    throw new Error(
+      `Full E2E evidence has a different or stale installed npm package identity: ${details}. Rerun the quality gate after a clean npm ci.`,
+    );
+  }
   // The same full-suite inventory the gate builds: the manifest scenarios plus
   // one scenario per discovered v5-fixes area.
   const expectedScenarios = fullSuiteExpectedScenarios(root);

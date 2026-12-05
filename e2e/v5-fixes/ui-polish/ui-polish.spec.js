@@ -610,9 +610,8 @@ describe("ROSI full-app UI polish", () => {
       return { restored };
     }));
 
-  // Real Tab presses through the WebDriver key path. Focus must stay inside the
-  // prompt on every press. If the presses never move focus, the trap is not
-  // proven in this pass, and the row says so rather than passing.
+  // Native W3C keyboard actions. A synthetic KeyboardEvent does not exercise
+  // the browser's default Tab traversal, so it cannot prove the focus trap.
   it("keeps Tab focus inside the reset prompt", async () =>
     scenario("keyboard-reset-tab-trap", async () => {
       await setSidebarOpen(true);
@@ -625,10 +624,22 @@ describe("ROSI full-app UI polish", () => {
       await pressEnterOnFocusedControl();
       await waitForModal(true);
       await waitForModalFocus();
+      await browser.execute(() => {
+        window.__nativeTabEvidence = [];
+        document.addEventListener(
+          "keydown",
+          (event) => {
+            if (event.key === "Tab") {
+              window.__nativeTabEvidence.push({ trusted: event.isTrusted });
+            }
+          },
+          { capture: true },
+        );
+      });
       const focusStops = [];
       try {
         for (let press = 0; press < 6; press += 1) {
-          await browser.keys("Tab");
+          await browser.action("key").down("Tab").up("Tab").perform();
           // waitForModal fails the check if Tab dismissed the prompt.
           await waitForModal(true);
           const stop = await browser.execute(() => {
@@ -650,14 +661,22 @@ describe("ROSI full-app UI polish", () => {
         await waitForModal(false);
       }
       const distinctStops = new Set(focusStops).size;
-      if (distinctStops < 2) {
+      const trustedTabEvents = await browser.execute(
+        () => window.__nativeTabEvidence ?? [],
+      );
+      if (
+        distinctStops < 2 ||
+        trustedTabEvents.length < 6 ||
+        trustedTabEvents.some((event) => !event.trusted)
+      ) {
         return {
           notProven:
-            "Six Tab presses through WebDriver left focus on one control, so the keys did not move focus in this pass. The trap was not proven, and it is not claimed to hold.",
+            "W3C keyboard actions did not produce six trusted Tab events across two distinct focus stops. The native trap was not proven, and it is not claimed to hold.",
           focusStops,
+          trustedTabEvents,
         };
       }
-      return { focusStops, distinctStops };
+      return { focusStops, distinctStops, trustedTabEvents };
     }));
 
   it("shows no save message until a real edit saves, then clears it", async () =>

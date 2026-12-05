@@ -11,6 +11,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TARGETS as SIDECAR_TARGETS } from "./prepare-sidecars.js";
+import {
+  assertStoreBuildIdentity,
+  readStoreBuildIdentity,
+  resolveCargoTargetDirectory,
+} from "./store-build-identity.js";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const srcTauriDir = path.join(root, "src-tauri");
@@ -347,33 +352,9 @@ export function compiledDistributionChannel(depInfo) {
  * The newest rosi dep-info under target/<triple>/release/deps that records the
  * channel is the most recent compile of the crate. Throws otherwise.
  */
-export function assertStoreChannelBuild({
-  exe,
-  rustTarget,
-  tauriDir = srcTauriDir,
-}) {
-  const depsDir = path.join(tauriDir, "target", rustTarget, "release", "deps");
-  const names = fs.existsSync(depsDir) ? fs.readdirSync(depsDir) : [];
-  let newest = null;
-  for (const name of names) {
-    if (!/^rosi-[0-9a-f]+\.d$/.test(name)) continue;
-    const file = path.join(depsDir, name);
-    const channel = compiledDistributionChannel(fs.readFileSync(file, "utf8"));
-    if (channel === null) continue;
-    const mtime = fs.statSync(file).mtimeMs;
-    if (!newest || mtime > newest.mtime) newest = { mtime, channel };
-  }
-  if (!newest) {
-    throw new Error(
-      `${path.basename(exe)}: no rustc dep-info in ${depsDir} records ROSI_DISTRIBUTION_CHANNEL, so the build channel cannot be confirmed. Run npm run build:msstore:win first.`,
-    );
-  }
-  if (newest.channel !== "msstore") {
-    throw new Error(
-      `${path.basename(exe)} was compiled with ROSI_DISTRIBUTION_CHANNEL=${newest.channel || "(unset)"}, not msstore. Rebuild with npm run build:msstore:win first.`,
-    );
-  }
-  return newest.channel;
+export function assertStoreChannelBuild({ exe, rustTarget }) {
+  const identity = readStoreBuildIdentity(exe);
+  return assertStoreBuildIdentity({ identity, exe, rustTarget }).channel;
 }
 
 // Maps tauri.conf.json bundle.resources (source relative to src-tauri, dest
@@ -522,6 +503,7 @@ export function main(argv = process.argv.slice(2), env = process.env) {
   const makeappx = locateMakeappx();
   const exeName = `${cargoPackageName(fs.readFileSync(CARGO_TOML, "utf8"))}.exe`;
   const template = fs.readFileSync(MANIFEST_TEMPLATE, "utf8");
+  const cargoTargetDirectory = resolveCargoTargetDirectory(root, process.env);
   const sidecarManifest = readSidecarManifest();
   const sourceChecksums = {
     ffmpeg: readJson(FFMPEG_CHECKSUMS),
@@ -536,13 +518,7 @@ export function main(argv = process.argv.slice(2), env = process.env) {
   // Plan every architecture before touching msstore/, so bad inputs leave no output.
   const jobs = (arch ? [arch] : Object.keys(ARCHES)).map((name) => {
     const { msixArch, rustTarget } = ARCHES[name];
-    const exe = path.join(
-      srcTauriDir,
-      "target",
-      rustTarget,
-      "release",
-      exeName,
-    );
+    const exe = path.join(cargoTargetDirectory, rustTarget, "release", exeName);
     if (!fs.existsSync(exe)) {
       throw new Error(
         `Built exe not found: ${exe}. Run npm run build:msstore:win:${name} first.`,

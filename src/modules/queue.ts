@@ -413,7 +413,7 @@ export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: Q
         'queue-item-copy',
         item,
         () => copyDiagnostics(item),
-        `Copy diagnostics for ${hostname}`
+        `Copy Details for ${hostname}`
       );
       actions.append(retry, copy);
     } else if (item.status === 'completed' && item.outputPath && openFileLocation) {

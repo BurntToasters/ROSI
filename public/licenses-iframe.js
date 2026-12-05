@@ -67,6 +67,28 @@
     container.appendChild(errorP);
   }
 
+  function renderFfmpegSummary(summary) {
+    var target = document.getElementById('ffmpeg-notice-summary');
+    if (!target) return;
+    if (!summary || !Array.isArray(summary.linked) || !Array.isArray(summary.notLinked)) {
+      throw new Error('FFmpeg component summary is missing from bundled-licenses.json');
+    }
+    var details = document.createElement('details');
+    var heading = document.createElement('summary');
+    heading.textContent = 'Component summary from the bundled FFmpeg notice';
+    details.appendChild(heading);
+    var linked = document.createElement('p');
+    linked.textContent = 'Linked components: ' + summary.linked.map(function (component) {
+      return component.name;
+    }).join(', ');
+    details.appendChild(linked);
+    var notLinked = document.createElement('p');
+    notLinked.textContent = 'Built by the builder but not linked: ' + summary.notLinked.join(', ');
+    details.appendChild(notLinked);
+    target.textContent = '';
+    target.appendChild(details);
+  }
+
   function renderPackageGroups(container, licenses, displayName) {
     var groups = {};
     var names = Object.keys(licenses);
@@ -163,7 +185,7 @@
                 return response.text();
               })
               .then(function (text) {
-                return { label: notice.label, text: text };
+                return { label: notice.label, text: text, ffmpegSummary: notice.ffmpegSummary };
               });
           })
         );
@@ -171,6 +193,9 @@
       .then(function (entries) {
         container.textContent = '';
         for (var i = 0; i < entries.length; i += 1) {
+          if (entries[i].label === 'FFmpeg notice') {
+            renderFfmpegSummary(entries[i].ffmpegSummary);
+          }
           var details = document.createElement('details');
           var summary = document.createElement('summary');
           summary.textContent = entries[i].label;

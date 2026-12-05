@@ -84,6 +84,10 @@ export function initPresets() {
           ? (presets[existingIndex] as RosiDownloadPreset).id
           : createPresetId(name);
       const preset = buildPresetFromCurrentSettings(id, name);
+      if (!preset) {
+        setPresetStatus('Fix the playlist range before saving this preset.');
+        return;
+      }
       const nextPresets = [...presets];
       if (existingIndex >= 0) {
         nextPresets[existingIndex] = preset;

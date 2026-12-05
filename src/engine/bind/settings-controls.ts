@@ -8,19 +8,25 @@ import {
 import type { EffectiveOptionsReadiness } from '../messages';
 import { showModal } from '../overlays';
 import { isPlaylistScopeVisible, readPlaylistSelectionSilently } from '../playlist';
-import { buildRequestOverrides, readAdvancedFormatSelections } from '../presets';
+import {
+  buildRequestOverrides,
+  currentRequestProfile,
+  currentRequestRequiresFormatSelection,
+  readAdvancedFormatSelections,
+} from '../presets';
 import { formatBytes, formatRelativeTime } from '../progress';
 import { refs } from '../refs';
 import { flushBeforeRestart, persistSettings, settingsStore } from '../settings-store';
 import { applyDownloadProfile, bindExternalLink, updateUIFromSettings } from '../settings-view';
 import { applyFlatUi, applyTheme, updateBackgroundAnimation } from '../theme';
 import { notifyUpdateChannelChanged } from '../updater-ui';
+import { invalidatePreviewCookieContext } from '../preview-controller';
 import { showToast, updateConsoleVisibility } from '../ui-helpers';
 import { api } from '../../api';
 
 function buildEffectiveOptionsReadiness(): EffectiveOptionsReadiness {
   const url = refs.urlInput?.value.trim() ?? '';
-  const profile = settingsStore.settings?.downloadMode ?? 'compatible';
+  const profile = currentRequestProfile();
   if (!url) {
     return { state: 'profile-preview', profile, audioFormat: settingsStore.settings?.audioFormat };
   }
@@ -44,7 +50,11 @@ function buildEffectiveOptionsReadiness(): EffectiveOptionsReadiness {
   const outputPath = settings.downloadFolder?.trim() ?? '';
 
   const formatSelections = readAdvancedFormatSelections(url);
-  if (settings.advancedOptions && !formatSelections.videoFormat && !formatSelections.audioFormat) {
+  if (
+    currentRequestRequiresFormatSelection() &&
+    !formatSelections.videoFormat &&
+    !formatSelections.audioFormat
+  ) {
     return { state: 'formats' };
   }
 
@@ -388,8 +398,18 @@ function bindEnhancementsSectionControls() {
 /** Browser section: cookie browser hook and choice. */
 function bindBrowserSectionControls() {
   const { browserChoiceContainer, browserChoiceSelect, hookBrowserToggle } = refs;
+  const effectiveCookieContext = () =>
+    settingsStore.settings.hookBrowser
+      ? `browser:${settingsStore.settings.browserChoice?.trim().toLowerCase() ?? ''}`
+      : 'default';
+  const persistCookieContextChange = (previous: string) => {
+    void persistSettings().then(() => {
+      if (previous !== effectiveCookieContext()) invalidatePreviewCookieContext();
+    });
+  };
   if (hookBrowserToggle)
     hookBrowserToggle.addEventListener('change', (e) => {
+      const previousContext = effectiveCookieContext();
       settingsStore.settings.hookBrowser = (e.target as HTMLInputElement).checked;
       if (browserChoiceContainer) {
         if ((e.target as HTMLInputElement).checked) {
@@ -398,14 +418,15 @@ function bindBrowserSectionControls() {
           browserChoiceContainer.classList.remove('visible');
         }
       }
-      void persistSettings();
+      persistCookieContextChange(previousContext);
     });
   if (browserChoiceSelect)
     browserChoiceSelect.addEventListener('change', (e) => {
+      const previousContext = effectiveCookieContext();
       settingsStore.settings.browserChoice = (
         e.target as HTMLInputElement | HTMLSelectElement
       ).value;
-      void persistSettings();
+      persistCookieContextChange(previousContext);
     });
 }
 

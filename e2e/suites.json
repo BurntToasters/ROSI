@@ -954,18 +954,6 @@
     },
     {
       "scenario": "v5-fixes/ui-polish",
-      "case": "forced-colors-adjust-scope",
-      "platform": "darwin",
-      "reason": "WebKit does not support forced-color-adjust (CSS.supports is false), so the scope check cannot run on macOS."
-    },
-    {
-      "scenario": "v5-fixes/ui-polish",
-      "case": "forced-colors-confined-to-media",
-      "platform": "darwin",
-      "reason": "WebKit does not support forced-color-adjust (CSS.supports is false), so the confinement check cannot run on macOS."
-    },
-    {
-      "scenario": "v5-fixes/ui-polish",
       "case": "licenses-hide-show-hide-ends-closed",
       "platform": "darwin",
       "reason": "The guard checks only the end state; WebDriver cannot count cleanup timers."

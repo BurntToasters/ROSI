@@ -3,6 +3,7 @@
 //! without following symlinks, and Windows hides new entries.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -13,6 +14,9 @@ const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_BOOKKEEPING_BYTES: u64 = 64 * 1024;
 const RECOVERY_ATTEMPTS: u32 = 100;
 const MAX_SWEEP_FOLDERS: usize = 32;
+const MAX_REGISTERED_STAGES: usize = 32;
+const MAX_RECOVERY_RECORD_BYTES: u64 = 4096;
+const RECOVERY_RECORD_DIRECTORY: &str = "staging-recovery";
 const STAGING_PREFIXES: [&str; 5] = [
     ".rosi-download-",
     ".rosi-convert-",
@@ -24,6 +28,7 @@ const STAGING_PREFIXES: [&str; 5] = [
 /// Sweep stale staging entries from the configured download folder. Runs on a
 /// background thread at startup; a session that is already running is skipped.
 pub fn sweep_orphans_on_startup() {
+    sweep_registered_stages();
     for folder in sweep_folders() {
         if let Err(error) = sweep_download_folder(&folder) {
             crate::logging::warn(&format!(
@@ -31,6 +36,235 @@ pub fn sweep_orphans_on_startup() {
                 folder.display()
             ));
         }
+    }
+}
+
+struct RegisteredStage {
+    directory: PathBuf,
+    marker: PathBuf,
+}
+
+fn recovery_record_directory() -> Result<PathBuf, String> {
+    let directory = crate::app_state::data_dir().join(RECOVERY_RECORD_DIRECTORY);
+    match create_private_dir(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    let metadata = std::fs::symlink_metadata(&directory).map_err(|error| error.to_string())?;
+    if !metadata.file_type().is_dir() {
+        return Err(format!(
+            "Recovery records are not a directory: {}",
+            directory.display()
+        ));
+    }
+    hide_on_windows(&directory);
+    Ok(directory)
+}
+
+fn recovery_record_name(name: &str) -> bool {
+    name.strip_prefix(".rosi-stage-")
+        .and_then(|name| name.strip_suffix(".json"))
+        .is_some_and(is_uuid_like)
+}
+
+fn register_recovery_stage(directory: &Path) -> Result<PathBuf, String> {
+    if !directory
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            name.strip_prefix(".rosi-download-")
+                .is_some_and(is_uuid_like)
+        })
+    {
+        return Err("Invalid private download staging name.".to_string());
+    }
+    let stage_path = directory
+        .to_str()
+        .ok_or_else(|| "Download staging path is not valid Unicode.".to_string())?;
+    let record_directory = recovery_record_directory()?;
+    let records = std::fs::read_dir(&record_directory).map_err(|error| error.to_string())?;
+    let mut observed_records = 0;
+    let mut record_count = 0;
+    for entry in records.flatten().take(MAX_REGISTERED_STAGES * 2 + 1) {
+        observed_records += 1;
+        if observed_records > MAX_REGISTERED_STAGES * 2 {
+            return Err("Too many staging recovery records need cleanup.".to_string());
+        }
+        if entry.file_name().to_str().is_some_and(recovery_record_name) {
+            record_count += 1;
+        }
+    }
+    if record_count >= MAX_REGISTERED_STAGES {
+        return Err("Too many download locations are awaiting recovery.".to_string());
+    }
+    let marker = record_directory.join(format!(".rosi-stage-{}.json", crate::fs_util::uuid_v4()));
+    let record = serde_json::json!({ "version": 1, "stagePath": stage_path });
+    let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_RECOVERY_RECORD_BYTES {
+        return Err("The staging recovery path is too long to record safely.".to_string());
+    }
+    crate::fs_util::atomic_write(&marker, &bytes)?;
+    hide_on_windows(&marker);
+    Ok(marker)
+}
+
+fn registered_stages() -> Result<Vec<RegisteredStage>, String> {
+    let record_directory = recovery_record_directory()?;
+    let entries = std::fs::read_dir(&record_directory).map_err(|error| error.to_string())?;
+    let mut stages = Vec::new();
+    for entry in entries.flatten().take(MAX_REGISTERED_STAGES * 2) {
+        if stages.len() >= MAX_REGISTERED_STAGES {
+            crate::logging::warn("More staging recovery records exist than the startup limit.");
+            break;
+        }
+        let marker = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !recovery_record_name(&name) {
+            continue;
+        }
+        let Ok(metadata) = std::fs::symlink_metadata(&marker) else {
+            continue;
+        };
+        if !metadata.file_type().is_file()
+            || metadata.len() == 0
+            || metadata.len() > MAX_RECOVERY_RECORD_BYTES
+        {
+            crate::logging::warn(&format!(
+                "Ignoring invalid staging recovery record {}",
+                marker.display()
+            ));
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&marker) else {
+            continue;
+        };
+        let mut contents = Vec::new();
+        if file
+            .take(MAX_RECOVERY_RECORD_BYTES + 1)
+            .read_to_end(&mut contents)
+            .is_err()
+            || contents.len() as u64 > MAX_RECOVERY_RECORD_BYTES
+        {
+            crate::logging::warn(&format!(
+                "Ignoring oversized staging recovery record {}",
+                marker.display()
+            ));
+            continue;
+        }
+        let Ok(record) = serde_json::from_slice::<serde_json::Value>(&contents) else {
+            crate::logging::warn(&format!(
+                "Ignoring unreadable staging recovery record {}",
+                marker.display()
+            ));
+            continue;
+        };
+        if record.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+            continue;
+        }
+        let Some(stage_path) = record.get("stagePath").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let raw_stage = PathBuf::from(stage_path);
+        if !raw_stage.is_absolute() {
+            continue;
+        }
+        let Some(stage_name) = raw_stage.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !stage_name
+            .strip_prefix(".rosi-download-")
+            .is_some_and(is_uuid_like)
+        {
+            continue;
+        }
+        let Some(raw_parent) = raw_stage.parent().and_then(Path::to_str) else {
+            continue;
+        };
+        let Ok(valid_parent) = crate::validation::validate_download_path(raw_parent) else {
+            continue;
+        };
+        if valid_parent.is_empty() {
+            continue;
+        }
+        let directory = PathBuf::from(valid_parent).join(stage_name);
+        stages.push(RegisteredStage { directory, marker });
+    }
+    Ok(stages)
+}
+
+fn sweep_registered_stages() {
+    let stages = match registered_stages() {
+        Ok(stages) => stages,
+        Err(error) => {
+            crate::logging::warn(&format!("Could not read staging recovery records: {error}"));
+            return;
+        }
+    };
+    for stage in stages {
+        if crate::downloader::is_busy() {
+            return;
+        }
+        let Some(folder) = stage.directory.parent() else {
+            continue;
+        };
+        if sweep_registered_stage(folder, &stage.directory) && !crate::downloader::is_busy() {
+            remove_recovery_record(&stage.marker);
+        }
+    }
+}
+
+/// Recover only the directory named by this registration. A destination may
+/// already contain another live download, so registration must not disable
+/// the normal age check for every staging directory in that folder.
+fn sweep_registered_stage(folder: &Path, directory: &Path) -> bool {
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.file_type().is_dir() => {}
+        Ok(_) => return false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Could not inspect registered staging directory {}: {error}",
+                directory.display()
+            ));
+            return false;
+        }
+    }
+    if crate::downloader::is_busy() {
+        return false;
+    }
+    sweep_staging_dir(folder, directory);
+    matches!(
+        std::fs::symlink_metadata(directory),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+fn remove_recovery_record(marker: &Path) {
+    let Ok(metadata) = std::fs::symlink_metadata(marker) else {
+        return;
+    };
+    if !metadata.file_type().is_file() || metadata.len() > MAX_RECOVERY_RECORD_BYTES {
+        return;
+    }
+    match std::fs::remove_file(marker) {
+        Ok(()) => {
+            if let Some(parent) = marker.parent() {
+                if let Err(error) = crate::fs_util::sync_directory(parent) {
+                    crate::logging::warn(&format!(
+                        "Could not sync cleared staging recovery record {}: {error}",
+                        marker.display()
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => crate::logging::warn(&format!(
+            "Could not clear staging recovery record {}: {error}",
+            marker.display()
+        )),
     }
 }
 
@@ -153,9 +387,14 @@ fn is_bookkeeping_name(name: &str) -> bool {
         })
 }
 
+fn is_rename_probe_name(name: &str) -> bool {
+    name.strip_prefix(".rosi-probe-").is_some_and(is_uuid_like)
+}
+
 /// True for yt-dlp files that are never the user's output: `.part`, `.ytdl`
 /// control files, `.part-Frag<N>` fragments and `.temp.<ext>` postprocessor
-/// output. Format streams are handled by `format_stream_stem`.
+/// output. Format streams are kept during recovery; cancellation cleanup uses
+/// `format_stream_stem` when it explicitly discards incomplete output.
 pub(crate) fn is_ytdlp_intermediate(name: &str) -> bool {
     if name.ends_with(".part") || name.ends_with(".ytdl") {
         return true;
@@ -180,28 +419,6 @@ pub(crate) fn format_stream_stem(name: &str) -> Option<&str> {
     .then_some(base)
 }
 
-/// Stems of complete merged files in a staging directory. A format stream is
-/// redundant only when its merged output survived beside it.
-fn merged_output_stems(directory: &Path) -> HashSet<String> {
-    let Ok(children) = std::fs::read_dir(directory) else {
-        return HashSet::new();
-    };
-    children
-        .flatten()
-        .filter(|child| {
-            std::fs::symlink_metadata(child.path())
-                .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
-        })
-        .filter_map(|child| {
-            let name = child.file_name().to_string_lossy().into_owned();
-            if is_ytdlp_intermediate(&name) || format_stream_stem(&name).is_some() {
-                return None;
-            }
-            name.rsplit_once('.').map(|(stem, _)| stem.to_string())
-        })
-        .collect()
-}
-
 fn is_uuid_like(text: &str) -> bool {
     text.len() == 36
         && text
@@ -224,7 +441,6 @@ fn sweep_staging_dir(folder: &Path, directory: &Path) {
             return;
         }
     };
-    let merged = merged_output_stems(directory);
     let mut retained = false;
     for child in children.flatten() {
         let path = child.path();
@@ -249,10 +465,9 @@ fn sweep_staging_dir(folder: &Path, directory: &Path) {
             retained = true;
             continue;
         }
-        let redundant_stream = format_stream_stem(&name).is_some_and(|stem| merged.contains(stem));
         if is_bookkeeping_name(&name)
             || is_ytdlp_intermediate(&name)
-            || redundant_stream
+            || (is_rename_probe_name(&name) && metadata.len() <= 1)
             || metadata.len() == 0
         {
             if let Err(error) = std::fs::remove_file(&path) {
@@ -383,6 +598,7 @@ fn remove_bookkeeping_file(path: &Path, metadata: &std::fs::Metadata) {
 
 pub(crate) struct DownloadStage {
     pub(crate) directory: PathBuf,
+    recovery_marker: PathBuf,
     pub(crate) preserve_on_drop: bool,
     pub(crate) root_identity: FileIdentity,
     pub(crate) owned_entries: Option<HashMap<PathBuf, OwnedEntry>>,
@@ -394,12 +610,20 @@ pub(crate) struct DownloadStage {
 
 impl Drop for DownloadStage {
     fn drop(&mut self) {
+        if self.retire_owned_stage() {
+            remove_recovery_record(&self.recovery_marker);
+        }
+    }
+}
+
+impl DownloadStage {
+    fn retire_owned_stage(&mut self) -> bool {
         if self.preserve_on_drop {
             crate::logging::warn(&format!(
                 "Retaining staged original files for recovery in {}",
                 self.directory.display()
             ));
-            return;
+            return false;
         }
 
         let Some(expected_entries) = self.owned_entries.as_ref() else {
@@ -407,11 +631,11 @@ impl Drop for DownloadStage {
                 "Retaining download staging without a complete ownership snapshot: {}",
                 self.directory.display()
             ));
-            return;
+            return false;
         };
         let Some(parent) = self.directory.parent() else {
             crate::logging::warn("Retaining download staging because its parent is unavailable.");
-            return;
+            return false;
         };
         for _ in 0..32 {
             let quarantine = parent.join(format!(".rosi-retire-{}", crate::fs_util::uuid_v4()));
@@ -435,11 +659,13 @@ impl Drop for DownloadStage {
                                 "Could not remove verified download staging {}: {error}",
                                 quarantine.display()
                             ));
+                            return false;
                         } else {
                             remove_quarantine_sidecar(&quarantine);
                             // A sidecar for the original stage name can be re-created
                             // by a failed restore's placeholder; clear it as well.
                             remove_quarantine_sidecar(&self.directory);
+                            return true;
                         }
                     } else if install_no_replace(&quarantine, &self.directory).is_err() {
                         crate::logging::warn(&format!(
@@ -452,16 +678,16 @@ impl Drop for DownloadStage {
                             self.directory.display()
                         ));
                     }
-                    return;
+                    return false;
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
                 Err(error) => {
                     crate::logging::warn(&format!(
                         "Could not quarantine owned download staging {}: {error}",
                         self.directory.display()
                     ));
-                    return;
+                    return false;
                 }
             }
         }
@@ -469,6 +695,7 @@ impl Drop for DownloadStage {
             "Could not reserve a retirement name for download staging {}; retaining it.",
             self.directory.display()
         ));
+        false
     }
 }
 
@@ -769,14 +996,35 @@ pub(crate) fn reserve_download_stage(download_dir: &Path) -> Result<DownloadStag
             Ok(()) => {
                 crate::staging::hide_on_windows(&directory);
                 let Some(root_identity) = file_identity(&directory) else {
+                    if let Err(error) = std::fs::remove_dir(&directory) {
+                        crate::logging::warn(&format!(
+                            "Could not remove unverified empty staging directory {}: {error}",
+                            directory.display()
+                        ));
+                    }
                     return Err(format!(
-                        "Could not verify the reserved staging directory {}; it was retained.",
+                        "Could not verify the reserved staging directory {}.",
                         directory.display()
                     ));
+                };
+                let recovery_marker = match register_recovery_stage(&directory) {
+                    Ok(marker) => marker,
+                    Err(error) => {
+                        if let Err(remove_error) = std::fs::remove_dir(&directory) {
+                            crate::logging::warn(&format!(
+                                "Could not remove unregistered empty staging directory {}: {remove_error}",
+                                directory.display()
+                            ));
+                        }
+                        return Err(format!(
+                            "Could not durably record the staging recovery location: {error}"
+                        ));
+                    }
                 };
                 let persistent_identity = identity_persists_across_rename(&directory);
                 return Ok(DownloadStage {
                     directory,
+                    recovery_marker,
                     preserve_on_drop: false,
                     root_identity,
                     owned_entries: Some(HashMap::new()),

@@ -167,7 +167,6 @@ fn publish_owned_caption_sidecar(
             ));
         match install_no_replace(sidecar, &quarantine) {
             Ok(()) => {
-                crate::staging::hide_on_windows(&quarantine);
                 quarantined = Some(quarantine);
                 break;
             }

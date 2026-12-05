@@ -6,6 +6,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  npmInstallIdentityProblems,
+  readNpmInstallIdentity,
+} from "./npm-install-identity.js";
 import { spawnSync } from "node:child_process";
 import {
   REPO_ROOT,
@@ -325,6 +329,10 @@ async function runE2e(timing, options = {}) {
   if (background !== null) process.env.ROSI_E2E_BACKGROUND = background;
   reexecUnderXvfb();
   const startedAt = new Date().toISOString();
+  const npmInstallIdentityAtStart = readNpmInstallIdentity(REPO_ROOT);
+  const npmInstallIdentityProblemsAtStart = npmInstallIdentityProblems(
+    npmInstallIdentityAtStart,
+  );
   // Commit, source tree and worktree state are read together before the build,
   // so the evidence describes the source the binary came from. They are read
   // again after the run and any change fails the invocation. A plain cargo
@@ -451,7 +459,9 @@ async function runE2e(timing, options = {}) {
   } = buildWdioPasses({ onlySpec, ownerEnabled, ffmpeg, v5Areas });
 
   let round2RendererFailure = null;
-  let failure = null;
+  let failure = npmInstallIdentityProblemsAtStart.length
+    ? `installed npm packages do not match package-lock.json (${npmInstallIdentityProblemsAtStart.join("; ")})`
+    : null;
   try {
     for (const pass of legacyPasses) {
       await runRecordedPass(pass, {
@@ -707,6 +717,22 @@ async function runE2e(timing, options = {}) {
   const packageJson = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
   );
+  let npmInstallIdentityAtEnd = null;
+  try {
+    npmInstallIdentityAtEnd = readNpmInstallIdentity(REPO_ROOT);
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    failure = failure
+      ? `${failure}; installed npm identity could not be read at the end (${detail})`
+      : `installed npm identity could not be read at the end (${detail})`;
+  }
+  const npmIdentityChanged =
+    JSON.stringify(npmInstallIdentityAtStart) !==
+    JSON.stringify(npmInstallIdentityAtEnd);
+  if (npmIdentityChanged) {
+    const detail = "installed npm package identity changed during the E2E run";
+    failure = failure ? `${failure}; ${detail}` : detail;
+  }
   const scenarioProblems =
     fullSuite || selectedGroups.length > 0 || profileName !== null
       ? scenarioOutcomeProblems(scenarios, process.platform, expectedScenarios)
@@ -770,6 +796,8 @@ async function runE2e(timing, options = {}) {
       packageLockSha256: sha256(
         fs.readFileSync(path.join(REPO_ROOT, "package-lock.json")),
       ),
+      npmInstallIdentity: npmInstallIdentityAtStart,
+      npmInstallIdentityAtEnd,
       cargoLockSha256: sha256(
         fs.readFileSync(path.join(REPO_ROOT, "src-tauri", "Cargo.lock")),
       ),

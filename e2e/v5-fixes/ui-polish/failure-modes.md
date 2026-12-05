@@ -320,3 +320,27 @@ WebDriver `Tab` never moves focus. Measured on Windows x64 (2026-11-14 runs):
 
 Still unproven by WebDriver, not claimed by the gate: a Tab trap driven by a
 native key event, and the reset prompt's trap in a visible (foreground) window.
+
+## Beta.3 renderer repair inventory (written before implementation)
+
+The checks below must use the real renderer and native bridge wherever their
+behavior crosses IPC. Each failure should remain in the UI-polish report with
+its observed state; a skipped or unproven keyboard/platform condition must not
+be recorded as a pass.
+
+| Audit ID | Failure mode to guard against | Required E2E evidence |
+|---|---|---|
+| R1 | An invalid playlist range is reported but still built, persisted, or replaces an existing preset in memory. | Save range 2–4, submit a same-name 8–2 overwrite, and verify no save occurred and range 2–4 remains after renderer relaunch. |
+| R2 | Readiness and manual Download use global Custom controls while Queue resolves the selected Compatible preset. | Select Compatible without Apply while the global controls are Custom; compare the readiness summary, manual download request, and queue request. |
+| R3 | Clearing a format from an applied two-ID preset is serialized as “inherit,” so the stored ID returns in the resolved request. | Clear each selected stream in turn, capture both effective-options and queue requests, and verify the cleared stream remains explicitly absent. |
+| R4 | A delayed queue acknowledgment clears a newer URL and its preview. | Hold the acknowledgment for submitted URLs A+B, type C while it is held, release it, and verify C and its preview remain. |
+| R5 | A Deno install failure completes after the wizard closes and only updates hidden wizard text; visiting Deno also suppresses the normal startup prompt without an explicit defer. | Hold install until after Finish, fail it, and verify a visible install-recovery action. Verify deferral is explicit and does not persistently dismiss future reminders. |
+| R6 | The hidden license frame fetches notices and constructs all package cards during startup, or lazy loading loses state on reopen. | Before first open assert no notice fetches/cards; open and search; close/reopen; verify one load, theme sync, and keyboard navigation. |
+| A1 | The unchecked Flat UI destination checkbox has less than 3:1 boundary contrast in a resolved theme after pointer exit. | Measure the authored rest-state boundary against its adjacent row in dark, purple, and light themes with checkbox unchecked and pointer away. |
+| A2 | The failed/cancelled queue action is visually named Copy Details but its accessible name omits those words or hostname. | Inspect the accessibility tree/name for a real failed row and require a name beginning with Copy Details and containing the source hostname. |
+| A3 | Filtered Settings navigation sends Arrow, Home, or End focus to a hidden accordion heading. | Filter to two nonadjacent sections and exercise forward, backward, first, and last movement using actual keyboard input; all stops must be visible. |
+| PR2 | A preview cached under one browser-cookie context is reused after the effective cookie context changes. | Use one controlled private fixture URL with two cookie settings and assert the automatic preview requests and displays the second context's metadata. |
+| V4 | The NVENC search assertion assumes conversion/GPU settings are enabled, or misses the always-hidden macOS state. | Record hidden state and zero hits first, enable the prerequisites through visible controls on Windows/Linux, then record visible state and a hit; retain the macOS zero-hit check. |
+| V5 | A wizard scenario's Deno reminder mutation leaks into later scenarios through a settings helper that spreads the previous profile. | Start each affected reload from a stated Deno reminder value and verify the wizard case restores its original value before it exits. |
+| V6 | Forced-color rules are skipped because the engine omits support, or a keyboard trap is claimed when Tab did not move focus. | Parse authored forced-color declarations independently of browser feature support; record feature support separately. Use native keyboard input for the trap and classify no movement as not-proven. |
+| V7 | Hosted fallback cases use development stubs, so postprocessing fails before custom-path fallback behavior is reached. | Run the media-dispatch scenarios with verified bundled FFmpeg/ffprobe, record fallback selection, and retain a successful postprocessed output. This media-dispatch fixture is outside this UI-polish batch. |

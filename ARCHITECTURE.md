@@ -57,7 +57,7 @@ takes an optional `sessionId`, so a stale cancel cannot stop a newer session.
 `check_for_updates` takes `{ manual? }`, and a refused check returns a
 `CheckRefusal` whose reason is `busy`, `dev-mode`, or `message`. `updater-status`
 events carry the check origin (`manual` or `background`). Details are in
-[IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md).
+[IMPLEMENTATION-5.1.md](docs/IMPLEMENTATION-5.1.md).
 
 Persisted state lives in the Tauri app data directory for `run.rosie.rosi`
 (`settings.json`, `download-queue.json`, `download-activity.json`,
@@ -158,51 +158,30 @@ per-arch `ROSI-{aarch64,x86_64}.app.tar.zst` instead of the universal
 Failure modes: `e2e/updater-zst.failure-modes.md`. Check: `npm run test:e2e:updater-zst`
 (report in `e2e/artifacts/updater-zst-report.json`).
 
-### macOS entitlements for sidecars (planned, not implemented)
+### macOS entitlements for sidecars
 
-Today `src-tauri/entitlements.plist` grants `disable-library-validation` and
-`allow-unsigned-executable-memory` to the whole app. Tauri signs the app binary
-and every externalBin sidecar (`rosi-yt-dlp`, `rosi-ffmpeg`, `rosi-ffprobe`)
-with that one file. Only the PyInstaller `rosi-yt-dlp` needs the two exceptions.
-`src-tauri/entitlements.sidecar.plist` already holds them and is not yet used.
+The host app, FFmpeg and ffprobe use the minimal empty dictionary in
+`src-tauri/entitlements.plist`. Only the PyInstaller `rosi-yt-dlp` sidecar
+receives `disable-library-validation` and `allow-unsigned-executable-memory`
+from `src-tauri/entitlements.sidecar.plist`.
 
-Applying it is a release-pipeline change, not a one-file edit, because:
+Release builds use Tauri's `--no-sign` mode, then
+`scripts/macos-entitlements-finalize.js` signs the four executables and app
+bundle inside out with the hardened runtime. It verifies the nested signatures,
+notarizes and staples the app, regenerates and signs the updater archive, and
+replaces the app in the Tauri DMG. The normal release path then creates the
+ZIP, converts/signs/notarizes/staples the final DMGs, and builds the per-arch
+zstd updater artifacts. `scripts/zip-macos.js` and
+`scripts/pack-macos-updater-zst.js` check the effective entitlement set on
+every executable and the app bundle before packaging.
 
-- `scripts/zip-macos.js` requires each sidecar's signed entitlements to equal
-  the host `entitlements.plist`. It must check `rosi-yt-dlp` against
-  `entitlements.sidecar.plist` and the others against the minimal host file.
-- Re-signing after `tauri build` invalidates the updater `.app.tar.gz` and its
-  `.sig`, the notarization staple, and the DMG built from the app.
-- Re-signing after notarization breaks `xcrun stapler validate` and `spctl`.
-
-Ordered plan (confirm each Tauri step with a dry run before changing the pipeline):
-
-1. Run `tauri build` with the signing identity and hardened runtime, and with
-   `APPLE_ID`/`APPLE_PASSWORD` unset, so Tauri signs but does not notarize.
-   Confirm the `.app.tar.gz` and `.sig` are still produced; if not, plan to
-   create them in step 4.
-2. Re-sign inside out, with `--timestamp --options runtime` and no `--deep`:
-   `codesign --force --entitlements src-tauri/entitlements.sidecar.plist --sign "$ID" Contents/MacOS/rosi-yt-dlp`,
-   then `rosi-ffmpeg`, `rosi-ffprobe`, and `rosi` with `src-tauri/entitlements.plist`
-   (minimal), then the `.app` with the same minimal file. Check with
-   `codesign --verify --deep --strict`.
-3. Notarize the re-signed app (`ditto -c -k --keepParent`, then
-   `xcrun notarytool submit --wait`), then `xcrun stapler staple` the `.app`.
-4. Regenerate the updater bundle from the stapled `.app` (same archive name and
-   layout that `tauri build` produces), sign it with the Tauri updater key
-   (`tauri signer sign`), and update the `signature` fields in the
-   `latest-*.json` / beta manifests.
-5. Rebuild the DMG from the stapled `.app` using the step the pipeline uses today.
-6. Update `scripts/zip-macos.js` (entitlement expectations per sidecar) and
-   insert steps 2 to 5 into `scripts/release-session.js` or `run-release.js`
-   between `tauri build` and checksum/GPG signing in `scripts/gpg-sign.js`.
-7. Regenerated artifacts to re-check before publish: the `.app`, `.app.tar.gz`,
-   the per-arch bundles and their `.app.tar.zst` (repack after re-signing),
-   `.sig`, the `latest-*.json` manifests, the DMG, the ZIP, checksums, and
-   GPG signatures. `verify-release-draft.js` must pass on the final set.
-
-Until steps 1 to 7 land together, keep `entitlements.plist` unchanged so the
-release gate stays consistent.
+The signing and notarization flow is wired but was not exercised on this
+Windows workspace because it has no macOS signing identity or Apple
+notarization credentials. Before release, run
+`npm run test:e2e:macos-native-packages -- --require-real-builds`,
+`node scripts/e2e-updater-zst.mjs --require-real-builds`, and the macOS update
+Dock check on both Apple Silicon and Intel hardware. Confirm extracted updater
+apps retain the sidecar entitlements and launch after notarized first install.
 
 ## Deno end of life (planned risk)
 

@@ -593,16 +593,40 @@ async function main() {
   const missingOnly = rawArgs.includes("--missing-only");
   // Set only by update-ffmpeg, which drops the old manifest before downloading.
   const allowUnlisted = rawArgs.includes("--allow-unlisted");
+  const stageRootIndex = rawArgs.indexOf("--stage-root");
+  let installRoot = projectRoot;
+  if (stageRootIndex >= 0) {
+    const value = rawArgs[stageRootIndex + 1];
+    if (
+      !value ||
+      value.startsWith("--") ||
+      rawArgs.indexOf("--stage-root", stageRootIndex + 1) >= 0
+    ) {
+      console.error("--stage-root requires exactly one directory path.");
+      process.exit(1);
+    }
+    installRoot = path.resolve(value);
+    if (!allowUnlisted) {
+      console.error(
+        "--stage-root is reserved for the explicit FFmpeg update flow.",
+      );
+      process.exit(1);
+    }
+  }
   let targets = parseArgs(
     rawArgs.filter(
-      (arg) => arg !== "--missing-only" && arg !== "--allow-unlisted",
+      (arg, index, all) =>
+        arg !== "--missing-only" &&
+        arg !== "--allow-unlisted" &&
+        arg !== "--stage-root" &&
+        !(index > 0 && all[index - 1] === "--stage-root"),
     ),
   );
 
   /** @type {Record<string, any> | null} */
   let manifest = null;
   try {
-    manifest = loadManifest();
+    manifest = allowUnlisted ? null : loadManifest();
   } catch (err) {
     console.error(
       `\nError: ${err instanceof Error ? err.message : String(err)}`,
@@ -659,7 +683,7 @@ async function main() {
     const tmpFile = path.join(workDir, filename);
     const stageDir = path.join(workDir, "extracted");
     const destDir = path.join(
-      projectRoot,
+      installRoot,
       "resources",
       "ffmpeg",
       platform,

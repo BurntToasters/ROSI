@@ -645,6 +645,11 @@ export function showLicenses() {
     };
     document.addEventListener('focusin', licensesFocusinHandler, true);
     attachLicensesFrameKeys();
+    const frame = document.getElementById('licenses-frame');
+    if (frame instanceof HTMLIFrameElement && !frame.hasAttribute('src')) {
+      const source = frame.dataset.src;
+      if (source) frame.src = source;
+    }
   }
 }
 

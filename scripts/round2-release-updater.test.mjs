@@ -9,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { copyBundledNotices } from "./copy-bundled-licenses.js";
+import { parseFfmpegNoticeSummary } from "./ffmpeg-notice-summary.js";
 import { validateStableMetadataChange } from "./check-stable-metadata-pr.mjs";
 import {
   macBundleVersionFromSemver,
@@ -34,6 +35,29 @@ const require = createRequire(import.meta.url);
 const beta = "1.2.3-beta.4";
 const stable = "1.2.3";
 const primaryFingerprint = "1234567890ABCDEF1234567890ABCDEF12345678";
+
+test("D5: the FFmpeg viewer summary follows linked and not-linked sections in the packaged notice", () => {
+  const notice = fs.readFileSync(
+    path.join(root, "resources", "ffmpeg", "NOTICE.txt"),
+    "utf8",
+  );
+  const summary = parseFfmpegNoticeSummary(notice);
+  assert.ok(summary.linked.some((component) => component.name === "FFmpeg"));
+  assert.ok(summary.notLinked.some((component) => component === "Enca"));
+  assert.ok(!summary.linked.some((component) => /enca/i.test(component.name)));
+  assert.throws(
+    () => parseFfmpegNoticeSummary("no component inventory"),
+    /Statically linked components|not linked/i,
+  );
+  const flatpakMetadata = fs.readFileSync(
+    path.join(root, "run.rosie.rosi.metainfo.xml"),
+    "utf8",
+  );
+  assert.match(
+    flatpakMetadata,
+    /Flatpak[^<]*browser-cookie extraction[^<]*not supported/i,
+  );
+});
 
 function json(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
@@ -467,7 +491,9 @@ test("bundled notices copy version-matched yt-dlp text to frontend assets", () =
     ]) {
       fs.writeFileSync(
         path.join(temp, "resources", "ffmpeg", file),
-        `${file}\n`,
+        file === "NOTICE.txt"
+          ? "Statically linked components\n---------------------------\n  FFmpeg  9.0.2\nBuilt in the builder but not linked into these binaries: XZ Utils, libxml2 and Enca. Build-time tools are not included.\nCopyright and permission notices (verbatim)\n============================================\n"
+          : `${file}\n`,
       );
     }
     const entries = copyBundledNotices(temp);

@@ -4,6 +4,7 @@ import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 
 const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
+const DOWNLOADS = process.env.ROSI_E2E_DOWNLOADS;
 const HAS_FFMPEG = process.env.ROSI_E2E_HAS_FFMPEG === "1";
 
 // HLS master with a combined variant, a video-only variant with a fractional
@@ -33,7 +34,9 @@ const LEGACY_LABELS = {
 };
 
 async function startManifestServer() {
+  const requests = [];
   const server = http.createServer((request, response) => {
+    requests.push(request.url?.split("?")[0] ?? "");
     if (request.url?.split("?")[0] !== "/master.m3u8") {
       response.writeHead(404).end();
       return;
@@ -46,6 +49,7 @@ async function startManifestServer() {
   const { port } = server.address();
   return {
     baseUrl: `http://127.0.0.1:${port}`,
+    requests,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -210,6 +214,131 @@ describe("typed format discovery", () => {
         assert.ok(option, `format ${format.formatId} has no picker option`);
         assert.equal(option.text, format.displayLabel);
       }
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("filters unsupported transports and prevents ambiguous muxed selections", async () => {
+    const url = `${MEDIA}/clip-one.mp4?rosi-e2e-protocol-fixture=1`;
+    const result = await api("getFormats", url);
+    assert.equal(result.ok, true, result.error?.message);
+    const ids = result.data.formats.map((format) => format.formatId);
+    assert.deepEqual(ids, ["137", "140", "18"]);
+
+    await setUrlAndFetch(url);
+    await browser.waitUntil(
+      async () =>
+        browser.execute(
+          () =>
+            !document
+              .getElementById("fetchFormatsBtn")
+              .classList.contains("loading"),
+        ),
+      { timeout: 10_000, timeoutMsg: "transport fixture did not render" },
+    );
+    let pickers = await readFormatPickers();
+    assert.deepEqual(
+      pickers.video.map((option) => option.value).filter(Boolean),
+      ["137", "18"],
+    );
+    assert.deepEqual(
+      pickers.audio.map((option) => option.value).filter(Boolean),
+      ["140"],
+    );
+
+    await browser.execute(() => {
+      const video = document.getElementById("videoFormat");
+      video.value = "18";
+      video.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    let selection = await browser.execute(() => {
+      const audio = document.getElementById("audioFormat");
+      return {
+        disabled: audio.disabled,
+        value: audio.value,
+        placeholder: audio.options[0]?.textContent,
+      };
+    });
+    assert.deepEqual(selection, {
+      disabled: true,
+      value: "",
+      placeholder: "Audio is included in the selected video format",
+    });
+
+    await browser.execute(() => {
+      const video = document.getElementById("videoFormat");
+      video.value = "137";
+      video.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    selection = await browser.execute(() => {
+      const audio = document.getElementById("audioFormat");
+      return {
+        disabled: audio.disabled,
+        placeholder: audio.options[0]?.textContent,
+      };
+    });
+    assert.deepEqual(selection, {
+      disabled: false,
+      placeholder: "Select Audio Format",
+    });
+  });
+
+  it("rejects a legacy/manual muxed-video-plus-audio request before fetching renditions", async () => {
+    const server = await startManifestServer();
+    try {
+      const url = `${server.baseUrl}/master.m3u8`;
+      const formats = await api("getFormats", url);
+      assert.equal(formats.ok, true, formats.error?.message);
+      assert.equal(
+        formats.data.formats.find((format) => format.formatId === "1200")
+          ?.streamKind,
+        "audioVideo",
+      );
+      assert.equal(
+        formats.data.formats.find((format) => format.formatId === "128")
+          ?.streamKind,
+        "audio",
+      );
+
+      const startedAt = Date.now();
+      const started = await api("downloadVideo", {
+        url,
+        outputPath: DOWNLOADS,
+        profile: "custom",
+        videoFormat: "1200",
+        audioFormat: "128",
+      });
+      assert.equal(started.ok, true, started.error?.message);
+      let entry = null;
+      await browser.waitUntil(
+        async () => {
+          const activity = await api("getDownloadActivity");
+          entry = (activity?.data ?? []).find(
+            (item) => item.url === url && item.startedAt >= startedAt,
+          );
+          return Boolean(entry?.completedAt);
+        },
+        {
+          timeout: 60_000,
+          interval: 250,
+          timeoutMsg: "invalid explicit formats did not finish",
+        },
+      );
+      assert.equal(entry.outcome, "failed", JSON.stringify(entry));
+      assert.match(
+        entry.error ?? entry.statusMessage,
+        /requested format is not available/i,
+      );
+      assert.ok(
+        server.requests.every(
+          (request) =>
+            !["/hi.m3u8", "/mid.m3u8", "/lo.m3u8", "/aud.m3u8"].includes(
+              request,
+            ),
+        ),
+        `a rendition was fetched despite the ambiguous selection: ${server.requests.join(", ")}`,
+      );
     } finally {
       await server.close();
     }
