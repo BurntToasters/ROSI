@@ -134,9 +134,10 @@ function assertDraftAssetsUnchanged({ snapshot, releaseId, currentAssets }) {
   }
 }
 
-// Beta clients read latest-*-beta-*.json from /releases/latest, so the beta
-// manifests move onto the latest stable release only after the publish flip.
-// Delegates to the release:sync-beta-manifests script, which owns that logic.
+// Beta clients read latest-*-beta-*.json from /releases/latest. Each platform's
+// upload already synced its manifests; this re-sync from the published release
+// keeps the feed consistent when publishing through this script. Delegates to
+// the release:sync-beta-manifests script, which owns that logic.
 function runBetaManifestSync() {
   const result = spawnSync("npm", ["run", "release:sync-beta-manifests"], {
     stdio: "inherit",
