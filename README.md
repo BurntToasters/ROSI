@@ -105,8 +105,10 @@ writes a reproducible evidence report to
 `e2e/artifacts/e2e-report-<platform>-<arch>.json`.
 
 Hosted CI (`.github/workflows/ci.yml`) runs the fast checks on pushes to `main`
-and `beta` and on pull requests to them. The native E2E matrix runs only from a
-manual `workflow_dispatch` run, so a green CI run is not native app proof.
+and `beta` and on pull requests to them. It does not run the full native E2E
+gate (that needs the FFmpeg download server and too many hosted minutes), so a
+green CI run is not native app proof. Release E2E proof comes from local
+`npm run test:e2e` runs; see [docs/RELEASE-STABLE.md](docs/RELEASE-STABLE.md).
 
 # Releases
 
@@ -121,11 +123,16 @@ Releases follow the same destructive, VM-based pipeline as Zinnia. See
 - Every `release:[os]` command warns, and does not stop, when the hosted
   `ci-gate` for the commit is missing or not green. Its source checks (branch,
   clean tree, pushed upstream, `gh` auth, `zstd`) still stop the release.
-- Signing a draft does not change live update feeds. After `release:publish`
-  publishes the draft, it copies the beta updater manifests
-  (`latest-*-beta-*.json`) onto the latest stable release so beta clients update
-  immediately. Then run `npm run release:verify:published`. Before publishing,
-  run `npm run release:verify:draft`.
+- Beta manifests sync during upload, by design. Each platform's
+  `release:sign:gpg` uploads to the draft and then copies that platform's beta
+  updater manifests (`latest-*-beta-*.json`) onto the latest stable release,
+  where beta clients read them. No command has to run after publishing, however
+  the draft is published. Until it is published, the synced manifests point at
+  draft downloads that return 404, so publish soon after the last platform
+  uploads. `npm run release:sync-beta-manifests` re-syncs every beta manifest
+  from the published release in one step, for recovery. Before publishing, run
+  `npm run release:verify:draft`; afterwards run
+  `npm run release:verify:published`.
 
 # ROSI LTS Version
 

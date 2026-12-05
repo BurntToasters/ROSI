@@ -1883,10 +1883,12 @@ async function main() {
     signatureFiles: ascFiles,
   });
   await uploadAllAssets(release, everything);
-  // Beta manifests are not synced onto /releases/latest here. While the tag is
-  // a draft, that would change the live beta updater feed before the release is
-  // verified and published. scripts/publish-release.cjs runs the sync after the
-  // publish flip, through this file's --sync-beta-manifests mode.
+  // Intended design: each platform's upload syncs its beta manifests onto
+  // /releases/latest, where beta clients read them, so no command has to run
+  // after publishing. Until the draft is published, its download URLs return 404.
+  if (IS_PRERELEASE) {
+    await syncBetaManifestsToLatestStable(everything, release.id);
+  }
 
   console.log(
     `\nDone: ${TAG} uploaded as ${release.draft ? "draft" : "published"}.\n`,
