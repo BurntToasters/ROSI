@@ -144,6 +144,19 @@ if (!skipWindowsCodeSigning) {
     ],
     { stdio: "inherit", env: process.env },
   );
+  // Tauri's signCommand signs external binaries in place in src-tauri/binaries.
+  // The signed copies are already bundled; restore the verified originals so
+  // the tree matches .sidecar-manifest.json and later Cargo builds (such as the
+  // updater signature verifier) accept it.
+  execFileSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL("./prepare-sidecars.js", import.meta.url)),
+      "--target",
+      target,
+    ],
+    { cwd: root, stdio: "inherit", env: process.env },
+  );
 }
 if (msStore) {
   const { identity, file } = writeStoreBuildIdentity({
