@@ -63,7 +63,10 @@ of them on the draft.
 
 Hosted CI (`.github/workflows/ci.yml`) runs the fast checks on push and pull
 request. The native E2E matrix (`native-e2e`) runs only from a manual
-`workflow_dispatch`. Hosted CI is not proof of a native app run.
+`workflow_dispatch` and is not used: hosted runners have no access to the
+FFmpeg download server, and the matrix costs too many hosted minutes. Hosted CI
+is not proof of a native app run. Full-gate proof comes from local
+`npm run test:e2e` runs on Windows x64 and macOS.
 
 Existing archived reports are recorded as references only. This work does not
 claim that historical baseline runs passed or that their results correspond to

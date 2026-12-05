@@ -5,8 +5,11 @@ E2E binary once, runs every suite below against that binary, writes evidence to
 `e2e/artifacts/`, and fails if any suite fails, skips without an allowance in
 `ALLOWED_E2E_SKIPS`, or does not report. Every allowance names a platform and a
 non-empty `reason`. Allowances live in `e2e/suites.json`, except three hard-coded in
-`scripts/e2e/runners/native.js` (see "Skip allowances" below). CI runs the same
-command.
+`scripts/e2e/runners/native.js` (see "Skip allowances" below). Hosted CI does
+not run the full gate: it needs the FFmpeg distribution from `FFMPEG_DL_SERVER`,
+which only maintainer machines have, and a multi-OS run costs too many hosted
+minutes. Release proof is a local full-gate report from each available platform
+(see `docs/RELEASE-STABLE.md`).
 
 `ROSI_E2E_ONLY=<spec>` runs one ad-hoc spec for debugging. Its verdict comes
 from that spec alone, and its report sets `fullSuite: false` and `onlySpec`, so
