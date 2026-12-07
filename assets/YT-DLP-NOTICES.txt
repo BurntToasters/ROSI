@@ -37,18 +37,18 @@ The main components are:
 
 The complete, version-specific list of bundled components and their license
 texts is published by the yt-dlp project at:
-  https://github.com/yt-dlp/yt-dlp/blob/2026.11.23/THIRD_PARTY_LICENSES.txt
-The exact notice for the bundled 2026.11.23 binaries is included at
-  assets/yt-dlp-2026.11.23-THIRD_PARTY_LICENSES.txt
+  https://github.com/yt-dlp/yt-dlp/blob/2026.12.06/THIRD_PARTY_LICENSES.txt
+The exact notice for the bundled 2026.12.06 binaries is included at
+  assets/yt-dlp-2026.12.06-THIRD_PARTY_LICENSES.txt
 and copied into the app's bundled licenses view and resource directory.
 
 Corresponding source
 --------------------
-The binaries are the official yt-dlp 2026.11.23 release files:
-  https://github.com/yt-dlp/yt-dlp/releases/tag/2026.11.23
+The binaries are the official yt-dlp 2026.12.06 release files:
+  https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.06
 The source of yt-dlp for that release, and the build scripts that produce the
 binaries, are at:
-  https://github.com/yt-dlp/yt-dlp/tree/2026.11.23
+  https://github.com/yt-dlp/yt-dlp/tree/2026.12.06
 The source of each bundled component is available from the project listed for
 it in the THIRD_PARTY_LICENSES file. The yt-dlp maintainers also provide it on
 request: maintainers@yt-dlp.org.
