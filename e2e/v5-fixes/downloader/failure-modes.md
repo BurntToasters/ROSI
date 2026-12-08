@@ -687,9 +687,9 @@ the absence.
 records can block every download. Records that can never be recovered are
 removed at launch.
 
-1. Corrupt JSON, wrong record version (`version: 2`), relative `stagePath`, and
-   an invalid stage name each are removed at launch. Check: "never-recoverable
-   records removed".
+1. Corrupt JSON, an unsupported record version (`version: 0`), relative
+   `stagePath`, and an invalid stage name each are removed at launch. Check:
+   "never-recoverable records removed".
 2. A ROSI-named record file larger than 4096 bytes can never be read, so it is
    removed. Check: the same invariant.
 3. A directory with a record name is not a file. It is left as it is. Check:
@@ -706,3 +706,74 @@ removed at launch.
    It is kept intact at launch so a downgrade never deletes it. Version 0, a
    missing version, or a non-integer version is removed. Check: "recent newer-
    version record kept".
+
+### N4: the recovery record cap must not block downloads
+
+`register_recovery_stage` stops accepting records after 32. A failed download
+that keeps its stage makes one record, so repeated network failures in one
+session can reach the cap and, before the fix, fail every later download and
+queue row. Covered by `staging-cap.spec.js` and
+`retained-format-stream.spec.js`; the 32 records are planted by `run.mjs` before
+launch.
+
+1. 32 valid recent records point at absent download folders. The launch keeps
+   every record. A new download started while the cap is reached must not fail:
+   registration degrades to a warning, the stage runs unregistered, and the
+   download completes. Check: "download succeeds at the recovery record cap".
+2. The unregistered stage still retires on success: no `.rosi-download-*` folder
+   is left and the planted count stays 32. Check: the same case.
+3. A non-cancelled failed exit with complete helper diagnostics whose stage
+   holds only the path-output file and yt-dlp intermediates (`.part`, `.ytdl`,
+   `.part-Frag<N>`, `.temp.*`) is discarded, so its stage is retired and its own
+   record removed. Check: "failed mid-transfer download leaves no stage or
+   record".
+4. A failed merge can leave completed `.f<id>.<ext>` format streams (for
+   example `.f137.mp4` and `.f140.m4a`) with no merged output. Those streams are
+   finished user data (audit M1) and keep the whole stage and its record for
+   recovery; the failed path discards only intermediates. Check: "failed merge
+   retains a completed format stream", in `retained-format-stream.spec.js`.
+5. Embed sidecars and any other non-intermediate file have the same effect: one
+   entry that is not an intermediate keeps the whole stage. Recovery of finished
+   media from a preserved stage remains covered by `orphan-sweep.spec.js`.
+6. A failed exit whose pipes stayed open (`diagnostics_complete == false`) keeps
+   its stage, because the partial listing may be incomplete. Existing
+   `finish_pipes_open_exit` behavior; no new E2E case.
+7. A cancelled exit keeps its existing discard behavior: after diagnostics
+   drain, intermediates, format streams, and embed sidecars may be discarded.
+   The failed path is stricter and never discards a completed stream.
+8. Identity and ownership checks in `DownloadStage::drop` must still run for an
+   unregistered or discarded stage: a changed entry or a changed directory
+   identity keeps the files.
+9. Any other registration error (unwritable app data, unreadable record
+   directory, oversized path) also logs a warning and proceeds unregistered.
+   The download must not fail because its recovery aid is unavailable. Not
+   automated: the E2E profile's app data stays writable.
+10. A stage with no owned entries, or only the path-output file, is removed.
+11. A stage that cannot be retired is preserved as today; the destructor never
+    deletes entries that do not match its snapshot.
+
+### N5: failed-exit diagnostics must not log raw URLs
+
+`finish_failed_exit` logs the last stderr lines. yt-dlp can name the full source
+URL, including a signed query string, in its `ERROR:` line. Covered by
+`log-redaction.spec.js`.
+
+1. A failing download whose URL carries a unique query marker leaves the marker
+   absent from `<data dir>/logs/rosi.log`. Check: "failure log redacts the
+   source URL".
+2. The same marker is still visible in the console stderr echo, proving yt-dlp
+   put it in stderr and only the log file is redacted. Check: "console keeps
+   the real URL".
+3. The exit log line still exists and still carries the exit code, the URL
+   without its query, and the non-URL tail text, so the log stays useful. Check:
+   the same case.
+4. The activity entry keeps the full URL, and replaying that URL starts another
+   attempt, so redaction never mutates the stored request. Check: "replay keeps
+   the full URL and stays out of the log".
+5. A URL that does not parse still loses everything after its first `?` or `#`.
+   Covered by `validation::redact_urls_in_text`.
+6. Several URLs on one stderr line are each redacted; non-URL words between
+   them survive. Covered by `validation::redact_urls_in_text`.
+7. Successful downloads log nothing through this path, so their diagnostics are
+   unchanged.
+8. The UI/console text is not redacted beyond what it already shows.

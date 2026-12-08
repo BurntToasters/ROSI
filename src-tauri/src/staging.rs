@@ -14,6 +14,9 @@ const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_BOOKKEEPING_BYTES: u64 = 64 * 1024;
 const RECOVERY_ATTEMPTS: u32 = 100;
 const MAX_SWEEP_FOLDERS: usize = 32;
+/// Cap on recovery records. Reaching it only stops new records from being
+/// written; `reserve_download_stage` logs and proceeds unregistered so retained
+/// stages can never block downloads.
 const MAX_REGISTERED_STAGES: usize = 32;
 const MAX_RECOVERY_RECORD_BYTES: u64 = 4096;
 /// A record whose download folder is absent may belong to a drive that is only
@@ -658,7 +661,9 @@ fn remove_bookkeeping_file(path: &Path, metadata: &std::fs::Metadata) {
 
 pub(crate) struct DownloadStage {
     pub(crate) directory: PathBuf,
-    recovery_marker: PathBuf,
+    /// None when the recovery record could not be written. The stage still
+    /// works; only crash recovery loses its durable pointer.
+    recovery_marker: Option<PathBuf>,
     pub(crate) preserve_on_drop: bool,
     pub(crate) root_identity: FileIdentity,
     pub(crate) owned_entries: Option<HashMap<PathBuf, OwnedEntry>>,
@@ -671,7 +676,9 @@ pub(crate) struct DownloadStage {
 impl Drop for DownloadStage {
     fn drop(&mut self) {
         if self.retire_owned_stage() {
-            remove_recovery_record(&self.recovery_marker);
+            if let Some(marker) = self.recovery_marker.as_deref() {
+                remove_recovery_record(marker);
+            }
         }
     }
 }
@@ -1068,17 +1075,17 @@ pub(crate) fn reserve_download_stage(download_dir: &Path) -> Result<DownloadStag
                     ));
                 };
                 let recovery_marker = match register_recovery_stage(&directory) {
-                    Ok(marker) => marker,
+                    Ok(marker) => Some(marker),
+                    // A recovery record is an aid, not a prerequisite: failing
+                    // the download here would let 32 retained stages block every
+                    // later download. The stage is retired normally on drop; it
+                    // is only missing from the next launch's recovery list.
                     Err(error) => {
-                        if let Err(remove_error) = std::fs::remove_dir(&directory) {
-                            crate::logging::warn(&format!(
-                                "Could not remove unregistered empty staging directory {}: {remove_error}",
-                                directory.display()
-                            ));
-                        }
-                        return Err(format!(
-                            "Could not durably record the staging recovery location: {error}"
+                        crate::logging::warn(&format!(
+                            "Proceeding without a staging recovery record for {}: {error}",
+                            directory.display()
                         ));
+                        None
                     }
                 };
                 let persistent_identity = identity_persists_across_rename(&directory);

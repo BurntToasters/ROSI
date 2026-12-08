@@ -195,9 +195,10 @@ describe("V5 fix: Deno installer fails before any dialog and offers instructions
         `instruction sentence appears ${occurrences} times: ${failed.message}`,
       );
       assert.match(failed.message, PLATFORM_ERRORS[process.platform]);
+      // Beta.4: the startup failure shares the retry prompt used after Finish.
       assert.deepEqual(
         failed.buttons.map((button) => button.label),
-        ["Open Install Instructions", "OK"],
+        ["Install Deno", "Open Install Instructions", "OK"],
       );
       assert.equal(failed.buttons[0].primary, true);
 
@@ -575,17 +576,239 @@ describe("V5 fix: a Deno install outliving the setup wizard reports back (R5)", 
     });
   });
 
-  it("visiting the Deno step alone leaves the startup prompt for Finish", async () => {
-    await scenario("visit-keeps-startup-prompt", async () => {
+  it("seeing the missing result on the Deno step suppresses the startup prompt", async () => {
+    await scenario("visit-result-suppresses-startup-prompt", async () => {
+      try {
+        await openWizardFresh();
+        // One controlled answer: the wizard sees it, and a startup recheck would too.
+        await stubBridge("checkDenoInstalled", false);
+        await goToDenoStep();
+        await finishWizard();
+        // An immediate second prompt would open right after Finish.
+        await browser.pause(500);
+        const calls = await stubCalls("checkDenoInstalled");
+        assert.equal(
+          calls.length,
+          1,
+          `startup checked Deno again after the step showed its result (${calls.length} calls)`,
+        );
+        assert.equal(
+          (await modalView()).active,
+          false,
+          "the startup Deno prompt reopened after the step showed the missing result",
+        );
+        // A later launch still checks and prompts.
+        await restoreBridge();
+        await reloadRenderer();
+        const view = await waitForModal(DENO_REMINDER_TITLE);
+        await clickModalButton("Later");
+        return { suppressedAfterFinish: true, laterLaunchTitle: view.title };
+      } finally {
+        await restoreBridge();
+      }
+    });
+  });
+
+  // Holds the wizard's check open, then answers the startup check as missing.
+  async function holdFirstDenoCheck() {
+    await browser.execute(() => {
+      const bridge = window.__ROSI_E2E__.api;
+      window.__denoCheckOriginal = bridge.checkDenoInstalled;
+      const state = { calls: 0, release: null };
+      window.__denoCheckHold = state;
+      bridge.checkDenoInstalled = () => {
+        state.calls += 1;
+        if (state.calls === 1) {
+          return new Promise((resolve) => {
+            state.release = resolve;
+          });
+        }
+        return Promise.resolve(false);
+      };
+    });
+  }
+
+  async function releaseDenoCheckHold() {
+    await browser.execute(() => {
+      const state = window.__denoCheckHold;
+      if (state?.release) {
+        state.release(false);
+        state.release = null;
+      }
+      if (window.__denoCheckOriginal) {
+        window.__ROSI_E2E__.api.checkDenoInstalled = window.__denoCheckOriginal;
+      }
+      window.__denoCheckHold = undefined;
+      window.__denoCheckOriginal = undefined;
+    });
+  }
+
+  it("finishing while the Deno check is still checking keeps the startup prompt", async () => {
+    await scenario("checking-finish-keeps-startup-prompt", async () => {
+      try {
+        await openWizardFresh();
+        await holdFirstDenoCheck();
+        for (let i = 0; i < 4; i += 1) await clickById("wizard-next");
+        assert.equal(
+          (await wizardState()).step,
+          4,
+          "wizard did not reach the Deno step",
+        );
+        const checking = await waitForDenoState("checking");
+        await finishWizard();
+        const view = await waitForModal(DENO_REMINDER_TITLE);
+        await clickModalButton("Later");
+        return { stepState: checking.state, title: view.title };
+      } finally {
+        await releaseDenoCheckHold();
+        await restoreBridge();
+      }
+    });
+  });
+
+  it("skipping the wizard keeps the startup prompt", async () => {
+    await scenario("skip-keeps-startup-prompt", async () => {
       await openWizardFresh();
-      await goToDenoStep();
-      await finishWizard();
+      await clickById("wizard-skip");
+      await browser.waitUntil(async () => !(await wizardState()).open, {
+        timeout: 15_000,
+        timeoutMsg: "the skipped setup wizard did not close",
+      });
       const view = await waitForModal(DENO_REMINDER_TITLE);
       await clickModalButton("Later");
       return { title: view.title };
     });
   });
 });
+
+// Beta.4: the startup install path uses the same cancel and failure handling as
+// the late install path, including the retry button and instruction de-dupe.
+describe("V5 fix: the startup Deno install uses the shared flow", () => {
+  after(async () => {
+    await restoreBridge();
+    removeProbe();
+  });
+
+  async function openStartupReminder() {
+    removeProbe();
+    const saved = await api("saveSettings", {
+      denoReminderDismissed: false,
+      firstLaunch: false,
+    });
+    assert.equal(saved.ok, true, saved.error?.message);
+    await reloadRenderer();
+    return waitForModal(DENO_REMINDER_TITLE);
+  }
+
+  it("cancellation keeps the busy prompt and uses the shared text", async () => {
+    await scenario("startup-cancel-shared-text", async () => {
+      if (IS_LINUX) {
+        return {
+          skipped: true,
+          invariantPassed: null,
+          reason:
+            "Linux offers only install instructions; no automatic install exists",
+        };
+      }
+      try {
+        await openStartupReminder();
+        await stubBridge("installDeno", CANCELLED, { hold: true });
+        await clickModalButton("Install");
+        const busy = await waitForModal("Installing Deno...");
+        const busyFlag = await browser.execute(() =>
+          document.getElementById("app-modal").getAttribute("aria-busy"),
+        );
+        assert.equal(busyFlag, "true", "the busy prompt is not aria-busy");
+        assert.deepEqual(
+          busy.buttons.map((button) => button.label),
+          ["Installing..."],
+        );
+        assert.equal(await releaseHeldStubs(), 1, "no install was held");
+        const cancelled = await waitForModal("Installation Cancelled");
+        assert.equal(
+          cancelled.message,
+          "Deno installation was cancelled. You can install it later with the official instructions.",
+        );
+        assert.deepEqual(
+          cancelled.buttons.map((button) => button.label),
+          ["OK"],
+        );
+        await clickModalButton("OK");
+        await browser.waitUntil(async () => !(await modalView()).active, {
+          timeout: 10_000,
+          timeoutMsg: "the Installation Cancelled modal did not close",
+        });
+        return { busyTitle: busy.title, busyFlag, message: cancelled.message };
+      } finally {
+        await restoreBridge();
+      }
+    });
+  });
+
+  it("failure offers the shared retry and de-duplicates instructions", async () => {
+    await scenario("startup-failure-offers-retry", async () => {
+      if (IS_LINUX) {
+        return {
+          skipped: true,
+          invariantPassed: null,
+          reason:
+            "Linux offers only install instructions; no automatic install exists",
+        };
+      }
+      try {
+        await openStartupReminder();
+        await stubBridge("installDeno", {
+          success: false,
+          error:
+            "winget exited with code 1 (fixture). Install Deno with the official instructions.",
+        });
+        await clickModalButton("Install");
+        const failed = await waitForModal("Installation Failed");
+        const occurrences = failed.message.split(OFFICIAL_SENTENCE).length - 1;
+        assert.equal(
+          occurrences,
+          1,
+          `instruction sentence appears ${occurrences} times: ${failed.message}`,
+        );
+        assert.match(failed.message, /winget exited with code 1 \(fixture\)/);
+        assert.deepEqual(
+          failed.buttons.map((button) => button.label),
+          ["Install Deno", "Open Install Instructions", "OK"],
+        );
+        assert.equal(failed.buttons[0].primary, true);
+        await stubBridge("installDeno", INSTALLED);
+        await clickModalButton("Install Deno");
+        const toasts = await waitForToast("Deno is installed");
+        const calls = await stubCalls("installDeno");
+        assert.equal(calls.length, 2, `installDeno ran ${calls.length} times`);
+        return {
+          buttons: failed.buttons,
+          occurrences,
+          installCalls: calls.length,
+          toasts,
+        };
+      } finally {
+        await restoreBridge();
+      }
+    });
+  });
+});
+
+// The main E2E process, not its --rosi-process-watchdog child.
+function e2eAppPid() {
+  const binary = process.env.ROSI_E2E_BINARY;
+  assert.ok(binary, "ROSI_E2E_BINARY is not set");
+  const lines = execFileSync("pgrep", ["-fl", binary], { encoding: "utf8" })
+    .split("\n")
+    .filter(Boolean);
+  const main = lines.find((line) => !line.includes("--rosi-process-watchdog"));
+  const pid = Number.parseInt(main ?? "", 10);
+  assert.ok(
+    Number.isInteger(pid),
+    `no E2E app process in: ${lines.join(" | ")}`,
+  );
+  return pid;
+}
 
 describe("V5 fix: a macOS Dock reopen clears the shutdown marker (N2)", () => {
   it("a window reopened from the Dock after close gives a usable renderer", async () => {
@@ -598,6 +821,9 @@ describe("V5 fix: a macOS Dock reopen clears the shutdown marker (N2)", () => {
             "Only macOS keeps the process after a window close; elsewhere the app exits",
         };
       }
+      // The app's bundle id is shared with an installed ROSI, so AppleScript by
+      // id can reach that instance instead. Send the reopen event to this pid.
+      const appPid = e2eAppPid();
       await browser.execute(() => {
         void window.__TAURI__.window.getCurrentWindow().close();
       });
@@ -605,11 +831,24 @@ describe("V5 fix: a macOS Dock reopen clears the shutdown marker (N2)", () => {
         async () => (await browser.getWindowHandles()).length === 0,
         { timeout: 20_000, timeoutMsg: "main window did not close" },
       );
-      // The Apple Event that the Dock sends when the app is clicked.
+      assert.doesNotThrow(
+        () => process.kill(appPid, 0),
+        `the E2E app exited with its window (pid ${appPid})`,
+      );
+      // The Apple Event the Dock sends when the app is clicked:
+      // 0x61657674/0x72617070 are kCoreEventClass/kAEReopenApplication.
       execFileSync(
         "osascript",
-        ["-e", 'tell application id "run.rosie.rosi" to reopen'],
-        { timeout: 10_000 },
+        [
+          "-l",
+          "JavaScript",
+          "-e",
+          `ObjC.import("Foundation");
+const target = $.NSAppleEventDescriptor.descriptorWithProcessIdentifier(${appPid});
+const event = $.NSAppleEventDescriptor.appleEventWithEventClassEventIDTargetDescriptorReturnIDTransactionID(0x61657674, 0x72617070, target, -1, 0);
+event.sendEventWithOptionsTimeoutError(0, 10, null);`,
+        ],
+        { timeout: 15_000 },
       );
       await browser.waitUntil(
         async () => (await browser.getWindowHandles()).length > 0,

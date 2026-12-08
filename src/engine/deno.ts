@@ -22,8 +22,9 @@ function installErrorMessage(error: unknown) {
 }
 
 /**
- * Shows the outcome of a Deno install that ended after the setup wizard closed:
- * a toast on success, a cancellation notice, or a failure modal with a retry.
+ * Shows the outcome of a Deno install: a toast on success, a shared cancellation
+ * notice, or a failure modal with a retry. Used after the wizard closes and by
+ * the startup install path.
  */
 export function reportDenoInstallResult(result: InstallResult | undefined) {
   if (result?.cancelled) {
@@ -42,11 +43,21 @@ export function reportDenoInstallResult(result: InstallResult | undefined) {
   reportDenoInstallFailure(result?.error || 'Deno installation did not complete successfully.');
 }
 
-/** Failure modal for a late install. Its retry button reuses the install action. */
+/**
+ * Failure text shared by the startup and late install paths. An error that
+ * already names the official instructions does not repeat the closing sentence.
+ */
+function denoFailureText(message: string) {
+  return message.includes('official instructions')
+    ? `Deno could not be installed automatically.\n\n${message}`
+    : `Deno could not be installed automatically.\n\n${message}\n\nInstall Deno with the official instructions, then restart ROSI.`;
+}
+
+/** Failure modal for any install. Its retry button reuses the install action. */
 export function reportDenoInstallFailure(message: string) {
   showModal({
     title: 'Installation Failed',
-    message: `Deno could not be installed automatically.\n\n${message}\n\nInstall Deno with the official instructions, then restart ROSI.`,
+    message: denoFailureText(message),
     buttons: [
       {
         label: UI_MESSAGES.wizard.installDeno,
@@ -134,13 +145,9 @@ export async function checkDenoInstallation(
 
               try {
                 const result = await api.installDeno();
-                if (result && result.cancelled) {
-                  showModal({
-                    title: 'Installation Cancelled',
-                    message: 'Deno installation was cancelled.',
-                    buttons: [{ label: 'OK', primary: true }],
-                    priority: true,
-                  });
+                if (result?.cancelled) {
+                  // The shared handler owns the cancellation text.
+                  reportDenoInstallResult(result);
                   return;
                 }
                 if (result?.success !== true) {
@@ -170,27 +177,8 @@ export async function checkDenoInstallation(
                   priority: true,
                 });
               } catch (error) {
-                const errMsg =
-                  (error as { error?: string })?.error ||
-                  (error instanceof Error ? error.message : 'Unknown error');
-                const instructionsInError = errMsg.includes('official instructions');
-                showModal({
-                  title: 'Installation Failed',
-                  message: instructionsInError
-                    ? `Deno could not be installed automatically.\n\n${errMsg}`
-                    : `Deno could not be installed automatically.\n\n${errMsg}\n\nInstall Deno with the official instructions, then restart ROSI.`,
-                  buttons: [
-                    {
-                      label: UI_MESSAGES.wizard.installInstructions,
-                      primary: true,
-                      action: () => {
-                        void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
-                      },
-                    },
-                    { label: 'OK' },
-                  ],
-                  priority: true,
-                });
+                // The shared failure prompt adds the retry and de-duplicates instructions.
+                reportDenoInstallFailure(installErrorMessage(error));
               }
             },
           },

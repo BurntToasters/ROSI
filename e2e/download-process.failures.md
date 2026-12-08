@@ -84,6 +84,20 @@ passing process exit cannot hide an invariant failure.
    the PATH tool is wrapped and network-restricted; when neither tool exists,
    an empty override must prevent yt-dlp from discovering helpers elsewhere.
    Ordinary direct downloads must still work in these no-FFmpeg cases.
+
+   F15 follow-up, written before the test change. The bundled yt-dlp
+   2026.12.06 stops with `Postprocessing: ffmpeg not found. Please install or
+   provide the path using --ffmpeg-location` before ROSI's ffprobe wrapper runs.
+   The `ffprobe-only-path-without-ffmpeg` case accepts either observed branch:
+
+   | Row | Failure or regression | Check that must fail |
+   | --- | --- | --- |
+   | F15-a | The check still requires an ffprobe call, so a yt-dlp release that refuses postprocessing first fails although the nested request stayed blocked. | Branch `ffprobe-probe` keeps the staged-fixture, `file,pipe`, rejection, and safe-failure conditions. Branch `yt-dlp-refused-postprocessing` requires zero escape-input probes and the missing-FFmpeg reason. Either branch records `branch`. |
+   | F15-b | A zero-probe failure for an unrelated reason passes as the refusal branch. | Branch `yt-dlp-refused-postprocessing` also requires `ffmpeg not found` in the blocked error. A plain failure with no probe leaves `branch` as `none` and fails. |
+   | F15-c | A probe for another input hides the escape probe or weakens the guard. | Only ffprobe invocations whose input names `ffprobe-escape` are counted. Branch `ffprobe-probe` still requires the staged fixture directory, the exact whitelist, the rejection diagnostic, and a nonzero exit. |
+   | F15-d | The nested private request is made in either branch. | Both branches require `direct.outcome === "success"`, `blocked.outcome === "failed"`, and `requests.length === 0`. |
+   | F15-e | The observed branch is not retained, so an upstream behavior change is invisible. | The observation records `branch` (`ffprobe-probe`, `yt-dlp-refused-postprocessing`, or `none`) and `missingFfmpegRefusal`. |
+
 8. **Bounded line framing and diagnostics (F16).** A child emitting a very long
    newline-free byte stream or an oversized line containing multibyte UTF-8
    must keep reader memory, retained diagnostics, and renderer events bounded;

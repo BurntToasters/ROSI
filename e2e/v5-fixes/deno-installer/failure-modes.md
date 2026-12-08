@@ -76,9 +76,11 @@ bundled yt-dlp (2026.11.23) needs Deno 2.3.0 or newer.
     macOS runs shutdown, which sets `SHUTDOWN_STARTED`, and keeps the process in
     the Dock. Reopening the main window must clear that marker when no quit is
     under way, so a later confirmed Deno install is not returned as cancelled.
-    Check: after close and a Dock reopen (`osascript ... reopen`) the renderer
-    answers again. The marker itself is not observable without a native confirm
-    dialog, so it is checked by reading `show_main_window` and
+    Check: after close and a Dock reopen the renderer answers again. The test
+    sends the reopen Apple Event to the E2E process id, because the bundle id
+    can belong to a separately installed ROSI; AppleScript by bundle id would
+    reach that instance instead. The marker itself is not observable without a
+    native confirm dialog, so it is checked by reading `show_main_window` and
     `shutdown_with_close_generation` (the same way as item 10).
 17. **Quit keeps its meaning (N2).** A quit or restart sets `APP_QUITTING`
     before shutdown. A reopen while `APP_QUITTING` is set must not clear the
@@ -109,8 +111,35 @@ bundled yt-dlp (2026.11.23) needs Deno 2.3.0 or newer.
 23. **Late cancellation is silent (R5).** The user cancels the confirm dialog
     after Finish. Required: a visible "Installation Cancelled" modal in the main
     window. Check: the stubbed result `{ cancelled: true }` shows that modal.
-24. **Visiting the Deno step is not an answer (R5).** Visiting the wizard's Deno
-    step with Deno missing, then finishing without installing, must leave the
-    startup prompt to run. Only a verified Deno (2.3.0 or newer), a successful
-    install, or an install still running at Finish (handoff, item 19) suppresses
-    it. Check: Finish after the visit shows the startup "Deno Required" modal.
+24. **Visiting the Deno step is not an answer (R5, revised in beta.4).** Seeing
+    a settled result on the wizard's Deno step (installed, missing, install
+    failed, or install cancelled) is the answer, so Finish must not reopen the
+    same startup "Deno Required" prompt. Check
+    `visit-result-suppresses-startup-prompt`: Finish after the missing state
+    shows no modal, and a later launch with the reminder still enabled does show
+    it. A fixed 500 ms window covers the immediate startup recheck; the stub's
+    call count proves the recheck did not run. Two cases are still not an
+    answer: passing through while the check is still "checking"
+    (`checking-finish-keeps-startup-prompt`) and skipping the wizard
+    (`skip-keeps-startup-prompt`) must both show the normal startup prompt. A
+    check that could not run is also a shown result, and is not re-run at
+    startup.
+
+# Beta.4 wiring fixes: one startup install flow and no second prompt
+
+25. **Startup cancellation keeps its own dead-end text.** The startup "Install"
+    path showed "Deno installation was cancelled." with no shared wording.
+    Required: the shared `UI_MESSAGES.wizard.denoCancelled` text and one OK.
+    Check `startup-cancel-shared-text` with a stubbed cancellation.
+26. **The startup install drops its busy prompt.** Required: while the installer
+    runs, "Installing Deno..." stays up with its disabled button. Check
+    `startup-cancel-shared-text`: a held `installDeno` shows that prompt with
+    `aria-busy="true"` before the held result is released.
+27. **A startup failure offers no retry.** The old startup failure modal had
+    only the instructions and OK. Required: the shared failure modal with
+    "Install Deno", "Open Install Instructions", and OK, and the retry calls
+    `installDeno` again. Check `startup-failure-offers-retry`.
+28. **The official-instructions sentence repeats.** An error that already names
+    the official instructions must not gain a second copy. Check
+    `startup-failure-offers-retry`: the stubbed error includes the sentence and
+    the modal displays it once.

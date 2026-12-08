@@ -64,49 +64,38 @@ fn report_missing_ytdlp(app: &tauri::AppHandle) -> bool {
 
 #[cfg(target_os = "windows")]
 fn webview2_runtime_present() -> bool {
-    const CLIENT_ID: &str = "{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}";
-    let windows_root = std::env::var_os("SystemRoot")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
-    let reg_exe = windows_root.join("System32").join("reg.exe");
-    let keys = [
-        format!(r"HKLM\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{CLIENT_ID}"),
-        format!(r"HKLM\SOFTWARE\Microsoft\EdgeUpdate\Clients\{CLIENT_ID}"),
-        format!(r"HKCU\Software\Microsoft\EdgeUpdate\Clients\{CLIENT_ID}"),
-    ];
-    use std::os::windows::process::CommandExt;
-    keys.iter().any(|key| {
-        let Ok(output) = std::process::Command::new(&reg_exe)
-            .args(["query", key, "/v", "pv", "/reg:64"])
-            .creation_flags(crate::process_util::CREATE_NO_WINDOW)
-            .output()
-        else {
-            return false;
-        };
-        if !output.status.success() {
-            return false;
-        }
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let Some(version) = stdout.lines().find_map(|line| {
-            let fields = line.split_whitespace().collect::<Vec<_>>();
-            if fields.len() >= 3 && fields[0].eq_ignore_ascii_case("pv") {
-                Some(fields[2])
-            } else {
-                None
-            }
-        }) else {
-            return false;
-        };
-        let mut found_nonzero = false;
-        let valid = version.split('.').all(|part| {
-            let Ok(value) = part.parse::<u64>() else {
+    // wry asks the WebView2 loader directly, so this honors Fixed Version
+    // runtimes selected through WEBVIEW2_BROWSER_EXECUTABLE_FOLDER and needs
+    // neither registry access nor a child process.
+    match tauri::webview_version() {
+        Ok(version) if !version.trim().is_empty() => true,
+        Ok(_) => false,
+        Err(error) => {
+            let message = error.to_string();
+            if webview2_missing_runtime_error(&message) {
                 return false;
-            };
-            found_nonzero |= value != 0;
+            }
+            // Unknown failures must not block startup; window creation reports
+            // any real problem.
+            logging::warn(&format!(
+                "Could not query the WebView2 runtime version; assuming it is available: {message}"
+            ));
             true
-        });
-        valid && found_nonzero
-    })
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn webview2_missing_runtime_error(message: &str) -> bool {
+    // GetAvailableCoreWebView2BrowserVersionString reports a missing runtime as
+    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND); some loader versions report
+    // ERROR_NOT_FOUND. wry's error type is opaque, so match the HRESULT printed
+    // in its message instead of the localized message text.
+    const MISSING_RUNTIME_HRESULTS: [&str; 2] = ["0x80070002", "0x80070490"];
+    let message = message.to_ascii_lowercase();
+    MISSING_RUNTIME_HRESULTS
+        .iter()
+        .any(|hresult| message.contains(hresult))
 }
 
 #[cfg(not(target_os = "windows"))]

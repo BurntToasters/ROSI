@@ -34,6 +34,23 @@ function record(name, details) {
   }
 }
 
+// The app log persists across launches in the shared data directory, and the
+// WebdriverIO Tauri launcher can restart the app mid-run. Read only what this
+// scenario appended, so an earlier instance's close line cannot satisfy a wait
+// or fail a negative assertion.
+function readLogSince(filePath, offset) {
+  let contents;
+  try {
+    contents = fs.readFileSync(filePath);
+  } catch (error) {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  }
+  // Rotation or truncation can leave a shorter file; then start over from 0.
+  const start = contents.length < offset ? 0 : offset;
+  return contents.subarray(start).toString("utf8");
+}
+
 async function waitForStoredSetting(key, value, timeoutMsg) {
   const settingsFile = path.join(DATA_DIR, "settings.json");
   await browser.waitUntil(
@@ -1497,6 +1514,9 @@ describe("state and updater repair E2E", () => {
   it("keeps the app open when a renderer close flush outlives its deadline", async () => {
     assert.ok(DATA_DIR, "ROSI_E2E_DATA_DIR is not set");
     const logFile = path.join(DATA_DIR, "logs", "rosi.log");
+    // The shared log outlives app launches, and the launcher may have restarted
+    // the app. Only lines appended from here on belong to this scenario.
+    const logOffset = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
     await browser.execute(() => {
       window.auditOriginalSaveSettings = window.__ROSI_E2E__.api.saveSettings;
       window.auditOriginalNotifySettingsFlushed =
@@ -1534,9 +1554,7 @@ describe("state and updater repair E2E", () => {
       );
       await browser.waitUntil(
         () => {
-          const log = fs.existsSync(logFile)
-            ? fs.readFileSync(logFile, "utf8")
-            : "";
+          const log = readLogSince(logFile, logOffset);
           return log.includes(
             "Timed out waiting for renderer settings flush; leaving the app open.",
           );
@@ -1587,7 +1605,7 @@ describe("state and updater repair E2E", () => {
         "the expired close rejection opened the webview modal",
       );
       await api("getSettings");
-      const log = fs.readFileSync(logFile, "utf8");
+      const log = readLogSince(logFile, logOffset);
       assert.doesNotMatch(
         log,
         /Settings and download queue flushed; closing main window\./,

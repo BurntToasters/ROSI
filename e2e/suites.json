@@ -984,6 +984,18 @@
     },
     {
       "scenario": "v5-fixes/deno-installer",
+      "case": "deno-installer/startup-cancel-shared-text",
+      "platform": "linux",
+      "reason": "Linux offers only install instructions; no automatic install exists"
+    },
+    {
+      "scenario": "v5-fixes/deno-installer",
+      "case": "deno-installer/startup-failure-offers-retry",
+      "platform": "linux",
+      "reason": "Linux offers only install instructions; no automatic install exists"
+    },
+    {
+      "scenario": "v5-fixes/deno-installer",
       "case": "deno-installer/dock-reopen-after-close",
       "platform": "linux",
       "reason": "Only macOS keeps the process after a window close; elsewhere the app exits"

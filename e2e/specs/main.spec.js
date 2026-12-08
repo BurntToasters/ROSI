@@ -2110,8 +2110,14 @@ describe("ROSI main window", () => {
         .readdirSync(recoveryDirectory)
         .filter((name) => name.startsWith(".rosi-stage-")),
     );
-    const outputDirectory = path.join(DATA_DIR, "one-time-output");
-    fs.mkdirSync(outputDirectory, { recursive: true });
+    // The app data directory is outside the E2E HOME on macOS, where download
+    // paths are rejected. A fresh folder under HOME, outside the configured
+    // downloads folder, is still a true first-use destination.
+    const homeDirectory = env.HOME || env.USERPROFILE;
+    assert.ok(homeDirectory, "the E2E home directory is not set");
+    const outputDirectory = fs.mkdtempSync(
+      path.join(homeDirectory, "one-time-output-"),
+    );
     const url = `${MEDIA}/clip-one.mp4?m7-first-use=${Date.now()}`;
     const startedAt = Date.now();
     const started = await api("downloadVideo", {

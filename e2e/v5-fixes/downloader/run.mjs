@@ -56,6 +56,9 @@ const sourceFiles = [
   "e2e/v5-fixes/downloader/long-path.spec.js",
   "e2e/v5-fixes/downloader/process-watchdog.spec.js",
   "e2e/v5-fixes/downloader/appimage-sweep.spec.js",
+  "e2e/v5-fixes/downloader/staging-cap.spec.js",
+  "e2e/v5-fixes/downloader/retained-format-stream.spec.js",
+  "e2e/v5-fixes/downloader/log-redaction.spec.js",
   "e2e/v5-fixes/downloader/failure-modes.md",
   "src-tauri/src/fs_util.rs",
   "src-tauri/src/staging.rs",
@@ -252,17 +255,25 @@ function buildRecoveryMedia(profile) {
     { encoding: "utf8", windowsHide: true },
   );
   if (probe.status !== 0) {
-    throw new Error(`Probing the merged recovery control failed: ${probe.stderr || probe.error}`);
+    throw new Error(
+      `Probing the merged recovery control failed: ${probe.stderr || probe.error}`,
+    );
   }
-  const streams = JSON.parse(probe.stdout).streams.map(({ codec_type, codec_name }) => ({
-    type: codec_type,
-    codec: codec_name,
-  }));
+  const streams = JSON.parse(probe.stdout).streams.map(
+    ({ codec_type, codec_name }) => ({
+      type: codec_type,
+      codec: codec_name,
+    }),
+  );
   if (
-    !streams.some((stream) => stream.type === "video" && stream.codec === "h264") ||
+    !streams.some(
+      (stream) => stream.type === "video" && stream.codec === "h264",
+    ) ||
     !streams.some((stream) => stream.type === "audio" && stream.codec === "aac")
   ) {
-    throw new Error(`Recovery control did not contain H.264/AAC: ${JSON.stringify(streams)}`);
+    throw new Error(
+      `Recovery control did not contain H.264/AAC: ${JSON.stringify(streams)}`,
+    );
   }
   return { merged, video, audio, cover, streams };
 }
@@ -336,10 +347,7 @@ function plantOrphans(profile) {
     recoveredName: "art (recovered).mp4",
     sha256: hash(corruptMediaBytes),
   };
-  fs.writeFileSync(
-    path.join(manifest.coverDir, "art.mp4"),
-    corruptMediaBytes,
-  );
+  fs.writeFileSync(path.join(manifest.coverDir, "art.mp4"), corruptMediaBytes);
 
   // A second failed merge has the same split streams but no merged sibling.
   manifest.unmergedDir = path.join(downloads, `.rosi-download-${uuid()}`);
@@ -359,7 +367,10 @@ function plantOrphans(profile) {
   // Activity, and Queue. The durable registration is the only discovery path.
   manifest.oneTimeFolder = path.join(profile.home, "Ask Every Time");
   fs.mkdirSync(manifest.oneTimeFolder, { recursive: true });
-  manifest.oneTimeStage = path.join(manifest.oneTimeFolder, `.rosi-download-${uuid()}`);
+  manifest.oneTimeStage = path.join(
+    manifest.oneTimeFolder,
+    `.rosi-download-${uuid()}`,
+  );
   fs.mkdirSync(manifest.oneTimeStage);
   const oneTimeMedia = path.join(manifest.oneTimeStage, "first-use.mp4");
   fs.copyFileSync(media.merged, oneTimeMedia);
@@ -382,7 +393,10 @@ function plantOrphans(profile) {
   };
   const recoveryDirectory = path.join(profile.dataDir, "staging-recovery");
   fs.mkdirSync(recoveryDirectory, { recursive: true });
-  manifest.recoveryMarker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+  manifest.recoveryMarker = path.join(
+    recoveryDirectory,
+    `.rosi-stage-${uuid()}.json`,
+  );
   fs.writeFileSync(
     manifest.recoveryMarker,
     JSON.stringify({ version: 1, stagePath: manifest.oneTimeStage }),
@@ -395,20 +409,25 @@ function plantOrphans(profile) {
     manifest.secondRecoveryMarker,
     JSON.stringify({ version: 1, stagePath: manifest.secondOneTimeStage }),
   );
-  manifest.invalidRecoveryMarker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+  manifest.invalidRecoveryMarker = path.join(
+    recoveryDirectory,
+    `.rosi-stage-${uuid()}.json`,
+  );
   const disallowedRoot =
-    process.platform === "win32" ? process.env.SystemRoot || "C:\\Windows" : "/etc";
+    process.platform === "win32"
+      ? process.env.SystemRoot || "C:\\Windows"
+      : "/etc";
   fs.writeFileSync(
     manifest.invalidRecoveryMarker,
     JSON.stringify({
       version: 1,
-      stagePath: path.join(
-        disallowedRoot,
-        `.rosi-download-${uuid()}`,
-      ),
+      stagePath: path.join(disallowedRoot, `.rosi-download-${uuid()}`),
     }),
   );
-  manifest.corruptRecoveryMarker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+  manifest.corruptRecoveryMarker = path.join(
+    recoveryDirectory,
+    `.rosi-stage-${uuid()}.json`,
+  );
   fs.writeFileSync(manifest.corruptRecoveryMarker, "{not valid JSON");
   manifest.oversizedRecoveryMarker = path.join(
     recoveryDirectory,
@@ -443,9 +462,17 @@ function plantOrphans(profile) {
   };
   const recordFor = (stagePath, version = 1) =>
     JSON.stringify({ version, stagePath });
-  manifest.missingRecentStage = path.join(unpluggedRecent, `.rosi-download-${uuid()}`);
-  manifest.missingRecentRecord = writeRecord(recordFor(manifest.missingRecentStage));
-  manifest.missingOldStage = path.join(unpluggedOld, `.rosi-download-${uuid()}`);
+  manifest.missingRecentStage = path.join(
+    unpluggedRecent,
+    `.rosi-download-${uuid()}`,
+  );
+  manifest.missingRecentRecord = writeRecord(
+    recordFor(manifest.missingRecentStage),
+  );
+  manifest.missingOldStage = path.join(
+    unpluggedOld,
+    `.rosi-download-${uuid()}`,
+  );
   manifest.missingOldRecord = writeRecord(
     recordFor(manifest.missingOldStage),
     expiredRecordTime,
@@ -454,7 +481,9 @@ function plantOrphans(profile) {
   manifest.goneStage = path.join(downloads, `.rosi-download-${uuid()}`);
   manifest.goneStageRecord = writeRecord(recordFor(manifest.goneStage));
   // Never-recoverable records. Each one must be removed at launch.
-  manifest.wrongVersionRecord = writeRecord(recordFor(manifest.oneTimeStage, 0));
+  manifest.wrongVersionRecord = writeRecord(
+    recordFor(manifest.oneTimeStage, 0),
+  );
   // Written by a newer ROSI: this build must keep it intact.
   manifest.newerVersionRecord = writeRecord(
     recordFor(path.join(downloads, `.rosi-download-${uuid()}`), 2),
@@ -521,6 +550,39 @@ function plantOrphans(profile) {
   }
   const manifestPath = path.join(profile.profileDir, "orphan-manifest.json");
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+  return manifestPath;
+}
+
+// The recovery-record cap is 32 (MAX_REGISTERED_STAGES in staging.rs). Plant
+// exactly that many valid recent records for folders that are absent, as an
+// unplugged drive would be. Startup keeps them, and a later download must still
+// run with an unregistered stage.
+function plantStagingCap(profile) {
+  const uuid = () => crypto.randomUUID();
+  const recoveryDirectory = path.join(profile.dataDir, "staging-recovery");
+  fs.mkdirSync(recoveryDirectory, { recursive: true });
+  const records = [];
+  const missingFolders = [];
+  for (let index = 0; index < 32; index += 1) {
+    const folder = path.join(
+      profile.home,
+      "Cap Recovery Missing",
+      `folder-${index}`,
+    );
+    const stage = path.join(folder, `.rosi-download-${uuid()}`);
+    const marker = path.join(recoveryDirectory, `.rosi-stage-${uuid()}.json`);
+    fs.writeFileSync(marker, JSON.stringify({ version: 1, stagePath: stage }));
+    records.push(marker);
+    missingFolders.push(folder);
+  }
+  const manifestPath = path.join(
+    profile.profileDir,
+    "staging-cap-manifest.json",
+  );
+  fs.writeFileSync(
+    manifestPath,
+    JSON.stringify({ records, missingFolders }, null, 2),
+  );
   return manifestPath;
 }
 
@@ -600,17 +662,26 @@ function plantAppImageRoots(profile) {
   fs.writeFileSync(path.join(manifest.stale, "current_app.AppImage"), "STALE");
   fs.lutimesSync(manifest.stale, twoDaysAgo, twoDaysAgo);
   fs.mkdirSync(manifest.newest);
-  fs.writeFileSync(path.join(manifest.newest, "current_app.AppImage"), "NEWEST");
+  fs.writeFileSync(
+    path.join(manifest.newest, "current_app.AppImage"),
+    "NEWEST",
+  );
   fs.lutimesSync(manifest.newest, anHourAgo, anHourAgo);
   fs.mkdirSync(manifest.unexpected);
   fs.writeFileSync(path.join(manifest.unexpected, "next_app.AppImage"), "X");
   fs.writeFileSync(path.join(manifest.unexpected, "user-notes.txt"), "keep me");
   fs.lutimesSync(manifest.unexpected, twoDaysAgo, twoDaysAgo);
   fs.mkdirSync(manifest.symlinkTarget);
-  fs.writeFileSync(path.join(manifest.symlinkTarget, "current_app.AppImage"), "LINKED");
+  fs.writeFileSync(
+    path.join(manifest.symlinkTarget, "current_app.AppImage"),
+    "LINKED",
+  );
   fs.symlinkSync(manifest.symlinkTarget, manifest.symlink);
   fs.mkdirSync(manifest.nonNumeric);
-  fs.writeFileSync(path.join(manifest.nonNumeric, "current_app.AppImage"), "PID");
+  fs.writeFileSync(
+    path.join(manifest.nonNumeric, "current_app.AppImage"),
+    "PID",
+  );
   fs.lutimesSync(manifest.nonNumeric, twoDaysAgo, twoDaysAgo);
   const manifestPath = path.join(profile.profileDir, "appimage-manifest.json");
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
@@ -682,6 +753,37 @@ try {
   runnerProfiles.push(panicProfile);
   cases.push(runSpec("panic-trace", panicProfile, {}, dirFor("panic-trace")));
 
+  const capProfile = createE2eProfile();
+  runnerProfiles.push(capProfile);
+  const capManifestPath = plantStagingCap(capProfile);
+  cases.push(
+    runSpec(
+      "staging-cap",
+      capProfile,
+      {
+        ROSI_V5_FIX_STAGING_CAP_MANIFEST: capManifestPath,
+      },
+      dirFor("staging-cap"),
+    ),
+  );
+
+  const redactionProfile = createE2eProfile();
+  runnerProfiles.push(redactionProfile);
+  cases.push(
+    runSpec("log-redaction", redactionProfile, {}, dirFor("log-redaction")),
+  );
+
+  const retainedProfile = createE2eProfile();
+  runnerProfiles.push(retainedProfile);
+  cases.push(
+    runSpec(
+      "retained-format-stream",
+      retainedProfile,
+      {},
+      dirFor("retained-format-stream"),
+    ),
+  );
+
   const cancelProfile = createE2eProfile();
   runnerProfiles.push(cancelProfile);
   cases.push(
@@ -704,7 +806,11 @@ try {
         sweepProfile,
         {
           ROSI_APPIMAGE_MANIFEST: manifestPath,
-          APPIMAGE: path.join(sweepProfile.profileDir, "appimage-root", "ROSI.AppImage"),
+          APPIMAGE: path.join(
+            sweepProfile.profileDir,
+            "appimage-root",
+            "ROSI.AppImage",
+          ),
           TMPDIR: path.join(sweepProfile.profileDir, "tmp"),
         },
         dirFor("appimage-sweep"),
@@ -733,11 +839,10 @@ const WATCHDOG_ARG = "--rosi-process-watchdog";
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function processTable() {
-  const result = spawnSync(
-    "ps",
-    ["-axo", "pid=,ppid=,pgid=,stat=,command="],
-    { encoding: "utf8", timeout: 10_000 },
-  );
+  const result = spawnSync("ps", ["-axo", "pid=,ppid=,pgid=,stat=,command="], {
+    encoding: "utf8",
+    timeout: 10_000,
+  });
   if (result.error || result.status !== 0) {
     throw new Error(
       `ps failed: ${result.error?.message ?? result.stderr ?? result.status}`,
@@ -880,16 +985,13 @@ async function runWatchdogCase() {
     process.kill(watchdog.ppid, "SIGKILL");
     const groupMembers = (rows) =>
       rows.filter((row) => row.pgid === ytdlp.pgid && isRunning(row));
-    const ended = await pollUntil(
-      () => {
-        const rows = processTable();
-        return groupMembers(rows).length === 0 &&
-          !rows.some((row) => row.pid === watchdog.pid && isRunning(row))
-          ? rows
-          : null;
-      },
-      15_000,
-    );
+    const ended = await pollUntil(() => {
+      const rows = processTable();
+      return groupMembers(rows).length === 0 &&
+        !rows.some((row) => row.pid === watchdog.pid && isRunning(row))
+        ? rows
+        : null;
+    }, 15_000);
     const survivors = groupMembers(ended ?? processTable()).map((row) => ({
       pid: row.pid,
       command: row.command.slice(0, 160),
@@ -911,7 +1013,9 @@ async function runWatchdogCase() {
       ),
     });
     record("interrupted download leaves no finished file", {
-      invariantPassed: !fs.existsSync(path.join(profile.downloads, "watchdog-slow.mp4")),
+      invariantPassed: !fs.existsSync(
+        path.join(profile.downloads, "watchdog-slow.mp4"),
+      ),
     });
     // A finished child's group is unregistered and never signalled later. The
     // registered set lives only inside the watchdog, so no outside observation

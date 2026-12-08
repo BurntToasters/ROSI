@@ -502,12 +502,21 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         .filter(|id| is_format_id(id));
     match (video, audio) {
         (Some(video), Some(audio)) => {
+            // A beta.3 preset or queued request can pair a muxed (audio+video)
+            // format with a separate audio ID. The video-only guard makes that
+            // pair unavailable, so the last alternative accepts a video format
+            // that already carries audio and uses it on its own. Every branch
+            // keeps the transport guard.
             args[format_index + 1] = format!(
-                "{}+{}",
+                "{}+{}/{}",
                 protocol_guarded_video_only_format(video),
-                protocol_guarded_format(audio)
+                protocol_guarded_format(audio),
+                protocol_guarded_format(video)
             );
             status.push(format!("📹 Using formats: video={video}, audio={audio}"));
+            status.push(format!(
+                "📹 If video format {video} already includes audio, it is used on its own."
+            ));
         }
         (Some(video), None) => {
             args[format_index + 1] = protocol_guarded_format(video);

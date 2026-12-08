@@ -31,7 +31,7 @@ use crate::types::{
     QueueProgress, Settings,
 };
 use crate::validation::{
-    is_path_within, is_safe_http_url, redact_url_for_diagnostics, resolve_path,
+    is_path_within, is_safe_http_url, redact_url_for_diagnostics, redact_urls_in_text, resolve_path,
 };
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
@@ -1583,23 +1583,32 @@ fn recover_staged_downloads(exit: &mut YtdlpExit) -> (Vec<PathBuf>, Vec<PathBuf>
         Ok(paths) => paths,
         Err(error) => {
             // Early failures have no media. Explicit cancellation may discard
-            // unfinished owned parts only after helper diagnostics drain.
+            // unfinished owned parts after helper diagnostics drain. A failed
+            // exit discards only yt-dlp intermediates: completed format streams
+            // and embed sidecars are user data (audit M1), and any other
+            // non-intermediate file also keeps the whole stage for recovery.
             // The destructor still verifies identity and contents on removal.
-            let discard_cancelled_parts = exit.diagnostics_complete
-                && with_session(exit.id, |session| session.cancelled).unwrap_or(false);
+            let cancelled = with_session(exit.id, |session| session.cancelled).unwrap_or(false);
+            let discard_cancelled_parts = exit.diagnostics_complete && cancelled;
+            let discard_failed_intermediates =
+                exit.diagnostics_complete && !cancelled && exit.code != Some(0);
             if exit.stage.owned_entries.as_ref().is_some_and(|entries| {
                 entries.keys().all(|relative| {
                     let path = exit.stage.directory.join(relative);
-                    path == exit.path_output_file
-                        || (discard_cancelled_parts
-                            && path.file_name().is_some_and(|name| {
-                                let name = name.to_string_lossy();
-                                is_ytdlp_intermediate(&name)
-                                    || format_stream_stem(&name).is_some()
-                                    || is_embed_sidecar(&name)
-                            })
-                            && std::fs::symlink_metadata(&path)
-                                .is_ok_and(|metadata| metadata.file_type().is_file()))
+                    if path == exit.path_output_file {
+                        return true;
+                    }
+                    let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+                        return false;
+                    };
+                    let is_file = std::fs::symlink_metadata(&path)
+                        .is_ok_and(|metadata| metadata.file_type().is_file());
+                    is_file
+                        && ((discard_cancelled_parts
+                            && (is_ytdlp_intermediate(&name)
+                                || format_stream_stem(&name).is_some()
+                                || is_embed_sidecar(&name)))
+                            || (discard_failed_intermediates && is_ytdlp_intermediate(&name)))
                 })
             }) {
                 return (Vec::new(), Vec::new(), Vec::new());
@@ -1814,7 +1823,10 @@ fn finish_failed_exit(mut exit: YtdlpExit) {
         .filter(|line| !line.trim().is_empty())
         .collect();
     let tail = tail[tail.len().saturating_sub(12)..].join(" | ");
-    crate::logging::warn(&format!("yt-dlp exited with code {code}: {tail}"));
+    crate::logging::warn(&format!(
+        "yt-dlp exited with code {code}: {}",
+        redact_urls_in_text(&tail)
+    ));
     let mut failure = match ytdlp_failure_reason(&exit.stderr) {
         Some(reason) => format!("{reason} (yt-dlp exited with code {code})"),
         None => format!("yt-dlp process exited with code {code}"),

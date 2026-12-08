@@ -217,6 +217,14 @@
   overflow-wrap: anywhere;
 }
 
+/* The raw yt-dlp error stays readable under a plain summary. */
+.history-error-detail {
+  font-size: var(--text-xs);
+  color: var(--text-muted);
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
 .history-item-actions {
   display: flex;
   align-items: center;

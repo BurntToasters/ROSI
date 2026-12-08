@@ -2243,19 +2243,33 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           "Finish did not close the setup wizard",
           20_000,
         );
-        const reminder = await waitForModal(
-          "Deno Required for Full YouTube Functionality",
-          { timeout: 20_000 },
+        // Beta.4: the step showed the missing result, so startup must not ask again.
+        await browser.pause(1_000);
+        assert.equal(
+          (await bridgeCalls("checkDenoInstalled")).length,
+          1,
+          "startup checked Deno again after the step showed its result",
         );
-        assert.ok(reminder.buttons.includes("Later"));
-        await clickModalButton("Later");
-        await waitForModal(false);
+        assert.equal(
+          await browser.execute(
+            () =>
+              document
+                .getElementById("app-modal")
+                ?.classList.contains("active") ?? false,
+          ),
+          false,
+          "the startup reminder reopened after the Deno step showed its result",
+        );
         await restoreWrappers();
         await applySettings({
           firstLaunch: false,
           denoReminderDismissed: true,
         });
-        return { platform, startupReminderShown: true, explicitLater: true };
+        return {
+          platform,
+          startupReminderShown: false,
+          answeredInWizard: true,
+        };
       }
 
       await browser.execute(() => {
@@ -2313,7 +2327,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
     }));
 
   it("loads the license viewer only on first open and reuses it", async () =>
-    scenario("audit-r6-license-frame-loads-on-demand", [33], async () => {
+    scenario("audit-r6-license-frame-loads-on-demand", [33, 43], async () => {
       await setSidebar(false);
       const before = await browser.execute(() => {
         const frame = document.getElementById("licenses-frame");
@@ -2344,11 +2358,9 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         0,
         "package cards were built before first open",
       );
-      assert.deepEqual(
-        before.noticeResources,
-        [],
-        "license notices were fetched before the viewer opened",
-      );
+      // `source` is null and no document has rendered, so no notice manifest
+      // can have been requested. Resource entries are recorded below only as an
+      // optional diagnostic; WebKit does not reliably provide them.
       await browser.execute(() => {
         const frame = document.getElementById("licenses-frame");
         window.__wave3 ??= { originals: {}, calls: {} };
@@ -2374,37 +2386,74 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         "the license document did not load exactly once",
         15_000,
       );
+      // WKWebView on the Tauri custom protocol does not reliably record these
+      // fetches in resource timing. The rendered manifest content is the
+      // cross-platform proof: the FFmpeg summary comes from
+      // bundled-licenses.json and the cards from licenses-cargo.json.
+      await waitFor(
+        () => {
+          const frameDocument =
+            document.getElementById("licenses-frame")?.contentDocument;
+          return (
+            (frameDocument?.querySelectorAll(
+              "#cargo-licenses-container .npm-package-card",
+            ).length ?? 0) > 0 &&
+            frameDocument?.querySelector(
+              "#ffmpeg-notice-summary details summary",
+            )?.textContent ===
+              "Component summary from the bundled FFmpeg notice"
+          );
+        },
+        "the opened viewer did not render its bundled license manifests",
+        60_000,
+      );
       const first = await browser.execute(() => {
         const frame = document.getElementById("licenses-frame");
-        frame.contentDocument.documentElement.dataset.auditDocument = "loaded";
-        const noticeResources = frame.contentWindow.performance
-          .getEntriesByType("resource")
-          .map((entry) => entry.name)
-          .filter((name) =>
-            /(?:bundled-licenses|licenses(?:-cargo)?)\.json(?:$|\?)/i.test(
-              name,
-            ),
-          );
+        const frameDocument = frame.contentDocument;
+        frameDocument.documentElement.dataset.auditDocument = "loaded";
+        const noticeResources =
+          frame.contentWindow.performance
+            ?.getEntriesByType("resource")
+            .map((entry) => entry.name)
+            .filter((name) =>
+              /(?:bundled-licenses|licenses(?:-cargo)?)\.json(?:$|\?)/i.test(
+                name,
+              ),
+            ) ?? [];
         return {
-          title: frame.contentDocument.title,
-          cards:
-            frame.contentDocument.querySelectorAll(".npm-package-card").length,
+          title: frameDocument.title,
+          cards: frameDocument.querySelectorAll(".npm-package-card").length,
+          cargoCards: frameDocument.querySelectorAll(
+            "#cargo-licenses-container .npm-package-card",
+          ).length,
+          bundledNotices: [
+            ...frameDocument.querySelectorAll(
+              "#bundled-licenses-container details > summary",
+            ),
+          ].map((node) => node.textContent),
+          ffmpegSummary:
+            frameDocument.querySelector(
+              "#ffmpeg-notice-summary details summary",
+            )?.textContent ?? null,
           noticeResources,
-          theme: frame.contentDocument.documentElement.dataset.theme ?? null,
+          theme: frameDocument.documentElement.dataset.theme ?? null,
         };
       });
       assert.ok(first.cards > 0);
       assert.ok(
-        first.noticeResources.some((name) =>
-          /bundled-licenses\.json/i.test(name),
-        ),
-        "the opened viewer did not fetch its bundled license manifest",
+        first.cargoCards > 0,
+        "the opened viewer did not render Cargo license notices",
+      );
+      assert.equal(
+        first.ffmpegSummary,
+        "Component summary from the bundled FFmpeg notice",
+        "the opened viewer did not render the bundled license manifest",
       );
       assert.ok(
-        first.noticeResources.some((name) =>
-          /licenses-cargo\.json/i.test(name),
+        first.bundledNotices.some((label) =>
+          /FFmpeg notice/i.test(label ?? ""),
         ),
-        "the opened viewer did not fetch Cargo license notices",
+        "the opened viewer did not render bundled binary notices",
       );
       await browser.action("key").down(KEY_ESCAPE).up(KEY_ESCAPE).perform();
       await waitFor(

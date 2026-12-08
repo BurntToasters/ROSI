@@ -1,6 +1,7 @@
 // Update banner, update dialogs, and updater event wiring. The Rust updater
 // (src-tauri/src/updater.rs) decides every transition; this module draws them
-// and calls the updater commands. Failure modes: e2e/v5-fixes/updater-engine/failure-modes.md.
+// and calls the updater commands. Failure modes: e2e/v5-fixes/updater-engine/failure-modes.md
+// and e2e/v5-fixes/ui-polish/beta4-renderer.failure-modes.md.
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { call, fire } from '../commands';
 import type { CheckOrigin, UpdaterProgressEvent, UpdaterStatusEvent } from '../generated/ipc-types';
@@ -163,8 +164,17 @@ export function isUpdateDownloadActive(): boolean {
 }
 
 // The pulse that shows an unknown download size. Web Animations keep it here, so
-// no stylesheet rule is needed for it.
+// no stylesheet rule is needed for it. They also bypass the reduced-motion CSS
+// rule, so the pulse is skipped while the user asks for less motion.
 let indeterminateAnimation: Animation | null = null;
+
+/** Web Animations ignore the CSS rule, so the media query is read here instead. */
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
 
 /** Pulses the banner bar while the size is unknown: full width, no value. */
 function setBannerIndeterminate(
@@ -175,7 +185,12 @@ function setBannerIndeterminate(
   if (indeterminate) {
     if (bar) {
       bar.style.width = '100%';
-      if (!indeterminateAnimation && typeof bar.animate === 'function') {
+      if (prefersReducedMotion()) {
+        // A static full-width bar: no animation, and no opacity left behind.
+        indeterminateAnimation?.cancel();
+        indeterminateAnimation = null;
+        bar.style.opacity = '';
+      } else if (!indeterminateAnimation && typeof bar.animate === 'function') {
         indeterminateAnimation = bar.animate(
           [{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }],
           { duration: 1500, iterations: Infinity, easing: 'ease-in-out' }

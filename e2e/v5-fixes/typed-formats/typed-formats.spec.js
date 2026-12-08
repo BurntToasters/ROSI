@@ -1,16 +1,21 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 
 const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
 const DOWNLOADS = process.env.ROSI_E2E_DOWNLOADS;
 const HAS_FFMPEG = process.env.ROSI_E2E_HAS_FFMPEG === "1";
+const FFMPEG = process.env.ROSI_E2E_FFMPEG;
 
 // HLS master with a combined variant, a video-only variant with a fractional
 // frame rate (23.976 rounds to 23.98), an integer fps variant without a
-// resolution, and an audio-only variant. yt-dlp lists these without fetching
-// the variant playlists, so the spec serves only this master.
+// resolution, and an audio-only variant. yt-dlp lists these from the master
+// alone; the download cases use a DASH fixture instead.
 const HLS_MASTER = [
   "#EXTM3U",
   "#EXT-X-VERSION:3",
@@ -50,8 +55,235 @@ async function startManifestServer() {
   return {
     baseUrl: `http://127.0.0.1:${port}`,
     requests,
-    close: () => new Promise((resolve) => server.close(resolve)),
+    close: () =>
+      new Promise((resolve) => {
+        server.closeAllConnections?.();
+        server.close(resolve);
+      }),
   };
+}
+
+/**
+ * DASH fixture with a muxed, a video-only, and an audio-only representation.
+ * Single-file fragmented MP4s keep downloads on yt-dlp's own HTTP client: HLS
+ * would make yt-dlp run FFmpeg on the HTTP playlist, and ROSI's media-tool
+ * guard permits only `file,pipe` inputs.
+ */
+function buildDashMedia() {
+  if (!HAS_FFMPEG || !FFMPEG) {
+    throw new Error(
+      "the typed-formats format-pair download needs ROSI_E2E_FFMPEG (the E2E gate provides FFmpeg)",
+    );
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-dash-pair-"));
+  const build = (name, args) => {
+    const result = spawnSync(
+      FFMPEG,
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        ...args,
+        "-movflags",
+        "frag_keyframe+empty_moov+default_base_moof",
+        "-y",
+        path.join(root, name),
+      ],
+      { encoding: "utf8" },
+    );
+    if (result.status !== 0) {
+      throw new Error(`Could not build ${name}: ${result.stderr}`);
+    }
+  };
+  build("muxed.mp4", [
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=320x180:rate=25:duration=2",
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=440:duration=2",
+    "-map",
+    "0:v",
+    "-map",
+    "1:a",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-pix_fmt",
+    "yuv420p",
+    "-c:a",
+    "aac",
+    "-shortest",
+  ]);
+  build("video.mp4", [
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc=size=320x180:rate=25:duration=2",
+    "-c:v",
+    "libx264",
+    "-preset",
+    "ultrafast",
+    "-pix_fmt",
+    "yuv420p",
+    "-an",
+  ]);
+  build("audio.mp4", [
+    "-f",
+    "lavfi",
+    "-i",
+    "sine=frequency=880:duration=2",
+    "-c:a",
+    "aac",
+    "-vn",
+  ]);
+  const lastByte = (name) => fs.statSync(path.join(root, name)).size - 1;
+  const mpd = `<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT2S" minBufferTime="PT1S" profiles="urn:mpeg:dash:profile:isoff-on-demand:2011">
+  <Period>
+    <AdaptationSet mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">
+      <Representation id="1200" bandwidth="1200000" width="320" height="180" codecs="avc1.4d401e,mp4a.40.2">
+        <BaseURL>muxed.mp4</BaseURL>
+        <SegmentBase><Initialization range="0-${lastByte("muxed.mp4")}"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="video/mp4" segmentAlignment="true" startWithSAP="1">
+      <Representation id="600" bandwidth="600000" width="320" height="180" codecs="avc1.4d401e">
+        <BaseURL>video.mp4</BaseURL>
+        <SegmentBase><Initialization range="0-${lastByte("video.mp4")}"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+    <AdaptationSet mimeType="audio/mp4" segmentAlignment="true">
+      <Representation id="128" bandwidth="128000" codecs="mp4a.40.2">
+        <BaseURL>audio.mp4</BaseURL>
+        <SegmentBase><Initialization range="0-${lastByte("audio.mp4")}"/></SegmentBase>
+      </Representation>
+    </AdaptationSet>
+  </Period>
+</MPD>
+`;
+  fs.writeFileSync(path.join(root, "manifest.mpd"), mpd);
+  return root;
+}
+
+function startDashServer() {
+  const mediaRoot = buildDashMedia();
+  const server = http.createServer((request, response) => {
+    const pathname = request.url?.split("?")[0] ?? "";
+    const file = path.join(mediaRoot, pathname.replace(/^\//, ""));
+    if (!file.startsWith(mediaRoot) || !fs.existsSync(file)) {
+      response.writeHead(404).end();
+      return;
+    }
+    const body = fs.readFileSync(file);
+    let start = 0;
+    let end = body.length - 1;
+    const range = request.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+    if (range) {
+      start = Number(range[1]);
+      end = range[2] ? Math.min(Number(range[2]), end) : end;
+    }
+    const headers = {
+      "content-type":
+        path.extname(file) === ".mpd" ? "application/dash+xml" : "video/mp4",
+      "accept-ranges": "bytes",
+      "content-length": String(end - start + 1),
+    };
+    if (range)
+      headers["content-range"] = `bytes ${start}-${end}/${body.length}`;
+    response.writeHead(range ? 206 : 200, headers);
+    response.end(body.subarray(start, end + 1));
+  });
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      resolve({
+        baseUrl: `http://127.0.0.1:${server.address().port}`,
+        close: () =>
+          new Promise((done) => {
+            server.closeAllConnections?.();
+            server.close(() => {
+              fs.rmSync(mediaRoot, { recursive: true, force: true });
+              done();
+            });
+          }),
+      });
+    });
+  });
+}
+
+function companionFfprobe() {
+  if (process.env.ROSI_E2E_FFPROBE) return process.env.ROSI_E2E_FFPROBE;
+  if (!FFMPEG) return null;
+  const candidate = path.join(
+    path.dirname(FFMPEG),
+    path.basename(FFMPEG).replace(/ffmpeg/i, "ffprobe"),
+  );
+  return fs.existsSync(candidate) ? candidate : null;
+}
+
+function probeMedia(file) {
+  const ffprobe = companionFfprobe();
+  if (!ffprobe) throw new Error("ffprobe is not configured for the E2E run");
+  const result = spawnSync(
+    ffprobe,
+    [
+      "-v",
+      "error",
+      "-show_entries",
+      "stream=codec_type,codec_name",
+      "-of",
+      "json",
+      file,
+    ],
+    { encoding: "utf8" },
+  );
+  if (result.status !== 0) {
+    throw new Error(
+      `Could not probe ${file}: ${result.stderr || result.error}`,
+    );
+  }
+  return JSON.parse(result.stdout).streams.map((stream) => ({
+    type: stream.codec_type,
+    codec: stream.codec_name,
+  }));
+}
+
+async function waitForDownload(url, timeout, message) {
+  let entry = null;
+  await browser.waitUntil(
+    async () => {
+      const response = await api("getDownloadActivity");
+      entry = (response?.data?.entries ?? []).find(
+        (candidate) => candidate.url === url && candidate.completedAt,
+      );
+      return Boolean(entry);
+    },
+    { timeout, interval: 250, timeoutMsg: message },
+  );
+  return entry;
+}
+
+async function startPairDownload(url, formats) {
+  const started = await api("downloadVideo", {
+    url,
+    outputPath: DOWNLOADS,
+    profile: "custom",
+    videoFormat: formats.video,
+    audioFormat: formats.audio,
+    convertEnabled: false,
+    hookBrowser: false,
+    gpuAcceleration: false,
+  });
+  assert.equal(started.ok, true, started.error?.message);
+  assert.equal(started.data?.started, true);
+  return waitForDownload(
+    url,
+    120_000,
+    "the format-pair download did not finish",
+  );
 }
 
 async function setUrlAndFetch(url) {
@@ -284,64 +516,71 @@ describe("typed format discovery", () => {
     });
   });
 
-  it("rejects a legacy/manual muxed-video-plus-audio request before fetching renditions", async () => {
-    const server = await startManifestServer();
+  it("uses a muxed video format on its own when a separate audio ID is also set", async () => {
+    const server = await startDashServer();
     try {
-      const url = `${server.baseUrl}/master.m3u8`;
-      const formats = await api("getFormats", url);
-      // Format extraction legitimately fetches some playlists (the bundled
-      // yt-dlp reads one variant while listing formats). Record that baseline
-      // so the download can be held to exactly the same set of fetches.
-      const extractionCount = server.requests.length;
-      const extractionRequests = server.requests.slice(0, extractionCount);
-      assert.equal(formats.ok, true, formats.error?.message);
-      assert.equal(
-        formats.data.formats.find((format) => format.formatId === "1200")
-          ?.streamKind,
-        "audioVideo",
-      );
-      assert.equal(
-        formats.data.formats.find((format) => format.formatId === "128")
-          ?.streamKind,
-        "audio",
-      );
-
-      const startedAt = Date.now();
-      const started = await api("downloadVideo", {
-        url,
-        outputPath: DOWNLOADS,
-        profile: "custom",
-        videoFormat: "1200",
-        audioFormat: "128",
+      const url = `${server.baseUrl}/manifest.mpd?pair=muxed`;
+      const entry = await startPairDownload(url, {
+        video: "1200",
+        audio: "128",
       });
-      assert.equal(started.ok, true, started.error?.message);
-      let entry = null;
-      await browser.waitUntil(
-        async () => {
-          const activity = await api("getDownloadActivity");
-          entry = (activity?.data?.entries ?? []).find(
-            (item) => item.url === url && item.startedAt >= startedAt,
-          );
-          return Boolean(entry?.completedAt);
-        },
-        {
-          timeout: 60_000,
-          interval: 250,
-          timeoutMsg: "invalid explicit formats did not finish",
-        },
+      assert.equal(entry.outcome, "success", JSON.stringify(entry));
+      assert.ok(entry.outputPath, "completion is missing outputPath");
+      const streams = probeMedia(entry.outputPath);
+      assert.ok(
+        streams.some(
+          (stream) => stream.type === "video" && stream.codec === "h264",
+        ),
+        `the muxed fallback output has no H.264 video: ${JSON.stringify(streams)}`,
       );
-      assert.equal(entry.outcome, "failed", JSON.stringify(entry));
-      assert.match(
-        entry.error ?? entry.statusMessage,
-        /requested format is not available/i,
+      assert.ok(
+        streams.some(
+          (stream) => stream.type === "audio" && stream.codec === "aac",
+        ),
+        `the muxed fallback output has no AAC audio: ${JSON.stringify(streams)}`,
       );
-      // The download must add no fetch beyond what format extraction made.
-      const downloadRequests = server.requests.slice(extractionCount);
-      assert.deepEqual(
-        [...downloadRequests].sort(),
-        [...extractionRequests].sort(),
-        `the download fetched requests beyond format extraction despite the ambiguous selection. extraction: [${extractionRequests.join(", ")}]; download: [${downloadRequests.join(", ")}]`,
+      const consoleText = await browser.execute(
+        () => document.getElementById("output")?.textContent ?? "",
       );
+      assert.ok(
+        consoleText.includes("video format 1200 already includes audio"),
+        "the status line did not name the on-its-own fallback",
+      );
+      return entry.outputPath;
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("still merges a video-only format with the selected audio", async () => {
+    const server = await startDashServer();
+    try {
+      const url = `${server.baseUrl}/manifest.mpd?pair=split`;
+      const entry = await startPairDownload(url, {
+        video: "600",
+        audio: "128",
+      });
+      assert.equal(entry.outcome, "success", JSON.stringify(entry));
+      assert.ok(entry.outputPath, "completion is missing outputPath");
+      const streams = probeMedia(entry.outputPath);
+      assert.ok(
+        streams.some(
+          (stream) => stream.type === "video" && stream.codec === "h264",
+        ),
+        `the merged output has no H.264 video: ${JSON.stringify(streams)}`,
+      );
+      assert.ok(
+        streams.some(
+          (stream) => stream.type === "audio" && stream.codec === "aac",
+        ),
+        `the merged output has no AAC audio: ${JSON.stringify(streams)}`,
+      );
+      assert.equal(
+        entry.outputPaths?.length ?? 1,
+        1,
+        "the split pair left more than one published file",
+      );
+      return entry.outputPath;
     } finally {
       await server.close();
     }

@@ -76,6 +76,18 @@ replacement rules that cannot be exercised safely against an installed app.
     to confirm the file stays empty. Checked by
     `persists an empty queue after rapid queue mutation` in
     `state-updater.spec.js`.
+11. A scenario that asserts on close or flush log lines must read only the
+    bytes appended after it starts. `<ROSI_E2E_DATA_DIR>/logs/rosi.log`
+    persists across launches, and the WebdriverIO Tauri launcher can restart the
+    app mid-run (for example when the embedded WebDriver port is unreachable).
+    The earlier instance's normal close then leaves a "Settings and download
+    queue flushed; closing main window." line before the scenario's own work,
+    so a whole-file read can satisfy a wait or fail a negative assertion while
+    the product behaved correctly. Record the file size (0 when missing) at
+    scenario start, read from that offset, and fall back to 0 if the file is now
+    shorter than the offset. Checked by
+    `keeps the app open when a renderer close flush outlives its deadline` in
+    `state-updater.spec.js`.
 
 ## F13: macOS updater bundle safety
 

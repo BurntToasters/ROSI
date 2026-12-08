@@ -108,6 +108,21 @@ function activityStatusLabel(row: Pick<ActivityRow, 'partial' | 'outcome'>) {
         : uiMessages().activity.failed;
 }
 
+/** An HTTP status counts only in yt-dlp's form ("HTTP Error 403", "HTTPError 403"). */
+function hasHttpStatus(error: string, code: number) {
+  return new RegExp(`\\bHTTP(?:\\s*Error)?\\s*${code}\\b`, 'i').test(error);
+}
+
+/** A plain summary for the four common failures; null keeps the raw error as shown. */
+function activityErrorSummary(error: string): string | null {
+  const messages = uiMessages().activity.errors;
+  if (hasHttpStatus(error, 403)) return messages.forbidden;
+  if (hasHttpStatus(error, 404)) return messages.notFound;
+  if (hasHttpStatus(error, 429)) return messages.rateLimited;
+  if (/\bUnsupported URL\b/i.test(error)) return messages.unsupportedUrl;
+  return null;
+}
+
 // The focused row action, by row id and action name, so it can be found again
 // after the list is rebuilt. Null when focus is outside the list.
 interface ActivityFocusKey {
@@ -355,10 +370,18 @@ function createActivityRowElement(
   timeEl.textContent = formatTime(row.timestamp);
   info.append(filenameEl, timeEl);
   if (row.error) {
+    const summary = activityErrorSummary(row.error);
     const errorEl = document.createElement('span');
     errorEl.className = 'history-error';
-    renderStatusText(errorEl, row.error);
+    renderStatusText(errorEl, summary ?? row.error);
     info.appendChild(errorEl);
+    if (summary) {
+      // The raw yt-dlp text stays visible and in the accessibility tree.
+      const detailEl = document.createElement('span');
+      detailEl.className = 'history-error-detail';
+      renderStatusText(detailEl, row.error);
+      info.appendChild(detailEl);
+    }
   }
 
   const actions = document.createElement('div');

@@ -1419,8 +1419,10 @@ describe("ROSI downloader and process repairs", () => {
     }
 
     // F15: simulate no available FFmpeg while keeping only the PATH-discovered
-    // ffprobe. The private directory override must wrap that probe, preserve a
-    // direct download, and block its nested private HTTP reference.
+    // ffprobe. The private directory override must wrap that probe when yt-dlp
+    // reaches it, preserve a direct download, and block its nested private HTTP
+    // reference. A newer yt-dlp may refuse postprocessing first; that branch is
+    // accepted only with zero escape-input probes and the missing-FFmpeg error.
     try {
       const requestPath = process.env.ROSI_REPAIRS_FALLBACK_REQUESTS_FILE;
       const traceStart = readToolInvocations().length;
@@ -1476,6 +1478,25 @@ describe("ROSI downloader and process repairs", () => {
           entry.exitCode !== 0 &&
           entry.protocolWhitelists?.includes("file,pipe"),
       );
+      const probeBranch =
+        probeCalls.length > 0 &&
+        probeUsesStagedFixture &&
+        probeRestricted &&
+        probeRejected &&
+        probeFailedSafely;
+      // yt-dlp 2026.12.06 refuses postprocessing without FFmpeg before ROSI's
+      // ffprobe wrapper is reached. Either the wrapper probes and rejects the
+      // nested reference, or yt-dlp fails first; both keep the request blocked.
+      const missingFfmpegRefusal = /ffmpeg not found/i.test(
+        blocked.error ?? "",
+      );
+      const refusedBeforeProbe =
+        probeCalls.length === 0 && missingFfmpegRefusal;
+      const branch = probeBranch
+        ? "ffprobe-probe"
+        : refusedBeforeProbe
+          ? "yt-dlp-refused-postprocessing"
+          : "none";
       record("ffprobe-only-path-without-ffmpeg", {
         directOutcome: direct.outcome,
         blockedOutcome: blocked.outcome,
@@ -1487,15 +1508,13 @@ describe("ROSI downloader and process repairs", () => {
         probeUsesStagedFixture,
         probeRejected,
         probeRestricted,
+        missingFfmpegRefusal,
+        branch,
         invariantPassed:
           direct.outcome === "success" &&
           blocked.outcome === "failed" &&
-          probeCalls.length > 0 &&
-          probeUsesStagedFixture &&
-          probeRestricted &&
-          probeRejected &&
-          probeFailedSafely &&
-          requests.length === 0,
+          requests.length === 0 &&
+          (probeBranch || refusedBeforeProbe),
       });
     } catch (error) {
       record("ffprobe-only-path-without-ffmpeg", {
