@@ -32,6 +32,12 @@ const REVIEWED_ADVISORIES = new Map([
   // the dependents accept only ^8, ^10 or ^13, so no fixed release exists
   // within the accepted major versions.
   ["GHSA-C6WH-W8C3-CV3G", "glob"],
+  // Reviewed 2026-12-10. css-what is fixed only in 8.1.0; cheerio-select
+  // 2.1.0 (latest, via webdriverio > cheerio) accepts only ^6, and css-select
+  // 7 needs the domhandler 6 / domutils 4 majors. See the rationales below.
+  ["GHSA-4X64-245J-54H4", "css-what"],
+  ["GHSA-2XP8-P559-R942", "css-what"],
+  ["GHSA-9J36-46C5-8QFF", "css-what"],
 ]);
 const REVIEWED_ADVISORY_RATIONALES = new Map([
   [
@@ -53,6 +59,18 @@ const REVIEWED_ADVISORY_RATIONALES = new Map([
   [
     "GHSA-QXR8-Q827-836C",
     "glob ignore patterns lack the brace expansion limit. The affected nodes are dev-only and every ignore pattern is a fixed value in this repository's configuration.",
+  ],
+  [
+    "GHSA-4X64-245J-54H4",
+    "css-what <8.1.0 accepts and re-emits raw CSS delimiters in selectors. The affected node is dev-only (webdriverio > cheerio > cheerio-select), loaded only by getHTML with pierceShadowRoot over WebDriver BiDi, and every selector comes from this repository's own E2E specs and app DOM.",
+  ],
+  [
+    "GHSA-2XP8-P559-R942",
+    "css-what parser stack overflow on deeply nested selectors. Same dev-only cheerio path; the worst case is a crashed local test worker, and no selector comes from downloaded content or user input.",
+  ],
+  [
+    "GHSA-9J36-46C5-8QFF",
+    "css-what stack exhaustion when serializing deeply nested selector ASTs. Same dev-only cheerio path and selector sources; the worst case is a crashed local test worker.",
   ],
   [
     "GHSA-VFJ7-8CJW-P6XM",
