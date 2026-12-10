@@ -110,7 +110,7 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 - **Queue:** Retrying a failed or cancelled entry is refused while the same link is already queued, instead of downloading it twice.
 - **Queue:** Closing ROSI with an unchanged queue no longer overwrites the queue's backup copy. Cancelled entries keep their message, such as where recovery files were kept, after a restart.
 - **Activity:** Clearing Activity while a download finishes no longer hides the new entry.
-- **Accessibility:** In Windows High Contrast, selected toggles, checkboxes and segmented buttons use the theme's highlight text colour so their labels stay readable.
+- **Accessibility:** In Windows High Contrast, selected toggles, checkboxes and segmented buttons use the theme's highlight text color so their labels stay readable.
 - **Privacy:** Copy Details, the download console and the log no longer include a link's query string, fragment or sign-in details, which can grant access to private media. Replaying a download and copying its source link still use the full link.
 
 ## Changes in `v5.1.0-beta.2:`
