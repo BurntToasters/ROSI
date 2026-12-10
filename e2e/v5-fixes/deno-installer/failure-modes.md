@@ -143,3 +143,20 @@ bundled yt-dlp (2026.11.23) needs Deno 2.3.0 or newer.
     the official instructions must not gain a second copy. Check
     `startup-failure-offers-retry`: the stubbed error includes the sentence and
     the modal displays it once.
+
+# After beta.4: release the marker when the app stays open
+
+29. **A refused restart or reset leaves the marker set.** A successful
+    pre-install flush sets `SHUTDOWN_STARTED`. If the settings reset save or the
+    update install then fails and ROSI stays open, a later confirmed Deno
+    install was returned as cancelled forever. Required: every operation that
+    joins the preflush owns a separate claim and releases only that claim when
+    it cannot leave the app; the marker clears when the last claim is released.
+    A nested plugin-hook join and the final exit add no claim. Check the marker
+    through `e2e_updater_probe.shutdownStarted`:
+    `updater-engine-channel-change-during-install` sees it true while the
+    install holds, `updater-engine-restart-refusal-retry` sees it false after
+    the refusal and retry, `shutdown-claim-overlap` keeps it true after a failed
+    reset releases its claim and sees it clear after the held install fails, and
+    the settings-reset failure case in `e2e/state-updater.spec.js` sees it false
+    after the failed save.

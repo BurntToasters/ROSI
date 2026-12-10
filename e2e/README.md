@@ -110,8 +110,8 @@ the E2E binary hash checks are described in the manifest and runner.
   (`scripts/e2e/process-tree.js`: `taskkill /T` on Windows, a process-group kill
   elsewhere). Each outer timeout is larger than the inner budgets it wraps. The
   long-term runner makes 15 launches with 180 s budgets, so its outer budget is
-  15 x 180 s plus 120 s. The persistence runner makes 13 launches with 180 s
-  budgets, so its outer budget is 13 x 180 s plus 120 s.
+  15 x 180 s plus 120 s. The persistence runner makes 18 launches with 180 s
+  budgets, so its outer budget is 18 x 180 s plus 120 s.
   `scripts/e2e-runners.test.mjs` checks these counts against the runner files.
 - Before each WebdriverIO pass and each runner stage, the gate waits up to 15 s
   for the embedded WebDriver port (127.0.0.1:4445, or `TAURI_WEBDRIVER_PORT`) to

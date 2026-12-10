@@ -105,13 +105,22 @@ with a separate audio ID. The video-only guard then makes yt-dlp report
 a generated local DASH fixture with a muxed, a video-only, and an audio-only
 single-file representation.
 
-1. Muxed video + separate audio: the selector appends the video alone
-   (`V[acodec=?none][protocol..]+A[protocol..]/V[protocol..]`). yt-dlp downloads
-   the muxed variant and the completion succeeds. Check: "uses a muxed video
-   format on its own when a separate audio ID is also set".
+1. Muxed video + separate audio: the selector appends the video alone, guarded
+   to formats known to carry both streams
+   (`V[acodec=?none][protocol..]+A[protocol..]/V[vcodec!=none][acodec!=none][protocol..]`).
+   yt-dlp downloads the muxed variant and the completion succeeds. The console
+   command echo is checked for the actual selector, and the fixture server must
+   return the manifest and muxed media. Check: "uses a muxed video format on its
+   own when a separate audio ID is also set".
+   The fallback can never publish a video-only format: with a video-only ID and
+   an unavailable audio ID the whole selector is unavailable and the download
+   fails closed with "Requested format is not available". The same check reads
+   the actual selector and confirms the fixture served its manifest. Check:
+   "fails closed when a video-only format's selected audio is unavailable".
 2. Video-only + audio: the first alternative still merges both streams, and the
-   published file carries one H.264 video and one AAC audio stream. Check:
-   "still merges a video-only format with the selected audio".
+   published file carries one H.264 video and one AAC audio stream. The console
+   selector and both fixture media responses are checked. Check: "still merges
+   a video-only format with the selected audio".
 3. The fallback is protocol guarded too. A muxed format whose protocol is not
    allowed cannot be selected by the fallback, so the download fails closed
    instead of bypassing the transport policy. No new network access is added.

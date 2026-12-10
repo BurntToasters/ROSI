@@ -88,10 +88,18 @@ for this product and is replaced.
 
 ### Candidate freeze and proof
 
-The only stable candidate source branch is `next-X.Y.Z`, promoted directly to
-`main`; promotion CI enforces this source/target pairing. The published `beta`
+The only stable candidate source branch is `next-X.Y.Z`, where `X.Y.Z` is
+derived from the beta version in the promotion head's `package.json`, promoted
+directly to `main`. Promotion CI requires that exact branch name and requires
+the head to come from the canonical repository; lookalike `next-*` names and
+fork heads are rejected even when they target `main`. The published `beta`
 branch is not an intermediate merge target and does not need to contain
 post-beta test-only fixes.
+
+CI never creates, moves, or deletes release tags. The tag remains a manual,
+immutable release step: a draft that already has a tag must resolve it to the
+exact release commit, and publication verifies the tag it creates before any
+artifact or feed is trusted.
 
 The production source must remain the accepted beta source users tested.
 Review every post-beta difference and prove that any accepted difference is

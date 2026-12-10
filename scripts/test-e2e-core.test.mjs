@@ -122,7 +122,7 @@ test("core plan selects only the approved main scenarios and complete support ow
       )
       .map((scenario) => scenario.name),
   );
-  assert.equal(plan.expectedScenarios.length, 25 + 14 + 1 + 1 + 1);
+  assert.equal(plan.expectedScenarios.length, 25 + 16 + 1 + 1 + 1);
   assert.equal(
     plan.expectedScenarios.includes("download-process-repairs"),
     false,

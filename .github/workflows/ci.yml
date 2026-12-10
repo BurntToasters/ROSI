@@ -67,6 +67,21 @@ jobs:
           node scripts/check-stable-metadata-pr.mjs
           ${{ github.event.pull_request.base.sha }}
           ${{ github.event.pull_request.head.sha }}
+      # The candidate branch must be exactly next-X.Y.Z, derived from the beta
+      # version at the PR head, and the head must come from this repository. A
+      # fork or a lookalike next-* name cannot authorize promotion to main.
+      - name: Enforce exact candidate promotion branch
+        if: >-
+          ${{
+            github.event.pull_request.base.ref == 'main' &&
+            startsWith(github.head_ref, 'next-')
+          }}
+        env:
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_HEAD_REF: ${{ github.head_ref }}
+          PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_BASE_REPO: ${{ github.repository }}
+        run: node scripts/check-release-promotion-pr.mjs
 
   quality-gate:
     if: github.event_name != 'schedule'
@@ -386,6 +401,11 @@ jobs:
         run: cargo install cargo-audit --version ${{ env.CARGO_AUDIT_VERSION }} --locked
       - name: cargo audit
         working-directory: src-tauri
+        run: cargo audit
+      # The vendored updater is a path dependency, so the application audit
+      # cannot see its separate lockfile. Audit that manifest on its own.
+      - name: cargo audit (vendored updater)
+        working-directory: src-tauri/vendor/tauri-plugin-updater
         run: cargo audit
       - name: Vendored tauri-plugin-updater version and advisory check
         run: node scripts/check-vendored-updater.mjs

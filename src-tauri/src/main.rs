@@ -198,7 +198,11 @@ fn e2e_updater_install_probe(window: tauri::WebviewWindow) -> Result<(), String>
     if window.label() != app_state::MAIN_WINDOW {
         return Err("Only the main window may run the E2E updater install probe.".into());
     }
-    window::shutdown()
+    let claim = window::shutdown()?;
+    // The probe keeps the process alive, so give the marker back for the rest
+    // of the suite instead of leaving a completed shutdown latched.
+    claim.release();
+    Ok(())
 }
 
 #[cfg(feature = "e2e")]
@@ -327,7 +331,9 @@ fn main() {
                 tauri_plugin_updater::Builder::new()
                     .on_before_exit(|| {
                         logging::info("Flushing application state before installing the update.");
-                        window::shutdown()
+                        // Join, never add a claim: the install flow owns the
+                        // marker and releases it if the install stays open.
+                        window::join_shutdown()
                     })
                     .build(),
             );
@@ -431,9 +437,10 @@ fn main() {
                 api.prevent_exit();
             }
         }
-        tauri::RunEvent::Exit => match window::shutdown() {
+        tauri::RunEvent::Exit => match window::join_shutdown() {
             // After a failed shutdown no marker is sent, so the watchdog stops
-            // anything still running.
+            // anything still running. A completed shutdown (for example the
+            // close flow) is joined here instead of being flushed twice.
             Ok(()) => notify_watchdog_clean_exit(),
             Err(error) => logging::error(&format!(
                 "Could not confirm durable state during final shutdown: {error}"

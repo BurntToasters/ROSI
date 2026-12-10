@@ -373,7 +373,7 @@ fn preserve_damaged(path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Refuse to touch a file that declares a `schemaVersion` this build does not
 /// know. Such a file is read best-effort but never rewritten.
 pub fn ensure_schema_not_newer(value: &Value, what: &str) -> Result<(), String> {
-    if ensure_schema_version_is_newer(value) {
+    if schema_version_is_newer(value) {
         notify_newer_once(what);
         return Err(format!(
             "{what} was written by a newer ROSI version. This version will not overwrite it."
@@ -390,10 +390,11 @@ pub fn is_newer_schema_file(path: &Path, max_bytes: u64) -> bool {
         .ok()
         .flatten()
         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-        .is_some_and(|value| ensure_schema_version_is_newer(&value))
+        .is_some_and(|value| schema_version_is_newer(&value))
 }
 
-fn ensure_schema_version_is_newer(value: &Value) -> bool {
+/// True when `value` declares a `schemaVersion` this build does not know.
+pub(crate) fn schema_version_is_newer(value: &Value) -> bool {
     value
         .get("schemaVersion")
         .and_then(Value::as_f64)

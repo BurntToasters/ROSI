@@ -388,7 +388,7 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
     // Only a successful shutdown destroys the main window, so a window built
     // here follows finished shutdown work. A quit keeps its marker.
     if !APP_QUITTING.load(Ordering::SeqCst) {
-        SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+        reset_shutdown_marker();
     }
     let window = build_main(app)?;
     let generation = CLOSE_GENERATION.load(Ordering::SeqCst);
@@ -671,26 +671,39 @@ pub async fn notify_settings_flushed(
         shutdown_for_close(generation)
     })
     .await;
-    let shutdown = match shutdown {
+    let claim = match shutdown {
         Ok(result) => result,
         Err(error) => Err(format!("Could not finish application shutdown: {error}")),
     };
-    if let Err(error) = shutdown {
-        cancel_close_generation(generation);
-        offer_forced_close(
-            &app,
-            "Could Not Save Before Closing",
-            &format!("ROSI could not durably save its state before closing.\n\n{error}\n\nKeep ROSI open to retry, or close without saving the latest changes."),
-            || {},
-        );
-        return Err(format!(
-            "Could not durably save application state before closing: {error}"
-        ));
-    }
+    let claim = match claim {
+        Ok(claim) => claim,
+        Err(error) => {
+            cancel_close_generation(generation);
+            offer_forced_close(
+                &app,
+                "Could Not Save Before Closing",
+                &format!("ROSI could not durably save its state before closing.\n\n{error}\n\nKeep ROSI open to retry, or close without saving the latest changes."),
+                || {},
+            );
+            return Err(format!(
+                "Could not durably save application state before closing: {error}"
+            ));
+        }
+    };
     if !consume_close_generation(generation) {
+        // The close expired while shutdown ran; the app stays open, so the
+        // completed preflush must not keep blocking installs.
+        claim.release();
         return Err("The close request expired before its state flush completed.".into());
     }
-    destroy_main(&app)?;
+    if let Err(error) = destroy_main(&app) {
+        // A missing window means the close already completed; a failed destroy
+        // keeps the window open, so give the claim back for that case.
+        if app.get_webview_window(MAIN_WINDOW).is_some() {
+            claim.release();
+        }
+        return Err(error);
+    }
     crate::logging::info("Settings and download queue flushed; closing main window.");
     Ok(())
 }
@@ -746,7 +759,7 @@ pub fn request_quit(app: &AppHandle) {
         // off the main thread; the outcome is handled the same way.
         None => {
             let handle = app.clone();
-            std::thread::spawn(move || match shutdown() {
+            std::thread::spawn(move || match join_shutdown() {
                 Ok(()) => handle.exit(0),
                 Err(error) => {
                     QUIT_REQUESTED.store(false, Ordering::SeqCst);
@@ -872,21 +885,125 @@ fn stop_active_work_in_background() {
     }
 }
 
-/// Flush once before stopping work so a failed write leaves it running, then
-/// flush the post-cancellation queue state before the process exits.
-fn shutdown_with_close_generation(generation: Option<u64>) -> Result<(), String> {
-    SHUTDOWN_STARTED.store(true, Ordering::SeqCst);
-    let result = shutdown_steps(generation);
-    if result.is_err() {
-        // ROSI stays open after a failed shutdown, so installs are allowed again.
-        SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
-    }
-    result
+/// One owned claim on the latched marker. Every operation that may decide to
+/// stay open takes its own claim, so releasing one claim leaves the marker set
+/// while another operation still owns it. Dropping a claim keeps the marker:
+/// the process is expected to leave.
+#[must_use = "dropping the claim keeps the shutdown marker latched"]
+pub struct ShutdownClaim {
+    epoch: u64,
 }
 
-/// Set while shutdown runs. A Deno install confirmed after this point does not
-/// start its package manager. Cleared again when the main window is reopened
-/// (macOS Dock) without a quit, since the process keeps running.
+impl ShutdownClaim {
+    /// Gives this operation's claim back when it does not leave the app after
+    /// all (a refused restart or install, or a failed save after shutdown). The
+    /// marker is cleared only when the last live claim is released; a later
+    /// run has a different epoch, so a stale claim cannot clear it.
+    pub fn release(self) {
+        let mut state = SHUTDOWN_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let clear = match state.complete.as_mut() {
+            Some(complete) if complete.epoch == self.epoch => {
+                complete.claims = complete.claims.saturating_sub(1);
+                complete.claims == 0
+            }
+            _ => false,
+        };
+        if clear {
+            state.complete = None;
+            SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+struct CompletedShutdown {
+    epoch: u64,
+    /// How many owner claims are still live. A claim-less join (the plugin
+    /// before-exit hook or the final Exit) does not add one.
+    claims: usize,
+}
+
+struct ShutdownState {
+    next_epoch: u64,
+    /// The completed run whose marker is still latched.
+    complete: Option<CompletedShutdown>,
+}
+
+static SHUTDOWN_STATE: Mutex<ShutdownState> = Mutex::new(ShutdownState {
+    next_epoch: 1,
+    complete: None,
+});
+
+/// Runs the steps while the state lock is held and records the completed run
+/// with `claims` initial owners. A failure stays retryable and clears the
+/// marker, so ROSI can install again while it stays open.
+fn run_shutdown_steps(
+    state: &mut ShutdownState,
+    generation: Option<u64>,
+    claims: usize,
+) -> Result<ShutdownClaim, String> {
+    let epoch = state.next_epoch;
+    state.next_epoch += 1;
+    SHUTDOWN_STARTED.store(true, Ordering::SeqCst);
+    match shutdown_steps(generation) {
+        Ok(()) => {
+            state.complete = Some(CompletedShutdown { epoch, claims });
+            Ok(ShutdownClaim { epoch })
+        }
+        Err(error) => {
+            SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+            Err(error)
+        }
+    }
+}
+
+/// Flush once before stopping work so a failed write leaves it running, then
+/// flush the post-cancellation queue state before the process exits.
+///
+/// Runs the shutdown steps once and keeps the marker latched on success. The
+/// lock is held across the steps, so a concurrent shutdown waits and then joins
+/// the completed run instead of flushing twice. Each owner gets its own claim;
+/// the marker clears only when every owner releases.
+fn shutdown_with_close_generation(generation: Option<u64>) -> Result<ShutdownClaim, String> {
+    let mut state = SHUTDOWN_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(complete) = state.complete.as_mut() {
+        complete.claims += 1;
+        return Ok(ShutdownClaim {
+            epoch: complete.epoch,
+        });
+    }
+    run_shutdown_steps(&mut state, generation, 1)
+}
+
+/// Runs the shutdown if none has completed, but joins without adding a claim.
+/// The plugin's before-exit hook uses this so its nested call cannot outlive
+/// the install that owns the marker; the final Exit uses it because the process
+/// is leaving and cannot release anything.
+pub fn join_shutdown() -> Result<(), String> {
+    let mut state = SHUTDOWN_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.complete.is_some() {
+        return Ok(());
+    }
+    run_shutdown_steps(&mut state, None, 0).map(|_| ())
+}
+
+/// Clears a completed shutdown before a window that follows it is built. Only a
+/// reopen without a quit calls this; a quit keeps its marker.
+fn reset_shutdown_marker() {
+    let mut state = SHUTDOWN_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.complete = None;
+    SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+}
+
+/// Set while shutdown runs or after it completed. A Deno install confirmed
+/// after this point does not start its package manager.
 static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
 pub fn shutdown_started() -> bool {
@@ -925,11 +1042,11 @@ fn shutdown_steps(generation: Option<u64>) -> Result<(), String> {
     })
 }
 
-fn shutdown_for_close(generation: u64) -> Result<(), String> {
+fn shutdown_for_close(generation: u64) -> Result<ShutdownClaim, String> {
     shutdown_with_close_generation(Some(generation))
 }
 
-pub fn shutdown() -> Result<(), String> {
+pub fn shutdown() -> Result<ShutdownClaim, String> {
     shutdown_with_close_generation(None)
 }
 
@@ -942,8 +1059,18 @@ pub fn restart_with(
     if APP_QUITTING.swap(true, Ordering::SeqCst) {
         return Err("ROSI is already restarting or quitting.".into());
     }
-    if let Err(error) = shutdown().and_then(|()| before_restart()) {
+    let claim = match shutdown() {
+        Ok(claim) => claim,
+        Err(error) => {
+            APP_QUITTING.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    if let Err(error) = before_restart() {
+        // The app stays open, so this operation's claim must not keep blocking
+        // installs; another live claim still keeps its marker.
         APP_QUITTING.store(false, Ordering::SeqCst);
+        claim.release();
         return Err(error);
     }
     app.restart()

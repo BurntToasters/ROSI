@@ -752,28 +752,48 @@ launch.
 11. A stage that cannot be retired is preserved as today; the destructor never
     deletes entries that do not match its snapshot.
 
-### N5: failed-exit diagnostics must not log raw URLs
+### N5: failed-exit diagnostics and console output must not show raw URLs
 
 `finish_failed_exit` logs the last stderr lines. yt-dlp can name the full source
-URL, including a signed query string, in its `ERROR:` line. Covered by
+URL, including a signed query string, in its `ERROR:` line. The renderer also
+echoes stderr to the console, so both surfaces are redacted. Covered by
 `log-redaction.spec.js`.
 
-1. A failing download whose URL carries a unique query marker leaves the marker
-   absent from `<data dir>/logs/rosi.log`. Check: "failure log redacts the
-   source URL".
-2. The same marker is still visible in the console stderr echo, proving yt-dlp
-   put it in stderr and only the log file is redacted. Check: "console keeps
-   the real URL".
+1. A failing download whose URL carries unique query and fragment markers
+   leaves both absent from `<data dir>/logs/rosi.log`. Check: "failure log
+   redacts the source URL".
+2. The backend `progress` event still carries both raw markers in its
+   `[yt-dlp stderr]` line, but the console text is redacted. The stderr line
+   still shows the host, path, and `?<redacted>#<redacted>`, so the console
+   keeps useful context while the renderer, not the stored request, owns
+   redaction. Check: "console redacts the source URL at the render boundary".
 3. The exit log line still exists and still carries the exit code, the URL
-   without its query, and the non-URL tail text, so the log stays useful. Check:
-   the same case.
-4. The activity entry keeps the full URL, and replaying that URL starts another
-   attempt, so redaction never mutates the stored request. Check: "replay keeps
-   the full URL and stays out of the log".
-5. A URL that does not parse still loses everything after its first `?` or `#`.
-   Covered by `validation::redact_urls_in_text`.
-6. Several URLs on one stderr line are each redacted; non-URL words between
-   them survive. Covered by `validation::redact_urls_in_text`.
-7. Successful downloads log nothing through this path, so their diagnostics are
+   host and path, both redaction markers, and the non-URL tail text, so the log
+   stays useful. Check: the first case.
+4. The activity entry keeps the canonical request URL (the app drops the
+   fragment before storing it), and replaying that stored URL starts another
+   attempt, so redaction never mutates the stored request. The replay also
+   leaves the console redacted. Check: "replay keeps the stored URL and stays
+   out of the log".
+5. A URL that does not parse is replaced as a whole with `<redacted-url>` in
+   both Rust and TypeScript. The renderer probe feeds a malformed URL with
+   credentials and a token through `appendConsoleOutput`; the Rust log path uses
+   the same fixed marker. Check: "console is idempotent and replaces malformed
+   URLs with a fixed marker".
+6. The failure URL carries both a query marker and a fragment marker. Neither
+   reaches the log or console, both become `?<redacted>#<redacted>`, and the
+   URL host, path, exit code, and non-URL tail stay readable. Check: the first
+   three console/log cases.
+7. Redaction is idempotent. Backend progress lines and command echoes already
+   contain `?<redacted>` or `#<redacted>`; re-rendering them must not produce
+   `?<redacted>?<redacted>` or `#<redacted>#<redacted>`. The renderer probe
+   covers query-only, fragment-only, both, and trailing punctuation. Check:
+   "console is idempotent and replaces malformed URLs with a fixed marker".
+8. Several URLs on one stderr line are each redacted; non-URL words between
+   them survive. The renderer probe includes two links separated by punctuation.
+   Check: "console is idempotent and replaces malformed URLs with a fixed
+   marker".
+9. Successful downloads log nothing through this path, so their diagnostics are
    unchanged.
-8. The UI/console text is not redacted beyond what it already shows.
+10. Only http(s) URL tokens in console text are redacted; status emoji,
+    progress summaries, file paths, and non-URL words are unchanged.

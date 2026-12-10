@@ -1506,6 +1506,7 @@ async function uploadAllAssets(
   }
 }
 
+// Copy verified beta manifests onto /releases/latest for a published beta.
 async function syncBetaManifestsToLatestStable(
   uploadedFiles,
   currentReleaseId,
@@ -1883,12 +1884,8 @@ async function main() {
     signatureFiles: ascFiles,
   });
   await uploadAllAssets(release, everything);
-  // Intended design: each platform's upload syncs its beta manifests onto
-  // /releases/latest, where beta clients read them, so no command has to run
-  // after publishing. Until the draft is published, its download URLs return 404.
-  if (IS_PRERELEASE) {
-    await syncBetaManifestsToLatestStable(everything, release.id);
-  }
+  // Draft uploads never change the live beta feed. The publish command syncs
+  // beta manifests only after the release and its tag are verified.
 
   console.log(
     `\nDone: ${TAG} uploaded as ${release.draft ? "draft" : "published"}.\n`,

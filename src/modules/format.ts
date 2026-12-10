@@ -32,6 +32,8 @@ export function hostFromUrl(url: string | null | undefined): string {
 /**
  * Link form for diagnostics. Drops credentials; a query or fragment becomes a
  * marker, since it can carry a signed token. Mirrors `redact_url_for_diagnostics`.
+ * A URL the parser rejects is replaced as a whole; partially parsing a broken
+ * authority could leak the part that failed.
  */
 export function redactUrl(url: string): string {
   try {
@@ -47,17 +49,19 @@ export function redactUrl(url: string): string {
     if (hasFragment) redacted += '#<redacted>';
     return redacted;
   } catch {
-    const cut = url.search(/[?#]/);
-    if (cut === -1) return url;
-    return `${url.slice(0, cut)}${url.charAt(cut) === '?' ? '?<redacted>' : '#<redacted>'}`;
+    return '<redacted-url>';
   }
 }
 
 /** Applies `redactUrl` to every http(s) link in free text. */
 export function redactUrlsInText(text: string): string {
-  return text.replace(/https?:\/\/[^\s"'<>]+/gi, (token) => {
-    const trailing = token.match(/[)\].,;]+$/)?.[0] ?? '';
-    const core = trailing ? token.slice(0, -trailing.length) : token;
-    return `${redactUrl(core)}${trailing}`;
-  });
+  // The marker alternative keeps already-redacted backend lines idempotent.
+  return text.replace(
+    /https?:\/\/[^\s"'<>]*(?:[?#]<redacted>)+[^\s"'<>]*|https?:\/\/[^\s"'<>]+/gi,
+    (token) => {
+      const trailing = token.match(/[)\].,;]+$/)?.[0] ?? '';
+      const core = trailing ? token.slice(0, -trailing.length) : token;
+      return `${redactUrl(core)}${trailing}`;
+    }
+  );
 }

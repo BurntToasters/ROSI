@@ -193,13 +193,35 @@ pub(crate) fn redact_url_for_diagnostics(raw: &str) -> String {
     redacted
 }
 
-/// A string that does not parse loses everything after its first `?` or `#`.
-fn redact_unparsed_url(raw: &str) -> String {
-    match raw.find(['?', '#']) {
-        Some(index) if raw[index..].starts_with('?') => format!("{}?<redacted>", &raw[..index]),
-        Some(index) => format!("{}#<redacted>", &raw[..index]),
-        None => raw.to_string(),
+/// A string that does not parse is not partially decoded; its whole token is
+/// replaced so no credentials or signed fragment can survive.
+fn redact_unparsed_url(_raw: &str) -> String {
+    "<redacted-url>".to_string()
+}
+
+fn is_url_token_stop(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '"' | '\'' | '<' | '>')
+}
+
+/// End of an http(s) token, including already-redacted marker suffixes so
+/// redacting the same text twice cannot add a second marker.
+fn url_token_end(tail: &str) -> usize {
+    const MARKER: &str = "<redacted>";
+    let mut end = tail.find(is_url_token_stop).unwrap_or(tail.len());
+    loop {
+        let rest = &tail[end..];
+        let last = tail[..end].chars().next_back();
+        if rest.starts_with(MARKER) && matches!(last, Some('?' | '#')) {
+            end += MARKER.len();
+        } else if rest.starts_with("?<redacted>") || rest.starts_with("#<redacted>") {
+            end += 1 + MARKER.len();
+        } else {
+            break;
+        }
     }
+    end + tail[end..]
+        .find(is_url_token_stop)
+        .unwrap_or(tail.len() - end)
 }
 
 fn starts_with_http_scheme(text: &str) -> bool {
@@ -220,10 +242,7 @@ pub(crate) fn redact_urls_in_text(text: &str) -> String {
     {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
-            .unwrap_or(tail.len());
-        let token = tail[..end].trim_end_matches([')', ']', ',', '.', ';']);
+        let token = tail[..url_token_end(tail)].trim_end_matches([')', ']', ',', '.', ';']);
         out.push_str(&redact_url_for_diagnostics(token));
         // The token is at least "http://", so this always advances.
         rest = &tail[token.len()..];

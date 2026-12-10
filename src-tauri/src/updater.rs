@@ -1145,6 +1145,11 @@ fn install_flow(candidate_id: u64) {
         return;
     };
     let finish = |outcome: InstallOutcome| submit(Command::FinishInstall { sequence, outcome });
+    // The pre-install flush is owned by this install. The plugin hook inside
+    // `update.install` joins the same completed run without taking its own
+    // claim; if the install or its restart fails while the app stays open, this
+    // claim gives the shutdown marker back. Another live claim keeps it set.
+    let mut shutdown: Option<crate::window::ShutdownClaim> = None;
     if !already_installed {
         e2e_hold(|config| config.install_confirm_hold_ms);
         let confirmed = resolve_target(&app);
@@ -1159,31 +1164,63 @@ fn install_flow(candidate_id: u64) {
             InstallGate::Fail(message) => return finish(InstallOutcome::Failed(message)),
             InstallGate::Proceed => {}
         }
+        // Verify before the flush: a corrupted cached bundle must not stop
+        // active work or latch the shutdown marker. `update.install` re-verifies
+        // before its hook (the vendored API has no preverified install), so this
+        // early check is the cost of keeping the flush behind the signature.
+        if let Err(message) = update
+            .verify(bytes.as_slice())
+            .map_err(|error| error.to_string())
+        {
+            return finish(InstallOutcome::Failed(message));
+        }
+        shutdown = match crate::window::shutdown() {
+            Ok(claim) => Some(claim),
+            Err(message) => return finish(InstallOutcome::Failed(message)),
+        };
         e2e_hold(|config| config.install_write_hold_ms);
         if let Err(message) = install_bytes(&update, bytes.as_slice()) {
+            release_install_shutdown(&mut shutdown);
             return finish(InstallOutcome::Failed(message));
         }
         let still_candidate =
             request(|reply| Command::InstallWritten { sequence, reply }).unwrap_or(false);
         if !still_candidate {
+            release_install_shutdown(&mut shutdown);
             return finish(InstallOutcome::Quiet);
         }
     }
     // Windows installers exit the app themselves. Elsewhere the restart flushes
     // queue state first; a refused restart keeps the installed identity for retry.
     match restart_app(&app) {
-        Ok(()) => finish(InstallOutcome::Restarted),
-        Err(message) => finish(InstallOutcome::Failed(message)),
+        Ok(()) => {
+            // Only the E2E probe returns here: the simulated restart leaves the
+            // process alive, so the install's claim must be given back as well.
+            release_install_shutdown(&mut shutdown);
+            finish(InstallOutcome::Restarted)
+        }
+        Err(message) => {
+            release_install_shutdown(&mut shutdown);
+            finish(InstallOutcome::Failed(message))
+        }
+    }
+}
+
+/// Gives back a completed pre-install flush when the install does not leave the
+/// app. A claim without a completed run is a no-op.
+fn release_install_shutdown(shutdown: &mut Option<crate::window::ShutdownClaim>) {
+    if let Some(claim) = shutdown.take() {
+        claim.release();
     }
 }
 
 fn install_bytes(update: &Update, bytes: &[u8]) -> Result<(), String> {
     if e2e_install_probe_active() {
-        // Same order as the plugin's install: verify, then the before-exit
-        // flush (the hook main.rs registers), then the install. The install
-        // itself is only recorded.
-        update.verify(bytes).map_err(|error| error.to_string())?;
-        crate::window::shutdown()?;
+        // `install_flow` verified the bytes and took the flush claim in the
+        // plugin's order. Emulate the registered before-exit hook here: it
+        // joins without retaining a claim, so a later failure can clear the
+        // marker once the install's own claim is released.
+        crate::window::join_shutdown()?;
         e2e_record_install();
         return Ok(());
     }
@@ -1193,9 +1230,12 @@ fn install_bytes(update: &Update, bytes: &[u8]) -> Result<(), String> {
 fn restart_app(app: &AppHandle) -> Result<(), String> {
     if e2e_install_probe_active() {
         // The real shutdown flush still runs, so a refused queue backup refuses
-        // the restart. Only the process restart is replaced by the probe.
-        crate::window::shutdown()?;
-        return e2e_restart_probe();
+        // the restart. Only the process restart is replaced by the probe; the
+        // probe keeps ROSI running, so it releases the claim it joined.
+        let claim = crate::window::shutdown()?;
+        let result = e2e_restart_probe();
+        claim.release();
+        return result;
     }
     crate::window::restart(app)
 }
@@ -1343,6 +1383,9 @@ mod e2e_probe {
         pub install_starts: u64,
         pub restarts: u64,
         pub refused_restarts: u64,
+        /// True while a successful pre-install flush is still latched. The app
+        /// must release it when the install leaves ROSI open.
+        pub shutdown_started: bool,
     }
 
     pub fn configure(restart_refusals: u32) {
@@ -1377,6 +1420,7 @@ mod e2e_probe {
             install_starts: INSTALL_STARTS.load(Ordering::SeqCst),
             restarts: RESTARTS.load(Ordering::SeqCst),
             refused_restarts: REFUSED.load(Ordering::SeqCst),
+            shutdown_started: crate::window::shutdown_started(),
         }
     }
 }

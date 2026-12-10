@@ -171,10 +171,12 @@ function buildDashMedia() {
 
 function startDashServer() {
   const mediaRoot = buildDashMedia();
+  const requests = [];
   const server = http.createServer((request, response) => {
     const pathname = request.url?.split("?")[0] ?? "";
     const file = path.join(mediaRoot, pathname.replace(/^\//, ""));
     if (!file.startsWith(mediaRoot) || !fs.existsSync(file)) {
+      requests.push({ pathname, status: 404 });
       response.writeHead(404).end();
       return;
     }
@@ -194,13 +196,16 @@ function startDashServer() {
     };
     if (range)
       headers["content-range"] = `bytes ${start}-${end}/${body.length}`;
-    response.writeHead(range ? 206 : 200, headers);
+    const status = range ? 206 : 200;
+    requests.push({ pathname, status });
+    response.writeHead(status, headers);
     response.end(body.subarray(start, end + 1));
   });
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       resolve({
         baseUrl: `http://127.0.0.1:${server.address().port}`,
+        requests,
         close: () =>
           new Promise((done) => {
             server.closeAllConnections?.();
@@ -213,6 +218,14 @@ function startDashServer() {
     });
   });
 }
+
+const servedOk = (server, pathname) =>
+  server.requests.some(
+    (request) =>
+      request.pathname === pathname &&
+      request.status >= 200 &&
+      request.status < 300,
+  );
 
 function companionFfprobe() {
   if (process.env.ROSI_E2E_FFPROBE) return process.env.ROSI_E2E_FFPROBE;
@@ -266,10 +279,10 @@ async function waitForDownload(url, timeout, message) {
   return entry;
 }
 
-async function startPairDownload(url, formats) {
+async function startPairDownload(url, formats, outputPath = DOWNLOADS) {
   const started = await api("downloadVideo", {
     url,
-    outputPath: DOWNLOADS,
+    outputPath,
     profile: "custom",
     videoFormat: formats.video,
     audioFormat: formats.audio,
@@ -546,7 +559,61 @@ describe("typed format discovery", () => {
         consoleText.includes("video format 1200 already includes audio"),
         "the status line did not name the on-its-own fallback",
       );
+      assert.ok(
+        consoleText.includes("1200[acodec=?none][protocol~=") &&
+          consoleText.includes("+128[protocol~=") &&
+          consoleText.includes("/1200[vcodec!=none][acodec!=none][protocol~="),
+        `the console did not show the constrained selector: ${consoleText}`,
+      );
+      assert.ok(
+        servedOk(server, "/manifest.mpd") && servedOk(server, "/muxed.mp4"),
+        `the DASH fixture did not serve the muxed pair: ${JSON.stringify(server.requests)}`,
+      );
       return entry.outputPath;
+    } finally {
+      await server.close();
+    }
+  });
+
+  it("fails closed when a video-only format's selected audio is unavailable", async () => {
+    const server = await startDashServer();
+    try {
+      const url = `${server.baseUrl}/manifest.mpd?pair=video-only`;
+      const outputPath = path.join(DOWNLOADS, "video-only-fallback");
+      fs.mkdirSync(outputPath, { recursive: true });
+      const entry = await startPairDownload(
+        url,
+        { video: "600", audio: "999" },
+        outputPath,
+      );
+      assert.equal(entry.outcome, "failed", JSON.stringify(entry));
+      assert.ok(
+        !entry.outputPath,
+        `the constrained fallback published a video-only file: ${entry.outputPath}`,
+      );
+      assert.equal(
+        entry.outputPaths?.length ?? 0,
+        0,
+        "the constrained fallback published output paths",
+      );
+      assert.match(
+        entry.error ?? entry.statusMessage ?? "",
+        /Requested format is not available/i,
+        "the download failed for a reason other than the constrained selector",
+      );
+      const consoleText = await browser.execute(
+        () => document.getElementById("output")?.textContent ?? "",
+      );
+      assert.ok(
+        consoleText.includes("600[acodec=?none][protocol~=") &&
+          consoleText.includes("+999[protocol~=") &&
+          consoleText.includes("/600[vcodec!=none][acodec!=none][protocol~="),
+        `the console did not show the constrained selector: ${consoleText}`,
+      );
+      assert.ok(
+        servedOk(server, "/manifest.mpd"),
+        `the DASH fixture did not serve the manifest: ${JSON.stringify(server.requests)}`,
+      );
     } finally {
       await server.close();
     }
@@ -579,6 +646,21 @@ describe("typed format discovery", () => {
         entry.outputPaths?.length ?? 1,
         1,
         "the split pair left more than one published file",
+      );
+      const consoleText = await browser.execute(
+        () => document.getElementById("output")?.textContent ?? "",
+      );
+      assert.ok(
+        consoleText.includes("600[acodec=?none][protocol~=") &&
+          consoleText.includes("+128[protocol~=") &&
+          consoleText.includes("/600[vcodec!=none][acodec!=none][protocol~="),
+        `the console did not show the split selector: ${consoleText}`,
+      );
+      assert.ok(
+        servedOk(server, "/manifest.mpd") &&
+          servedOk(server, "/video.mp4") &&
+          servedOk(server, "/audio.mp4"),
+        `the DASH fixture did not serve both split streams: ${JSON.stringify(server.requests)}`,
       );
       return entry.outputPath;
     } finally {

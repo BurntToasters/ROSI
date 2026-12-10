@@ -25,7 +25,9 @@ function countMatches(text, needle) {
 const itemA = "https://persistence.invalid/a.mp4";
 const itemB = "https://persistence.invalid/b.mp4";
 const itemC = "https://persistence.invalid/c.mp4";
+const itemD = "https://persistence.invalid/d.mp4";
 const dupUrl = "https://persistence.invalid/dup.mp4";
+const damagedQueue = '[{"id":';
 
 const readBytes = (file) => fs.readFileSync(file);
 const sha256 = (bytes) =>
@@ -77,6 +79,40 @@ function waitForPersistedUrl(url) {
   return waitForCondition(
     () => fs.existsSync(queuePath) && readBytes(queuePath).includes(url),
     `queue file never contained ${url}`,
+  );
+}
+
+/** Native alerts are recorded instead of shown in E2E builds. */
+async function nativeNotices() {
+  const result = await browser.executeAsync((name, done) => {
+    window.__TAURI__.core.invoke(name).then(
+      (data) => done({ ok: true, data: data ?? null }),
+      (error) => done({ ok: false, error: String(error) }),
+    );
+  }, "e2e_native_notices");
+  assert.ok(result.ok && Array.isArray(result.data), JSON.stringify(result));
+  return result.data;
+}
+
+async function waitForNativeNotice(title) {
+  const appeared = await waitForCondition(async () => {
+    const notices = await nativeNotices();
+    return notices.some((notice) => notice.title === title);
+  }, `native notice ${title} was never recorded`);
+  assert.ok(appeared, `native notice ${title} was never recorded`);
+  return (await nativeNotices()).filter((notice) => notice.title === title);
+}
+
+/** Close the main window and wait for the backend's close handshake to finish. */
+async function closeMainWindow() {
+  globalThis.rosiMainWindowClosed = true;
+  await browser.execute(() => {
+    void window.__TAURI__.window.getCurrentWindow().close();
+  });
+  return waitForCondition(
+    () => readLog().includes("Main window closed."),
+    "main window never closed",
+    20_000,
   );
 }
 
@@ -218,6 +254,101 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
         refusedAfterSecond &&
         readBytes(queuePath).equals(before) &&
         observation.userNotices === 1;
+    } else if (mode === "queue-newer-schema-backup") {
+      // The primary is current and saveable; the backup is a v2 shape this
+      // build cannot read as a list. Savings must update the primary and leave
+      // the newer backup byte-for-byte alone, with one truthful warning.
+      const backupBefore = readBytes(backupPath);
+      observation.backupSha256Before = sha256(backupBefore);
+      observation.backupSchemaVersionAtStart =
+        JSON.parse(backupBefore).schemaVersion;
+      observation.loadedUrls = (await api("getQueue")).map((item) => item.url);
+      observation.firstAdd = await attempt("addToQueue", [itemB]);
+      assert.ok(await waitForPersistedUrl(itemB), "queue never saved B");
+      observation.secondAdd = await attempt("addToQueue", [itemC]);
+      assert.ok(await waitForPersistedUrl(itemC), "queue never saved C");
+      observation.notices = await waitForNativeNotice(
+        "Newer Queue Backup Kept",
+      );
+      const primary = JSON.parse(readBytes(queuePath));
+      observation.primarySchemaVersion = primary.schemaVersion;
+      observation.primaryUrls = queueRows(readBytes(queuePath)).map(
+        (item) => item.url,
+      );
+      observation.backupSha256AfterSaves = sha256(readBytes(backupPath));
+      observation.backupRecoveryCopies = fs
+        .readdirSync(dataDir)
+        .filter((name) =>
+          name.startsWith("download-queue.backup.recovery-"),
+        ).length;
+      observation.primarySha256BeforeClose = sha256(readBytes(queuePath));
+      const notice = observation.notices[0] ?? {};
+      observation.notice = notice;
+      observation.invariantPassed =
+        observation.loadedUrls.length === 1 &&
+        observation.loadedUrls[0] === itemA &&
+        observation.backupSchemaVersionAtStart === 2 &&
+        observation.firstAdd.ok === true &&
+        observation.secondAdd.ok === true &&
+        observation.primarySchemaVersion === 1 &&
+        [itemA, itemB, itemC].every((url) =>
+          observation.primaryUrls.includes(url),
+        ) &&
+        observation.backupSha256AfterSaves === observation.backupSha256Before &&
+        observation.backupRecoveryCopies === 0 &&
+        observation.notices.length === 1 &&
+        notice.kind === "warning" &&
+        notice.message.includes("kept that backup unchanged") &&
+        notice.message.includes("current queue is saved") &&
+        !notice.message.includes("will not be kept");
+      observation.closeLogged = await closeMainWindow();
+      observation.invariantPassed =
+        observation.invariantPassed === true && observation.closeLogged;
+    } else if (mode === "queue-newer-schema-backup-damaged-primary") {
+      // The damaged primary falls back to the newer backup. The save still
+      // writes a current primary, preserves the newer backup, and keeps the
+      // original damaged bytes in a recovery copy.
+      const damaged = Buffer.from(damagedQueue);
+      const backupBefore = readBytes(backupPath);
+      observation.backupSha256Before = sha256(backupBefore);
+      observation.backupSchemaVersionAtStart =
+        JSON.parse(backupBefore).schemaVersion;
+      observation.loadedUrls = (await api("getQueue")).map((item) => item.url);
+      observation.add = await attempt("addToQueue", [itemB]);
+      assert.ok(await waitForPersistedUrl(itemB), "queue never saved B");
+      observation.notices = await waitForNativeNotice(
+        "Newer Queue Backup Kept",
+      );
+      const primary = JSON.parse(readBytes(queuePath));
+      observation.primarySchemaVersion = primary.schemaVersion;
+      observation.primaryUrls = queueRows(readBytes(queuePath)).map(
+        (item) => item.url,
+      );
+      observation.recovery = recoveryCopies("download-queue");
+      observation.recoveryPreservedDamage =
+        observation.recovery.length === 1 &&
+        readBytes(path.join(dataDir, observation.recovery[0])).equals(damaged);
+      observation.backupSha256AfterSave = sha256(readBytes(backupPath));
+      observation.primarySha256BeforeClose = sha256(readBytes(queuePath));
+      const notice = observation.notices[0] ?? {};
+      observation.notice = notice;
+      observation.invariantPassed =
+        observation.loadedUrls.includes(itemD) &&
+        observation.backupSchemaVersionAtStart === 2 &&
+        observation.add.ok === true &&
+        observation.primarySchemaVersion === 1 &&
+        observation.primaryUrls.includes(itemD) &&
+        observation.primaryUrls.includes(itemB) &&
+        observation.recoveryPreservedDamage === true &&
+        observation.backupSha256AfterSave === observation.backupSha256Before &&
+        observation.notices.length === 1 &&
+        notice.kind === "warning" &&
+        notice.message.includes("kept that backup unchanged") &&
+        notice.message.includes("current queue is saved") &&
+        !notice.message.includes("will not be kept");
+      observation.closeLogged = await closeMainWindow();
+      observation.invariantPassed =
+        observation.invariantPassed === true && observation.closeLogged;
     } else if (mode === "queue-retry-duplicate") {
       // Q1 reopen: a cancelled row and a pending row for one URL both load,
       // and a retry of the cancelled row is refused with the queued message.

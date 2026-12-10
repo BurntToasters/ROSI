@@ -680,6 +680,18 @@
       "allowedSkips": []
     },
     {
+      "name": "settings-reset-shutdown-release",
+      "feature": "lifecycle",
+      "owner": "state-repairs",
+      "allowedSkips": []
+    },
+    {
+      "name": "shutdown-claim-overlap",
+      "feature": "lifecycle",
+      "owner": "state-repairs",
+      "allowedSkips": []
+    },
+    {
       "name": "close-pending-timeout",
       "feature": "lifecycle",
       "owner": "state-repairs",

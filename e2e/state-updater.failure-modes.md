@@ -88,6 +88,20 @@ replacement rules that cannot be exercised safely against an installed app.
     shorter than the offset. Checked by
     `keeps the app open when a renderer close flush outlives its deadline` in
     `state-updater.spec.js`.
+12. A reset or restart flushes queue state successfully, then the settings
+    write fails and the app stays open. The completed shutdown marker must be
+    released so a later Deno install can start; a later close/restart must run
+    the real flush again instead of joining a stale completion. Checked by
+    `releases the shutdown marker when the reset save fails after its preflush`
+    in `state-updater.spec.js`, which reads `e2e_updater_probe.shutdownStarted`
+    after a reset whose `settings.json` path is a directory.
+13. Two operations share one completed shutdown: a held install owns a claim,
+    and a reset joins and then fails its save. Releasing the reset's claim must
+    leave the marker set for the install; the nested plugin-hook join must not
+    add a claim. When the install fails and releases the last claim, the marker
+    clears. Checked by `shutdown-claim-overlap` in `state-updater.spec.js`:
+    the marker stays true after the failed reset and turns false only after the
+    held install's refused restart.
 
 ## F13: macOS updater bundle safety
 

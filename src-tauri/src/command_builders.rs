@@ -246,6 +246,10 @@ fn protocol_guarded_video_only_format(format: &str) -> String {
     format!("{format}[acodec=?none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
 }
 
+fn protocol_guarded_muxed_format(format: &str) -> String {
+    format!("{format}[vcodec!=none][acodec!=none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
+}
+
 fn default_video_format(best_quality: bool) -> String {
     if best_quality {
         format!(
@@ -504,14 +508,15 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         (Some(video), Some(audio)) => {
             // A beta.3 preset or queued request can pair a muxed (audio+video)
             // format with a separate audio ID. The video-only guard makes that
-            // pair unavailable, so the last alternative accepts a video format
-            // that already carries audio and uses it on its own. Every branch
-            // keeps the transport guard.
+            // pair unavailable, so the last alternative accepts only a video
+            // format known to carry both streams and uses it on its own. A
+            // video-only ID never falls back to a silent audio-less download,
+            // and every branch keeps the transport guard.
             args[format_index + 1] = format!(
                 "{}+{}/{}",
                 protocol_guarded_video_only_format(video),
                 protocol_guarded_format(audio),
-                protocol_guarded_format(video)
+                protocol_guarded_muxed_format(video)
             );
             status.push(format!("📹 Using formats: video={video}, audio={audio}"));
             status.push(format!(

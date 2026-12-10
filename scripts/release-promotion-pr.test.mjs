@@ -1,0 +1,205 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+import {
+  expectedPromotionBranch,
+  packageVersionAt,
+  validateReleasePromotion,
+} from "./check-release-promotion-pr.mjs";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const read = (...parts) => fs.readFileSync(path.join(root, ...parts), "utf8");
+const workflow = read(".github", "workflows", "ci.yml");
+const repository = "BurntToasters/ROSI";
+const headSha = "a".repeat(40);
+const betaVersion = "5.1.0-beta.4";
+const candidateBranch = "next-5.1.0";
+
+function jobBlock(name) {
+  return workflow.match(
+    new RegExp(
+      `^  ${name}:\\r?\\n[\\s\\S]*?(?=^  [a-z][a-z-]+:\\r?$|(?![\\s\\S]))`,
+      "m",
+    ),
+  )?.[0];
+}
+
+function functionBody(source, start, end) {
+  const startIndex = source.indexOf(start);
+  const endIndex = source.indexOf(end, startIndex + start.length);
+  assert.ok(startIndex >= 0, `missing ${start}`);
+  assert.ok(endIndex > startIndex, `missing ${end} after ${start}`);
+  return source.slice(startIndex, endIndex);
+}
+
+function git(cwd, ...args) {
+  return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
+}
+
+test("main promotion branch is derived exactly from the beta version", () => {
+  assert.equal(expectedPromotionBranch(betaVersion), candidateBranch);
+  assert.equal(expectedPromotionBranch("10.0.0-beta.12"), "next-10.0.0");
+  for (const invalid of [
+    "",
+    "5.1.0",
+    "5.1-beta.4",
+    "5.1.0-rc.4",
+    "5.1.0-beta.04",
+    "05.1.0-beta.4",
+  ]) {
+    assert.throws(() => expectedPromotionBranch(invalid), /beta version/i);
+  }
+});
+
+test("exact canonical promotion input passes", () => {
+  assert.doesNotThrow(() =>
+    validateReleasePromotion({
+      headSha,
+      headRef: candidateBranch,
+      headRepository: repository,
+      baseRepository: repository,
+      headVersion: betaVersion,
+    }),
+  );
+});
+
+test("promotion rejects a wrong SHA, branch, base, or fork", () => {
+  const valid = {
+    headSha,
+    headRef: candidateBranch,
+    headRepository: repository,
+    baseRepository: repository,
+    headVersion: betaVersion,
+  };
+  assert.throws(
+    () => validateReleasePromotion({ ...valid, headSha: "HEAD" }),
+    /40-character/i,
+  );
+  assert.throws(
+    () => validateReleasePromotion({ ...valid, headRef: "next-5.0.9" }),
+    /next-5\.1\.0/,
+  );
+  assert.throws(
+    () => validateReleasePromotion({ ...valid, baseRepository: "fork/ROSI" }),
+    /BurntToasters\/ROSI/,
+  );
+  assert.throws(
+    () =>
+      validateReleasePromotion({
+        ...valid,
+        headRepository: "fork/ROSI",
+      }),
+    /fork promotions are not accepted/i,
+  );
+  assert.throws(
+    () => validateReleasePromotion({ ...valid, headVersion: "5.1.0" }),
+    /beta version/i,
+  );
+});
+
+test("head version is read from the exact commit object", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-promotion-"));
+  try {
+    git(directory, "init", "-q");
+    fs.writeFileSync(
+      path.join(directory, "package.json"),
+      JSON.stringify({ version: betaVersion }),
+    );
+    git(directory, "add", "package.json");
+    git(
+      directory,
+      "-c",
+      "user.name=ROSI Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "-qm",
+      "fixture",
+    );
+    const commit = git(directory, "rev-parse", "HEAD");
+    assert.equal(packageVersionAt(commit, directory), betaVersion);
+    assert.throws(() => packageVersionAt("HEAD", directory), /40-character/i);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("CI supplies the exact promotion head SHA, ref, head repo, and base repo", () => {
+  const policyJob = jobBlock("commit-message-policy");
+  assert.ok(policyJob);
+  assert.match(policyJob, /node scripts\/check-release-promotion-pr\.mjs/);
+  for (const input of [
+    "PR_HEAD_SHA",
+    "PR_HEAD_REF",
+    "PR_HEAD_REPO",
+    "PR_BASE_REPO",
+  ]) {
+    assert.match(policyJob, new RegExp(`${input}:`));
+  }
+  assert.match(policyJob, /github\.event\.pull_request\.head\.sha/);
+  assert.match(policyJob, /github\.head_ref/);
+  assert.match(policyJob, /github\.event\.pull_request\.head\.repo\.full_name/);
+  assert.match(policyJob, /github\.repository/);
+  assert.match(policyJob, /check-stable-metadata-pr\.mjs/);
+});
+
+test("promotion CI never creates tags or performs release actions", () => {
+  assert.doesNotMatch(workflow, /\bgit tag\b/);
+  assert.doesNotMatch(workflow, /\bgh release\b/);
+  assert.doesNotMatch(workflow, /^\s+tags:/mu);
+  assert.doesNotMatch(workflow, /^\s*(?:-\s*)?(?:run:\s*)?npm run release:/m);
+});
+
+test("draft upload never calls the public beta feed sync", () => {
+  const source = read("scripts", "gpg-sign.js");
+  const main = functionBody(
+    source,
+    "async function main()",
+    "async function syncBetaManifestsAfterPublish()",
+  );
+  assert.doesNotMatch(main, /syncBetaManifestsToLatestStable\s*\(/);
+
+  const syncOnly = functionBody(
+    source,
+    "async function syncBetaManifestsAfterPublish()",
+    "function isDirectExecution()",
+  );
+  assert.match(syncOnly, /currentRelease\.draft/);
+  assert.match(syncOnly, /currentRelease\.published_at/);
+  const verify = syncOnly.indexOf("loadAndVerifyPublishedBetaManifests(");
+  const sync = syncOnly.indexOf("syncBetaManifestsToLatestStable(");
+  assert.ok(verify >= 0 && verify < sync, "verify before syncing");
+});
+
+test("publish verifies the release and tag before syncing beta manifests", () => {
+  const source = read("scripts", "publish-release.cjs");
+  const main = functionBody(
+    source,
+    "async function main()",
+    "if (require.main === module)",
+  );
+  const patch = main.indexOf('"PATCH"');
+  const tagCheck = main.indexOf("assertReleaseTagMatchesHead", patch);
+  const conditional = main.indexOf("if (expectedPrerelease)", tagCheck);
+  const sync = main.indexOf("runBetaManifestSync()");
+  assert.ok(patch >= 0 && tagCheck > patch);
+  assert.ok(conditional > tagCheck && sync > conditional);
+});
+
+test("CI audits the vendored updater lockfile beside the app lockfile", () => {
+  const securityJob = jobBlock("security-audit");
+  assert.ok(securityJob);
+  assert.match(
+    securityJob,
+    /working-directory: src-tauri\r?\n\s+run: cargo audit\r?$/mu,
+  );
+  assert.match(
+    securityJob,
+    /working-directory: src-tauri\/vendor\/tauri-plugin-updater\r?\n\s+run: cargo audit\r?$/mu,
+  );
+  assert.doesNotMatch(securityJob, /cargo clippy/);
+});

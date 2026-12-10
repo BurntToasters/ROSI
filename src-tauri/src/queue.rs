@@ -150,62 +150,67 @@ fn persist_queue_files(
         |value| crate::fs_util::ensure_schema_not_newer(value, "Download queue"),
     )
     .map_err(|error| format!("Queue file {} was not replaced: {error}", primary.display()))?;
-    // An unchanged snapshot keeps the existing backup. Rotating it would copy the
-    // primary over the previous generation. A missing or damaged backup is rebuilt.
-    let unchanged = crate::fs_util::read_bounded_bytes(primary, MAX_QUEUE_FILE_BYTES as u64)
-        .ok()
-        .flatten()
-        .is_some_and(|raw| raw == encoded);
-    if unchanged {
-        let backup_is_good = crate::fs_util::read_bounded(backup, MAX_QUEUE_FILE_BYTES as u64)
-            .ok()
-            .flatten()
-            .is_some_and(|raw| parses_as_list(&raw));
-        if backup_is_good {
+    let prior = crate::fs_util::read_bounded_bytes(primary, MAX_QUEUE_FILE_BYTES as u64)?;
+    let unchanged = prior.as_deref() == Some(encoded.as_slice());
+    if !unchanged {
+        crate::fs_util::atomic_write(primary, &encoded).map_err(|error| {
+            format!(
+                "Could not atomically write queue file {}: {error}",
+                primary.display()
+            )
+        })?;
+    }
+    // Commit the primary even when the backup is blocked. Refuse to replace a
+    // backup whose schema cannot be inspected within the read limit.
+    let backup_json = crate::fs_util::read_bounded_bytes(backup, MAX_QUEUE_FILE_BYTES as u64)
+        .map_err(|error| format!("Could not read queue backup {}: {error}", backup.display()))?
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let previous_good = prior.as_deref().filter(|bytes| parses_as_list(bytes));
+    if let Some(value) = backup_json {
+        if crate::fs_util::schema_version_is_newer(&value) {
+            notify_newer_backup_kept();
             return Ok(());
         }
-        return write_backup(backup, &encoded);
+        // Keep the last good generation if nothing changed, or if this save
+        // recovered a missing or damaged primary.
+        if (unchanged || previous_good.is_none()) && crate::fs_util::is_list_file(&value) {
+            return Ok(());
+        }
     }
-    // The previous good generation is read before the primary is replaced.
-    let previous = previous_generation(primary, backup);
-    crate::fs_util::atomic_write(primary, &encoded).map_err(|error| {
-        format!(
-            "Could not atomically write queue file {}: {error}",
-            primary.display()
-        )
-    })?;
-    write_backup(backup, previous.as_deref().unwrap_or(&encoded))
+    write_backup(backup, previous_good.unwrap_or(&encoded))
 }
 
-fn parses_as_list(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw)
+fn parses_as_list(raw: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(raw)
         .ok()
         .and_then(crate::fs_util::list_items)
         .is_some()
 }
 
-/// The newest good bytes on disk before this flush: the primary when it
-/// parses, else the existing backup when it parses. A blocked or unreadable
-/// backup is not a good generation.
-fn previous_generation(primary: &Path, backup: &Path) -> Option<Vec<u8>> {
-    // The guard already refused unreadable or oversized files. Undecodable
-    // bytes in the primary are damaged and get replaced, so they are not a
-    // good generation here either.
-    let good_primary = crate::fs_util::read_bounded(primary, MAX_QUEUE_FILE_BYTES as u64)
-        .ok()
-        .flatten()
-        .filter(|raw| parses_as_list(raw));
-    let good_backup = crate::fs_util::read_bounded(backup, MAX_QUEUE_FILE_BYTES as u64)
-        .ok()
-        .flatten()
-        .filter(|raw| parses_as_list(raw));
-    good_primary.or(good_backup).map(String::into_bytes)
+/// One warning per launch. The primary save succeeded, so this says so instead
+/// of reusing the refused-write wording that says changes were not kept.
+fn notify_newer_backup_kept() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NOTIFIED: AtomicBool = AtomicBool::new(false);
+    if NOTIFIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::logging::warn(
+        "Kept the download queue backup written by a newer ROSI version; the current queue was saved to download-queue.json.",
+    );
+    crate::notices::show(
+        "Newer Queue Backup Kept",
+        "The download queue backup (download-queue.backup.json) was saved by a newer version of ROSI. This version kept that backup unchanged. The current queue is saved to download-queue.json. Reopen the newer ROSI version to work with its backup.",
+        crate::notices::NoticeKind::Warning,
+        false,
+    );
 }
 
 /// A flush that changes the queue writes the backup, and a failed backup write
 /// fails the flush. An unchanged flush writes it only when it is not good.
 /// The backup holds the previous good generation, or the latest snapshot when
-/// no good generation exists yet.
+/// no good generation exists yet. A newer-schema, unreadable, or oversized
+/// backup never reaches here; it is left as it was.
 fn write_backup(backup: &Path, contents: &[u8]) -> Result<(), String> {
     crate::fs_util::atomic_write(backup, contents).map_err(|error| {
         format!(
@@ -447,7 +452,9 @@ pub(crate) fn schedule_persist() {
 
 /// Durably write the latest queue. A queue file owned by a newer ROSI version
 /// is never rewritten; it is already the preserved state, so its refusal does
-/// not block closing, restarting, or installing an update.
+/// not block closing, restarting, or installing an update. A newer backup is
+/// kept byte-for-byte while the current primary is still saved; an unreadable
+/// or oversized backup fails the flush without being replaced.
 pub fn flush() -> Result<(), String> {
     let (ack, acknowledged) = std::sync::mpsc::sync_channel(1);
     let result = match writer().send(WriteRequest::Flush(ack)) {

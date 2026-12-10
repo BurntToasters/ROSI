@@ -168,12 +168,36 @@ export function isUpdateDownloadActive(): boolean {
 // rule, so the pulse is skipped while the user asks for less motion.
 let indeterminateAnimation: Animation | null = null;
 
-/** Web Animations ignore the CSS rule, so the media query is read here instead. */
-function prefersReducedMotion(): boolean {
-  return (
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches
-  );
+// Watch motion changes while progress is indeterminate, including stalled transfers.
+let reducedMotionQuery: MediaQueryList | null = null;
+let indeterminateBar: HTMLElement | null = null;
+
+/** Applies the watched preference to an already-indeterminate bar. */
+function applyIndeterminatePulse(bar: HTMLElement) {
+  if (reducedMotionQuery?.matches) {
+    // A static full-width bar: no animation, and no opacity left behind.
+    indeterminateAnimation?.cancel();
+    indeterminateAnimation = null;
+    bar.style.opacity = '';
+  } else if (!indeterminateAnimation && typeof bar.animate === 'function') {
+    indeterminateAnimation = bar.animate([{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }], {
+      duration: 1500,
+      iterations: Infinity,
+      easing: 'ease-in-out',
+    });
+  }
+}
+
+/** The stable listener for the one watched list; also guards stale callbacks. */
+function handleReducedMotionChange() {
+  if (indeterminateBar) applyIndeterminatePulse(indeterminateBar);
+}
+
+/** Stops following changes without touching the bar. */
+function stopIndeterminateMotionWatch() {
+  indeterminateBar = null;
+  reducedMotionQuery?.removeEventListener('change', handleReducedMotionChange);
+  reducedMotionQuery = null;
 }
 
 /** Pulses the banner bar while the size is unknown: full width, no value. */
@@ -185,21 +209,17 @@ function setBannerIndeterminate(
   if (indeterminate) {
     if (bar) {
       bar.style.width = '100%';
-      if (prefersReducedMotion()) {
-        // A static full-width bar: no animation, and no opacity left behind.
-        indeterminateAnimation?.cancel();
-        indeterminateAnimation = null;
-        bar.style.opacity = '';
-      } else if (!indeterminateAnimation && typeof bar.animate === 'function') {
-        indeterminateAnimation = bar.animate(
-          [{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }],
-          { duration: 1500, iterations: Infinity, easing: 'ease-in-out' }
-        );
+      if (!reducedMotionQuery && typeof window.matchMedia === 'function') {
+        reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+        reducedMotionQuery.addEventListener('change', handleReducedMotionChange);
       }
+      indeterminateBar = bar;
+      applyIndeterminatePulse(bar);
     }
     wrapper?.removeAttribute('aria-valuenow');
     return;
   }
+  stopIndeterminateMotionWatch();
   indeterminateAnimation?.cancel();
   indeterminateAnimation = null;
   if (bar) bar.style.opacity = '';
@@ -503,6 +523,9 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
 }
 
 export function cleanupUpdaterListeners() {
+  stopIndeterminateMotionWatch();
+  indeterminateAnimation?.cancel();
+  indeterminateAnimation = null;
   updaterCleanupFunctions.forEach((cleanup) => {
     if (typeof cleanup === 'function') {
       try {

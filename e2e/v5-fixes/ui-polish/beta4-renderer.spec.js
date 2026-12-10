@@ -91,21 +91,40 @@ async function emitEvent(name, payload) {
 }
 
 // Replaces the reduced-motion answer only; every other query reaches the real
-// matchMedia. Restored by restoreMatchMedia.
-async function setReducedMotion(reduced) {
+// matchMedia. The fake list records change listeners so a preference change can
+// be delivered the way the OS delivers it, without a progress event. Restored
+// by restoreMatchMedia.
+async function setReducedMotion(reduced, { notify = true } = {}) {
   await browser.execute((value) => {
     window.__beta4MatchMedia ??= window.matchMedia;
     const original = window.__beta4MatchMedia;
+    const state = (window.__beta4MotionState ??= {
+      reduced: false,
+      listeners: new Set(),
+    });
+    state.reduced = value;
     window.matchMedia = (query) => {
       if (query.includes("prefers-reduced-motion")) {
         return {
-          matches: value,
+          get matches() {
+            return state.reduced;
+          },
           media: query,
           onchange: null,
-          addEventListener() {},
-          removeEventListener() {},
-          addListener() {},
-          removeListener() {},
+          addEventListener(type, listener) {
+            if (type === "change" && typeof listener === "function") {
+              state.listeners.add(listener);
+            }
+          },
+          removeEventListener(type, listener) {
+            if (type === "change") state.listeners.delete(listener);
+          },
+          addListener(listener) {
+            if (typeof listener === "function") state.listeners.add(listener);
+          },
+          removeListener(listener) {
+            state.listeners.delete(listener);
+          },
           dispatchEvent() {
             return false;
           },
@@ -114,13 +133,30 @@ async function setReducedMotion(reduced) {
       return original.call(window, query);
     };
   }, reduced);
+
+  if (notify) {
+    await browser.execute(() => {
+      const state = window.__beta4MotionState;
+      if (!state) return;
+      const event = {
+        matches: state.reduced,
+        media: "(prefers-reduced-motion: reduce)",
+      };
+      for (const listener of [...state.listeners]) listener(event);
+    });
+  }
 }
 
 async function restoreMatchMedia() {
   await browser.execute(() => {
     if (window.__beta4MatchMedia) window.matchMedia = window.__beta4MatchMedia;
     window.__beta4MatchMedia = undefined;
+    window.__beta4MotionState = undefined;
   });
+}
+
+async function motionListenerCount() {
+  return browser.execute(() => window.__beta4MotionState?.listeners?.size ?? 0);
 }
 
 function bannerSnapshot() {
@@ -151,6 +187,7 @@ async function readBanner() {
 // Shows the update banner through the real available-event handler, then holds
 // the download acknowledgment so the banner stays up.
 async function startIndeterminateBanner() {
+  bannerStopped = false;
   await emitEvent("updater-status", {
     status: "available",
     candidateId: 9404,
@@ -179,7 +216,11 @@ async function startIndeterminateBanner() {
   );
 }
 
+let bannerStopped = false;
+
 async function stopBanner() {
+  if (bannerStopped) return;
+  bannerStopped = true;
   await emitEvent("updater-status", { status: "cancelled" });
   await browser.execute(() => {
     if (window.__ROSI_E2E_IPC_STUBS__) {
@@ -229,7 +270,7 @@ describe("V5 fix: the update pulse respects reduced motion", () => {
   it("keeps the pulse only when motion is allowed", async () => {
     await scenario(
       "beta4-indeterminate-reduced-motion",
-      [1, 2, 3, 4],
+      [1, 2, 3, 4, 5, 6],
       async () => {
         try {
           // The host's own preference must not decide the first assertion.
@@ -253,13 +294,9 @@ describe("V5 fix: the update pulse respects reduced motion", () => {
             "an indeterminate bar kept aria-valuenow",
           );
 
+          // Change the preference while the bar is stalled. No progress event
+          // follows, so only a change listener can stop the pulse now.
           await setReducedMotion(true);
-          await emitEvent("updater-progress", {
-            percent: 0,
-            bytesPerSecond: 1024,
-            transferred: 2048,
-            total: 0,
-          });
           await waitFor(
             () => {
               const bar = document.getElementById("update-banner-bar");
@@ -273,7 +310,7 @@ describe("V5 fix: the update pulse respects reduced motion", () => {
                   animation.effect?.getTiming?.().iterations !== Infinity,
               );
             },
-            "the pulse still runs under reduced motion",
+            "the pulse still runs under reduced motion without a progress event",
             10_000,
           );
           const still = await readBanner();
@@ -294,6 +331,49 @@ describe("V5 fix: the update pulse respects reduced motion", () => {
             "the static indeterminate bar kept aria-valuenow",
           );
 
+          // Moving back to motion-safe must restart the pulse immediately too,
+          // still without a progress event.
+          await setReducedMotion(false);
+          await waitFor(
+            () => {
+              const bar = document.getElementById("update-banner-bar");
+              const animations =
+                typeof bar.getAnimations === "function"
+                  ? bar.getAnimations()
+                  : [];
+              return animations.some(
+                (animation) =>
+                  animation.playState === "running" &&
+                  animation.effect?.getTiming?.().iterations === Infinity,
+              );
+            },
+            "the pulse did not resume after motion was allowed again",
+            10_000,
+          );
+          const resumed = await readBanner();
+          assert.equal(
+            resumed.width,
+            "100%",
+            "the resumed bar lost full width",
+          );
+          assert.equal(
+            resumed.infiniteAnimations,
+            1,
+            `expected one resumed pulse, saw ${resumed.infiniteAnimations}`,
+          );
+          assert.equal(
+            resumed.running,
+            true,
+            "the resumed pulse is not running",
+          );
+          assert.equal(
+            resumed.valuenow,
+            null,
+            "the resumed indeterminate bar kept aria-valuenow",
+          );
+
+          // Back to reduced motion, still stalled, then a determinate total.
+          await setReducedMotion(true);
           await emitEvent("updater-progress", {
             percent: 40,
             bytesPerSecond: 1024,
@@ -311,7 +391,44 @@ describe("V5 fix: the update pulse respects reduced motion", () => {
           assert.equal(determinate.width, "40%");
           assert.equal(determinate.valuenow, "40");
           assert.equal(determinate.infiniteAnimations, 0);
-          return { pulsing, still, determinate };
+
+          // Return to an unknown total so the listener is active again. Hiding a
+          // stalled banner must remove it; a later preference change must not
+          // animate the hidden bar.
+          await emitEvent("updater-progress", {
+            percent: 0,
+            bytesPerSecond: 1024,
+            transferred: 2048,
+            total: 0,
+          });
+          await waitFor(
+            () =>
+              document.getElementById("update-banner-bar")?.style.width ===
+              "100%",
+            "the bar did not return to the indeterminate state",
+            10_000,
+          );
+          await stopBanner();
+          const listenersAfterHide = await motionListenerCount();
+          assert.equal(
+            listenersAfterHide,
+            0,
+            "the reduced-motion listener survived the banner",
+          );
+          await setReducedMotion(false);
+          const hidden = await readBanner();
+          assert.equal(
+            hidden.infiniteAnimations,
+            0,
+            "a hidden update bar restarted its pulse",
+          );
+          return {
+            pulsing,
+            still,
+            resumed,
+            determinate,
+            listenersAfterHide,
+          };
         } finally {
           await restoreMatchMedia();
           await stopBanner();
@@ -329,7 +446,7 @@ describe("V5 fix: common yt-dlp errors read plainly in Activity", () => {
   it("summarizes common failures and keeps the raw error readable", async () => {
     await scenario(
       "beta4-activity-error-summaries",
-      [5, 6, 7, 8, 9],
+      [7, 8, 9, 10, 11],
       async () => {
         const before = await api("getDownloadActivity");
         assert.equal(before.ok, true, JSON.stringify(before));

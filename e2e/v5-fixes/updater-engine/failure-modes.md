@@ -62,6 +62,47 @@ in `e2e/renderer-updates.spec.js`, and the four flatpak scenarios in
 | G32 | Install failure keeps the candidate only while it is still pending; the error is an `install` error                                                                                                                                                                                                                    | L560-563                                                  | `Command::FinishInstall`                                                           | `updater-engine-restart-refusal-retry` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | G33 | The plugin's `on_before_exit` flush can refuse before an install; the candidate and its bytes are kept for retry                                                                                                                                                                                                       | vendored `updater.rs` (`run_preinstall_flush`), `main.rs` | `install_flow` (plugin `install`)                                                  | (passes) `updater-engine-pre-install-flush-retry`: the install probe runs the same hook main.rs registers (`crate::window::shutdown`) after the signature check and before it records the install, which is the plugin's order (`install`: verify, `run_preinstall_flush`, install). A refused flush (queue backup path blocked) records no install and no restart, and the candidate stays pending; with the fault removed the retry installs the kept bytes (no new download) and restarts. Also `updater-generation-retry` in `e2e/state-updater.spec.js`. |
 | G34 | Compact routing: a stable compact target is asked once and used; a failed compact feed falls back to the default target once (no in-place retry); a compact feed that answers with no update is asked again but never falls back; with no compact target, stable asks the default target and beta asks the beta target | L147-153, L205-216, L257-259                              | `resolve_target`, `check_feed`, `check_target`                                     | `updater-engine-compact-routing` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| G35 | A completed preflush latches the shutdown marker for every operation that owns a claim; a refused restart, failed install, or failed post-shutdown save releases only its own claim, while a claim-less join (plugin hook, final Exit) does not extend the marker and a concurrent real shutdown joins instead of flushing again | `main.rs` (`on_before_exit`), `window::shutdown` | `ShutdownClaim`, `shutdown_with_close_generation`, `join_shutdown`, `install_flow` | `updater-engine-channel-change-during-install` (marker true during the hold), `updater-engine-restart-refusal-retry` (false after refusal and retry), `updater-engine-pre-install-flush-retry`, `shutdown-claim-overlap` (a failed reset cannot clear a held install's claim), and the settings-reset failure case in `e2e/state-updater.spec.js` |
+
+## G35: shutdown marker ownership after a completed preflush
+
+Written before the fix. A successful preflush latches the process-wide shutdown
+marker so no Deno install can start while the app is leaving. Every operation
+that may decide to stay open owns a separate claim on that run. The marker
+clears only when the last live claim is released, so releasing a failed reset or
+install cannot clear a claim held by an overlapping close or install. The plugin
+before-exit hook and the final `RunEvent::Exit` join without a claim: a nested
+call must not outlive the operation that owns the marker.
+
+1. **Refused restart after a successful preflush.** The install's flush
+   succeeds, then the restart probe refuses (the production analogue is a
+   failed installer launch or restart). The app stays open, so the install's
+   claim is released; the next Deno install must be able to start. The
+   downloaded candidate and its bytes stay pending for the retry. Check
+   `updater-engine-restart-refusal-retry`: `shutdownStarted` is false after the
+   refusal and after the retry; `updater-engine-channel-change-during-install`
+   observes it true while an install holds.
+2. **Failed install after a successful preflush.** The install step fails after
+   the before-exit hook (permissions, package launch, signature-at-install).
+   The install reports an error, keeps the candidate, and releases its claim
+   so the app remains usable. The probe calls the same claim-less join the hook
+   uses, so a retained hook claim would fail the marker assertions.
+3. **Overlapping claims.** A held install owns a claim while a reset joins the
+   completed preflush, then fails its save. The reset releases only its claim;
+   the marker must stay set until the install's refused restart releases the
+   last claim. Check `shutdown-claim-overlap`.
+4. **Concurrent real shutdown.** `RunEvent::Exit` can request shutdown after
+   the close flow already completed one. It joins without a claim instead of
+   flushing again, so it cannot fail and clear a marker owned by the first run,
+   and the clean-exit watchdog marker is still sent. A failed first run still
+   clears its own marker and stays retryable.
+5. **Failed preflush.** No marker or claim is left set (existing behavior);
+   ROSI can install Deno again while it stays open. Covered by
+   `updater-engine-pre-install-flush-retry`.
+6. **E2E probe keeps the process.** The install probe's simulated restart
+   leaves the app running, so both the restart join and the install claim are
+   released after recording the restart; later close/restart scenarios still
+   run the real flush instead of joining a stale completion.
 
 ## Ordering rules that carry over
 
@@ -104,9 +145,12 @@ update", to cover the beta-to-stable asset rename window.
   `installConfirmHoldMs` and `installWriteHoldMs` (`E2eUpdaterConfig`). They
   shorten the timeouts or hold an install at one point, so G07, G13 and G29 can
   be exercised without races. Production never sets them.
-- The E2E install probe runs the same before-exit flush the plugin runs
+- The E2E install probe runs the same before-exit flush the plugin hook runs
   (`window::shutdown()`), after the signature check and before it records the
-  install, so G33 is exercised. Only the bundle replacement itself is skipped.
+  install, so G33 is exercised. The install owns the flush claim, and the probe
+  calls the hook's claim-less `join_shutdown()` as the plugin does; a refused
+  simulated restart can release the claim while the process stays alive. Only
+  the bundle replacement itself is skipped.
 - Signatures come from a minisign key generated at test time into the
   scenario's temporary directory (`e2e/helpers/updater-signing.js`). No private
   key is committed.

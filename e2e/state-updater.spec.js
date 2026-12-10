@@ -1267,6 +1267,11 @@ describe("state and updater repair E2E", () => {
       // Measured from the refusal: the refused flush recorded no install.
       assert.equal(afterRetry.installs - afterRefusal.installs, 1);
       assert.equal(afterRetry.restarts - afterRefusal.restarts, 1);
+      assert.equal(
+        afterRetry.shutdownStarted,
+        false,
+        "the simulated restart left the shutdown marker latched",
+      );
       record("updater-generation-retry", {
         feedTargets: fixture.server.requests
           .map((request) => request.path)
@@ -1276,6 +1281,7 @@ describe("state and updater repair E2E", () => {
         refusedInstallBytesKept: true,
         retryRestarts: afterRetry.restarts - afterRefusal.restarts,
         installsAfterRefusal: afterRefusal.installs - probeBefore.installs,
+        shutdownMarkerAfterRetry: afterRetry.shutdownStarted,
       });
     } finally {
       releaseB();
@@ -1508,6 +1514,227 @@ describe("state and updater repair E2E", () => {
           timeoutMsg: "queue cleanup did not persist",
         },
       );
+    }
+  });
+
+  it("releases the shutdown marker when the reset save fails after its preflush", async () => {
+    assert.ok(DATA_DIR, "ROSI_E2E_DATA_DIR is not set");
+    const settingsFile = path.join(DATA_DIR, "settings.json");
+    const original = fs.readFileSync(settingsFile);
+    // The reset's write must be the one that fails, not a debounced save.
+    await waitForSettingsSaved(
+      "settings did not settle before the reset fault",
+    );
+    const probeBefore = await engineProbe();
+    assert.equal(
+      probeBefore.shutdownStarted,
+      false,
+      "a previous scenario left the shutdown marker latched",
+    );
+    try {
+      // Fault: settings.json is a directory, so save_all cannot replace it.
+      // The queue and activity preflush has already succeeded at this point.
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.mkdirSync(settingsFile);
+      let failure = null;
+      try {
+        await api("resetSettings");
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
+      }
+      assert.ok(
+        failure !== null,
+        "reset settings succeeded with an unwritable path",
+      );
+      assert.match(
+        failure,
+        /settings|regular file|Is a directory|directory|denied|os error/i,
+        `reset failed for an unrelated reason: ${failure}`,
+      );
+      const afterReset = await engineProbe();
+      assert.equal(
+        afterReset.shutdownStarted,
+        false,
+        "the failed reset left the shutdown marker latched",
+      );
+      // The app still answers, and the shutdown worker released its fence.
+      const defaults = await api("getDefaultSettings");
+      assert.equal(typeof defaults.data?.settingsVersion, "number");
+      record("settings-reset-shutdown-release", {
+        failure,
+        shutdownBefore: probeBefore.shutdownStarted,
+        shutdownAfter: afterReset.shutdownStarted,
+      });
+    } finally {
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.writeFileSync(settingsFile, original);
+      await reloadRenderer();
+      const restored = await api("getSettings");
+      assert.equal(typeof restored.settingsVersion, "number");
+    }
+  });
+
+  it("keeps another operation's shutdown claim when the held install fails", async () => {
+    assert.ok(DATA_DIR, "ROSI_E2E_DATA_DIR is not set");
+    const settingsFile = path.join(DATA_DIR, "settings.json");
+    const original = fs.readFileSync(settingsFile);
+    const platformOs =
+      process.platform === "darwin"
+        ? "darwin"
+        : process.platform === "linux"
+          ? "linux"
+          : "windows";
+    const platformArch = { arm64: "aarch64", x64: "x86_64" }[process.arch];
+    await setUpdateChannel("stable");
+    await settleChannelRecheck();
+    const fixture = await startUpdaterFixture({
+      installWriteHoldMs: 6_000,
+      restartRefusals: 1,
+    });
+    await captureUpdaterStatuses("claimStatuses");
+    try {
+      fixture.server.publish({
+        target: `${platformOs}-${platformArch}`,
+        route: platformOs,
+        version: "9.14.0",
+        payload: Buffer.from("shutdown claim overlap payload"),
+        fileName: "ROSI-9.14.0.bin",
+      });
+      await clickManualCheck();
+      await browser.waitUntil(
+        () =>
+          browser.execute(() =>
+            window.claimStatuses.some(
+              (event) =>
+                event.status === "available" && event.version === "9.14.0",
+            ),
+          ),
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the claim-overlap update was not offered",
+        },
+      );
+      const candidateId = await browser.execute(
+        () =>
+          window.claimStatuses
+            .filter(
+              (event) =>
+                event.status === "available" && event.version === "9.14.0",
+            )
+            .at(-1).candidateId,
+      );
+      await dismissModal("Update Available", "Later");
+      const download = await engineInvoke("download_update", { candidateId });
+      assert.equal(download.data?.success, true, JSON.stringify(download));
+      await dismissModal("Update Ready", "Later");
+      // Finish any debounced save before the reset fault, so the reset's write
+      // is the only one that runs while the install holds.
+      await waitForSettingsSaved(
+        "settings did not settle before the overlapping reset",
+      );
+      const beforeInstall = await engineProbe();
+      assert.equal(
+        beforeInstall.shutdownStarted,
+        false,
+        "a previous scenario left the shutdown marker latched",
+      );
+
+      // Not awaited: the install holds after its successful preflush.
+      await browser.execute((id) => {
+        window.claimInstallSettled = false;
+        window.__TAURI__.core
+          .invoke("install_update", { candidateId: id })
+          .catch(() => {})
+          .finally(() => {
+            window.claimInstallSettled = true;
+          });
+      }, candidateId);
+      await browser.waitUntil(
+        async () => (await engineProbe()).shutdownStarted === true,
+        {
+          timeout: 10_000,
+          interval: 100,
+          timeoutMsg: "the held install did not claim the shutdown",
+        },
+      );
+
+      // A reset joins the held install, then fails its own save. It must give
+      // back only its claim: the marker still belongs to the install.
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.mkdirSync(settingsFile);
+      let resetFailure = null;
+      try {
+        await api("resetSettings");
+      } catch (error) {
+        resetFailure = error instanceof Error ? error.message : String(error);
+      } finally {
+        fs.rmSync(settingsFile, { recursive: true, force: true });
+        fs.writeFileSync(settingsFile, original);
+      }
+      assert.ok(
+        resetFailure !== null,
+        "the overlapping reset unexpectedly succeeded",
+      );
+      assert.equal(
+        (await engineProbe()).shutdownStarted,
+        true,
+        "the failed reset cleared the install's shutdown claim",
+      );
+
+      // The refused restart releases the install's claim; the marker clears.
+      await browser.waitUntil(
+        () => browser.execute(() => window.claimInstallSettled === true),
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the held install did not settle",
+        },
+      );
+      await dismissModal("Update Error", "OK");
+      await browser.waitUntil(
+        async () => (await engineProbe()).shutdownStarted === false,
+        {
+          timeout: 10_000,
+          interval: 100,
+          timeoutMsg: "the failed install left a shutdown claim",
+        },
+      );
+      record("shutdown-claim-overlap", {
+        resetFailure,
+        installClaimVisibleDuringReset: true,
+        markerClearedAfterInstallFailure: true,
+      });
+    } finally {
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.writeFileSync(settingsFile, original);
+      try {
+        // If the main path failed mid-install, let the held install settle
+        // before the next scenario starts on this app process.
+        await browser.waitUntil(
+          () => browser.execute(() => window.claimInstallSettled !== false),
+          {
+            timeout: 20_000,
+            interval: 100,
+            timeoutMsg: "the held install did not settle before cleanup",
+          },
+        );
+      } catch {
+        // The scenario's own failure is reported; cleanup still runs.
+      }
+      await fixture.close();
+      await browser.execute(() => {
+        if (
+          document.getElementById("app-modal")?.classList.contains("active")
+        ) {
+          const close = [
+            ...document.querySelectorAll("#modal-buttons button"),
+          ].find((button) =>
+            ["Later", "OK"].includes(button.textContent.trim()),
+          );
+          close?.click();
+        }
+      });
     }
   });
 

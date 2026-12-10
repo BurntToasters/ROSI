@@ -387,6 +387,13 @@ describe("Updater engine failure modes", () => {
     assert.equal(afterRefusal.installs - before.installs, 1);
     assert.equal(afterRefusal.refusedRestarts - before.refusedRestarts, 1);
     assert.equal(afterRefusal.restarts - before.restarts, 0);
+    // The preflush ran and must be given back: ROSI stays open after a refused
+    // restart, so a later Deno install has to be allowed to start.
+    assert.equal(
+      afterRefusal.shutdownStarted,
+      false,
+      "a refused restart left the shutdown marker latched",
+    );
 
     // The retry only restarts: the verified bytes are not installed again.
     const retry = await invoke("install_update", { candidateId });
@@ -398,10 +405,17 @@ describe("Updater engine failure modes", () => {
     const afterRetry = await engineProbe();
     assert.equal(afterRetry.installs - before.installs, 1);
     assert.equal(afterRetry.restarts - before.restarts, 1);
+    assert.equal(
+      afterRetry.shutdownStarted,
+      false,
+      "the simulated restart kept the marker after ROSI stayed alive",
+    );
     record("updater-engine-restart-refusal-retry", {
       candidateId,
       refusedRestarts: afterRetry.refusedRestarts - before.refusedRestarts,
       installsAfterRetry: afterRetry.installs - before.installs,
+      shutdownMarkerAfterRefusal: afterRefusal.shutdownStarted,
+      shutdownMarkerAfterRetry: afterRetry.shutdownStarted,
     });
   });
 
@@ -473,6 +487,11 @@ describe("Updater engine failure modes", () => {
       assert.equal(afterRefusal.installs - before.installs, 0);
       assert.equal(afterRefusal.restarts - before.restarts, 0);
       assert.equal(afterRefusal.refusedRestarts - before.refusedRestarts, 0);
+      assert.equal(
+        afterRefusal.shutdownStarted,
+        false,
+        "a refused preflush latched the shutdown marker",
+      );
       assert.equal(artifactRequestCount(), artifactsBefore);
 
       // Remove the fault. The retry installs the kept bytes without a new download.
@@ -488,6 +507,11 @@ describe("Updater engine failure modes", () => {
       assert.equal(afterRetry.installs - before.installs, 1);
       assert.equal(afterRetry.restarts - before.restarts, 1);
       assert.equal(afterRetry.refusedRestarts - before.refusedRestarts, 0);
+      assert.equal(
+        afterRetry.shutdownStarted,
+        false,
+        "the simulated restart left the shutdown marker latched",
+      );
       assert.equal(artifactRequestCount(), artifactsBefore);
       record("updater-engine-pre-install-flush-retry", {
         candidateId,
@@ -495,6 +519,8 @@ describe("Updater engine failure modes", () => {
         installsAfterRefusal: afterRefusal.installs - before.installs,
         installsAfterRetry: afterRetry.installs - before.installs,
         restartsAfterRetry: afterRetry.restarts - before.restarts,
+        shutdownMarkerAfterRefusal: afterRefusal.shutdownStarted,
+        shutdownMarkerAfterRetry: afterRetry.shutdownStarted,
         downloadsDuringRetry: artifactRequestCount() - artifactsBefore,
       });
     } finally {
@@ -1589,7 +1615,7 @@ describe("Updater engine failure modes", () => {
   });
 
   it("waits for an install that already started before honoring a channel change", async () => {
-    await startScenario({ installWriteHoldMs: 1_500 });
+    await startScenario({ installWriteHoldMs: 3_000 });
     await settleRecheck();
     fixture.server.publish({
       target: stableTarget(),
@@ -1612,6 +1638,11 @@ describe("Updater engine failure modes", () => {
     await clickModalButton("Later");
 
     const before = await engineProbe();
+    assert.equal(
+      before.shutdownStarted,
+      false,
+      "a previous scenario left the shutdown marker latched",
+    );
     const requestIndex = fixture.server.requests.length;
     // Not awaited: the command returns once the install has finished.
     await browser.execute((id) => {
@@ -1619,12 +1650,24 @@ describe("Updater engine failure modes", () => {
         .invoke("install_update", { candidateId: id })
         .catch(() => {});
     }, candidateId);
-    // The install holds 1.5 s after it confirms its target; change the channel inside that window.
+    // The install holds after it confirms its target and runs its preflush.
     await waitForInstallStarted(before.installStarts);
+    await waitForProbe(
+      (probe) => probe.shutdownStarted,
+      "the in-flight install did not latch the shutdown marker",
+    );
+    // Change the channel inside the write hold.
     await setUpdateChannel("beta");
     const midInstall = await engineProbe();
     assert.equal(midInstall.installs - before.installs, 0);
     assert.equal(midInstall.restarts - before.restarts, 0);
+    // The install confirmed its target and completed its preflush before the
+    // write hold, so the shutdown marker is owned by the in-flight install.
+    assert.equal(
+      midInstall.shutdownStarted,
+      true,
+      "the held install did not latch the shutdown marker",
+    );
     assert.deepEqual(feedTargets(requestIndex), []);
 
     await browser.waitUntil(
@@ -1638,6 +1681,11 @@ describe("Updater engine failure modes", () => {
     const done = await engineProbe();
     assert.equal(done.installs - before.installs, 1);
     assert.equal(done.refusedRestarts - before.refusedRestarts, 0);
+    assert.equal(
+      done.shutdownStarted,
+      false,
+      "the simulated restart kept the shutdown marker after ROSI stayed alive",
+    );
 
     // The held channel change rechecks the beta target once the install ends.
     await waitForModal("Beta Update Available!", MODAL_TIMEOUT);
@@ -1648,7 +1696,9 @@ describe("Updater engine failure modes", () => {
       midInstall: {
         installs: midInstall.installs - before.installs,
         restarts: midInstall.restarts - before.restarts,
+        shutdownStarted: midInstall.shutdownStarted,
       },
+      shutdownStartedAfterRestart: done.shutdownStarted,
       feeds,
     });
   });

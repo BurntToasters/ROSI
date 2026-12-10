@@ -198,6 +198,37 @@ const seeds = {
       path.join(dir, "download-queue.json"),
       JSON.stringify({ schemaVersion: 2, items: legacyQueue }),
     ),
+  "queue-newer-schema-backup": (dir) => {
+    fs.writeFileSync(
+      path.join(dir, "download-queue.json"),
+      JSON.stringify(legacyQueue),
+    );
+    // A v2 shape this build cannot read as a list. Both the changed save and
+    // the unchanged close flush must leave these bytes alone.
+    fs.writeFileSync(
+      path.join(dir, "download-queue.backup.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        queue: [
+          { id: "newer-backup", url: itemD, status: "pending", addedAt: 1 },
+        ],
+      }),
+    );
+  },
+  "queue-newer-schema-backup-damaged-primary": (dir) => {
+    fs.writeFileSync(path.join(dir, "download-queue.json"), '[{"id":');
+    // The reader accepts the v2 list best-effort, so this also proves the
+    // fallback still loads while the newer bytes stay untouched.
+    fs.writeFileSync(
+      path.join(dir, "download-queue.backup.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        items: [
+          { id: "newer-backup", url: itemD, status: "pending", addedAt: 1 },
+        ],
+      }),
+    );
+  },
   "settings-unreadable": (dir) => {
     fs.rmSync(path.join(dir, "settings.json"));
     fs.mkdirSync(path.join(dir, "settings.json"));
@@ -254,6 +285,16 @@ for (const mode of Object.keys(seeds)) {
     observation.invariantPassed =
       observation.invariantPassed === true &&
       observation.backupSha256After === observation.backupSha256Before;
+  }
+  // The close flush must also leave the current primary byte-for-byte intact.
+  if (observation.primarySha256BeforeClose !== undefined) {
+    observation.primarySha256AfterClose = sha256(
+      path.join(profile.dataDir, "download-queue.json"),
+    );
+    observation.invariantPassed =
+      observation.invariantPassed === true &&
+      observation.primarySha256AfterClose ===
+        observation.primarySha256BeforeClose;
   }
   observations.push({
     ...observation,

@@ -1098,7 +1098,7 @@ test("each outer runner timeout exceeds the inner budgets it wraps", () => {
     "e2e/v5-fixes/persistence/run.mjs",
     /^  "[^"]+": \(/gm,
   );
-  assert.equal(seedModes, 16);
+  assert.equal(seedModes, 18);
   assert.ok(
     PERSISTENCE_RUNNER_TIMEOUT_MS > seedModes * LAUNCH_MS + TREE_KILL_GRACE_MS,
   );
