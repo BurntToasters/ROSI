@@ -612,6 +612,35 @@ sets `APPIMAGE` and `HOME` to its profile), then waits for the sweep.
 10. The sweep runs asynchronously after startup. The spec polls with a bounded
     wait (30 s) and fails if the removal never happens.
 
+### Stage files (`.tauri-appimage-stage-<pid>-<seq>`), written before the code
+
+The vendored updater writes a full-size hidden file
+`.tauri-appimage-stage-<pid>-<seq>` beside the AppImage and renames it over the
+AppImage. A crash or kill during the write leaves it behind. The sweep removes
+such files in the AppImage's parent folder only. Same case and spec as above.
+
+1. A stage file of the running process is removed. Not planted (the app pid is
+   not known before launch); the pid comparison is the same one the directory
+   rule uses.
+2. A symlink with a stage name is removed or followed. Planted, with a target
+   file elsewhere. Checks "stage symlink retained" (link still a link, target
+   untouched).
+3. A directory with a stage name is removed. Planted with a file inside. Check
+   "stage directory retained".
+4. Another user's file is removed. Cannot be seeded without root; not tested.
+   The owner check (`uid` equals the effective uid) is the same one the
+   directory rule uses.
+5. A name with a non-numeric pid or sequence, or an extra suffix, is matched.
+   Planted as `-pid-1`, `-900011-x` and `-900012-1.part`. Check "malformed
+   stage names retained".
+6. A stage-named file in the cache or temp root is touched. Planted in both.
+   Check "stage files outside the AppImage folder retained".
+7. A stale stage file beside the AppImage is left in place. Planted as
+   `.tauri-appimage-stage-900010-1`. Check "stale stage file removed" (bounded
+   30 s wait, the sweep is asynchronous).
+8. The case runs on Linux only, so its proof comes from the CI native E2E run;
+   macOS only compiles the sweep.
+
 ## Beta.3 backend: stale session id on cancel_download
 
 Covered in `cancel-ownership.spec.js`, case (c). `cancel_download({sessionId})`

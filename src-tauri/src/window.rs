@@ -982,12 +982,17 @@ fn shutdown_with_close_generation(generation: Option<u64>) -> Result<ShutdownCla
 /// The plugin's before-exit hook uses this so its nested call cannot outlive
 /// the install that owns the marker; the final Exit uses it because the process
 /// is leaving and cannot release anything.
+///
+/// A completed run may be older than the work still alive: the window stays
+/// usable while an install writes its bundle. The join then settles that work
+/// (stop, then flush the queue and Activity) under the same lock, without
+/// touching the completed run, its claims or the started flag.
 pub fn join_shutdown() -> Result<(), String> {
     let mut state = SHUTDOWN_STATE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if state.complete.is_some() {
-        return Ok(());
+        return settle_after_shutdown();
     }
     run_shutdown_steps(&mut state, None, 0).map(|_| ())
 }
@@ -1036,6 +1041,20 @@ fn shutdown_steps(generation: Option<u64>) -> Result<(), String> {
     })?;
     // Activity is saved last: completions from the stop above are recorded
     // as they arrive, and a failed earlier save is retried here.
+    crate::activity::flush_pending().map_err(|error| {
+        crate::logging::error(&format!("Could not save download activity: {error}"));
+        error
+    })
+}
+
+/// Stops work started after a completed shutdown and saves what it changed.
+/// The caller holds the state lock, so a real shutdown cannot interleave.
+fn settle_after_shutdown() -> Result<(), String> {
+    stop_active_work();
+    crate::queue::flush().map_err(|error| {
+        crate::logging::error(&format!("Could not confirm the final queue state: {error}"));
+        error
+    })?;
     crate::activity::flush_pending().map_err(|error| {
         crate::logging::error(&format!("Could not save download activity: {error}"));
         error

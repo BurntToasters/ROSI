@@ -657,6 +657,22 @@ function plantAppImageRoots(profile) {
     symlink: path.join(cacheRoot, ".tauri-appimage-update-900004-1"),
     symlinkTarget: path.join(profile.profileDir, "symlink-target"),
     nonNumeric: path.join(cacheRoot, ".tauri-appimage-update-pid-1"),
+    // Interrupted-write stage files. Only the one beside the AppImage and
+    // owned by this user may go. The own-pid case is not planted: the app pid
+    // is not known before launch.
+    stageStale: path.join(appimageRoot, ".tauri-appimage-stage-900010-1"),
+    stageSymlink: path.join(appimageRoot, ".tauri-appimage-stage-900013-1"),
+    stageSymlinkTarget: path.join(profile.profileDir, "stage-symlink-target"),
+    stageDirectory: path.join(appimageRoot, ".tauri-appimage-stage-900014-1"),
+    stageMalformed: [
+      path.join(appimageRoot, ".tauri-appimage-stage-pid-1"),
+      path.join(appimageRoot, ".tauri-appimage-stage-900011-x"),
+      path.join(appimageRoot, ".tauri-appimage-stage-900012-1.part"),
+    ],
+    stageOutside: [
+      path.join(cacheRoot, ".tauri-appimage-stage-900015-1"),
+      path.join(tempRoot, ".tauri-appimage-stage-900016-1"),
+    ],
   };
   fs.mkdirSync(manifest.stale);
   fs.writeFileSync(path.join(manifest.stale, "current_app.AppImage"), "STALE");
@@ -683,6 +699,14 @@ function plantAppImageRoots(profile) {
     "PID",
   );
   fs.lutimesSync(manifest.nonNumeric, twoDaysAgo, twoDaysAgo);
+  fs.writeFileSync(manifest.stageStale, "STALE-STAGE");
+  fs.writeFileSync(manifest.stageSymlinkTarget, "LINKED-STAGE");
+  fs.symlinkSync(manifest.stageSymlinkTarget, manifest.stageSymlink);
+  fs.mkdirSync(manifest.stageDirectory);
+  fs.writeFileSync(path.join(manifest.stageDirectory, "inside.bin"), "KEEP");
+  for (const file of [...manifest.stageMalformed, ...manifest.stageOutside]) {
+    fs.writeFileSync(file, "KEEP");
+  }
   const manifestPath = path.join(profile.profileDir, "appimage-manifest.json");
   fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
   return manifestPath;

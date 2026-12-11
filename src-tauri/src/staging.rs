@@ -1499,7 +1499,8 @@ pub fn hide_on_windows(path: &Path) {
 /// Removes stale AppImage update directories from the vendored updater. Each
 /// successful update leaves its previous image behind, so only the newest one
 /// is kept as the recovery copy. Links are never followed, and a directory
-/// with any other content is left alone.
+/// with any other content is left alone. Stale stage files beside the AppImage
+/// are removed as well.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn sweep_appimage_update_backups() {
@@ -1516,7 +1517,7 @@ pub fn sweep_appimage_update_backups() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            match appimage_update_dir_pid(&name) {
+            match appimage_name_pid(APPIMAGE_UPDATE_PREFIX, &name) {
                 Some(pid) if pid != own_pid => {}
                 _ => continue,
             }
@@ -1542,6 +1543,52 @@ pub fn sweep_appimage_update_backups() {
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
     for (_, path) in candidates.into_iter().skip(1) {
         remove_appimage_update_dir(&path);
+    }
+    sweep_appimage_stage_files();
+}
+
+/// Removes stale `.tauri-appimage-stage-<pid>-<sequence>` files that an
+/// interrupted update left beside the AppImage. Only that folder is scanned.
+/// Links and directories are never touched, and neither are files owned by
+/// another user or by this process.
+#[cfg(unix)]
+fn sweep_appimage_stage_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent) = std::env::var_os("APPIMAGE")
+        .and_then(|appimage| Path::new(&appimage).parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return;
+    };
+    let own_pid = std::process::id();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        match appimage_name_pid(APPIMAGE_STAGE_PREFIX, &name) {
+            Some(pid) if pid != own_pid => {}
+            _ => continue,
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => crate::logging::info(&format!(
+                "Removed stale AppImage stage file {}",
+                path.display()
+            )),
+            Err(error) => crate::logging::warn(&format!(
+                "Could not remove AppImage stage file {}: {error}",
+                path.display()
+            )),
+        }
     }
 }
 
@@ -1569,11 +1616,16 @@ fn appimage_update_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// The pid from a `.tauri-appimage-update-<pid>-<sequence>` name, or None for
-/// any other shape.
 #[cfg(unix)]
-fn appimage_update_dir_pid(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix(".tauri-appimage-update-")?;
+const APPIMAGE_UPDATE_PREFIX: &str = ".tauri-appimage-update-";
+#[cfg(unix)]
+const APPIMAGE_STAGE_PREFIX: &str = ".tauri-appimage-stage-";
+
+/// The pid from a `<prefix><pid>-<sequence>` name, or None for any other
+/// shape.
+#[cfg(unix)]
+fn appimage_name_pid(prefix: &str, name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?;
     let (pid, sequence) = rest.split_once('-')?;
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     if digits(pid) && digits(sequence) {

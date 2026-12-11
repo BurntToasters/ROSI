@@ -62,7 +62,8 @@ in `e2e/renderer-updates.spec.js`, and the four flatpak scenarios in
 | G32 | Install failure keeps the candidate only while it is still pending; the error is an `install` error                                                                                                                                                                                                                    | L560-563                                                  | `Command::FinishInstall`                                                           | `updater-engine-restart-refusal-retry` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | G33 | The plugin's `on_before_exit` flush can refuse before an install; the candidate and its bytes are kept for retry                                                                                                                                                                                                       | vendored `updater.rs` (`run_preinstall_flush`), `main.rs` | `install_flow` (plugin `install`)                                                  | (passes) `updater-engine-pre-install-flush-retry`: the install probe runs the same hook main.rs registers (`crate::window::shutdown`) after the signature check and before it records the install, which is the plugin's order (`install`: verify, `run_preinstall_flush`, install). A refused flush (queue backup path blocked) records no install and no restart, and the candidate stays pending; with the fault removed the retry installs the kept bytes (no new download) and restarts. Also `updater-generation-retry` in `e2e/state-updater.spec.js`. |
 | G34 | Compact routing: a stable compact target is asked once and used; a failed compact feed falls back to the default target once (no in-place retry); a compact feed that answers with no update is asked again but never falls back; with no compact target, stable asks the default target and beta asks the beta target | L147-153, L205-216, L257-259                              | `resolve_target`, `check_feed`, `check_target`                                     | `updater-engine-compact-routing` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| G35 | A completed preflush latches the shutdown marker for every operation that owns a claim; a refused restart, failed install, or failed post-shutdown save releases only its own claim, while a claim-less join (plugin hook, final Exit) does not extend the marker and a concurrent real shutdown joins instead of flushing again | `main.rs` (`on_before_exit`), `window::shutdown` | `ShutdownClaim`, `shutdown_with_close_generation`, `join_shutdown`, `install_flow` | `updater-engine-channel-change-during-install` (marker true during the hold), `updater-engine-restart-refusal-retry` (false after refusal and retry), `updater-engine-pre-install-flush-retry`, `shutdown-claim-overlap` (a failed reset cannot clear a held install's claim), and the settings-reset failure case in `e2e/state-updater.spec.js` |
+| G35 | A completed preflush latches the shutdown marker for every operation that owns a claim; a refused restart, failed install, or failed post-shutdown save releases only its own claim, while a claim-less join (plugin hook, final Exit) does not extend the marker and a concurrent real shutdown joins instead of flushing again (G36 covers the settle a join runs) | `main.rs` (`on_before_exit`), `window::shutdown` | `ShutdownClaim`, `shutdown_with_close_generation`, `join_shutdown`, `install_flow` | `updater-engine-channel-change-during-install` (marker true during the hold), `updater-engine-restart-refusal-retry` (false after refusal and retry), `updater-engine-pre-install-flush-retry`, `shutdown-claim-overlap` (a failed reset cannot clear a held install's claim), and the settings-reset failure case in `e2e/state-updater.spec.js` |
+| G36 | A claim-less join of a completed shutdown settles work started after the preflush: it stops active work, then flushes the queue and Activity again, and returns Err when a flush fails; it never changes the marker, the claim count, the epoch, or `shutdownStarted`, and a real shutdown cannot interleave with it | `main.rs` (`on_before_exit`, `RunEvent::Exit`), `restart_with` | `join_shutdown`, `stop_active_work`, `install_flow` | `updater-engine-work-during-install-hold` (a queue run started in the hold is stopped, requeued on disk and recorded in Activity by the hook's join; `shutdownStarted` follows the claim rules) |
 
 ## G35: shutdown marker ownership after a completed preflush
 
@@ -92,9 +93,9 @@ call must not outlive the operation that owns the marker.
    the marker must stay set until the install's refused restart releases the
    last claim. Check `shutdown-claim-overlap`.
 4. **Concurrent real shutdown.** `RunEvent::Exit` can request shutdown after
-   the close flow already completed one. It joins without a claim instead of
-   flushing again, so it cannot fail and clear a marker owned by the first run,
-   and the clean-exit watchdog marker is still sent. A failed first run still
+   the close flow already completed one. It joins without a claim and runs the G36
+   settle instead of the full steps, so a failure there cannot clear a marker
+   owned by the first run (the exit then skips the clean-exit notice). A failed first run still
    clears its own marker and stays retryable.
 5. **Failed preflush.** No marker or claim is left set (existing behavior);
    ROSI can install Deno again while it stays open. Covered by
@@ -103,6 +104,43 @@ call must not outlive the operation that owns the marker.
    leaves the app running, so both the restart join and the install claim are
    released after recording the restart; later close/restart scenarios still
    run the real flush instead of joining a stale completion.
+
+## G36: settle pass when a join finds a completed shutdown
+
+Written before the fix. `install_flow` takes a shutdown claim before it writes
+the update bundle, and the "Update Ready" modal closes when Restart Now is
+pressed, so the window stays usable for as long as the write takes (unbounded
+on macOS with an administrator prompt). The plugin before-exit hook,
+`restart_with` and the final `RunEvent::Exit` then call `join_shutdown`, which
+used to return at once because a shutdown had completed. Work started in that
+gap was never stopped gracefully: the watchdog killed it at exit, no Activity
+record was written, staging went through crash recovery, and queue edits inside
+the persist debounce were lost. A join of a completed shutdown now runs a settle
+pass: `stop_active_work`, then the queue flush, then the Activity flush, under
+the same state lock the real steps use.
+
+1. **Work started during the install hold is still running after the hook.**
+   A queue run or download started between the claim and the hook's join must be
+   cancelled by the join. Check `updater-engine-work-during-install-hold`: the
+   downloader is idle after the install is recorded.
+2. **A queue edit made in the hold is not on disk.** The queue file must carry
+   the stopped state of the item after the join (an interruption requeues it
+   as pending), not `downloading` from before the debounce fired.
+3. **No Activity record for the stopped download.** The record must exist on
+   disk after the join, written by the settle's Activity flush.
+4. **A settle failure clears a marker or claim another operation owns.** The
+   settle returns Err on a failed flush and nothing else: it does not touch the
+   completed run, the claim count or the epoch, so the install's own claim
+   release (after an aborted hook) and an overlapping reset keep the G35 rules.
+5. **The settle runs when no shutdown completed (double flush).** With no
+   completed run a join runs the real shutdown steps once and only that; the
+   settle is for the completed branch alone.
+6. **The settle path changes `shutdownStarted`.** It must not set or clear the
+   marker: it stays true while the install holds its claim and false after a
+   refused restart releases it (the G35 assertions are unchanged).
+7. **A concurrent real shutdown interleaves with the settle.** The settle holds
+   the state lock like `run_shutdown_steps`, so a close or install that arrives
+   meanwhile waits and then joins the completed run with its claim.
 
 ## Ordering rules that carry over
 

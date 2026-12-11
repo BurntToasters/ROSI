@@ -4,12 +4,18 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { browser } from "@wdio/globals";
 import {
+  api,
   clickModalButton,
   modalState,
   reloadRenderer,
   waitForAppReady,
   waitForModal,
 } from "../../helpers/ui.js";
+import { processesMatching } from "../../helpers/host.js";
+import {
+  deterministicBytes,
+  startMediaServer,
+} from "../../helpers/media-server.js";
 import { readListFile } from "../../helpers/persisted.js";
 import {
   captureUpdaterStatuses,
@@ -22,7 +28,7 @@ import {
 // Each scenario runs the Rust engine against a local signed update server. The
 // engine probe counts installs and restarts; scenarios read deltas because the
 // probe belongs to the app process.
-const EXPECTED_CHECKS = 27;
+const EXPECTED_CHECKS = 28;
 const BETA = "darwin-beta-aarch64-app";
 const MODAL_TIMEOUT = { timeout: 20_000 };
 const RESULT_STATUSES = ["available", "not-available", "error"];
@@ -1766,5 +1772,123 @@ describe("Updater engine failure modes", () => {
       installs: after.installs - before.installs,
       sequence: seen,
     });
+  });
+
+  it("settles a queue run started while an install holds its shutdown claim", async () => {
+    // G36: the hold sits after the install's claim and before the hook's join,
+    // so the join finds a completed shutdown and must still stop the run and
+    // save the queue and Activity.
+    await startScenario({ installWriteHoldMs: 12_000 });
+    await settleRecheck();
+    fixture.server.publish({
+      target: stableTarget(),
+      route: osName(),
+      version: "9.15.0",
+      payload: Buffer.from("settle during hold payload"),
+      fileName: "ROSI-9.15.0.bin",
+    });
+    await clickManualCheck();
+    await waitForModal("Update Available!", MODAL_TIMEOUT);
+    const { candidateId } = await latestCandidate();
+    await clickModalButton("Download & Install");
+    await waitForModal("Update Ready!", MODAL_TIMEOUT);
+    await clickModalButton("Later");
+
+    const media = await startMediaServer({
+      "/settle.mp4": {
+        body: deterministicBytes(2 * 1024 * 1024, "settle-during-hold"),
+        slow: true,
+      },
+    });
+    const url = `${media.baseUrl}/settle.mp4?run=${Date.now()}`;
+    const queueFile = path.join(DATA_DIR, "download-queue.json");
+    const activityFile = path.join(DATA_DIR, "download-activity.json");
+    try {
+      assert.equal((await api("cancelQueue")).ok, true);
+      assert.equal((await api("clearQueue")).ok, true);
+      const before = await engineProbe();
+      assert.equal(
+        before.shutdownStarted,
+        false,
+        "a previous scenario left the shutdown marker latched",
+      );
+      // Not awaited: the command returns once the install has finished.
+      await browser.execute((id) => {
+        window.__TAURI__.core
+          .invoke("install_update", { candidateId: id })
+          .catch(() => {});
+      }, candidateId);
+      await waitForInstallStarted(before.installStarts);
+      await waitForProbe(
+        (probe) => probe.shutdownStarted,
+        "the in-flight install did not latch the shutdown marker",
+      );
+
+      // Inside the hold: the window is usable, so a run can start now.
+      assert.equal((await api("addToQueue", [url])).data.added, 1);
+      assert.equal((await api("startQueue")).ok, true);
+      await browser.waitUntil(
+        async () =>
+          (await api("getQueue")).some(
+            (item) => item.url === url && item.status === "downloading",
+          ) && media.requests.some((request) => request.path === "/settle.mp4"),
+        {
+          timeout: 9_000,
+          interval: 100,
+          timeoutMsg: "the run did not start inside the install hold",
+        },
+      );
+      const midInstall = await engineProbe();
+      assert.equal(
+        midInstall.restarts - before.restarts,
+        0,
+        "the install finished before the run was observed",
+      );
+      assert.equal(midInstall.shutdownStarted, true);
+
+      await browser.waitUntil(
+        async () => (await engineProbe()).restarts - before.restarts === 1,
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the install did not restart",
+        },
+      );
+      const done = await engineProbe();
+      assert.equal(done.installs - before.installs, 1);
+      assert.equal(done.refusedRestarts - before.refusedRestarts, 0);
+      // The settle neither set nor kept the marker: the install released its
+      // own claim after the simulated restart.
+      assert.equal(done.shutdownStarted, false);
+
+      // The hook's join stopped the run before the install was recorded.
+      assert.deepEqual(processesMatching(media.baseUrl), []);
+      const queued = (await api("getQueue")).find((item) => item.url === url);
+      assert.notEqual(queued?.status, "downloading", JSON.stringify(queued));
+      // The flush ran before the install was recorded, so the files are
+      // current now, not after a debounce.
+      const onDisk = readListFile(queueFile).find((item) => item.url === url);
+      assert.ok(onDisk, "the queue file has no item for the run");
+      // A stop is an interruption: the item is requeued, not cancelled.
+      assert.equal(onDisk.status, "pending", JSON.stringify(onDisk));
+      assert.equal(onDisk.status, queued.status);
+      const activity = readListFile(activityFile).filter(
+        (entry) => entry.url === url,
+      );
+      assert.equal(activity.length, 1, JSON.stringify(activity));
+      assert.equal(activity[0].outcome, "cancelled", JSON.stringify(activity));
+      record("updater-engine-work-during-install-hold", {
+        installs: done.installs - before.installs,
+        shutdownStartedDuringHold: midInstall.shutdownStarted,
+        shutdownStartedAfterRestart: done.shutdownStarted,
+        queueStatusOnDisk: onDisk.status,
+        activityOutcomeOnDisk: activity[0].outcome,
+      });
+    } finally {
+      await api("cancelQueue");
+      await api("clearQueue");
+      await media.close();
+      await dismissModal();
+    }
   });
 });

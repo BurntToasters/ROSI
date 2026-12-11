@@ -32,6 +32,8 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 - **Formats:** A saved Custom preset or queued download that pairs a video format already containing audio with a separate audio format now downloads the video format on its own instead of failing.
 - **Windows:** ROSI checks for the WebView2 runtime without running `reg.exe`, so it starts on systems where registry tools are blocked or a fixed-version runtime is used.
 - **Privacy:** yt-dlp error lines written to the log no longer include a link's query string or sign-in details.
+- **Privacy:** The Console panel and copied queue diagnostics show links without their query string or sign-in details. Queue and Activity entries keep the full link so downloads can be replayed.
+- **Queue:** A queue backup saved by a newer ROSI version is kept unchanged. ROSI still saves the current queue and shows one notice per launch.
 - **Activity:** Common failures (HTTP 403, 404, 429 and unsupported links) show a plain explanation, with the original error underneath.
 - **Setup:** Finishing setup after the Deno step showed its result no longer asks about Deno a second time.
 - **Deno:** Installing Deno from the startup prompt uses the same cancellation and failure messages as setup, including a Retry button.
