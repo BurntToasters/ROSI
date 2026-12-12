@@ -5,10 +5,12 @@ import {
   downloadState,
   hideProgressBar,
   revealFileLocation,
+  scheduleProgressHide,
   showProgressComplete,
   showProgressFailed,
   updateProgressBar,
 } from './progress';
+import { queueController } from './queue-controller';
 import { refs } from './refs';
 import { settingsStore } from './settings-store';
 import { setButtonLoading } from './ui-helpers';
@@ -34,8 +36,6 @@ export function beginManualDownloadOperation(): number {
   manualDownload.manualSessionIdentityReceived = false;
   manualDownload.manualDownloadStartPending = true;
   refs.pendingManualCompletions.clear();
-  if (manualDownload.progressHideTimer !== null) clearTimeout(manualDownload.progressHideTimer);
-  manualDownload.progressHideTimer = null;
   const hadResult = manualDownload.downloadResult !== null;
   dropDownloadResult();
   downloadState.downloadAbort = null;
@@ -185,13 +185,12 @@ function showDownloadResult(result: DownloadResultState, ms: number, operation: 
   applyDownloadResult(result);
 }
 
-export function scheduleProgressHide(operation: number) {
-  if (manualDownload.progressHideTimer !== null) clearTimeout(manualDownload.progressHideTimer);
-  manualDownload.progressHideTimer = setTimeout(() => {
-    if (operation !== manualDownload.manualDownloadOperation) return;
-    manualDownload.progressHideTimer = null;
-    hideProgressBar();
-  }, 2000);
+export function progressIsIdle() {
+  return (
+    !downloadState.isDownloading &&
+    !manualDownload.manualDownloadStartPending &&
+    !queueController.currentQueue.some((item) => item.status === 'downloading')
+  );
 }
 
 /** Put the Download button back, click handler included. */
@@ -274,7 +273,7 @@ export function showManualDownloadCompletion(
       }
     }
   }
-  scheduleProgressHide(operation);
+  scheduleProgressHide(progressIsIdle);
 }
 
 const FAILURE_BODY_MAX = 160;
@@ -323,7 +322,6 @@ export const manualDownload: {
   manualDownloadStartPending: boolean;
   downloadResult: DownloadResultState | null;
   downloadResultTimer: ReturnType<typeof setTimeout> | null;
-  progressHideTimer: ReturnType<typeof setTimeout> | null;
   cancelledOperation: number | null;
   cancelledPendingOperations: Set<number>;
 } = {
@@ -333,7 +331,6 @@ export const manualDownload: {
   manualDownloadStartPending: false,
   downloadResult: null,
   downloadResultTimer: null,
-  progressHideTimer: null,
   cancelledOperation: null,
   cancelledPendingOperations: new Set<number>(),
 };

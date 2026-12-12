@@ -43,12 +43,6 @@ function buildEffectiveOptionsReadiness(): EffectiveOptionsReadiness {
   if (settingsStore.settingsSavedRevision !== settingsStore.settingsRevision) {
     return { state: 'settings-unsaved' };
   }
-  // "Ask every time" defers the folder to each download, so the preview waits for
-  // it. Otherwise an empty folder is not a blocker: download_options::resolve_output_path
-  // falls back to the downloads directory, so the request omits outputPath below.
-  if (settings.askDownloadLocation) return { state: 'destination' };
-  const outputPath = settings.downloadFolder?.trim() ?? '';
-
   const formatSelections = readAdvancedFormatSelections(url);
   if (
     currentRequestRequiresFormatSelection() &&
@@ -63,6 +57,9 @@ function buildEffectiveOptionsReadiness(): EffectiveOptionsReadiness {
   const playlistVisible = isPlaylistScopeVisible();
   if (playlistVisible && !playlist) return { state: 'playlist' };
 
+  // Download validates formats and playlist scope before it opens the folder picker.
+  if (settings.askDownloadLocation) return { state: 'destination' };
+  const outputPath = settings.downloadFolder?.trim() ?? '';
   const request = {
     url,
     ...(outputPath ? { outputPath } : {}),

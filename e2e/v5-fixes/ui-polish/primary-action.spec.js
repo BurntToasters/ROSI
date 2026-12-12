@@ -308,8 +308,17 @@ async function restoreStubs() {
     if (window.__primaryOriginalDownload) {
       window.__ROSI_E2E__.api.downloadVideo = window.__primaryOriginalDownload;
     }
+    if (window.__primaryOriginalExtract) {
+      window.__ROSI_E2E__.api.extractQueueUrls =
+        window.__primaryOriginalExtract;
+    }
+    // Drop held replies unresolved: a failed test must not settle them later
+    // into a field that a following test already owns.
+    window.__primaryPendingExtracts?.splice(0);
     delete window.__primaryOriginalOpen;
     delete window.__primaryOriginalDownload;
+    delete window.__primaryOriginalExtract;
+    delete window.__primaryPendingExtracts;
     if (window.__primaryWatch) {
       Object.assign(window.__ROSI_E2E__.api, window.__primaryWatch.original);
       delete window.__primaryWatch;
@@ -320,11 +329,96 @@ async function restoreStubs() {
     delete window.__primaryUnsubscribe;
     // Clipboard overrides are own properties; deleting them restores the prototype.
     delete navigator.clipboard.writeText;
+    if (window.__primaryClipboardHadReadText) {
+      navigator.clipboard.readText = window.__primaryOriginalReadText;
+    } else {
+      delete navigator.clipboard.readText;
+    }
+    delete window.__primaryOriginalReadText;
+    delete window.__primaryClipboardCaptured;
+    delete window.__primaryClipboardHadReadText;
+    delete window.__primaryClipboardText;
     delete document.execCommand;
     document
       .querySelectorAll("body > textarea")
       .forEach((node) => node.remove());
   });
+}
+
+// Holds extract_queue_urls replies so a test can finish them out of order.
+async function stubDelayedExtraction() {
+  await browser.execute(() => {
+    window.__primaryPendingExtracts = [];
+    if (!window.__primaryOriginalExtract) {
+      window.__primaryOriginalExtract =
+        window.__ROSI_E2E__.api.extractQueueUrls;
+    }
+    window.__ROSI_E2E__.api.extractQueueUrls = () =>
+      new Promise((resolve) => window.__primaryPendingExtracts.push(resolve));
+  });
+}
+
+async function waitForPendingExtracts(count, message) {
+  await waitFor(
+    (expected) => (window.__primaryPendingExtracts?.length ?? 0) >= expected,
+    message,
+    10_000,
+    count,
+  );
+}
+
+async function resolvePendingExtract(index, result) {
+  await browser.execute(
+    (position, value) => {
+      const pending = window.__primaryPendingExtracts;
+      if (!pending?.[position]) {
+        throw new Error(`no pending extraction at ${position}`);
+      }
+      pending[position](value);
+    },
+    index,
+    result,
+  );
+}
+
+async function stubClipboardReadText(text) {
+  await browser.execute((value) => {
+    const clipboard = navigator.clipboard;
+    if (!clipboard) throw new Error("navigator.clipboard is not available");
+    // Keep the first original; later calls only change the text to paste.
+    if (!window.__primaryClipboardCaptured) {
+      window.__primaryClipboardCaptured = true;
+      window.__primaryClipboardHadReadText =
+        Object.prototype.hasOwnProperty.call(clipboard, "readText");
+      window.__primaryOriginalReadText = clipboard.readText;
+    }
+    window.__primaryClipboardText = value;
+    clipboard.readText = () => Promise.resolve(window.__primaryClipboardText);
+  }, text);
+}
+
+// Dispatches a drop with plain text. The dataTransfer object is stubbed so the
+// check does not need the OS drag machinery.
+async function dropText(text) {
+  await browser.execute((value) => {
+    const card = document.querySelector(".download-card");
+    if (!card) throw new Error("download card is missing");
+    const event = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "dataTransfer", {
+      value: {
+        getData: (type) => (type === "text/uri-list" ? "" : value),
+      },
+    });
+    card.dispatchEvent(event);
+  }, text);
+}
+
+async function setUrlValueInPage(value) {
+  await browser.execute((next) => {
+    const input = document.getElementById("url");
+    input.value = next;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  }, value);
 }
 
 async function clearToasts() {
@@ -1102,6 +1196,272 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           pageFocused,
           normalWrites,
         };
+      },
+    );
+  });
+
+  it("keeps typed fragment batches on the queue path when extraction dedupes, refuses, or fails", async function () {
+    this.timeout(180_000);
+    await scenario(
+      "primary-action-batch-typed-intent",
+      [24, 25, 26],
+      async () => {
+        const normalized = `${MEDIA}/clip-one.mp4?primary-action=batch-fragment`;
+        const variants = `${normalized}#t=5 ${normalized}#t=10`;
+
+        // The backend strips the fragment from both variants and keeps one URL.
+        await stubDownloadVideo();
+        await setUrl(variants);
+        await waitFor(
+          () =>
+            document.getElementById("downloadBtn")?.textContent.trim() ===
+            "Add 2 to Queue",
+          "fragment variants did not switch the button to Add to Queue",
+          10_000,
+        );
+        await (await browser.$("#downloadBtn")).click();
+        await browser.waitUntil(
+          async () =>
+            (await api("getQueue")).some((item) => item.url === normalized),
+          {
+            timeout: 20_000,
+            interval: 250,
+            timeoutMsg: "the deduped fragment variants were not queued",
+          },
+        );
+        await waitFor(
+          () => document.getElementById("url")?.value === "",
+          "the queued batch stayed in the URL field",
+          10_000,
+        );
+        assert.equal(
+          await stubCallCount(),
+          0,
+          "the deduped fragment variants started a manual download",
+        );
+        assert.equal(
+          (await api("getQueue")).length,
+          1,
+          "the deduped fragment variants queued more than one link",
+        );
+        assert.deepEqual(
+          await activityFor(normalized),
+          [],
+          "the deduped fragment variants wrote an activity entry",
+        );
+
+        // A refused extraction keeps the typed batch and reports its reason.
+        await api("clearQueue");
+        await browser.execute(() => {
+          if (!window.__primaryOriginalExtract) {
+            window.__primaryOriginalExtract =
+              window.__ROSI_E2E__.api.extractQueueUrls;
+          }
+          window.__ROSI_E2E__.api.extractQueueUrls = async () => ({
+            ok: false,
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "Batch extraction was refused for the test.",
+            },
+          });
+        });
+        await clearToasts();
+        await setUrl(variants);
+        await waitFor(
+          () =>
+            document.getElementById("downloadBtn")?.textContent.trim() ===
+            "Add 2 to Queue",
+          "fragment variants did not return to Add to Queue",
+          10_000,
+        );
+        await (await browser.$("#downloadBtn")).click();
+        const refusedToast = await waitForLastToast(
+          (text) => text === "Batch extraction was refused for the test.",
+          "a refused extraction fell through without its reason",
+        );
+        assert.equal(
+          await stubCallCount(),
+          0,
+          "a refused extraction started a manual download",
+        );
+        assert.equal(
+          (await api("getQueue")).length,
+          0,
+          "a refused extraction queued a link",
+        );
+        assert.equal(
+          await browser.execute(() => document.getElementById("url")?.value),
+          variants,
+          "a refused extraction cleared the typed links",
+        );
+
+        // Links the backend refuses stay on the queue path too.
+        await browser.execute(() => {
+          window.__ROSI_E2E__.api.extractQueueUrls =
+            window.__primaryOriginalExtract;
+        });
+        const privateBase = "http://192.168.1.10/primary-action.mp4";
+        const rejected = `${privateBase}#t=1 ${privateBase}#t=2`;
+        await clearToasts();
+        await setUrl(rejected);
+        await waitFor(
+          () =>
+            document.getElementById("downloadBtn")?.textContent.trim() ===
+            "Add 2 to Queue",
+          "refused links did not switch the button to Add to Queue",
+          10_000,
+        );
+        await (await browser.$("#downloadBtn")).click();
+        const rejectedToast = await waitForLastToast(
+          (text) =>
+            text.includes("No valid http or https links were found.") &&
+            text.includes("2 ignored as invalid."),
+          "refused links fell through without the queue refusal",
+        );
+        assert.equal(
+          await stubCallCount(),
+          0,
+          "refused links started a manual download",
+        );
+        assert.equal(
+          (await api("getQueue")).length,
+          0,
+          "refused links reached the queue",
+        );
+        await setUrlValueInPage("");
+        return { dedupedQueued: 1, refusedToast, rejectedToast };
+      },
+    );
+  });
+
+  it("keeps later URL edits, clears, pastes, and drops when an earlier paste or drop finishes", async function () {
+    this.timeout(180_000);
+    await scenario(
+      "primary-action-url-input-races",
+      [27, 28, 29, 30, 31],
+      async () => {
+        const first = `${MEDIA}/clip-one.mp4?primary-action=race-first`;
+        const second = `${MEDIA}/clip-two.mp4?primary-action=race-second`;
+        const typed = `${MEDIA}/clip-three.mp4?primary-action=race-typed`;
+        const resultFor = (url) => ({
+          ok: true,
+          data: { urls: [url], rejected: [], rejectedCount: 0 },
+        });
+        const inputValue = () =>
+          browser.execute(() => document.getElementById("url").value);
+
+        await setUrlValueInPage("");
+        await stubDelayedExtraction();
+        await stubClipboardReadText(first);
+
+        // A paste resolving after typing must not replace the typed link.
+        await (await browser.$("#pasteUrl")).click();
+        await waitForPendingExtracts(1, "the paste never reached extraction");
+        await setUrl(typed);
+        await resolvePendingExtract(0, resultFor(first));
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          typed,
+          "a late paste replaced later typing",
+        );
+
+        // A paste resolving after Clear must leave the field empty.
+        await setUrlValueInPage("");
+        await stubClipboardReadText(first);
+        await (await browser.$("#pasteUrl")).click();
+        await waitForPendingExtracts(
+          2,
+          "the second paste never reached extraction",
+        );
+        // Type first so Clear is a real user action while the paste is held.
+        await setUrl(typed);
+        await (await browser.$("#clearUrl")).click();
+        await resolvePendingExtract(1, resultFor(first));
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          "",
+          "a late paste refilled a cleared field",
+        );
+
+        // The later paste wins even when the earlier reply arrives last.
+        await stubClipboardReadText(first);
+        await (await browser.$("#pasteUrl")).click();
+        await waitForPendingExtracts(
+          3,
+          "the earlier paste never reached extraction",
+        );
+        await stubClipboardReadText(second);
+        await (await browser.$("#pasteUrl")).click();
+        await waitForPendingExtracts(
+          4,
+          "the later paste never reached extraction",
+        );
+        await resolvePendingExtract(3, resultFor(second));
+        await nextFrames();
+        await resolvePendingExtract(2, resultFor(first));
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          second,
+          "an earlier paste replaced the later paste",
+        );
+
+        // A drop resolving after typing must not replace the typed link.
+        await setUrlValueInPage("");
+        await dropText(first);
+        await waitForPendingExtracts(5, "the drop never reached extraction");
+        await setUrl(typed);
+        await resolvePendingExtract(4, resultFor(first));
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          typed,
+          "a late drop replaced later typing",
+        );
+
+        // A drop resolving after Clear must leave the field empty.
+        await setUrlValueInPage("");
+        await dropText(first);
+        await waitForPendingExtracts(
+          6,
+          "the clear drop never reached extraction",
+        );
+        // Type first so Clear is a real user action while the drop is held.
+        await setUrl(typed);
+        await (await browser.$("#clearUrl")).click();
+        await resolvePendingExtract(5, resultFor(first));
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          "",
+          "a late drop refilled a cleared field",
+        );
+
+        // The later drop wins even when the earlier reply arrives last.
+        await dropText(first);
+        await waitForPendingExtracts(
+          7,
+          "the earlier drop never reached extraction",
+        );
+        await dropText(second);
+        await waitForPendingExtracts(
+          8,
+          "the later drop never reached extraction",
+        );
+        await resolvePendingExtract(7, resultFor(second));
+        await nextFrames();
+        await resolvePendingExtract(6, resultFor(first));
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          second,
+          "an earlier drop replaced the later drop",
+        );
+
+        await setUrlValueInPage("");
+        return { races: 6 };
       },
     );
   });

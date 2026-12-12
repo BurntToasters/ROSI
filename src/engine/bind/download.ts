@@ -61,8 +61,8 @@ export function bindDownloadControls() {
         // A running queue item owns the download slot. Refuse before the console,
         // progress bar, or button are touched. A multi-link paste is a queue add,
         // so it is still allowed; the extraction below decides that.
-        if (urlActionState.pendingBatchUrls.length <= 1 && refuseDuringQueueRun()) return;
-
+        const typedBatch = urlActionState.pendingBatchUrls.length > 1;
+        if (!typedBatch && refuseDuringQueueRun()) return;
         operation = beginManualDownloadOperation();
         downloadState.isDownloading = true;
         urlActionState.hasUrlValidationIntent = true;
@@ -82,10 +82,28 @@ export function bindDownloadControls() {
         const inputGeneration = urlActionState.inputGeneration;
         const submittedValue = urlInput?.value ?? url;
         const extracted = await extractQueueLinks(url);
-        const batch = extracted.ok ? extracted.data : { urls: [], rejectedCount: 0 };
-        if (batch.urls.length > 1) {
+
+        // The visible queue action survives native deduplication and rejection.
+        if (typedBatch || (extracted.ok && extracted.data.urls.length > 1)) {
           failManualDownloadStart(operation);
           downloadState.isDownloading = false;
+          if (!extracted.ok) {
+            syncPrimaryActionState();
+            showToast(extracted.error.message || 'Could not read the links.', {
+              type: 'warning',
+            });
+            return;
+          }
+          const batch = extracted.data;
+          if (batch.urls.length === 0) {
+            syncPrimaryActionState();
+            const ignored =
+              batch.rejectedCount > 0 ? ` ${batch.rejectedCount} ignored as invalid.` : '';
+            showToast(`No valid http or https links were found.${ignored}`, {
+              type: 'warning',
+            });
+            return;
+          }
           const added = await addUrlsToQueue(batch.urls, batch.rejectedCount);
           if (
             added &&

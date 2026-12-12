@@ -34,7 +34,11 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 - **Privacy:** yt-dlp error lines written to the log no longer include a link's query string or sign-in details.
 - **Privacy:** The Console panel and copied queue diagnostics show links without their query string or sign-in details. Queue and Activity entries keep the full link so downloads can be replayed.
 - **Queue:** A queue backup saved by a newer ROSI version is kept unchanged. ROSI still saves the current queue and shows one notice per launch.
+- **Queue:** Adding several links stays a queue action even when they resolve to one item. Queuing the same playlist shown in the main field keeps its selected range and formats when the link has a `#fragment`.
+- **Downloads:** A delayed paste or drop keeps a newer edit to the URL field. Queue progress stays visible when a manual download has just finished, and Custom mode asks for a missing format before asking for a folder.
 - **Activity:** Common failures (HTTP 403, 404, 429 and unsupported links) show a plain explanation, with the original error underneath.
+- **Activity:** A temporary failure to read history at startup no longer lets the next download replace earlier entries.
+- **Updater:** A background check no longer strands a manual check, and slow feed retries no longer show a timeout followed by a successful result.
 - **Setup:** Finishing setup after the Deno step showed its result no longer asks about Deno a second time.
 - **Deno:** Installing Deno from the startup prompt uses the same cancellation and failure messages as setup, including a Retry button.
 - **Accessibility:** The update progress bar no longer pulses when the system asks for reduced motion.

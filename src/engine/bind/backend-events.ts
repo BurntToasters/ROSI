@@ -6,11 +6,17 @@ import {
   handleManualDownloadCompletion,
   isManualDownloadCancelled,
   manualDownload,
+  progressIsIdle,
 } from '../manual-download';
 import { currentModalData, showLicenses } from '../overlays';
 import { renderPresetOptions } from '../presets';
-import { applyJobProgress, downloadState, hideProgressBar, showProgressBar } from '../progress';
-import { applyQueueItemProgress, queueController, renderQueue } from '../queue-controller';
+import {
+  applyJobProgress,
+  downloadState,
+  scheduleProgressHide,
+  showProgressBar,
+} from '../progress';
+import { applyQueueItemProgress, renderQueue } from '../queue-controller';
 import { refs } from '../refs';
 import { reconcileSettingsInPlace, settingsStore } from '../settings-store';
 import { syncDockFromSettings, updateUIFromSettings } from '../settings-view';
@@ -18,9 +24,6 @@ import { applyTheme } from '../theme';
 import { appendConsoleOutput, toggleSidebar } from '../ui-helpers';
 import { checkForUpdates, notifyUpdateChannelChanged } from '../updater-ui';
 import { api } from '../../api';
-
-// Delay before a finished queue run hides the shared progress bar.
-const QUEUE_PROGRESS_HIDE_MS = 2000;
 
 // A visible prompt or the setup wizard must stay on top: menu actions cannot open
 // the settings sidebar over them.
@@ -39,26 +42,6 @@ export function bindBackendEvents() {
   // Queue snapshots received so far. The startup read carries no revision, so
   // it is applied only if no snapshot arrived while it was in flight.
   let queueSnapshotsSeen = 0;
-  // Pending hide of the progress bar after a queue run's idle event.
-  let queueProgressHideTimer: ReturnType<typeof setTimeout> | null = null;
-
-  const cancelQueueProgressHide = () => {
-    if (queueProgressHideTimer !== null) clearTimeout(queueProgressHideTimer);
-    queueProgressHideTimer = null;
-  };
-  // Re-checks at hide time: a queue item still downloading or a manual
-  // download in progress keeps the bar visible.
-  const scheduleQueueProgressHide = () => {
-    cancelQueueProgressHide();
-    queueProgressHideTimer = setTimeout(() => {
-      queueProgressHideTimer = null;
-      const queueBusy = queueController.currentQueue.some((item) => item.status === 'downloading');
-      const manualBusy =
-        Boolean(downloadState.isDownloading) || manualDownload.manualDownloadStartPending;
-      if (queueBusy || manualBusy) return;
-      hideProgressBar();
-    }, QUEUE_PROGRESS_HIDE_MS);
-  };
   ipcCleanupFunctions.push(
     api.onProgress((message) => {
       if (!outputEl) return;
@@ -87,14 +70,13 @@ export function bindBackendEvents() {
       ) {
         return;
       }
-      if (event.queueItemId && event.phase !== 'idle') cancelQueueProgressHide();
       const container = document.getElementById('progress-container');
       if (container && !container.classList.contains('visible') && event.phase !== 'idle') {
         showProgressBar(event.status);
       }
       applyQueueItemProgress(event);
       if (event.phase === 'idle') {
-        if (event.queueItemId) scheduleQueueProgressHide();
+        if (event.queueItemId) scheduleProgressHide(progressIsIdle);
         return;
       }
       applyJobProgress(event);

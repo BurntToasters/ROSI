@@ -18,6 +18,30 @@ fail and the check that catches it (E2E spec mode in
 | 2.8 | A valid file is copied to a recovery file on every save                     | `stats-damaged`: a second save leaves exactly one recovery copy                                             |
 | 2.9 | Logged error missing when a save is refused                                 | Review check: refusals go through the existing `logging::error` path                                        |
 
+## Activity initial read failure (audit)
+
+Written before the change. `load` used to turn every read error into an empty
+list. Records accepted after an unreadable startup file then replaced the
+unreadable file as soon as a write succeeded, dropping the history that was
+never read. The fix keeps a retry marker until the file is read, retains the
+accepted records in memory, and merges the file's records by id before a retry
+or the shutdown flush.
+
+| #   | Failure mode                                                                                  | Guard                                                                                                                                                                                                                                  |
+| --- | --------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| I1  | An unreadable startup file is treated as an empty history, so the next save overwrites it     | `activity-initial-read-unavailable`: a queue cancel records a completion while `download-activity.json` is a directory; `getDownloadActivity` must contain it and the path must still be a directory, so no save happened.             |
+| I2  | A retry or flush loses the records that were unreadable at startup                             | Same mode: the original file returns with one old record, then the window closes. The saved file must contain the old record once.                                                                                                      |
+| I3  | The accepted record is duplicated when it is also already on disk                              | Same mode: the restored file already contains the accepted record. The saved file must contain it exactly once.                                                                                                                         |
+| I4  | The merged list loses newest-first order                                                      | Same mode: the accepted record is newer than the restored record, so it must be first in the saved file.                                                                                                                                |
+| I5  | A missing file is treated as unreadable and blocks every later save                           | Review check: the loader distinguishes `Ok(None)` (missing, no retry) from a bounded-read error (retry). A missing file still takes the normal write path.                                                                               |
+| I6  | A damaged file is retried forever instead of getting the recovery copy and a rewrite          | Existing `activity-damaged` mode must still pass; review: invalid UTF-8/JSON and the wrong shape are loaded as damaged, not unavailable.                                                                                               |
+| I7  | A newer-schema file is overwritten by the retry merge                                         | Existing `activity-newer-schema` mode must still pass; review: the merge reads but never bypasses `ensure_schema_not_newer` in `persist`.                                                                                              |
+| I8  | A legacy bare-array activity file stops loading                                               | Existing `activity-legacy-array` mode must still pass; review: the loader still uses `list_items`, and the merged save writes the current `schemaVersion` envelope.                                                                      |
+| I9  | Clear now succeeds over an unreadable file because a retry marker exists                      | Existing `activity-unreadable` mode must still pass, and the clear path does not merge or ignore the guard.                                                                                                                            |
+| I10 | A failed retry writes the in-memory list after the file became unreadable again               | Same mode plus review: while the retry marker remains set, record and flush keep the list in memory and do not call `persist`; the marker clears only after a successful read.                                                          |
+| I11 | Dropped records lose their recovery copy when the re-read drops them                          | Review: the reload uses the same `load` path, so dropped records still copy the original bytes before the next save.                                                                                                                    |
+| I12 | The retry scans the file on every read instead of only after a failed startup read            | Review: the marker is set only by a failed initial read and is cleared by the first successful reload or a successful clear.                                                                                                           |
+
 ## Finding 3: schema versions and previous-generation backup
 
 | #    | Failure mode                                                               | Guard                                                                                                                                                                                                                 |

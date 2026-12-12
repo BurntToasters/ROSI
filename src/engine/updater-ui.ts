@@ -15,14 +15,46 @@ import { api } from '../api';
 // The public ROSI website, the same host as the website and support links.
 const ROSI_WEBSITE_URL = 'https://rosie.run';
 
+// Native (src-tauri/src/updater.rs) bounds one whole check, including the
+// explicit-target retry, the no-update second lookup and the compact fallback,
+// to 90 s. This timer is only a failsafe above that bound: it must not report
+// a timeout while native is still trying. Every manual `checking` event
+// re-arms it, so a recheck near the bound gets its own window.
+const MANUAL_CHECK_TIMEOUT_MS = 105_000;
+
 // True while the user's Check button waits for its result. Only the Check
 // button sets it, and only a manual-origin event from Rust clears it.
 export let isManualUpdateCheck = false;
 export let updateCheckTimeout: ReturnType<typeof setTimeout> | null = null;
 export let updateCheckBtnRef: HTMLButtonElement | null = null;
 
+// The accepted manual check's identity. A command reply or event from an
+// older invocation must not settle a newer check.
+let manualCheckEpoch = 0;
+// Set by this manual check's own `checking` event. `downloaded` carries no
+// origin, so it may only settle a check that announced itself first.
+let manualCheckAnnounced = false;
+
+function armManualCheckTimeout() {
+  if (!isManualUpdateCheck) return;
+  if (updateCheckTimeout) clearTimeout(updateCheckTimeout);
+  const epoch = manualCheckEpoch;
+  updateCheckTimeout = setTimeout(() => {
+    if (!isManualUpdateCheck || manualCheckEpoch !== epoch) return;
+    finishManualUpdateCheck();
+    showModal({
+      title: 'Update Check Timed Out',
+      message: 'Checking for updates took too long. Please try again later.',
+      buttons: [{ label: 'OK', primary: true }],
+      priority: true,
+    });
+  }, MANUAL_CHECK_TIMEOUT_MS);
+}
+
 export function finishManualUpdateCheck() {
   isManualUpdateCheck = false;
+  manualCheckAnnounced = false;
+  manualCheckEpoch += 1;
   if (updateCheckTimeout) {
     clearTimeout(updateCheckTimeout);
     updateCheckTimeout = null;
@@ -68,27 +100,21 @@ export async function checkForUpdates() {
   if (isManualUpdateCheck) return;
 
   isManualUpdateCheck = true;
+  manualCheckAnnounced = false;
+  const epoch = ++manualCheckEpoch;
   const checkBtn = document.getElementById('checkUpdateBtn') as HTMLButtonElement | null;
   updateCheckBtnRef = checkBtn;
   if (checkBtn) {
     setButtonLoading(checkBtn, true);
   }
-
-  updateCheckTimeout = setTimeout(() => {
-    if (!isManualUpdateCheck) return;
-    finishManualUpdateCheck();
-    showModal({
-      title: 'Update Check Timed Out',
-      message: 'Checking for updates took too long. Please try again later.',
-      buttons: [{ label: 'OK', primary: true }],
-      priority: true,
-    });
-  }, 30000);
+  armManualCheckTimeout();
 
   try {
     // Null means the check started; its result arrives as a manual-origin
     // updater-status event. A refusal is returned, never silently dropped.
     const refusal = await call('check_for_updates', { manual: true });
+    // A newer check owns the spinner now; this reply must not settle it.
+    if (!isManualUpdateCheck || manualCheckEpoch !== epoch) return;
 
     if (refusal?.reason === 'busy') {
       // Installing or downloading: the check is refused at once, so no spinner or timeout.
@@ -119,6 +145,7 @@ export async function checkForUpdates() {
       });
     }
   } catch {
+    if (!isManualUpdateCheck || manualCheckEpoch !== epoch) return;
     finishManualUpdateCheck();
     showModal({
       title: 'Update Check Failed',
@@ -365,13 +392,24 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
   updaterCleanupFunctions.push(
     subscribe<UpdaterStatusEvent>('updater-status', (data) => {
       // Only a manual-origin result settles the user's Check button. A background
-      // or startup result never consumes it. A downloaded event has no origin:
-      // Rust emits it when a check finds a kept candidate, and a check cannot start
-      // while a download runs, so while a manual check waits it is that check's result.
+      // or startup result never consumes it. A downloaded event has no origin,
+      // so it settles only after this manual check's own `checking` event:
+      // an older download must not end a newer wait. Every manual `checking`
+      // event re-arms the failsafe, including a background check that adopted
+      // the manual origin.
       const isManualEvent = eventOrigin(data) === 'manual';
+      if (isManualEvent && data.status === 'checking' && isManualUpdateCheck) {
+        manualCheckAnnounced = true;
+        armManualCheckTimeout();
+      }
+      // A terminal event settles only the check whose `checking` event arrived
+      // first. An older manual or downloaded event cannot end a newer wait.
       const settlesManualCheck =
-        isManualEvent || (data.status === 'downloaded' && isManualUpdateCheck);
-      if (settlesManualCheck && data.status !== 'checking') {
+        isManualUpdateCheck &&
+        manualCheckAnnounced &&
+        data.status !== 'checking' &&
+        (isManualEvent || data.status === 'downloaded');
+      if (settlesManualCheck) {
         finishManualUpdateCheck();
       }
 

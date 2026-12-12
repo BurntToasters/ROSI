@@ -143,3 +143,38 @@ Enter through WebDriver, and records a hashed `report.json` under
     from an earlier scenario, or a textarea left in the page, fails the check.
     `restoreStubs` in `afterEach` and the copy check's own `finally` restore the
     overrides.
+
+## Typed batch intent on the Download button (D1)
+
+24. **Backend dedupe turns "Add N" into a manual download path.** Two
+    fragment variants of one link show "Add 2 to Queue", but extraction
+    normalizes the fragment away and returns one URL. Check
+    `primary-action-batch-typed-intent`: the one normalized URL is queued, no
+    `downloadVideo` request is sent, no activity entry is written, and the
+    field clears after the add.
+25. **Extraction failure falls through to the single-download path.** With the
+    button showing "Add 2 to Queue" and `extractQueueUrls` refusing, the click
+    must report the backend reason, leave the queue empty, keep the typed text
+    in the field, and send no `downloadVideo` request. Check
+    `primary-action-batch-typed-intent`.
+26. **All links rejected falls through to the single-download path.** Two
+    fragment variants on private hosts still show "Add 2 to Queue". Check
+    `primary-action-batch-typed-intent`: the warning says no valid links were
+    found, the queue stays empty, and no download starts.
+
+## Async URL paste and drop (D2)
+
+27. **A pending paste overwrites later typing.** Check
+    `primary-action-url-input-races`: a held `extractQueueUrls` reply resolves
+    after the URL field was typed into, and the typed value remains.
+28. **A pending paste refills a cleared field.** Check the same scenario: Clear
+    runs while the extraction reply is held, and the field stays empty.
+29. **An earlier paste overwrites a later paste.** Check the same scenario: two
+    pastes are held, the later reply resolves first, then the earlier reply
+    resolves; the later pasted URL remains.
+30. **A pending drop overwrites later typing.** Check the same scenario: a held
+    drop reply resolves after a typed edit, and the typed value remains.
+31. **An earlier drop overwrites a later drop.** Check the same scenario: two
+    drops are held, the later reply resolves first, then the earlier reply
+    resolves; the later dropped URL remains. The same guard covers a Clear
+    during a held drop.

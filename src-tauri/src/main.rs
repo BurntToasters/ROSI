@@ -302,6 +302,10 @@ fn main() {
 
     #[cfg(feature = "e2e")]
     {
+        #[cfg(target_os = "macos")]
+        if window::e2e_background() {
+            builder = builder.activate_ignoring_other_apps(false);
+        }
         builder = builder
             .plugin(tauri_plugin_wdio::init())
             .plugin(tauri_plugin_wdio_webdriver::init());

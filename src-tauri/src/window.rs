@@ -181,7 +181,7 @@ fn build_main(app: &AppHandle) -> Result<WebviewWindow, String> {
         .inspect(|window| {
             #[cfg(all(feature = "e2e", target_os = "macos"))]
             if e2e_background() {
-                e2e_occlusion::keep_rendering(window);
+                e2e_macos::keep_rendering(window);
             }
             fit_to_work_area(window);
         })
@@ -277,7 +277,7 @@ mod e2e_windows {
 /// goes through `respondsToSelector:` first and a missing selector is only
 /// logged.
 #[cfg(all(feature = "e2e", target_os = "macos"))]
-mod e2e_occlusion {
+mod e2e_macos {
     use std::ffi::{c_char, c_void};
     use tauri::WebviewWindow;
 
@@ -290,6 +290,23 @@ mod e2e_occlusion {
         // Never called through this declaration. Each call casts its address to
         // the exact signature it uses, which arm64 requires.
         fn objc_msgSend();
+    }
+
+    pub fn reveal_without_activation(window: &WebviewWindow) {
+        let _ = window.set_always_on_bottom(true);
+        // Tao's show() calls makeKeyAndOrderFront:. Order the window behind its
+        // peers without making it key or disturbing the user's active app.
+        if let Err(error) = window.with_webview(|webview| unsafe {
+            let order_back: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            order_back(
+                webview.ns_window(),
+                sel_registerName(c"orderBack:".as_ptr()),
+                std::ptr::null_mut(),
+            );
+        }) {
+            crate::logging::warn(&format!("Could not reveal the E2E window: {error}"));
+        }
     }
 
     /// Stops WebKit from reporting the main webview as occluded. `with_webview`
@@ -357,18 +374,15 @@ fn reveal(window: &WebviewWindow) {
     let _ = window.set_focus();
 }
 
-/// macOS keeps its tao-based reveal. Windows never calls tao's `unminimize`,
-/// `show`, or `set_focus` here; see `e2e_windows`.
+/// Only macOS and Windows enable background mode; each has a non-activating reveal.
 #[cfg(feature = "e2e")]
 fn reveal_e2e_background(window: &WebviewWindow) {
     #[cfg(target_os = "windows")]
     e2e_windows::reveal_without_activation(window);
-    #[cfg(not(target_os = "windows"))]
-    {
-        let _ = window.unminimize();
-        let _ = window.set_always_on_bottom(true);
-        let _ = window.show();
-    }
+    #[cfg(target_os = "macos")]
+    e2e_macos::reveal_without_activation(window);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window;
 }
 
 /// Create the (hidden) main window if needed, or focus the existing one.

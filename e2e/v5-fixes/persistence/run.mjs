@@ -91,6 +91,8 @@ const seeds = {
     fs.writeFileSync(path.join(dir, "download-activity.json"), "[{"),
   "activity-unreadable": (dir) =>
     fs.mkdirSync(path.join(dir, "download-activity.json")),
+  "activity-initial-read-unavailable": (dir) =>
+    fs.mkdirSync(path.join(dir, "download-activity.json")),
   "activity-newer-schema": (dir) =>
     fs.writeFileSync(
       path.join(dir, "download-activity.json"),

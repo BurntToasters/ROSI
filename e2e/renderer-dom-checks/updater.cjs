@@ -84,7 +84,8 @@ const api = new Proxy(
 // are recorded, and updater-status events are emitted by the test, so only
 // what the renderer does with each answer and event is checked.
 const { createTauriShim } = require("./tauri-shim.cjs");
-const { invocations, emit, externals } = createTauriShim();
+const shim = createTauriShim();
+const { invocations, emit, externals } = shim;
 const load = require("./load-renderer.cjs").createRendererLoader(
   w,
   root,
@@ -115,7 +116,7 @@ const clickModalButton = (label) => {
 
   // E-H7 (Wave 3): a manual check while an update download is active is
   // refused at once. The renderer shows the refusal toast and never starts
-  // the 30 s check timer, so no "Update Check Timed Out" modal can follow.
+  // the manual-check timer, so no "Update Check Timed Out" modal can follow.
   const bodyText = () => w.document.body.textContent;
   const checkButton = w.document.getElementById("checkUpdateBtn");
   const checkInvocationsBefore = commandsNamed("check_for_updates").length;
@@ -134,8 +135,8 @@ const clickModalButton = (label) => {
       commandsNamed("check_for_updates").length - checkInvocationsBefore,
   };
   // The refusal must not open a modal later either. This is a negative
-  // window: the 30 s timeout would fire far beyond it, so one second is
-  // enough to show that no modal was queued by the refused check.
+  // window: the manual-check timer is far beyond it, so one second is enough
+  // to show that no modal was queued by the refused check.
   await new Promise((resolve) => setTimeout(resolve, 1000));
   busyRefusal.modalActiveAfterWindow =
     w.document.getElementById("app-modal")?.classList.contains("active") ===
@@ -149,6 +150,8 @@ const clickModalButton = (label) => {
     () => checkButton.classList.contains("loading"),
     "the manual check did not start",
   );
+  // The real engine emits this manual `checking` event before any result.
+  emit("updater-status", { status: "checking", origin: "manual" });
   emit("updater-status", {
     status: "not-available",
     version: "5.0.0-beta.2",
@@ -174,6 +177,28 @@ const clickModalButton = (label) => {
   if (w.document.getElementById("app-modal")?.classList.contains("active")) {
     clickModalButton("OK");
   }
+
+  // A stale command reply must not settle a newer check. Hold the first
+  // manual check's reply, simulate the renderer timeout, start a second check,
+  // then let the old busy refusal arrive. Without the epoch fence it would
+  // clear the second spinner and show its toast.
+  const staleReply = shim.holdNext("check_for_updates");
+  void updater.checkForUpdates();
+  await turn();
+  updater.finishManualUpdateCheck();
+  void updater.checkForUpdates();
+  await turn();
+  staleReply.release({
+    reason: "busy",
+    message: "Another update action is running.",
+  });
+  await turn();
+  await turn();
+  const oldReplyFenced = {
+    buttonLoadingAfterOldReply: checkButton.classList.contains("loading"),
+    toastShown: bodyText().includes("Another update action is running."),
+  };
+  updater.finishManualUpdateCheck();
 
   // Channel change: the renderer forwards the channel; Rust saves and revalidates it.
   updater.notifyUpdateChannelChanged("auto");
@@ -259,6 +284,7 @@ const clickModalButton = (label) => {
       {
         busyRefusal,
         backgroundKeepsManualCheck,
+        oldReplyFenced,
         channelForwarded,
         firstPrompt,
         activePromptAfterSecondCheck,

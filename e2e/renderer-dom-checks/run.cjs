@@ -158,7 +158,7 @@ verify(
 // because the gate's renderer check count (scripts/e2e/runners/renderer-dom-checks.js)
 // is fixed at the 15 checks above. A failed guard makes run.cjs exit nonzero.
 // E-H7: a manual check during an update download is refused at once, with no
-// loading state and no modal (the 30 s timeout modal never gets a chance to open).
+// loading state and no modal (the manual-check timeout never gets a chance to open).
 guards.push({
   name: "updater-busy-refusal-immediate",
   status:
@@ -180,6 +180,16 @@ guards.push({
       ? "passed"
       : "failed",
   details: updater.backgroundKeepsManualCheck,
+});
+// E-H7/U4: an older command reply cannot settle a newer manual check.
+guards.push({
+  name: "updater-old-reply-cannot-settle-new-check",
+  status:
+    updater.oldReplyFenced.buttonLoadingAfterOldReply === true &&
+    updater.oldReplyFenced.toastShown === false
+      ? "passed"
+      : "failed",
+  details: updater.oldReplyFenced,
 });
 
 // Changing the URL cancels A's lookup (cancelVideoInfo) and previews B without

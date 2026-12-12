@@ -69,19 +69,26 @@ export function bindUrlInput() {
 
   if (pasteUrlBtn && urlInput) {
     pasteUrlBtn.addEventListener('click', async () => {
+      // Claim this paste before the first await: any later edit, clear, paste, or
+      // drop bumps the generation, so a stale reply can never write the field.
+      const generation = urlActionState.inputGeneration + 1;
+      urlActionState.inputGeneration = generation;
       try {
         const text = await navigator.clipboard.readText();
-        if (text && text.trim()) {
-          const extracted = await extractQueueLinks(text);
-          const urls = extracted.ok ? extracted.data.urls : [];
-          // Single-line #url strips newlines; join with spaces so Add N still detects batches.
-          urlInput.value = urls.length > 1 ? urls.join(' ') : (urls[0] ?? text.trim());
-          urlInput.dispatchEvent(new Event('input'));
-          urlInput.focus();
-          urlActionState.hasUrlValidationIntent = true;
-          syncPrimaryActionState();
-        }
+        if (generation !== urlActionState.inputGeneration) return;
+        if (!text || !text.trim()) return;
+        const extracted = await extractQueueLinks(text);
+        if (generation !== urlActionState.inputGeneration) return;
+        const urls = extracted.ok ? extracted.data.urls : [];
+        // Single-line #url strips newlines; join with spaces so Add N still detects batches.
+        urlInput.value = urls.length > 1 ? urls.join(' ') : (urls[0] ?? text.trim());
+        urlInput.dispatchEvent(new Event('input'));
+        urlInput.focus();
+        urlActionState.hasUrlValidationIntent = true;
+        syncPrimaryActionState();
       } catch {
+        // A failure after the user moved on must not add a stale message.
+        if (generation !== urlActionState.inputGeneration) return;
         showToast(`Unable to read clipboard. Try pasting with ${getModifierKeyName()}+V.`, {
           type: 'info',
         });
@@ -103,14 +110,20 @@ export function bindUrlInput() {
       downloadCard.classList.remove('drag-over');
       const dt = dragEvent.dataTransfer;
       const text = dt ? dt.getData('text/uri-list') || dt.getData('text/plain') : '';
+      if (!text.trim()) return;
+      // Claim this drop before extracting: a later edit, clear, paste, or drop
+      // bumps the generation, so only the latest intent may write the field.
+      const generation = urlActionState.inputGeneration + 1;
+      urlActionState.inputGeneration = generation;
       const extracted = await extractQueueLinks(text);
+      if (generation !== urlActionState.inputGeneration) return;
       const urls = extracted.ok ? extracted.data.urls : [];
       if (urls.length > 0 && urlInput) {
         urlInput.value = urls.length > 1 ? urls.join(' ') : (urls[0] as string);
         urlInput.dispatchEvent(new Event('input'));
         urlActionState.hasUrlValidationIntent = true;
         syncPrimaryActionState();
-      } else if (text) {
+      } else {
         showToast('Dropped content did not contain a valid http or https link.', {
           type: 'warning',
         });

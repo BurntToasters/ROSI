@@ -51,6 +51,17 @@ These cases were recorded before extending the controlled renderer diagnostic or
 - Queue submission can capture URL list A, wait for a folder picker or settings save while the current URL/formats become B, then read B's selections for the already-submitted A list. Preserve the entry-time selection snapshot across the awaits; do not accept late/stale lookup replies as that snapshot.
 - If a format lookup for URL G is still pending when a saved custom preset is explicitly applied, the late lookup response can overwrite those preset IDs even though they belong to a deliberate user action. Applying a preset must invalidate any older in-flight lookup before it sets its own values.
 
+## Updater manual-check ownership (written before the change)
+
+- A manual check that the renderer already timed out can still receive its
+  command reply after the user starts a newer check. The old refusal must not
+  clear the newer spinner or open its toast/modal.
+- A background result must still leave the manual check loading, and only the
+  manual check's own terminal event may clear it.
+- A `downloaded` event has no origin; it may settle a manual check only after
+  that check's own `checking` event has been delivered, so an older download
+  cannot end a newer wait.
+
 ## Strengthened checks (assertions that must fail)
 
 - `overlay-focus-ownership`: after the Reset prompt opens, focus must be inside

@@ -167,6 +167,74 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
       observation.clear = await attempt("clearDownloadActivity");
       observation.invariantPassed =
         observation.clear.ok === false && isDirectory(activityPath);
+    } else if (mode === "activity-initial-read-unavailable") {
+      // The startup read failed because the activity path is a directory. A
+      // queue cancel still records a completion in memory. That record must be
+      // kept, and the original file must be merged rather than overwritten
+      // when the path becomes readable again.
+      const beforeUrl = "https://persistence.invalid/before.mp4";
+      const home = path.join(path.dirname(dataDir), "home");
+      const beforeRecord = {
+        id: "activity-before-initial-read",
+        owner: "manual",
+        outcome: "success",
+        statusMessage: "Download complete.",
+        url: beforeUrl,
+        request: {
+          url: beforeUrl,
+          outputPath: path.join(home, "Downloads", "rosi-e2e", "before.mp4"),
+        },
+        filename: "before.mp4",
+        sizeBytes: 1000,
+        format: "mp4",
+        startedAt: 1000,
+        completedAt: 2000,
+      };
+      observation.pathWasDirectory = isDirectory(activityPath);
+      observation.add = await attempt("addToQueue", [itemB]);
+      assert.ok(await waitForPersistedUrl(itemB), "queue never saved B");
+      observation.cancel = await attempt("cancelQueue");
+      const during = await api("getDownloadActivity");
+      const accepted = during.data.entries.find((entry) => entry.url === itemB);
+      observation.memoryCount = during.data.entries.filter(
+        (entry) => entry.url === itemB,
+      ).length;
+      observation.diskStillDirectory = isDirectory(activityPath);
+      assert.ok(
+        accepted,
+        "Activity lost the completion accepted while the file was unreadable",
+      );
+      // The restored file already has the accepted record, so the retry must
+      // merge by id: keep the old record, keep the accepted record once.
+      const repaired = {
+        schemaVersion: 1,
+        items: [accepted, beforeRecord],
+      };
+      fs.rmSync(activityPath, { recursive: true, force: true });
+      fs.writeFileSync(activityPath, JSON.stringify(repaired));
+      observation.closeLogged = await closeMainWindow();
+      const saved = JSON.parse(readBytes(activityPath));
+      const savedUrls = saved.items.map((entry) => entry.url);
+      observation.finalSchemaVersion = saved.schemaVersion;
+      observation.finalUrls = savedUrls;
+      observation.finalAcceptedCount = savedUrls.filter(
+        (url) => url === itemB,
+      ).length;
+      observation.finalBeforeCount = savedUrls.filter(
+        (url) => url === beforeUrl,
+      ).length;
+      observation.invariantPassed =
+        observation.pathWasDirectory &&
+        observation.add.ok === true &&
+        observation.cancel.ok === true &&
+        observation.memoryCount === 1 &&
+        observation.diskStillDirectory &&
+        observation.closeLogged &&
+        observation.finalSchemaVersion === 1 &&
+        observation.finalAcceptedCount === 1 &&
+        observation.finalBeforeCount === 1 &&
+        savedUrls[0] === itemB &&
+        savedUrls[1] === beforeUrl;
     } else if (mode === "activity-newer-schema") {
       const before = readBytes(activityPath);
       observation.clear = await attempt("clearDownloadActivity");

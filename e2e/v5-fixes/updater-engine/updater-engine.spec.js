@@ -28,7 +28,7 @@ import {
 // Each scenario runs the Rust engine against a local signed update server. The
 // engine probe counts installs and restarts; scenarios read deltas because the
 // probe belongs to the app process.
-const EXPECTED_CHECKS = 28;
+const EXPECTED_CHECKS = 32;
 const BETA = "darwin-beta-aarch64-app";
 const MODAL_TIMEOUT = { timeout: 20_000 };
 const RESULT_STATUSES = ["available", "not-available", "error"];
@@ -187,6 +187,16 @@ async function waitForProbe(predicate, message) {
     interval: 100,
     timeoutMsg: message,
   });
+}
+
+/** Whether the Check button still shows the manual check's loading state. */
+async function manualCheckLoading() {
+  return browser.execute(
+    () =>
+      document
+        .getElementById("checkUpdateBtn")
+        ?.classList.contains("loading") === true,
+  );
 }
 
 /**
@@ -644,6 +654,88 @@ describe("Updater engine failure modes", () => {
     const available = seen.indexOf("available");
     assert.ok(checking >= 0 && available > checking, JSON.stringify(seen));
     record("updater-engine-checking-before-result", { sequence: seen });
+  });
+
+  it("settles a manual check when a background check supersedes it", async () => {
+    // U4-1: a startup or channel recheck begins while the manual feed is held.
+    // The newer check adopts the manual origin, so the button is released by
+    // its one result; the fenced manual check emits nothing.
+    await startScenario({});
+    const held = holdResponse();
+    fixture.server.publish({
+      target: stableTarget(),
+      route: osName(),
+      version: "9.0.9",
+      payload: Buffer.from("manual supersede payload"),
+      fileName: "ROSI-9.0.9.bin",
+      manifestGate: held.gate,
+    });
+    const requestIndex = fixture.server.requests.length;
+    const statusIndex = (await statuses("engineStatuses")).length;
+    try {
+      await clickManualCheck();
+      await browser.waitUntil(
+        () => feedTargets(requestIndex).includes(osName()),
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the manual feed was not requested",
+        },
+      );
+      const manualChecking = (await statuses("engineStatuses"))
+        .slice(statusIndex)
+        .filter((event) => event.status === "checking");
+      assert.ok(
+        manualChecking.some((event) => event.origin === "manual"),
+        JSON.stringify(manualChecking),
+      );
+
+      // Not awaited: this background check is held with the manual request.
+      await startHeldCheck();
+      await browser.waitUntil(() => feedTargets(requestIndex).length >= 2, {
+        timeout: 20_000,
+        interval: 100,
+        timeoutMsg: "the background check did not request the feed",
+      });
+      held.release();
+      await waitForModal("Update Available!", MODAL_TIMEOUT);
+      await browser.waitUntil(
+        async () => (await manualCheckLoading()) === false,
+        {
+          timeout: 5_000,
+          interval: 100,
+          timeoutMsg:
+            "the manual check stayed loading after its adopted result",
+        },
+      );
+      const seen = (await statuses("engineStatuses")).slice(statusIndex);
+      const checking = seen.filter((event) => event.status === "checking");
+      assert.ok(
+        checking.filter((event) => event.origin === "manual").length >= 2,
+        JSON.stringify(checking),
+      );
+      const results = seen.filter(
+        (event) =>
+          RESULT_STATUSES.includes(event.status) ||
+          event.status === "downloaded",
+      );
+      const manualResults = results.filter(
+        (event) => event.origin === "manual",
+      );
+      assert.equal(manualResults.length, 1, JSON.stringify(seen));
+      assert.equal(manualResults[0].status, "available", JSON.stringify(seen));
+      await clickModalButton("Later");
+      record("updater-engine-manual-background-supersede", {
+        checkingOrigins: checking.map((event) => event.origin),
+        results: results.map((event) => ({
+          status: event.status,
+          origin: event.origin ?? null,
+        })),
+      });
+    } finally {
+      held.release();
+      await dismissModal();
+    }
   });
 
   it("reports a feed failure as a feed error and shows it for a manual check", async () => {
@@ -1157,6 +1249,61 @@ describe("Updater engine failure modes", () => {
     }
   });
 
+  it("reports a manual feed error whose target cannot be re-resolved", async () => {
+    // U4-2: the initial target resolves, then the channel save fails while the
+    // feed is in flight. The failed re-resolve after the feed error must not
+    // leave the manual check silent.
+    await startScenario({ channel: "beta" });
+    await settleRecheck();
+    const original = fs.readFileSync(settingsFile());
+    const held = holdResponse();
+    fixture.server.respond(BETA, 500, "held manual feed failure", {
+      gate: held.gate,
+    });
+    const requestIndex = fixture.server.requests.length;
+    const statusIndex = (await statuses("engineStatuses")).length;
+    try {
+      await clickManualCheck();
+      await browser.waitUntil(() => feedTargets(requestIndex).includes(BETA), {
+        timeout: 20_000,
+        interval: 100,
+        timeoutMsg: "the beta feed was not requested",
+      });
+      makeSettingsUnsavable();
+      await setUpdateChannel("beta");
+      held.release();
+      await browser.waitUntil(() => feedTargets(requestIndex).length >= 2, {
+        timeout: 20_000,
+        interval: 100,
+        timeoutMsg: "the feed error was not retried in place",
+      });
+      const modal = await waitForModal("Update Error", MODAL_TIMEOUT);
+      assert.ok(modal.message.length > 0, modal.message);
+      await clickModalButton("OK");
+      assert.equal(
+        await manualCheckLoading(),
+        false,
+        "the manual check stayed loading after the silent re-resolve",
+      );
+      const seen = (await statuses("engineStatuses")).slice(statusIndex);
+      const errors = seen.filter((event) => event.status === "error");
+      assert.equal(errors.length, 1, JSON.stringify(seen));
+      assert.equal(errors[0].kind, "feed");
+      assert.equal(errors[0].origin, "manual");
+      record("updater-engine-manual-feed-error-unresolved", {
+        feeds: feedTargets(requestIndex),
+        sequence: seen.map((event) => event.status),
+      });
+    } finally {
+      held.release();
+      fs.writeFileSync(settingsFile(), original);
+      // A successful save clears the unsaved channel and rechecks.
+      await setUpdateChannel("beta");
+      await settleEngine();
+      await dismissModal();
+    }
+  });
+
   it("reports an installed identity as downloaded without asking the feed", async () => {
     await startScenario({ restartRefusals: 1 });
     fixture.server.publish({
@@ -1524,6 +1671,115 @@ describe("Updater engine failure modes", () => {
       });
     } finally {
       held.release();
+    }
+  });
+
+  it("bounds an explicit-target retry with one check deadline error", async () => {
+    // U4-5: the first attempt times out, the retry starts, and the whole-check
+    // deadline ends it once with a feed error instead of another retry window.
+    await startScenario({
+      channel: "beta",
+      checkTimeoutMs: 1500,
+      checkDeadlineMs: 2300,
+    });
+    await settleRecheck();
+    const held = holdResponse();
+    fixture.server.publish({
+      target: BETA,
+      version: "9.17.0-beta.1",
+      payload: Buffer.from("deadline payload"),
+      fileName: "ROSI-9.17.0-beta.1.bin",
+      manifestGate: held.gate,
+    });
+    const requestIndex = fixture.server.requests.length;
+    const statusIndex = (await statuses("engineStatuses")).length;
+    try {
+      const started = Date.now();
+      await clickManualCheck();
+      const modal = await waitForModal("Update Error", MODAL_TIMEOUT);
+      const elapsedMs = Date.now() - started;
+      assert.match(modal.message, /timed out/i);
+      await clickModalButton("OK");
+      assert.ok(elapsedMs < 10_000, `check ended after ${elapsedMs} ms`);
+      const seen = (await statuses("engineStatuses")).slice(statusIndex);
+      const errors = seen.filter((event) => event.status === "error");
+      assert.equal(errors.length, 1, JSON.stringify(seen));
+      assert.equal(errors[0].kind, "feed");
+      assert.equal(errors[0].origin, "manual");
+      const feeds = feedTargets(requestIndex);
+      assert.ok(feeds.length >= 2, JSON.stringify(feeds));
+      record("updater-engine-check-deadline", {
+        elapsedMs,
+        feeds,
+        message: errors[0].message,
+      });
+    } finally {
+      held.release();
+      await dismissModal();
+    }
+  });
+
+  it("does not time out a manual check while native retries are still running", async () => {
+    // U4-5: the old renderer timer fired at 30 s. A held request that is still
+    // inside the native limit must leave the button loading and then settle
+    // with the feed result, not a timeout modal.
+    await startScenario({
+      checkTimeoutMs: 90_000,
+      checkDeadlineMs: 150_000,
+    });
+    await settleRecheck();
+    const held = holdResponse();
+    fixture.server.publish({
+      target: stableTarget(),
+      route: osName(),
+      version: "9.18.0",
+      payload: Buffer.from("slow successful check payload"),
+      fileName: "ROSI-9.18.0.bin",
+      manifestGate: held.gate,
+    });
+    const statusIndex = (await statuses("engineStatuses")).length;
+    try {
+      const started = Date.now();
+      await clickManualCheck();
+      await waitForStatus(
+        "engineStatuses",
+        (event, index) =>
+          index >= statusIndex &&
+          event.status === "checking" &&
+          event.origin === "manual",
+        "the manual check did not announce itself",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 32_000));
+      const modalWhileHeld = await modalState();
+      assert.equal(
+        modalWhileHeld.active,
+        false,
+        `a modal opened while the native check was still running: ${modalWhileHeld.title}`,
+      );
+      assert.equal(
+        await manualCheckLoading(),
+        true,
+        "the manual check stopped loading before the native result",
+      );
+      held.release();
+      await waitForModal("Update Available!", MODAL_TIMEOUT);
+      const elapsedMs = Date.now() - started;
+      assert.ok(elapsedMs >= 32_000, `check ended after ${elapsedMs} ms`);
+      assert.equal(await manualCheckLoading(), false);
+      const seen = (await statuses("engineStatuses")).slice(statusIndex);
+      const results = seen.filter(
+        (event) =>
+          RESULT_STATUSES.includes(event.status) && event.origin === "manual",
+      );
+      assert.equal(results.length, 1, JSON.stringify(seen));
+      await clickModalButton("Later");
+      record("updater-engine-manual-timeout-covers-native-retries", {
+        elapsedMs,
+        results: results.map((event) => event.status),
+      });
+    } finally {
+      held.release();
+      await dismissModal();
     }
   });
 

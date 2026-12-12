@@ -58,10 +58,10 @@ do not predict runtimes on other hardware or operating systems. Core reports
 cannot be used as full release proof.
 
 Background mode (`ROSI_E2E_BACKGROUND=1`) is the local default on macOS and
-Windows. CI and Linux do not use it; set `ROSI_E2E_FOREGROUND=1` to keep the
+Windows, including standalone runners that create a test profile. CI and Linux do not use it by default; set `ROSI_E2E_FOREGROUND=1` to keep the
 foreground behavior locally. On macOS the E2E app has no Dock icon, never takes
 focus, and its window stays below other apps. WebKit's occlusion detection is
-turned off for the main webview (`src-tauri/src/window.rs`, `e2e_occlusion`) so
+turned off for the main webview (`src-tauri/src/window.rs`, `e2e_macos`) so
 the page keeps rendering. On Windows the window is shown without activation and
 kept at the bottom of the z-order (`e2e_windows`). Native alert dialogs that
 specs open on purpose still appear and still take focus.

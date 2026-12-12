@@ -82,7 +82,7 @@ Scenario names are the `scenario(...)` names in `wave3-renderer.spec.js`.
 
 ## E-H7: update check while an update download runs (jsdom)
 
-13. **A manual check during a download waits for the 30 s timeout.** Guard
+13. **A manual check during a download waits for the manual-check timeout.** Guard
     `updater-busy-refusal-immediate` in `run.cjs`, fed by `updater.cjs`: with a download marked
     active, a manual check shows "An update is already downloading." at once,
     the button is not `loading`, no `check_for_updates` command is sent, and no
@@ -254,8 +254,8 @@ failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
     on the Tauri custom protocol does not reliably list `bundled-licenses.json`
     in `performance.getEntriesByType("resource")`, even when the frame rendered
     the cards. Check `audit-r6-license-frame-loads-on-demand`: first open must
-    render manifest-derived content instead — the FFmpeg component summary built
+    render manifest-derived content instead: the FFmpeg component summary built
     from `bundled-licenses.json`, the bundled notice labels, and package cards
-    under `#cargo-licenses-container` — while `window.__wave3.licenseLoadCount`
+    under `#cargo-licenses-container`. At first open `window.__wave3.licenseLoadCount`
     is exactly 1. Reopen must keep the count at 1 and reuse the tagged document.
     Resource entries are recorded for diagnosis but are not required.

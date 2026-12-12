@@ -11,15 +11,18 @@ Line numbers refer to `src/updater.ts` at the start of this change.
 
 ## Status
 
-Rows marked "(passes)" have a scenario that ran against the real engine on macOS: 27 in
-`e2e/v5-fixes/updater-engine/updater-engine.spec.js`. Eleven were there first (dev-mode refusal,
-retired package, candidate mismatch, restart refusal with retry, download cancel, checking order,
-feed error, download error, compact routing, stale check after a channel change, channel save
-failure). Sixteen cover the remaining guards (channel change during install, install identity
-stale, feed empty retry, feed error retry, target changed during feed, feed error recheck, feed
-error unresolved, installed identity reported, same candidate redownload skipped, not-available
-releases candidate, event variants, download progress throttle, check timeout, download timeout,
-download failure releases candidate, pre-install flush refusal with retry). Also `updater-compact-target-fallback` and
+Rows marked "(passes)" have a scenario that ran against the real engine on macOS: 32 in
+`e2e/v5-fixes/updater-engine/updater-engine.spec.js`. The original scenarios cover dev-mode
+refusal, retired package, candidate mismatch, restart refusal with retry, download cancel,
+checking order, feed error, download error, compact routing, stale check after a channel change,
+channel save failure, channel change during install, install identity stale, feed empty retry,
+feed error retry, target changed during feed, feed error recheck, feed error unresolved,
+installed identity reported, same candidate redownload skipped, not-available releases
+candidate, event variants, download progress throttle, check timeout, download timeout,
+download failure releases candidate, pre-install flush refusal with retry, and work during the
+install hold. The four U4 scenarios cover manual/background supersession, a manual error whose
+target cannot be re-resolved, the whole-check deadline, and the renderer failsafe surviving
+native retries. Also `updater-compact-target-fallback` and
 `updater-generation-retry` in `e2e/state-updater.spec.js`, `updater-channel-and-singleflight`
 in `e2e/renderer-updates.spec.js`, and the four flatpak scenarios in
 `e2e/v5-fixes/flatpak-updates`. G33 is proven by the pre-install flush scenario: the probe runs the plugin's before-exit hook in the plugin's order.
@@ -56,7 +59,7 @@ in `e2e/renderer-updates.spec.js`, and the four flatpak scenarios in
 | G26 | No update for the same target while downloaded: `downloaded`; otherwise the pending identity is released and `not-available` is emitted                                                                                                                                                                                | L335-355                                                  | `Command::Decide`                                                                  | `updater-engine-not-available-releases-candidate` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | G27 | `not-available` and `available` carry `isBeta` computed from the version string, not from the renderer                                                                                                                                                                                                                 | L23, L353, L384                                           | `is_beta_version`                                                                  | `updater-engine-event-variants` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | G28 | Download progress is emitted only for the current download, and at most every 100 ms; percent is clamped to 100                                                                                                                                                                                                        | L38, L447, L454, L458                                     | `Command::DownloadProgress`                                                        | `updater-engine-download-progress-throttle` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| G29 | Check timeout is 30 s; download timeout is 30 min                                                                                                                                                                                                                                                                      | L35-37, L244, L464                                        | `check_target`, `download_worker`                                                  | `updater-engine-check-timeout` (30 s, no override) and `updater-engine-download-timeout` (override) (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| G29 | Each feed request times out at 30 s, one whole check (retries, second lookup, compact fallback) at 90 s, and a download at 30 min                                                                                                                                                                                                                       | L35-37, L244, L464                                        | `check_target`, `check_deadline`, `download_worker`                                | `updater-engine-check-timeout` (30 s, no override), `updater-engine-check-deadline` (whole-check override) and `updater-engine-download-timeout` (override) (passes)                                                                                                                                                                                                                                                                                                                                                                                          |
 | G30 | A download that fails after completing releases the candidate; one that fails before completing keeps it                                                                                                                                                                                                               | L486-491                                                  | `Command::FinishDownload`                                                          | `updater-engine-download-timeout` (fails before completing keeps it) and `updater-engine-download-failure-releases-candidate` (fails after completing releases it) (passes)                                                                                                                                                                                                                                                                                                                                                                                   |
 | G31 | Finally block: a download that held the candidate releases it on cancel or recheck, and clears the single-flight lock                                                                                                                                                                                                  | L492-506                                                  | `Command::FinishDownload`                                                          | `updater-engine-download-cancel-discards` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | G32 | Install failure keeps the candidate only while it is still pending; the error is an `install` error                                                                                                                                                                                                                    | L560-563                                                  | `Command::FinishInstall`                                                           | `updater-engine-restart-refusal-retry` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
@@ -179,10 +182,11 @@ update", to cover the beta-to-stable asset rename window.
   bytes), and the replacement step is recorded instead of run.
 - Restart is never performed in an E2E build. The probe answers restart with a
   configurable number of refusals, then success.
-- The E2E build also takes `checkTimeoutMs`, `downloadTimeoutMs`,
-  `installConfirmHoldMs` and `installWriteHoldMs` (`E2eUpdaterConfig`). They
-  shorten the timeouts or hold an install at one point, so G07, G13 and G29 can
-  be exercised without races. Production never sets them.
+- The E2E build also takes `checkTimeoutMs`, `checkDeadlineMs`,
+  `downloadTimeoutMs`, `installConfirmHoldMs` and `installWriteHoldMs`
+  (`E2eUpdaterConfig`). They shorten the timeouts or hold an install at one
+  point, so G07, G13, G29 and U4-5 can be exercised without races. Production
+  never sets them.
 - The E2E install probe runs the same before-exit flush the plugin hook runs
   (`window::shutdown()`), after the signature check and before it records the
   install, so G33 is exercised. The install owns the flush claim, and the probe
@@ -218,3 +222,68 @@ vendored crate's own `cargo test` run on the target platform, not by E2E.
 | U3-1  | Unknown download size is sent as `total = transferred`, so the UI shows "X / X" and 0%                                                                       | `download_progress` sends `total: 0` when the server sent no Content-Length                                                                                             | `transfer-stop.spec.js` U3 case: progress events with no Content-Length carry `total: 0` and `transferred > 0`.   |
 | U3-2  | The banner shows a determinate bar at 0% and "X / X" while the size is unknown                                                                              | Unknown size: the bar pulses (Web Animations, no `aria-valuenow`), the info line shows received bytes and speed, with no total                                         | `transfer-stop.spec.js` U3 case: the info text has `/s` and no ` / `; the bar has a running animation.              |
 | U3-3  | A total that becomes known mid-transfer keeps the pulse running                                                                                             | The first event with a total stops the pulse, restores width and `aria-valuenow`                                                                                       | Not automated: the server sends a length or not for a whole transfer. Code review.                                 |
+
+## U4: manual check ownership and bounded retries (2026-12)
+
+Written before the change. A manual check owns the renderer's Check button and
+failsafe timer until one manual-origin outcome arrives. Background checks
+(startup delay, channel recheck, download recheck) start through the same
+`BeginCheck` generation counter, so before this change any of them invalidated
+a manual check in flight. The manual check then returned with no event, and the
+button stayed loading until the independent 30 s renderer timer. The native
+side also retries explicit targets, repeats a "no update" lookup and falls back
+from a compact feed; those attempts legitimately outlive 30 s, so the renderer
+could report a timeout while Rust was still checking and then report a second
+outcome.
+
+1. **A startup or channel check starts while the manual feed is in flight.**
+   `BeginCheck` bumps `checks`, the manual generation stops being current, and
+   every later manual decision is dropped. Guard: the state thread tracks a
+   waiting manual check; a background `BeginCheck` that arrives while it waits
+   adopts the manual origin, and its single terminal event settles the button.
+   Proof: `updater-engine-manual-background-supersede` (at least two manual
+   `checking` events; exactly one manual terminal event; button not loading).
+2. **The adopted check ends without a report.** A refused recheck, or a feed
+   error whose target cannot be re-resolved, used to return silently. Guard:
+   `Command::CheckEnded` emits one manual feed error when the waiting manual
+   check adopted a check that cannot report, and a failed re-resolve is no
+   longer silent for a manual wait. Background waits keep their silence.
+   Proof: `updater-engine-manual-feed-error-unresolved` (one manual feed error
+   and the button released, while `updater-engine-feed-error-unresolved` stays
+   silent).
+3. **A stale command reply settles the next manual check.** The command from a
+   manual check that already timed out can resolve after the user has started a
+   new check; its refusal would clear the new spinner and show a toast/modal.
+   Guard: the renderer keeps an epoch per accepted manual check; an old reply
+   is ignored unless it still owns the epoch. Proof: DOM guard
+   `updater-old-reply-cannot-settle-new-check`.
+4. **A terminal event from before the manual check settles it.** A late
+   manual-origin event, or a `downloaded` event (which carries no origin), must
+   not end a newer wait. The renderer settles only after the current check's own
+   `checking` event, so event order fences the old terminal. The background
+   event guard `updater-background-status-keeps-manual-check` is unchanged.
+5. **The renderer failsafe fires while native retries are still running.** One
+   explicit-target check can retry in place, repeat a no-update lookup, and
+   fall back from a compact target; with the production endpoint list this is
+   several 30 s requests. Guard: `CHECK_DEADLINE` bounds one whole check to
+   90 s and emits one feed error; the renderer timer is a 105 s failsafe above
+   that bound and is re-armed by every manual `checking` event, so a recheck
+   near the bound gets its own window. Proof:
+   `updater-engine-check-deadline` (retry cut at the deadline, one manual feed
+   error) and `updater-engine-manual-timeout-covers-native-retries` (a held
+   successful check survives past 30 s, no timeout modal, then settles).
+6. **Adoption disturbs the candidate identity.** Taking over the origin must
+   not release a pending candidate, change a sequence, or forget an installed
+   identity. Guard: only `check_origin`/`manual_waiting` change; `TargetKnown`,
+   `Decide`, `CheckFailed`, `FinishDownload` and the sequence comparisons are
+   untouched. Proof: the existing `updater-engine-installed-identity-reported`,
+   `updater-engine-same-candidate-redownload-skipped`,
+   `updater-engine-not-available-releases-candidate` and
+   `updater-engine-stale-check-after-channel-change` rows still pass.
+7. **A channel change during a manual wait is not adopted.** The old channel
+   check is fenced by `channel_changed` and a new background check starts; that
+   new check must adopt the wait, while the old transfer/candidate release
+   rules stay exactly as before. Proof: the adoption scenario above with a
+   channel-free background `BeginCheck`, plus the existing
+   `updater-generation-retry` and `updater-engine-channel-change-during-install`
+   rows for the release rules.

@@ -1,9 +1,24 @@
 // Failure modes: scripts/test-e2e-background.failure-modes.md
 import assert from "node:assert/strict";
 import test from "node:test";
+import fs from "node:fs";
+import { createE2eProfile } from "../e2e/helpers/profile.js";
 import { e2eBackgroundValue } from "./test-e2e.js";
 
 const BACKGROUND_PLATFORMS = ["darwin", "win32"];
+
+test("a standalone profile carries the gate's window mode", () => {
+  const profile = createE2eProfile();
+  try {
+    const expected = e2eBackgroundValue({
+      env: process.env,
+      platform: process.platform,
+    });
+    assert.equal(profile.env.ROSI_E2E_BACKGROUND, expected ?? undefined);
+  } finally {
+    fs.rmSync(profile.profileDir, { recursive: true, force: true });
+  }
+});
 
 test("local macOS and Windows runs default to background mode (modes 1, 4, 17)", () => {
   for (const platform of BACKGROUND_PLATFORMS) {
