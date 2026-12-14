@@ -20,6 +20,7 @@ import {
   packageOutputPath,
   MACOS_TARGETS,
   verifyAppBundle,
+  verifyMacOSHostHashes,
 } from "./zip-macos.js";
 import {
   artifactMatchesVersion,
@@ -244,6 +245,15 @@ function checkRealBuilds() {
       startedAt: session.startedAt,
     });
 
+    const hosts = verifyMacOSHostHashes(
+      MACOS_PACKAGE_TARGETS.map(packagePaths),
+    );
+    assert.equal(hosts.length, 4);
+    acceptance.checks.push({
+      name: "distinct-signed-host-slices",
+      status: "passed",
+      hosts,
+    });
     const packageRecords = new Map();
     for (const targetSpec of MACOS_PACKAGE_TARGETS) {
       const paths = packagePaths(targetSpec);
@@ -264,6 +274,22 @@ function checkRealBuilds() {
         }
       }
       verifyAppBundle(paths.appPath, paths.target, tauriConfig, root);
+      const packageTarget = runMacTool("plutil", [
+        "-extract",
+        "ROSIPackageTarget",
+        "raw",
+        appInfo,
+      ]);
+      assert.equal(packageTarget, paths.target);
+      assert.equal(
+        runMacTool("plutil", [
+          "-extract",
+          "CFBundleIdentifier",
+          "raw",
+          appInfo,
+        ]),
+        tauriConfig.identifier,
+      );
       const sourceTree = bundleInventory(paths.appPath);
       const source = {
         path: relativePath(paths.appPath),
@@ -275,6 +301,7 @@ function checkRealBuilds() {
         name: `${targetSpec.arch}-source-bundle`,
         status: "passed",
         sourcePath: source.path,
+        packageTarget,
         sourceBytes: source.bytes,
         sourceSha256: source.sha256,
       });
@@ -1004,6 +1031,47 @@ async function main() {
         };
       },
     );
+
+    await scenario(
+      "MNP21",
+      "reject a shared universal/native host CDHash before notarization",
+      () => {
+        const bundles = MACOS_PACKAGE_TARGETS.map(packagePaths);
+        const beta4 = "e003557261fe09403bcc7a60160a7b3d634d3886";
+        const hashes = {
+          "universal-apple-darwin": { arm64: beta4, x86_64: "1".repeat(40) },
+          "aarch64-apple-darwin": { arm64: "2".repeat(40) },
+          "x86_64-apple-darwin": { x86_64: "3".repeat(40) },
+        };
+        const inspect = (appPath, arch) => {
+          const { target } = bundles.find(
+            (bundle) => bundle.appPath === appPath,
+          );
+          return `CandidateCDHash sha256=${beta4}\nCDHash=${hashes[target][arch]}\n`;
+        };
+        const verify = () => verifyMacOSHostHashes(bundles, inspect);
+        const distinct = verify();
+        assert.equal(distinct.length, 4);
+        for (const { target } of bundles.slice(1)) {
+          const [arch] = Object.keys(hashes[target]);
+          const original = hashes[target][arch];
+          hashes[target][arch] = hashes["universal-apple-darwin"][arch];
+          expectFailure(verify, new RegExp(`CDHash.*${arch}.*${target}`));
+          hashes[target][arch] = "bad";
+          expectFailure(verify, /CDHash/);
+          hashes[target][arch] = original;
+        }
+        expectFailure(
+          () =>
+            verifyMacOSHostHashes(
+              bundles,
+              () => `CandidateCDHash sha256=${beta4}`,
+            ),
+          /CDHash/,
+        );
+        return { verification: "fixture", distinct };
+      },
+    );
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
@@ -1064,6 +1132,7 @@ async function main() {
       ...nativeAcceptance,
       requiredChecks: [
         "Current release-session package and source outputs for all three targets",
+        "Distinct host CDHashes per signed slice and correct package target in Info.plist",
         "Package and source bundle SHA-256 and byte counts",
         "Native DMG and ZIP smaller than the universal equivalents",
         "ZIP extraction preserves app tree, target architectures, signature, and staple",

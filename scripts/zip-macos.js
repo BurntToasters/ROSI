@@ -10,6 +10,8 @@ import { macosRuntimeEntitlementPlan } from "./macos-entitlements.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
+export const MACOS_PACKAGE_TARGET_KEY = "ROSIPackageTarget";
+
 export const MACOS_TARGETS = Object.freeze({
   "universal-apple-darwin": Object.freeze({
     assetArch: "universal",
@@ -168,16 +170,47 @@ function verifySignedEntitlements(targetPath, expected) {
   }
 }
 
-function verifyDeveloperIdSignature(targetPath, label) {
-  const inspection = spawnSync(
-    "codesign",
-    ["--display", "--verbose=4", targetPath],
-    { encoding: "utf8" },
-  );
+function inspectSignature(targetPath, arch) {
+  const args = ["--display", "--verbose=4"];
+  if (arch) args.push("--architecture", arch);
+  const inspection = spawnSync("codesign", [...args, targetPath], {
+    encoding: "utf8",
+  });
   if (inspection.error || inspection.status !== 0) {
     throw inspection.error ?? new Error(inspection.stderr);
   }
-  const details = `${inspection.stdout}${inspection.stderr}`;
+  return `${inspection.stdout}${inspection.stderr}`;
+}
+
+// A native app's ticket can supersede the universal ticket under a shared
+// host CDHash. Identical sidecars across packages are fine.
+export function verifyMacOSHostHashes(bundles, inspect = inspectSignature) {
+  const owners = new Map();
+  for (const { appPath, target } of bundles) {
+    for (const arch of MACOS_TARGETS[target].architectures) {
+      const details = inspect(appPath, arch);
+      const cdHash = details
+        .match(/^CDHash=([0-9a-f]{40})$/im)?.[1]
+        .toLowerCase();
+      if (!cdHash) {
+        throw new Error(
+          `Missing or invalid host CDHash for ${target} (${arch}).`,
+        );
+      }
+      const previous = owners.get(cdHash);
+      if (previous) {
+        throw new Error(
+          `Shared host CDHash ${cdHash}: ${previous.target} (${previous.arch}) and ${target} (${arch}). Refusing to risk overlapping notarization tickets.`,
+        );
+      }
+      owners.set(cdHash, { target, arch, cdHash });
+    }
+  }
+  return [...owners.values()];
+}
+
+function verifyDeveloperIdSignature(targetPath, label) {
+  const details = inspectSignature(targetPath);
   if (
     /Signature=adhoc/i.test(details) ||
     !/Authority=Developer ID Application:/i.test(details)
@@ -207,6 +240,15 @@ function readPlistValue(plistPath, key) {
     ["-c", `Print:${key}`, plistPath],
     { encoding: "utf8" },
   ).trim();
+}
+
+export function assertMacOSPackageTarget(infoPlist, target) {
+  const actual = readPlistValue(infoPlist, MACOS_PACKAGE_TARGET_KEY);
+  if (actual !== target) {
+    throw new Error(
+      `${infoPlist}: ${MACOS_PACKAGE_TARGET_KEY} is ${actual}, expected ${target}.`,
+    );
+  }
 }
 
 function validateVersion(
@@ -264,7 +306,9 @@ export function verifyAppBundle(
     );
   }
 
-  validateVersion(path.join(appPath, "Contents", "Info.plist"), {
+  const infoPlist = path.join(appPath, "Contents", "Info.plist");
+  assertMacOSPackageTarget(infoPlist, target);
+  validateVersion(infoPlist, {
     expectedBundleVersion,
     expectedMarketingVersion,
   });
