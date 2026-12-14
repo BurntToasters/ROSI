@@ -123,13 +123,16 @@ Releases follow the same destructive, VM-based pipeline as Zinnia. See
 - Every `release:[os]` command warns, and does not stop, when the hosted
   `ci-gate` for the commit is missing or not green. Its source checks (branch,
   clean tree, pushed upstream, `gh` auth, `zstd`) still stop the release.
-- Signing a draft does not change live update feeds. After `release:publish`
-  publishes the draft and verifies its tag, it copies the beta updater manifests
-  (`latest-*-beta-*.json`) onto the latest stable release so beta clients update
-  immediately. Then run `npm run release:verify:published`. Before publishing,
-  run `npm run release:verify:draft`. If the beta sync fails, confirm the
-  release is published, then run `npm run release:sync-beta-manifests` to
-  recover.
+- **Beta manifests sync during upload by design.** Each `release:[os]` VM
+  copies its own verified `latest-*-beta-*.json` files to the latest stable
+  release, where beta clients look for updates. This includes draft uploads:
+  publishing through GitHub's UI needs no follow-up sync. The manifests are
+  live immediately, but their downloads can return 404 until publication.
+- Run `npm run release:verify:draft` before publishing and
+  `npm run release:verify:published` afterwards. `npm run release:publish`
+  also rechecks and syncs the full beta feed after publication. For an
+  already published beta with stale feeds, see
+  [Beta updater sync and recovery](build-setup.md#beta-updater-sync-and-recovery).
 
 # ROSI LTS Version
 

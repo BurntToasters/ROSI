@@ -1506,7 +1506,8 @@ async function uploadAllAssets(
   }
 }
 
-// Copy verified beta manifests onto /releases/latest for a published beta.
+// Both a platform upload and published-release recovery use the same locked
+// swap. Never replace stable endpoints or another VM's manifests.
 async function syncBetaManifestsToLatestStable(
   uploadedFiles,
   currentReleaseId,
@@ -1514,7 +1515,9 @@ async function syncBetaManifestsToLatestStable(
   const betaManifests = uploadedFiles.filter((filePath) =>
     /^latest-[a-z0-9]+-beta-[a-z0-9_-]+\.json$/i.test(path.basename(filePath)),
   );
-  if (betaManifests.length === 0) return;
+  if (betaManifests.length === 0) {
+    throw new Error(`No beta manifests to sync for ${TAG}.`);
+  }
 
   let latestStable;
   try {
@@ -1528,12 +1531,16 @@ async function syncBetaManifestsToLatestStable(
     );
   }
 
-  if (!latestStable?.id || !latestStable?.upload_url) return;
-  if (latestStable.id === currentReleaseId) {
-    console.warn(
-      "  ! syncBetaManifests: latest stable is the current release; sync skipped. Publish a stable release before running beta builds.",
+  if (
+    !latestStable?.id ||
+    !latestStable.upload_url ||
+    latestStable.draft ||
+    latestStable.prerelease ||
+    latestStable.id === currentReleaseId
+  ) {
+    throw new Error(
+      `Cannot sync ${TAG}: /releases/latest must be a separate published stable release.`,
     );
-    return;
   }
 
   await withBetaManifestSyncLock(latestStable, async ({ assertStillHeld }) => {
@@ -1551,7 +1558,7 @@ async function syncBetaManifestsToLatestStable(
   }
 }
 
-function requiredPublishedBetaManifestNames() {
+function requiredPublishedBetaManifestNames(availableNames) {
   const targets = new Set([
     "windows-beta-x86_64",
     "windows-beta-x86_64-nsis",
@@ -1566,6 +1573,18 @@ function requiredPublishedBetaManifestNames() {
     "linux-beta-x86_64",
     "linux-beta-x86_64-appimage",
   ]);
+  // Explicit recovery can omit a whole platform, never individual endpoints.
+  // Apply operator-required targets below even if the platform is absent.
+  if (availableNames !== undefined) {
+    for (const target of targets) {
+      const [platform] = target.split("-");
+      const prefix = `latest-${platform}-beta-`;
+      if (!availableNames.some((name) => name.startsWith(prefix))) {
+        targets.delete(target);
+      }
+    }
+    if (!targets.size) throw new Error(`No beta manifests found for ${TAG}.`);
+  }
   if (REQUIRE_LINUX_AARCH64) {
     for (const suffix of ["", "-appimage"]) {
       targets.add(`linux-beta-aarch64${suffix}`);
@@ -1582,8 +1601,13 @@ function requiredPublishedBetaManifestNames() {
   return Array.from(targets, (target) => `latest-${target}.json`).sort();
 }
 
-function expectedPublishedBetaManifestNames(actualNames = []) {
-  const expected = new Set(requiredPublishedBetaManifestNames());
+function expectedPublishedBetaManifestNames(
+  actualNames = [],
+  { availableOnly = false } = {},
+) {
+  const expected = new Set(
+    requiredPublishedBetaManifestNames(availableOnly ? actualNames : undefined),
+  );
   const optionalGroups = [
     ["", "-appimage"].map(
       (suffix) => `latest-linux-beta-aarch64${suffix}.json`,
@@ -1670,18 +1694,31 @@ function validatePublishedBetaManifest({ name, contents, releaseAssetNames }) {
   return referencedArtifacts;
 }
 
-async function loadAndVerifyPublishedBetaManifests(currentRelease) {
+async function loadAndVerifyPublishedBetaManifests(currentRelease, options) {
   const assets = await listReleaseAssets(currentRelease.id);
   const byName = new Map(assets.map((asset) => [asset.name, asset]));
   const actualNames = assets
     .map((asset) => asset.name)
     .filter((name) => /^latest-[a-z0-9]+-beta-[a-z0-9_-]+\.json$/i.test(name))
     .sort();
-  const expectedNames = expectedPublishedBetaManifestNames(actualNames);
+  const expectedNames = expectedPublishedBetaManifestNames(
+    actualNames,
+    options,
+  );
   if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
     throw new Error(
       `Published beta manifest set is incomplete or unexpected. Expected: ${expectedNames.join(", ")}. Found: ${actualNames.join(", ")}.`,
     );
+  }
+  if (options.availableOnly) {
+    const skipped = requiredPublishedBetaManifestNames().filter(
+      (name) => !actualNames.includes(name),
+    );
+    if (skipped.length) {
+      console.warn(
+        `Leaving absent beta targets unchanged: ${skipped.join(", ")}`,
+      );
+    }
   }
 
   const temporaryDirectory = fs.mkdtempSync(
@@ -1750,6 +1787,7 @@ async function loadAndVerifyPublishedBetaManifests(currentRelease) {
       signatureByBaseName: localSignatures,
       resolveUpdaterTargets,
     });
+    fs.mkdirSync(releaseDir, { recursive: true });
     return manifests.map((manifestPath) => {
       const destination = path.join(releaseDir, path.basename(manifestPath));
       fs.copyFileSync(manifestPath, destination);
@@ -1884,8 +1922,12 @@ async function main() {
     signatureFiles: ascFiles,
   });
   await uploadAllAssets(release, everything);
-  // Draft uploads never change the live beta feed. The publish command syncs
-  // beta manifests only after the release and its tag are verified.
+  // By design, each beta VM syncs its own signed targets even on a draft.
+  // Publishing in GitHub's UI runs no local hook. Until then the tagged
+  // download URLs can return 404.
+  if (IS_PRERELEASE) {
+    await syncBetaManifestsToLatestStable(everything, release.id);
+  }
 
   console.log(
     `\nDone: ${TAG} uploaded as ${release.draft ? "draft" : "published"}.\n`,
@@ -1918,11 +1960,14 @@ async function syncBetaManifestsAfterPublish() {
       `Release ${TAG} is still a draft. Publish it on GitHub before syncing beta manifests to /latest.`,
     );
   }
+  assertExpectedRelease(currentRelease, TAG, VERSION, "Beta manifest sync");
   if (!currentRelease.published_at) {
     throw new Error(`Release ${TAG} has no published timestamp.`);
   }
-  const betaManifests =
-    await loadAndVerifyPublishedBetaManifests(currentRelease);
+  const betaManifests = await loadAndVerifyPublishedBetaManifests(
+    currentRelease,
+    { availableOnly: process.argv.includes("--available") },
+  );
 
   console.log(
     `Syncing ${betaManifests.length} beta updater manifest(s) from ${TAG} onto /releases/latest…`,
