@@ -7,14 +7,16 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { macosSigningPlan } from "./macos-entitlements.js";
-import { verifyAppBundle } from "./zip-macos.js";
+import {
+  assertMacOSPackageTarget,
+  MACOS_PACKAGE_TARGET_KEY,
+  MACOS_TARGETS,
+  verifyAppBundle,
+  verifyMacOSHostHashes,
+} from "./zip-macos.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const targets = [
-  "universal-apple-darwin",
-  "aarch64-apple-darwin",
-  "x86_64-apple-darwin",
-];
+const targets = Object.keys(MACOS_TARGETS);
 
 function run(command, args, options = {}) {
   execFileSync(command, args, { stdio: "inherit", ...options });
@@ -238,26 +240,9 @@ function updateDmgApp({ dmgPath, appPath, scratch }) {
   }
 }
 
-export function finalizeMacOSApp({
-  target,
-  env = process.env,
-  identity = env.APPLE_SIGNING_IDENTITY,
-  credentials = notarizationArgs(env),
-} = {}) {
-  if (process.platform !== "darwin") {
-    throw new Error("macos-entitlements-finalize can only run on macOS.");
-  }
-  if (!identity || !credentials) {
-    throw new Error(
-      "APPLE_SIGNING_IDENTITY and Apple notarization credentials are required to finalize a macOS release bundle.",
-    );
-  }
+function signMacOSApp(target, version, identity) {
   if (!targets.includes(target))
     throw new Error(`unsupported macOS target: ${target}`);
-  const config = JSON.parse(
-    fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"),
-  );
-  const version = String(config.version || "");
   const { appPath, dmgDirectory, updaterArchive } = targetPaths(target);
   if (!fs.existsSync(appPath))
     throw new Error(`Expected macOS app is missing: ${appPath}`);
@@ -267,16 +252,38 @@ export function finalizeMacOSApp({
     );
   }
   const dmgPath = locateBuildDmg(dmgDirectory, version);
+  // Each host slice seals Info.plist. Distinguish the distribution variants
+  // even when their executable code and nested signatures are identical.
+  const infoPlist = path.join(appPath, "Contents", "Info.plist");
+  const existing = spawnSync("plutil", [
+    "-type",
+    MACOS_PACKAGE_TARGET_KEY,
+    infoPlist,
+  ]);
+  if (existing.error) throw existing.error;
+  run("plutil", [
+    existing.status === 0 ? "-replace" : "-insert",
+    MACOS_PACKAGE_TARGET_KEY,
+    "-string",
+    target,
+    infoPlist,
+  ]);
+  signRuntime(appPath, identity);
+  assertMacOSPackageTarget(infoPlist, target);
+  return { target, appPath, updaterArchive, dmgPath };
+}
+
+function packageMacOSApp(bundle, config, credentials) {
+  const { target, appPath, updaterArchive, dmgPath } = bundle;
   const scratch = fs.mkdtempSync(
     path.join(os.tmpdir(), "rosi-macos-entitlements-"),
   );
   try {
-    signRuntime(appPath, identity);
     notarizeApp(appPath, credentials, scratch);
     const archiveSha256 = refreshUpdaterArchive({
       appPath,
       archivePath: updaterArchive,
-      version,
+      version: config.version,
     });
     updateDmgApp({ dmgPath, appPath, scratch });
     verifyAppBundle(appPath, target, config, root);
@@ -289,11 +296,38 @@ export function finalizeMacOSApp({
   }
 }
 
-export function finalizeMacOSApps(selectedTargets = targets) {
+export function finalizeMacOSApp({ target, ...options } = {}) {
+  return finalizeMacOSApps([target], options)[0];
+}
+
+export function finalizeMacOSApps(
+  selectedTargets = targets,
+  {
+    env = process.env,
+    identity = env.APPLE_SIGNING_IDENTITY,
+    credentials = notarizationArgs(env),
+  } = {},
+) {
   if (process.platform !== "darwin") {
     throw new Error("macos-entitlements-finalize can only run on macOS.");
   }
-  return selectedTargets.map((target) => finalizeMacOSApp({ target }));
+  if (!identity || !credentials) {
+    throw new Error(
+      "APPLE_SIGNING_IDENTITY and Apple notarization credentials are required to finalize a macOS release bundle.",
+    );
+  }
+  const config = JSON.parse(
+    fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"),
+  );
+  const signed = selectedTargets.map((target) =>
+    signMacOSApp(target, config.version, identity),
+  );
+  for (const { target, arch, cdHash } of verifyMacOSHostHashes(signed)) {
+    console.log(
+      `[macos-entitlements-finalize] ${target} (${arch}) CDHash=${cdHash}`,
+    );
+  }
+  return signed.map((bundle) => packageMacOSApp(bundle, config, credentials));
 }
 
 function main() {

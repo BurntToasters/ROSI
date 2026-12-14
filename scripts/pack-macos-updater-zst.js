@@ -20,6 +20,7 @@ import zlib from "zlib";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
 import { macosRuntimeEntitlementPlan } from "./macos-entitlements.js";
 import { verifyReleaseSession } from "./release-session.js";
+import { assertMacOSPackageTarget } from "./zip-macos.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -225,6 +226,7 @@ function assertPerArchBundle(input, arch, { verifySignature = false } = {}) {
       }
 
       const infoPlist = path.join(appPath, "Contents", "Info.plist");
+      assertMacOSPackageTarget(infoPlist, ARCHES[arch].rustTarget);
       const bundleVersion = run("/usr/libexec/PlistBuddy", [
         "-c",
         "Print:CFBundleVersion",

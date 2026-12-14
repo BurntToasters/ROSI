@@ -35,12 +35,22 @@ come from `npm run build:mac:updater-arches:prepared` and
 `npm run build:mac:updater-zst`. `release:mac:continue` runs those steps and also
 converts each DMG to ULMO (`build:mac:dmg:ulmo`) and runs the native package and
 updater checks. Individual prepared targets are `build:mac:arm64:prepared` and
-`build:mac:x64:prepared`; run the matching `build:mac:zip:arm64` or
-`build:mac:zip:x64` after those builds.
+`build:mac:x64:prepared`. Finalize prepared apps with `npm run macos-entitlements-finalize`
+before ZIP packaging (pass `-- --target aarch64-apple-darwin` for arm64 alone).
 Native app and FFmpeg/ffprobe binaries must be thin for their target. The
 upstream universal2 yt-dlp binary may remain universal when it contains the
 requested slice. Every public installer is named
 `ROSI-MacOS-{arm64,x64,universal}.{dmg,zip}`.
+
+Starting with `5.1.0-beta.4`, the finalizer writes `ROSIPackageTarget` into
+each built app's `Info.plist` before signing. A native app and the matching
+slice of a universal app can otherwise share a CDHash, letting a newer native
+notarization ticket supersede the universal ticket. The release signs all three
+variants and checks all four host CDHashes for uniqueness before submitting
+any app to Apple. The native package report records the hashes in
+`e2e/artifacts/macos-native-packages-report.json`. Rebuild from the same
+release commit on every VM when adopting this fix; re-zipping an old app
+cannot change its signed identity.
 
 ## Linux
 
