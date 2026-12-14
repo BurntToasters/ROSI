@@ -6,6 +6,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  expectedPublishedBetaManifestNames,
+  requiredPublishedBetaManifestNames,
+} from "./gpg-sign.js";
+import {
   expectedPromotionBranch,
   packageVersionAt,
   validateReleasePromotion,
@@ -154,17 +158,31 @@ test("promotion CI never creates tags or performs release actions", () => {
   assert.doesNotMatch(workflow, /^\s*(?:-\s*)?(?:run:\s*)?npm run release:/m);
 });
 
-test("draft upload never calls the public beta feed sync", () => {
+test("each beta VM syncs its own feeds after upload, including drafts", () => {
   const source = read("scripts", "gpg-sign.js");
   const main = functionBody(
     source,
     "async function main()",
     "async function syncBetaManifestsAfterPublish()",
   );
-  assert.doesNotMatch(main, /syncBetaManifestsToLatestStable\s*\(/);
+  const uploaded = main.indexOf("await uploadAllAssets(release, everything)");
+  assert.ok(uploaded >= 0);
+  assert.match(
+    main.slice(uploaded),
+    /if \(IS_PRERELEASE\) \{\s*await syncBetaManifestsToLatestStable\(everything, release\.id\);/,
+  );
+  const scripts = JSON.parse(read("package.json")).scripts;
+  for (const platform of ["win", "mac", "linux:x64", "linux:arm64"]) {
+    assert.match(
+      scripts[`release:${platform}:continue`],
+      /npm run release:sign:gpg && npm run release:finalize$/,
+    );
+  }
+});
 
+test("recovery verifies the published release before syncing", () => {
   const syncOnly = functionBody(
-    source,
+    read("scripts", "gpg-sign.js"),
     "async function syncBetaManifestsAfterPublish()",
     "function isDirectExecution()",
   );
@@ -173,6 +191,28 @@ test("draft upload never calls the public beta feed sync", () => {
   const verify = syncOnly.indexOf("loadAndVerifyPublishedBetaManifests(");
   const sync = syncOnly.indexOf("syncBetaManifestsToLatestStable(");
   assert.ok(verify >= 0 && verify < sync, "verify before syncing");
+});
+
+test("available beta recovery skips only wholly absent platforms", () => {
+  const full = requiredPublishedBetaManifestNames();
+  const available = full.filter((name) => !name.startsWith("latest-darwin-"));
+  const recovery = { availableOnly: true };
+  assert.deepEqual(expectedPublishedBetaManifestNames(available), full);
+  assert.deepEqual(
+    expectedPublishedBetaManifestNames(available, recovery),
+    available,
+  );
+  const partial = available.filter(
+    (name) => name !== "latest-windows-beta-aarch64-nsis.json",
+  );
+  assert.deepEqual(
+    expectedPublishedBetaManifestNames(partial, recovery),
+    available,
+  );
+  assert.throws(
+    () => expectedPublishedBetaManifestNames([], recovery),
+    /no beta manifests/i,
+  );
 });
 
 test("publish verifies the release and tag before syncing beta manifests", () => {

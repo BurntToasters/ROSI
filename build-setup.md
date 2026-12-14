@@ -234,11 +234,40 @@ Stable releases reject this override.
 Windows creates the draft release (`release:draft`); macOS and Linux wait for it
 (`release:wait-draft`).
 
-Beta clients read `latest-*-beta-*.json` from `/releases/latest`. Signing or
-uploading a draft never changes that feed. `release:publish` syncs the manifests
-only after the release is published and its tag is verified. To recover a beta
-published outside that command, confirm the release is published and run
-`npm run release:sync-beta-manifests` against it.
+## Beta updater sync and recovery
+
+**Per-platform sync during draft upload is by design.** Run `npm run b` on
+each disposable VM, then its `npm run release:win`, `npm run release:mac`, or
+`npm run release:linux:x64` command. `b` selects the beta source. The platform
+command runs `release:sign:gpg`, which verifies the updater signatures and
+uploads the platform's assets. After that upload succeeds, it copies just
+that VM's `latest-*-beta-*.json` files to the latest stable GitHub release.
+Beta clients read them from `/releases/latest/download/`. A lock serializes
+VMs, and a sync failure stops the command before `release:finalize`.
+
+The feed changes immediately. Tagged download URLs can return 404 until
+GitHub publishes the draft. Finish all platform uploads, run
+`npm run release:verify:draft`, then publish promptly. Publishing in GitHub's
+UI needs no extra sync. `npm run release:publish` additionally verifies the
+published tag and reconciles the complete beta feed. Stable builds do not
+copy manifests to the previous release.
+
+For a published beta with stale feeds, use **one** `gh`-authenticated release
+VM with the matching `package.json` version. No rebuild or `npm run b` is
+needed. Run these commands in order:
+
+```sh
+npm run release:sync-beta-manifests
+npm run release:verify:published
+```
+
+If an entire platform is absent from the published beta, recover the available
+platforms with `npm run release:sync-beta-manifests -- --available`. For
+example, Windows and Linux can update while macOS stays on its previous beta.
+This still requires every standard endpoint for each platform present and
+checks the referenced downloads and signatures before replacing any feeds.
+An incomplete platform fails the sync. Once all platforms are published, run
+the two commands above for full verification.
 
 ## ROSI 4 update feed
 

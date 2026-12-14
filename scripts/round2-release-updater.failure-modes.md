@@ -157,15 +157,17 @@ ordering.
 
 ## Draft beta feed publication ordering
 
-43. A platform signs and uploads a beta draft. No `latest-*-beta-*.json` asset
-    on the latest stable release may change while the beta tag is a draft; the
-    draft's download URLs do not exist until publication.
-44. An upload path, including a rerun against an already-published beta, copies
-    beta manifests onto `/releases/latest`. Only the dedicated post-publication
-    sync may mutate that feed.
+43. A platform signs and uploads a beta draft, but publishing it in GitHub's
+    UI leaves clients on the previous beta. By design, every beta VM syncs
+    its verified `latest-*-beta-*.json` to `/releases/latest` after its upload
+    succeeds, even for a draft. Download links can return 404 until publication.
+44. A failed upload changes the feed, a stable build syncs to the previous
+    stable release, or a VM replaces other platforms' feeds. Only a successful
+    beta upload may sync, using just that upload's beta manifests. A failed
+    sync must fail the VM command before finalization.
 45. `release:publish` syncs beta manifests before the publish PATCH succeeds or
     before the published tag is verified to resolve to the release commit.
-    Sync only after both checks pass.
+    Run the full reconciliation only after both checks pass.
 46. The sync command finds the beta release still in draft, missing a published
     timestamp, or fetched under a tag other than `package.json`'s version. Fail
     closed before mutating the latest stable release.
@@ -174,7 +176,13 @@ ordering.
     not match the referenced artifact. Fail before touching the stable feed.
 48. The beta feed sync is removed entirely from the publish path, leaving a
     published beta undiscoverable. Keep the explicit publish-time and recovery
-    commands, but require verified publication.
+    commands, which require verified publication.
+    Recovery must work on a VM with no local `release/` staging directory.
+    With only Windows and Linux published, the default sync must still require
+    macOS. Explicit `--available` recovery must leave absent platforms alone,
+    require every endpoint of each present platform, and reject an empty set.
+    Neither path may skip signature verification or claim success without a
+    distinct latest stable destination.
 
 ## Main promotion candidate scope
 

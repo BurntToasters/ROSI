@@ -134,9 +134,9 @@ function assertDraftAssetsUnchanged({ snapshot, releaseId, currentAssets }) {
   }
 }
 
-// Move beta manifests onto /releases/latest only after this command publishes
-// the draft and verifies its tag. The sync command re-checks the published
-// release and every manifest/signature before mutating the feed.
+// Each beta VM already synced its own manifests during upload. Reconcile the
+// full set after this command publishes and verifies the tag. The sync command
+// re-checks the published release and every manifest/signature first.
 function runBetaManifestSync() {
   const result = spawnSync("npm", ["run", "release:sync-beta-manifests"], {
     stdio: "inherit",

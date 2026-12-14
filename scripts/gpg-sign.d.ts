@@ -54,9 +54,12 @@ export function requiredLinuxTargetKeys(
 export function resolveUpdaterTargets(
   name: string,
 ): Array<{ os: string; arch: string; installer: string }>;
-export function requiredPublishedBetaManifestNames(): string[];
+export function requiredPublishedBetaManifestNames(
+  availableNames?: string[],
+): string[];
 export function expectedPublishedBetaManifestNames(
   actualNames?: string[],
+  options?: { availableOnly?: boolean },
 ): string[];
 export function validatePublishedBetaManifest(options: {
   name: string;
