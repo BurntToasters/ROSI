@@ -36,6 +36,11 @@ use std::time::{Duration, Instant};
 /// The runner exits within a loop turn, so this only bounds a stuck runner.
 const RUNNER_EXIT_WAIT: Duration = Duration::from_secs(2);
 
+/// Mutations are refused while a failed startup read has not reconciled; the
+/// caller retries the read first and shows the detailed reason.
+const QUEUE_UNAVAILABLE: &str =
+    "The download queue could not be read at startup. Make the file readable, then try again or restart ROSI.";
+
 pub enum Command {
     Register {
         session_id: u64,
@@ -133,6 +138,18 @@ pub enum QueueCommand {
         bump: bool,
         reply: Sender<(u64, Vec<QueueItem>)>,
     },
+    /// Why the startup queue read is still unavailable, or `None` once a retry
+    /// has reconciled it. Reads no disk; the caller retries off this thread.
+    LoadStatus {
+        reply: Sender<Option<String>>,
+    },
+    /// Replace the fallback items with the file's items after a successful
+    /// retry. Publishes the reconciled queue without scheduling a save: the
+    /// file already holds these items.
+    Reconcile {
+        items: Vec<QueueItem>,
+        reply: Sender<bool>,
+    },
     /// Whether a queue run is in progress.
     IsRunning {
         reply: Sender<bool>,
@@ -215,8 +232,13 @@ fn commands() -> &'static Sender<Command> {
         let (sender, receiver) = channel();
         // The persisted queue is read here, on the first caller, before the
         // thread takes ownership of it.
-        let items = queue::load_persisted();
-        std::thread::spawn(move || run(receiver, items));
+        let loaded = queue::load_persisted();
+        if let Some(reason) = &loaded.unavailable {
+            crate::logging::warn(&format!(
+                "Download queue is unavailable at startup: {reason}. Changes and saves are paused until it can be read again."
+            ));
+        }
+        std::thread::spawn(move || run(receiver, loaded));
         sender
     })
 }
@@ -226,9 +248,10 @@ pub fn init() {
     let _ = commands();
 }
 
-fn run(receiver: Receiver<Command>, items: Vec<QueueItem>) {
+fn run(receiver: Receiver<Command>, loaded: queue::QueueLoad) {
     let mut queue = QueueState {
-        items,
+        items: loaded.items,
+        load_unavailable: loaded.unavailable,
         ..QueueState::default()
     };
     let mut coordinator = Coordinator::default();
@@ -312,18 +335,33 @@ pub fn is_running() -> bool {
     request(|reply| Command::Queue(QueueCommand::IsRunning { reply })).unwrap_or(false)
 }
 
-/// Publish the queue after a transition. Only this thread commits, so the
-/// emit runs without any lock held.
-fn commit(queue: &mut QueueState) {
-    let (revision, items) = queue::revisioned_snapshot(queue, true);
-    publish(revision, items);
+/// Why the startup queue read is still unavailable, or `None` when the queue
+/// files are usable (or have been reconciled). An error means the coordinator
+/// is not running; callers that write must treat that as a failed check, not
+/// as permission to write.
+pub(crate) fn load_status() -> Result<Option<String>, String> {
+    request(|reply| Command::Queue(QueueCommand::LoadStatus { reply }))
+        .ok_or_else(|| "Queue coordinator is not running.".to_string())
 }
 
-/// Only this thread commits, and it publishes each commit before the next
-/// command, so `queue-update` revisions reach the renderer in increasing order.
-fn publish(revision: u64, items: Vec<QueueItem>) {
+/// Replace the fallback items with a successful retry's items. Returns whether
+/// this call cleared the unavailable state; `false` means another caller
+/// already reconciled it.
+pub(crate) fn reconcile_loaded(items: Vec<QueueItem>) -> bool {
+    request(|reply| Command::Queue(QueueCommand::Reconcile { items, reply })).unwrap_or(false)
+}
+
+/// Publish the queue after a transition. Only this thread commits, and it
+/// publishes each commit before the next command, so `queue-update` revisions
+/// reach the renderer in increasing order. While the startup read is
+/// unavailable no save is scheduled: the existing file must not be replaced by
+/// a fallback.
+fn commit(queue: &mut QueueState) {
+    let (revision, items) = queue::revisioned_snapshot(queue, true);
     crate::app_state::emit("queue-update", QueueSnapshot { revision, items });
-    queue::schedule_persist();
+    if queue.load_unavailable.is_none() {
+        queue::schedule_persist();
+    }
 }
 
 /// Whether `start_queue` should wait for a runner that is still exiting after
@@ -336,6 +374,9 @@ pub(crate) fn start_waits_for_exit(queue: &QueueState) -> bool {
 fn evaluate_start(queue: &mut QueueState, timed_out: bool) -> Option<IpcResult<Started>> {
     if !timed_out && start_waits_for_exit(queue) {
         return None;
+    }
+    if queue.load_unavailable.is_some() {
+        return Some(ipc::err(NOT_AVAILABLE, QUEUE_UNAVAILABLE));
     }
     if !queue
         .items
@@ -386,6 +427,9 @@ fn admit(
     pending: Vec<QueueItem>,
     mut skipped: usize,
 ) -> IpcResult<AddResult> {
+    if queue.load_unavailable.is_some() {
+        return ipc::err(NOT_AVAILABLE, QUEUE_UNAVAILABLE);
+    }
     let nonterminal = nonterminal_url_set(&queue.items);
     let mut batch = HashSet::new();
     let mut accepted = Vec::with_capacity(pending.len());
@@ -428,6 +472,9 @@ fn admit(
 }
 
 fn remove(queue: &mut QueueState, id: &str) -> IpcResult<()> {
+    if queue.load_unavailable.is_some() {
+        return ipc::err(NOT_AVAILABLE, QUEUE_UNAVAILABLE);
+    }
     let Some(index) = queue.items.iter().position(|item| item.id == id) else {
         return ipc::err(NOT_AVAILABLE, "Queue item not found.");
     };
@@ -443,6 +490,9 @@ fn remove(queue: &mut QueueState, id: &str) -> IpcResult<()> {
 }
 
 fn retry(queue: &mut QueueState, id: &str) -> IpcResult<()> {
+    if queue.load_unavailable.is_some() {
+        return ipc::err(NOT_AVAILABLE, QUEUE_UNAVAILABLE);
+    }
     let Some(index) = queue.items.iter().position(|item| item.id == id) else {
         return ipc::err(NOT_AVAILABLE, "Queue item not found.");
     };
@@ -468,6 +518,9 @@ fn retry(queue: &mut QueueState, id: &str) -> IpcResult<()> {
 }
 
 fn reorder(queue: &mut QueueState, id: &str, up: bool) -> IpcResult<()> {
+    if queue.load_unavailable.is_some() {
+        return ipc::err(NOT_AVAILABLE, QUEUE_UNAVAILABLE);
+    }
     let Some(index) = queue.items.iter().position(|item| item.id == id) else {
         return ipc::err(NOT_AVAILABLE, "Queue item not found.");
     };
@@ -506,6 +559,9 @@ fn reorder(queue: &mut QueueState, id: &str, up: bool) -> IpcResult<()> {
 }
 
 fn clear_finished(queue: &mut QueueState) -> usize {
+    if queue.load_unavailable.is_some() {
+        return 0;
+    }
     let before = queue.items.len();
     queue
         .items
@@ -652,7 +708,9 @@ impl Coordinator {
                 let mut applied = Vec::new();
                 // A cancel taken for an earlier run must not touch a newer
                 // run's items, so it does nothing once the epoch has moved on.
-                if queue.run_epoch == epoch {
+                // A queue whose fallback came from an unreadable file stays
+                // untouched: those transitions cannot be saved.
+                if queue.run_epoch == epoch && queue.load_unavailable.is_none() {
                     for (id, completion) in completions {
                         if let Some(item) = queue
                             .items
@@ -687,13 +745,30 @@ impl Coordinator {
                 let _ = reply.send(());
             }
             QueueCommand::ClearItems { reply } => {
-                queue.items.clear();
-                commit(queue);
+                if queue.load_unavailable.is_none() {
+                    queue.items.clear();
+                    commit(queue);
+                }
                 let _ = reply.send(());
             }
             QueueCommand::Snapshot { bump, reply } => {
                 let snapshot = queue::revisioned_snapshot(queue, bump);
                 let _ = reply.send(snapshot);
+            }
+            QueueCommand::LoadStatus { reply } => {
+                let _ = reply.send(queue.load_unavailable.clone());
+            }
+            QueueCommand::Reconcile { items, reply } => {
+                let reconciled = queue.load_unavailable.is_some();
+                if reconciled {
+                    queue.items = items;
+                    queue.load_unavailable = None;
+                    // The file already holds these items, so publish the new
+                    // revision without scheduling another save.
+                    let (revision, items) = queue::revisioned_snapshot(queue, true);
+                    crate::app_state::emit("queue-update", QueueSnapshot { revision, items });
+                }
+                let _ = reply.send(reconciled);
             }
             QueueCommand::IsRunning { reply } => {
                 let _ = reply.send(queue.running);

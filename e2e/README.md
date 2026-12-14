@@ -58,10 +58,10 @@ do not predict runtimes on other hardware or operating systems. Core reports
 cannot be used as full release proof.
 
 Background mode (`ROSI_E2E_BACKGROUND=1`) is the local default on macOS and
-Windows. CI and Linux do not use it; set `ROSI_E2E_FOREGROUND=1` to keep the
+Windows, including standalone runners that create a test profile. CI and Linux do not use it by default; set `ROSI_E2E_FOREGROUND=1` to keep the
 foreground behavior locally. On macOS the E2E app has no Dock icon, never takes
 focus, and its window stays below other apps. WebKit's occlusion detection is
-turned off for the main webview (`src-tauri/src/window.rs`, `e2e_occlusion`) so
+turned off for the main webview (`src-tauri/src/window.rs`, `e2e_macos`) so
 the page keeps rendering. On Windows the window is shown without activation and
 kept at the bottom of the z-order (`e2e_windows`). Native alert dialogs that
 specs open on purpose still appear and still take focus.
@@ -110,8 +110,8 @@ the E2E binary hash checks are described in the manifest and runner.
   (`scripts/e2e/process-tree.js`: `taskkill /T` on Windows, a process-group kill
   elsewhere). Each outer timeout is larger than the inner budgets it wraps. The
   long-term runner makes 15 launches with 180 s budgets, so its outer budget is
-  15 x 180 s plus 120 s. The persistence runner makes 13 launches with 180 s
-  budgets, so its outer budget is 13 x 180 s plus 120 s.
+  15 x 180 s plus 120 s. The persistence runner makes 18 launches with 180 s
+  budgets, so its outer budget is 18 x 180 s plus 120 s.
   `scripts/e2e-runners.test.mjs` checks these counts against the runner files.
 - Before each WebdriverIO pass and each runner stage, the gate waits up to 15 s
   for the embedded WebDriver port (127.0.0.1:4445, or `TAURI_WEBDRIVER_PORT`) to

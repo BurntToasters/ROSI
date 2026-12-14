@@ -100,7 +100,8 @@ not in the settings sidebar, so the feedback sits in that strip.
 no format selected, or an invalid playlist range, Download only shows a toast
 or does nothing. The hint next to Download names the blocker and the next
 action (select a format, fix the playlist range). Download stays enabled and
-still refuses to start.
+still refuses to start. With Ask Every Time enabled, these blockers must take
+precedence over the folder hint, and the folder picker must not open.
 5b. **A failed runtime (Deno) check leaves no trace after startup.** The check
 failure is a one-time modal. The hint next to Download keeps the reason and
 the install-instructions next action until a later check succeeds. Not covered

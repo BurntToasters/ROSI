@@ -137,8 +137,26 @@ export function showSettingsSaveError(message: string, retryable = true) {
 export function settleSettingsSaveWaiters(
   revision: number,
   saved: boolean,
-  latestRevision: number
+  latestRevision: number,
+  rejectedPrivacy: PrivacySettingValues | null = null
 ) {
+  if (rejectedPrivacy !== null) {
+    // Mark every waiter that asked for a refused value, including an immediate
+    // waiter whose revision is about to be advanced. The refusal must survive
+    // the unrelated newer edit; otherwise the following save would resolve it
+    // true after the refused value had already been restored.
+    settingsStore.settingsSaveWaiters.forEach((waiter) => {
+      if (
+        PRIVACY_SETTING_KEYS.some(
+          (key) =>
+            Object.prototype.hasOwnProperty.call(rejectedPrivacy, key) &&
+            settingsValuesMatch(waiter.privacy[key], rejectedPrivacy[key])
+        )
+      ) {
+        waiter.privacyFailed = true;
+      }
+    });
+  }
   const settled: typeof settingsStore.settingsSaveWaiters = [];
   const remaining: typeof settingsStore.settingsSaveWaiters = [];
   settingsStore.settingsSaveWaiters.forEach((waiter) => {
@@ -150,11 +168,13 @@ export function settleSettingsSaveWaiters(
       waiter.revision = latestRevision;
       remaining.push(waiter);
     } else {
+      const actionRefused =
+        waiter.privacyToken !== undefined && !isPrivacyActionTokenCurrent(waiter.privacyToken);
+      waiter.resolve(saved && !waiter.privacyFailed && !actionRefused);
       settled.push(waiter);
     }
   });
   settingsStore.settingsSaveWaiters = remaining;
-  settled.forEach((waiter) => waiter.resolve(saved));
   return settled;
 }
 
@@ -185,6 +205,77 @@ export function settingsValuesMatch(left: unknown, right: unknown): boolean {
   );
 }
 
+// Settings that decide which private browser context a preview, format lookup,
+// download, or queue run may use. Actions that read them from the saved file
+// must not dispatch while one of them is unconfirmed or was refused.
+export const PRIVACY_SETTING_KEYS = ['hookBrowser', 'browserChoice', 'upstreamProxy'] as const;
+export type PrivacySettingKey = (typeof PRIVACY_SETTING_KEYS)[number];
+export type PrivacySettingValues = Partial<Record<PrivacySettingKey, unknown>>;
+
+function isPrivacySettingKey(key: string): key is PrivacySettingKey {
+  return (PRIVACY_SETTING_KEYS as readonly string[]).includes(key);
+}
+
+function readPrivacySettingValues(settings: RosiSettings): PrivacySettingValues {
+  return {
+    hookBrowser: settings.hookBrowser,
+    browserChoice: settings.browserChoice,
+    upstreamProxy: settings.upstreamProxy,
+  };
+}
+
+/** True while the privacy settings differ from the backend-confirmed snapshot. */
+export function hasUnsavedPrivacySettings(): boolean {
+  const backend = settingsStore.backendSettings;
+  if (!backend) return true;
+  const backendValues = backend as unknown as Record<string, unknown>;
+  return PRIVACY_SETTING_KEYS.some((key) => {
+    const current = settingsStore.settings[key];
+    return !settingsValuesMatch(current, backendValues[key]);
+  });
+}
+
+/**
+ * Capture the refusal epoch at the start of an action. If a privacy save is
+ * refused while the action waits (folder dialog, URL extraction, preview
+ * confirmation), the action's later persist reports false even when the refused
+ * value has already been restored and the current settings look confirmed.
+ */
+export function capturePrivacyActionToken(): number {
+  return settingsStore.privacyRefusalEpoch;
+}
+
+export function isPrivacyActionTokenCurrent(token: number): boolean {
+  return settingsStore.privacyRefusalEpoch <= token;
+}
+
+function hasPendingPrivacySave(): boolean {
+  if (settingsStore.privacySaveInFlight) return true;
+  const backend = settingsStore.backendSettings as unknown as Record<string, unknown> | null;
+  return settingsStore.settingsSaveWaiters.some((waiter) =>
+    PRIVACY_SETTING_KEYS.some(
+      (key) => !settingsValuesMatch(waiter.privacy[key], backend ? backend[key] : undefined)
+    )
+  );
+}
+
+/**
+ * Confirm the privacy settings before an action that reads them from disk.
+ * Returns without a save when they already match the backend snapshot, so a
+ * Preview does not write settings on every click. A privacy save that is still
+ * in flight counts as unconfirmed: a quick toggle back to the stored value must
+ * wait for that save and re-save the visible value if the earlier one lands.
+ */
+export async function confirmPrivacySettings(
+  options: { privacyToken?: number } = {}
+): Promise<boolean> {
+  const privacyToken = options.privacyToken ?? capturePrivacyActionToken();
+  if (!hasUnsavedPrivacySettings() && !hasPendingPrivacySave()) {
+    return isPrivacyActionTokenCurrent(privacyToken);
+  }
+  return persistSettings({ immediate: true, privacyToken });
+}
+
 // Top-level keys whose values differ from the backend-confirmed state, so the
 // backend keeps every other stored value. Empty when nothing differs, and the
 // save still reaches the backend. With no baseline, the whole snapshot is sent.
@@ -204,6 +295,10 @@ export async function drainSettingsSaves() {
   const snapshotRevision = settingsStore.settingsRevision;
   const snapshot = JSON.parse(JSON.stringify(settingsStore.settings)) as RosiSettings;
   const patch = changedSettingsPatch(snapshot);
+  const patchTouchesPrivacy = PRIVACY_SETTING_KEYS.some((key) =>
+    Object.prototype.hasOwnProperty.call(patch, key)
+  );
+  settingsStore.privacySaveInFlight = patchTouchesPrivacy;
   let saved = false;
   let errorMessage = 'Could not save settings due to an unexpected error.';
   // The code and message below describe this save only, never an earlier one.
@@ -211,8 +306,14 @@ export async function drainSettingsSaves() {
   settingsStore.lastSettingsSaveErrorMessage = null;
 
   let rejectedMessage: string | null = null;
+  let rejectedPrivacy: PrivacySettingValues | null = null;
   try {
-    const result = await api.saveSettings(patch);
+    // A media flush must not repair a damaged settings file from defaults
+    // before the request reads its proxy and cookie settings.
+    const forMedia = settingsStore.settingsSaveWaiters.some(
+      (waiter) => waiter.privacyToken !== undefined
+    );
+    const result = forMedia ? await api.saveSettings(patch, true) : await api.saveSettings(patch);
     if (result?.ok === true) {
       saved = true;
       settingsStore.lastSettingsSaveErrorCode = null;
@@ -232,6 +333,13 @@ export async function drainSettingsSaves() {
       settingsStore.backendSettings = cloneSettings(stored);
       const current = settingsStore.settings as unknown as Record<string, unknown>;
       const rejectedSnapshot = snapshot as unknown as Record<string, unknown>;
+      const refusedPrivacy: PrivacySettingValues = {};
+      refused.forEach((key) => {
+        if (isPrivacySettingKey(key)) refusedPrivacy[key] = rejectedSnapshot[key];
+      });
+      if (Object.keys(refusedPrivacy).length > 0) {
+        rejectedPrivacy = refusedPrivacy;
+      }
       settingsStore.reconcilingSettings = true;
       try {
         refused.forEach((key) => {
@@ -246,7 +354,6 @@ export async function drainSettingsSaves() {
       } finally {
         settingsStore.reconcilingSettings = false;
       }
-      settingsStore.refreshSettingsControls?.();
       settingsStore.settingsSavedRevision = snapshotRevision;
       saved = true;
       settingsStore.lastSettingsSaveErrorCode = null;
@@ -259,7 +366,26 @@ export async function drainSettingsSaves() {
     // Keep the latest renderer state available for a later retry.
     logError('Settings save failed', error);
   }
+  // A media action can join an ordinary save already in flight. Recovery or
+  // another writer may have changed the route even if that save succeeded.
+  const stored = saved ? settingsStore.backendSettings : null;
+  let privacyChanged = false;
+  if (stored) {
+    for (const key of PRIVACY_SETTING_KEYS) {
+      if (!(key in stored) || settingsValuesMatch(snapshot[key], stored[key])) continue;
+      privacyChanged = true;
+      // Keep a newer edit, but do not send a stale value back on the next save.
+      if (settingsValuesMatch(settingsStore.settings[key], snapshot[key])) {
+        applyDerivedSetting(key, stored[key]);
+      }
+    }
+  }
   if (!saved) settingsStore.lastSettingsSaveErrorMessage = errorMessage;
+  if (rejectedPrivacy || privacyChanged || (patchTouchesPrivacy && !saved)) {
+    settingsStore.privacyRefusalEpoch += 1;
+  }
+  if (rejectedMessage || privacyChanged) settingsStore.refreshSettingsControls?.(privacyChanged);
+  settingsStore.privacySaveInFlight = false;
 
   const latestRevision = settingsStore.settingsRevision;
   // A newer ROSI owns settings.json: the file is preserved and the user was
@@ -267,10 +393,15 @@ export async function drainSettingsSaves() {
   // Waiters get only the real result. Downloads and queue starts must not proceed on
   // a save that never reached disk, because Rust would read the newer file.
   const preserved = !saved && newerVersionOwnsSettings();
-  settleSettingsSaveWaiters(snapshotRevision, saved, latestRevision);
+  settleSettingsSaveWaiters(snapshotRevision, saved, latestRevision, rejectedPrivacy);
   if (rejectedMessage) {
     showSettingsSaveError(
       `This setting was not changed. ${rejectedMessage} Other settings were saved.`,
+      false
+    );
+  } else if (privacyChanged) {
+    showSettingsSaveError(
+      'Your saved cookie or proxy settings changed. Review them before retrying.',
       false
     );
   } else if (preserved && snapshotRevision === latestRevision) {
@@ -298,7 +429,9 @@ export async function drainSettingsSaves() {
 }
 
 // `immediate` skips the debounce and drains the save queue now.
-export async function persistSettings(options: { immediate?: boolean } = {}): Promise<boolean> {
+export async function persistSettings(
+  options: { immediate?: boolean; privacyToken?: number } = {}
+): Promise<boolean> {
   const immediate = options.immediate === true;
   setSettingsSaveFeedback('saving', UI_MESSAGES.settings.saving);
   if (settingsStore.persistDebounceTimer) {
@@ -309,6 +442,8 @@ export async function persistSettings(options: { immediate?: boolean } = {}): Pr
     settingsStore.settingsSaveWaiters.push({
       revision: settingsStore.settingsRevision,
       immediate,
+      privacy: readPrivacySettingValues(settingsStore.settings),
+      privacyToken: options.privacyToken,
       resolve,
     });
   });
@@ -416,15 +551,25 @@ export const settingsStore: {
   reconcilingSettings: boolean;
   persistDebounceTimer: ReturnType<typeof setTimeout> | null;
   settingsSaveInFlight: boolean;
+  // True while the save in flight sends a privacy key to the backend.
+  privacySaveInFlight: boolean;
+  // Increments on a failed, refused, or externally changed privacy save. Actions capture it
+  // before they wait, so a refusal cannot be forgotten while they do.
+  privacyRefusalEpoch: number;
   lastSettingsSaveErrorCode: string | null;
   // Backend message of the latest failed save, for lifecycle callers.
   lastSettingsSaveErrorMessage: string | null;
-  refreshSettingsControls: (() => void) | null;
+  refreshSettingsControls: ((privacyChanged: boolean) => void) | null;
   // Settings as the backend last confirmed them. Null until the load records them.
   backendSettings: RosiSettings | null;
   settingsSaveWaiters: Array<{
     revision: number;
     immediate: boolean;
+    // The privacy values the caller asked to save, used to report a refused key.
+    privacy: PrivacySettingValues;
+    // Set by an action that started before a refusal. Sticky across revision bumps.
+    privacyToken?: number;
+    privacyFailed?: boolean;
     resolve: (saved: boolean) => void;
   }>;
   defaultSettingsCache: RosiSettings | null;
@@ -436,6 +581,8 @@ export const settingsStore: {
   reconcilingSettings: false,
   persistDebounceTimer: null,
   settingsSaveInFlight: false,
+  privacySaveInFlight: false,
+  privacyRefusalEpoch: 0,
   lastSettingsSaveErrorCode: null,
   lastSettingsSaveErrorMessage: null,
   refreshSettingsControls: null,

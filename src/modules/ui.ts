@@ -1,5 +1,6 @@
 import { icon as lucideIcon, renderStatus } from './icons';
 import { setTabAvailable } from './dock';
+import { redactUrlsInText } from './format';
 import {
   focusFirstElement,
   getFocusableElements,
@@ -47,6 +48,23 @@ export function isValidUrl(value: string) {
   } catch {
     return false;
   }
+}
+
+/**
+ * Links to count while typing. Only `isValidUrl` decides here, so the hint may
+ * show a link the backend refuses. The add path uses the backend result.
+ * Auto-preview must use the same count: a space-joined batch can parse as one URL.
+ */
+export function batchHintUrls(raw: string): string[] {
+  const seen = new Set<string>();
+  raw.split(/\r?\n/).forEach((line) => {
+    const trimmedLine = line.trim();
+    if (!trimmedLine || trimmedLine.startsWith('#')) return;
+    trimmedLine.split(/\s+/).forEach((token) => {
+      if (isValidUrl(token)) seen.add(token);
+    });
+  });
+  return [...seen];
 }
 
 /** The console lives in the dock; showing it means offering its tab. */
@@ -206,7 +224,9 @@ export function appendConsoleOutput(outputEl: HTMLElement | null, text: string) 
   // console has no height; it counts as at the bottom so it opens on the newest line.
   const distanceFromBottom = outputEl.scrollHeight - outputEl.scrollTop - outputEl.clientHeight;
   const wasNearBottom = outputEl.clientHeight === 0 || distanceFromBottom <= 24;
-  const lines = String(text).split('\n');
+  // Diagnostics can carry signed URLs from yt-dlp stderr. Redact at the display
+  // boundary so queue/activity rows keep the full URL for replay.
+  const lines = redactUrlsInText(String(text)).split('\n');
   for (const line of lines) {
     const lineEl = document.createElement('span');
     lineEl.className = 'console-line';

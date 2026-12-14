@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
+import {
+  setControl,
+  waitFor,
+  waitForBackendSetting,
+} from "../../helpers/ui.js";
 
 // Run by network/run.mjs. The app records each get_formats and get_video_info
 // yt-dlp argument list to ROSI_E2E_YTDLP_ARGS_LOG and stops before yt-dlp
@@ -272,5 +278,115 @@ describe("V5 preview and format cookie choice", () => {
       invariantPassed:
         preview.count === 1 && proxyIndex !== -1 && proxyValue === "<redacted>",
     });
+  });
+
+  // H2.1-H2.2. WebDriver assertion only: run.mjs still requires exactly the
+  // seven A7 observations above. A refused disable must invalidate the old
+  // preview immediately and must not auto-preview with the stored cookies.
+  it("does not auto-preview after a failed cookie disable", async () => {
+    const original = await api("getSettings");
+    const originalHook = original.hookBrowser === true;
+    const originalBrowser = original.browserChoice ?? "firefox";
+    try {
+      await setControl("hookBrowserToggle", true);
+      await setControl("browserChoice", "firefox");
+      await waitForBackendSetting(
+        "hookBrowser",
+        true,
+        "the cookie hook did not turn on before the failed-disable case",
+      );
+      await waitForBackendSetting(
+        "browserChoice",
+        "firefox",
+        "the cookie browser did not save before the failed-disable case",
+      );
+
+      await setControl("url", URL_UNDER_TEST, { input: true });
+      // Let the URL's own automatic preview settle, then start from an empty
+      // capture log so only the failed toggle can add a lookup.
+      await browser.pause(1_200);
+      await waitFor(
+        () =>
+          !document.getElementById("previewBtn").classList.contains("loading"),
+        "the URL's automatic preview did not settle",
+        15_000,
+      );
+      clearCaptures();
+
+      await browser.execute(() => {
+        const bridge = window.__ROSI_E2E__.api;
+        window.__previewCookieSave = {
+          original: bridge.saveSettings,
+          calls: 0,
+        };
+        const state = window.__previewCookieSave;
+        bridge.saveSettings = () => {
+          state.calls += 1;
+          return Promise.resolve({
+            ok: false,
+            error: {
+              code: "INTERNAL_ERROR",
+              message: "forced cookie disable failure",
+            },
+          });
+        };
+        const toggle = document.getElementById("hookBrowserToggle");
+        toggle.checked = false;
+        toggle.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await browser.waitUntil(
+        async () =>
+          (await browser.execute(() => window.__previewCookieSave.calls)) >= 1,
+        {
+          timeout: 15_000,
+          interval: 100,
+          timeoutMsg: "the cookie disable never reached a settings save",
+        },
+      );
+      // More than the debounce and the invalidate reschedule window.
+      await browser.pause(1_200);
+      const previews = readCaptures().filter(
+        (entry) => entry.command === "get_video_info",
+      );
+      assert.deepEqual(
+        previews,
+        [],
+        `a failed disable auto-previewed with the stored cookies: ${JSON.stringify(previews)}`,
+      );
+    } finally {
+      await browser.execute(() => {
+        const state = window.__previewCookieSave;
+        if (!state) return;
+        window.__ROSI_E2E__.api.saveSettings = state.original;
+        delete window.__previewCookieSave;
+      });
+      await browser.execute(() => {
+        const input = document.getElementById("url");
+        input.value = "";
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await setControl("hookBrowserToggle", originalHook);
+      await waitForBackendSetting(
+        "hookBrowser",
+        originalHook,
+        "the cookie hook was not restored after the failed-disable case",
+      );
+      const choiceRestored = await browser.execute((choice) => {
+        const select = document.getElementById("browserChoice");
+        if (![...select.options].some((option) => option.value === choice)) {
+          return false;
+        }
+        select.value = choice;
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      }, originalBrowser);
+      if (choiceRestored) {
+        await waitForBackendSetting(
+          "browserChoice",
+          originalBrowser,
+          "the cookie browser was not restored after the failed-disable case",
+        );
+      }
+    }
   });
 });

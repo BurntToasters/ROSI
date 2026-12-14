@@ -97,6 +97,48 @@
     check before each `map_err`. The E2E acceptance section below checks the
     visible state, but not the error code.
 
+## Beta.4 wave 3 (C1): muxed video plus separate audio falls back to the video
+
+A beta.3 saved preset or queued request can pair a muxed (audio+video) format ID
+with a separate audio ID. The video-only guard then makes yt-dlp report
+"Requested format is not available". Covered by `typed-formats.spec.js` against
+a generated local DASH fixture with a muxed, a video-only, and an audio-only
+single-file representation.
+
+1. Muxed video + separate audio: the selector appends the video alone, guarded
+   to formats known to carry both streams
+   (`V[acodec=?none][protocol..]+A[protocol..]/V[vcodec!=none][acodec!=none][protocol..]`).
+   yt-dlp downloads the muxed variant and the completion succeeds. The console
+   command echo is checked for the actual selector, and the fixture server must
+   return the manifest and muxed media. Check: "uses a muxed video format on its
+   own when a separate audio ID is also set".
+   The fallback can never publish a video-only format: with a video-only ID and
+   an unavailable audio ID the whole selector is unavailable and the download
+   fails closed with "Requested format is not available". The same check reads
+   the actual selector and confirms the fixture served its manifest. Check:
+   "fails closed when a video-only format's selected audio is unavailable".
+2. Video-only + audio: the first alternative still merges both streams, and the
+   published file carries one H.264 video and one AAC audio stream. The console
+   selector and both fixture media responses are checked. Check: "still merges
+   a video-only format with the selected audio".
+3. The fallback is protocol guarded too. A muxed format whose protocol is not
+   allowed cannot be selected by the fallback, so the download fails closed
+   instead of bypassing the transport policy. No new network access is added.
+4. A muxed video ID alone is unchanged (single guarded format selector).
+5. An audio ID alone is unchanged (single guarded format selector).
+6. Neither ID set: the profile selector (Compatible/Best Video) is unchanged.
+7. The status line says the video format is used on its own when it already
+   carries audio, so the fallback is not silent. The first case asserts it.
+8. When the fallback runs, the separate audio ID is not downloaded or merged;
+   the output audio comes from the muxed rendition.
+9. Audio-only mode with an explicit video ID keeps its current branch; the
+   fallback does not turn it into an extraction of the wrong stream.
+10. HLS is not a valid download fixture for these cases. yt-dlp runs FFmpeg on
+    the HTTP playlist to fix up the TS segments, while ROSI's media-tool guard
+    allows only `file,pipe` inputs; FFmpeg exits 234 and both cases fail. The
+    DASH single-file representations keep downloads on yt-dlp's own HTTP
+    client, and the split pair runs FFmpeg only on local files.
+
 ## E2E acceptance
 
 Use the native E2E media server and app bridge to verify structured IDs and

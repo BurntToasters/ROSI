@@ -5,6 +5,22 @@ import { api } from '../api';
 
 export { formatBytes } from '../modules/format';
 
+let hideTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelProgressHide() {
+  if (hideTimer !== null) clearTimeout(hideTimer);
+  hideTimer = null;
+}
+
+/** Manual and queue completions share the card and its single hide timer. */
+export function scheduleProgressHide(canHide: () => boolean) {
+  cancelProgressHide();
+  hideTimer = setTimeout(() => {
+    hideTimer = null;
+    if (canHide()) hideProgressBar();
+  }, 2000);
+}
+
 export function setProgressPhase(phase: string) {
   const phases = document.querySelectorAll<HTMLElement>('.progress-phase');
   const phaseOrder = ['download', 'merge', 'convert'];
@@ -60,6 +76,7 @@ export function hideProgressComplete() {
 }
 
 export function showProgressBar(status = 'Downloading...') {
+  cancelProgressHide();
   const container = document.getElementById('progress-container');
   const statusEl = document.getElementById('progress-status');
   const percentEl = document.getElementById('progress-percent');
@@ -131,6 +148,7 @@ export function setProgressIndeterminate(status = 'Processing...') {
 }
 
 export function applyJobProgress(event: RosiJobProgressEvent) {
+  cancelProgressHide();
   // The session's own flags plan the phases, so presets, queue items, and
   // replays are not planned from the settings currently on screen.
   if (typeof event.expectMerge === 'boolean' && typeof event.expectConvert === 'boolean') {

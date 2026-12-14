@@ -14,6 +14,9 @@ const STALE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_BOOKKEEPING_BYTES: u64 = 64 * 1024;
 const RECOVERY_ATTEMPTS: u32 = 100;
 const MAX_SWEEP_FOLDERS: usize = 32;
+/// Cap on recovery records. Reaching it only stops new records from being
+/// written; `reserve_download_stage` logs and proceeds unregistered so retained
+/// stages can never block downloads.
 const MAX_REGISTERED_STAGES: usize = 32;
 const MAX_RECOVERY_RECORD_BYTES: u64 = 4096;
 /// A record whose download folder is absent may belong to a drive that is only
@@ -435,7 +438,7 @@ fn is_staging_dir_name(name: &str) -> bool {
 }
 
 /// True for `.rosi-path-<session>-<uuid>.txt` metadata files.
-fn is_bookkeeping_name(name: &str) -> bool {
+pub(crate) fn is_bookkeeping_name(name: &str) -> bool {
     name.strip_prefix(".rosi-path-")
         .and_then(|rest| rest.strip_suffix(".txt"))
         .is_some_and(|middle| {
@@ -447,7 +450,7 @@ fn is_bookkeeping_name(name: &str) -> bool {
         })
 }
 
-fn is_rename_probe_name(name: &str) -> bool {
+pub(crate) fn is_rename_probe_name(name: &str) -> bool {
     name.strip_prefix(".rosi-probe-").is_some_and(is_uuid_like)
 }
 
@@ -658,7 +661,9 @@ fn remove_bookkeeping_file(path: &Path, metadata: &std::fs::Metadata) {
 
 pub(crate) struct DownloadStage {
     pub(crate) directory: PathBuf,
-    recovery_marker: PathBuf,
+    /// None when the recovery record could not be written. The stage still
+    /// works; only crash recovery loses its durable pointer.
+    recovery_marker: Option<PathBuf>,
     pub(crate) preserve_on_drop: bool,
     pub(crate) root_identity: FileIdentity,
     pub(crate) owned_entries: Option<HashMap<PathBuf, OwnedEntry>>,
@@ -671,7 +676,9 @@ pub(crate) struct DownloadStage {
 impl Drop for DownloadStage {
     fn drop(&mut self) {
         if self.retire_owned_stage() {
-            remove_recovery_record(&self.recovery_marker);
+            if let Some(marker) = self.recovery_marker.as_deref() {
+                remove_recovery_record(marker);
+            }
         }
     }
 }
@@ -1068,17 +1075,17 @@ pub(crate) fn reserve_download_stage(download_dir: &Path) -> Result<DownloadStag
                     ));
                 };
                 let recovery_marker = match register_recovery_stage(&directory) {
-                    Ok(marker) => marker,
+                    Ok(marker) => Some(marker),
+                    // A recovery record is an aid, not a prerequisite: failing
+                    // the download here would let 32 retained stages block every
+                    // later download. The stage is retired normally on drop; it
+                    // is only missing from the next launch's recovery list.
                     Err(error) => {
-                        if let Err(remove_error) = std::fs::remove_dir(&directory) {
-                            crate::logging::warn(&format!(
-                                "Could not remove unregistered empty staging directory {}: {remove_error}",
-                                directory.display()
-                            ));
-                        }
-                        return Err(format!(
-                            "Could not durably record the staging recovery location: {error}"
+                        crate::logging::warn(&format!(
+                            "Proceeding without a staging recovery record for {}: {error}",
+                            directory.display()
                         ));
+                        None
                     }
                 };
                 let persistent_identity = identity_persists_across_rename(&directory);
@@ -1492,7 +1499,8 @@ pub fn hide_on_windows(path: &Path) {
 /// Removes stale AppImage update directories from the vendored updater. Each
 /// successful update leaves its previous image behind, so only the newest one
 /// is kept as the recovery copy. Links are never followed, and a directory
-/// with any other content is left alone.
+/// with any other content is left alone. Stale stage files beside the AppImage
+/// are removed as well.
 #[cfg(unix)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn sweep_appimage_update_backups() {
@@ -1509,7 +1517,7 @@ pub fn sweep_appimage_update_backups() {
             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            match appimage_update_dir_pid(&name) {
+            match appimage_name_pid(APPIMAGE_UPDATE_PREFIX, &name) {
                 Some(pid) if pid != own_pid => {}
                 _ => continue,
             }
@@ -1535,6 +1543,52 @@ pub fn sweep_appimage_update_backups() {
     candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
     for (_, path) in candidates.into_iter().skip(1) {
         remove_appimage_update_dir(&path);
+    }
+    sweep_appimage_stage_files();
+}
+
+/// Removes stale `.tauri-appimage-stage-<pid>-<sequence>` files that an
+/// interrupted update left beside the AppImage. Only that folder is scanned.
+/// Links and directories are never touched, and neither are files owned by
+/// another user or by this process.
+#[cfg(unix)]
+fn sweep_appimage_stage_files() {
+    use std::os::unix::fs::MetadataExt;
+
+    let Some(parent) = std::env::var_os("APPIMAGE")
+        .and_then(|appimage| Path::new(&appimage).parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(&parent) else {
+        return;
+    };
+    let own_pid = std::process::id();
+    for entry in entries.flatten() {
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        match appimage_name_pid(APPIMAGE_STAGE_PREFIX, &name) {
+            Some(pid) if pid != own_pid => {}
+            _ => continue,
+        }
+        let path = entry.path();
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.uid() != unsafe { libc::geteuid() } {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => crate::logging::info(&format!(
+                "Removed stale AppImage stage file {}",
+                path.display()
+            )),
+            Err(error) => crate::logging::warn(&format!(
+                "Could not remove AppImage stage file {}: {error}",
+                path.display()
+            )),
+        }
     }
 }
 
@@ -1562,11 +1616,16 @@ fn appimage_update_roots() -> Vec<PathBuf> {
     roots
 }
 
-/// The pid from a `.tauri-appimage-update-<pid>-<sequence>` name, or None for
-/// any other shape.
 #[cfg(unix)]
-fn appimage_update_dir_pid(name: &str) -> Option<u32> {
-    let rest = name.strip_prefix(".tauri-appimage-update-")?;
+const APPIMAGE_UPDATE_PREFIX: &str = ".tauri-appimage-update-";
+#[cfg(unix)]
+const APPIMAGE_STAGE_PREFIX: &str = ".tauri-appimage-stage-";
+
+/// The pid from a `<prefix><pid>-<sequence>` name, or None for any other
+/// shape.
+#[cfg(unix)]
+fn appimage_name_pid(prefix: &str, name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(prefix)?;
     let (pid, sequence) = rest.split_once('-')?;
     let digits = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
     if digits(pid) && digits(sequence) {

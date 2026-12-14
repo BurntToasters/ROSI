@@ -16,11 +16,19 @@ import {
 } from '../presets';
 import { formatBytes, formatRelativeTime } from '../progress';
 import { refs } from '../refs';
-import { flushBeforeRestart, persistSettings, settingsStore } from '../settings-store';
+import {
+  flushBeforeRestart,
+  capturePrivacyActionToken,
+  persistSettings,
+  settingsStore,
+} from '../settings-store';
 import { applyDownloadProfile, bindExternalLink, updateUIFromSettings } from '../settings-view';
 import { applyFlatUi, applyTheme, updateBackgroundAnimation } from '../theme';
 import { notifyUpdateChannelChanged } from '../updater-ui';
-import { invalidatePreviewCookieContext } from '../preview-controller';
+import {
+  invalidatePreviewCookieContext,
+  reschedulePreviewAfterConfirmedCookieContext,
+} from '../preview-controller';
 import { showToast, updateConsoleVisibility } from '../ui-helpers';
 import { api } from '../../api';
 
@@ -43,12 +51,6 @@ function buildEffectiveOptionsReadiness(): EffectiveOptionsReadiness {
   if (settingsStore.settingsSavedRevision !== settingsStore.settingsRevision) {
     return { state: 'settings-unsaved' };
   }
-  // "Ask every time" defers the folder to each download, so the preview waits for
-  // it. Otherwise an empty folder is not a blocker: download_options::resolve_output_path
-  // falls back to the downloads directory, so the request omits outputPath below.
-  if (settings.askDownloadLocation) return { state: 'destination' };
-  const outputPath = settings.downloadFolder?.trim() ?? '';
-
   const formatSelections = readAdvancedFormatSelections(url);
   if (
     currentRequestRequiresFormatSelection() &&
@@ -63,6 +65,9 @@ function buildEffectiveOptionsReadiness(): EffectiveOptionsReadiness {
   const playlistVisible = isPlaylistScopeVisible();
   if (playlistVisible && !playlist) return { state: 'playlist' };
 
+  // Download validates formats and playlist scope before it opens the folder picker.
+  if (settings.askDownloadLocation) return { state: 'destination' };
+  const outputPath = settings.downloadFolder?.trim() ?? '';
   const request = {
     url,
     ...(outputPath ? { outputPath } : {}),
@@ -403,8 +408,21 @@ function bindBrowserSectionControls() {
       ? `browser:${settingsStore.settings.browserChoice?.trim().toLowerCase() ?? ''}`
       : 'default';
   const persistCookieContextChange = (previous: string) => {
-    void persistSettings().then(() => {
-      if (previous !== effectiveCookieContext()) invalidatePreviewCookieContext();
+    // A refusal during this save must suppress the reschedule even when the
+    // save resolves after an overlapping edit has already been refused.
+    const privacyToken = capturePrivacyActionToken();
+    // Drop metadata and in-flight lookups for the old context now. The new
+    // context is not usable until the save confirms it, so do not auto-preview
+    // yet: a refused save must not fall back to the stored cookies.
+    const contextChanged = previous !== effectiveCookieContext();
+    if (contextChanged) invalidatePreviewCookieContext({ reschedule: false });
+    void persistSettings({ immediate: true }).then((saved) => {
+      if (!saved) return;
+      // A later toggle owns its own save and invalidation; only schedule here
+      // when this confirmed context is still the on-screen one.
+      if (previous !== effectiveCookieContext()) {
+        reschedulePreviewAfterConfirmedCookieContext(privacyToken);
+      }
     });
   };
   if (hookBrowserToggle)
@@ -492,8 +510,22 @@ function bindApplicationSectionControls() {
   if (upstreamProxyInput) {
     // Commit on change only: a save per keystroke would validate partial proxy URLs.
     upstreamProxyInput.addEventListener('change', (e) => {
-      settingsStore.settings.upstreamProxy = (e.target as HTMLInputElement).value;
-      void persistSettings();
+      // The reschedule below belongs to this edit: a refusal that lands while
+      // the save waits must suppress its automatic preview.
+      const privacyToken = capturePrivacyActionToken();
+      const previousProxy = settingsStore.settings.upstreamProxy;
+      const nextProxy = (e.target as HTMLInputElement).value;
+      settingsStore.settings.upstreamProxy = nextProxy;
+      // A lookup that started under the old proxy is stale immediately, even
+      // before the save answers. Do not auto-preview from the stored proxy.
+      if (previousProxy !== nextProxy) invalidatePreviewCookieContext({ reschedule: false });
+      void persistSettings({ immediate: true }).then((saved) => {
+        if (!saved) return;
+        // A newer edit owns the next invalidation and reschedule.
+        if (settingsStore.settings.upstreamProxy === nextProxy) {
+          reschedulePreviewAfterConfirmedCookieContext(privacyToken);
+        }
+      });
     });
   }
 

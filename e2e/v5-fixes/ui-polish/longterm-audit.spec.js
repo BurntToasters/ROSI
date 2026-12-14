@@ -414,6 +414,8 @@ async function readActivityRow(id) {
       title: row.querySelector(".history-filename")?.textContent?.trim() ?? "",
       subtitle: row.querySelector(".history-time")?.textContent?.trim() ?? "",
       error: row.querySelector(".history-error")?.textContent?.trim() ?? "",
+      errorDetail:
+        row.querySelector(".history-error-detail")?.textContent?.trim() ?? "",
     });
   }, String(id));
 }
@@ -1145,9 +1147,15 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
             (value) => value !== null && value.error.length > 0,
             "the Activity row shows no error text",
           );
+          // Beta.4: the row leads with a plain summary and keeps the raw text below.
+          assert.match(
+            row.error,
+            /\(HTTP 404\)/,
+            `Activity row error lacks the plain summary: ${JSON.stringify(row.error)}`,
+          );
           assert.ok(
-            row.error.includes("HTTP Error 404"),
-            `Activity row error lacks the reason: ${JSON.stringify(row.error)}`,
+            row.errorDetail.includes("HTTP Error 404"),
+            `Activity row detail lacks the reason: ${JSON.stringify(row.errorDetail)}`,
           );
           await screenshot("longterm-audit-u5-failed-reason");
           return { id: entry.id, error, row };

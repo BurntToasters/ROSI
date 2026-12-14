@@ -21,6 +21,7 @@ use crate::validation::{
 use serde_json::{Map, Value};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -46,6 +47,11 @@ pub(crate) struct QueueState {
     /// Set while `stop()` waits for the runner to exit, so a start cannot
     /// replace that runner and leave `stop()` waiting on the new one.
     pub(crate) stopping: bool,
+    /// A startup read failed with an I/O error, not because the file was
+    /// missing or damaged. While this is set, mutations are refused and saves
+    /// are paused so the unread file is never replaced; a successful retry
+    /// reconciles its items before any change.
+    pub(crate) load_unavailable: Option<String>,
 }
 
 const MAX_QUEUE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -150,62 +156,67 @@ fn persist_queue_files(
         |value| crate::fs_util::ensure_schema_not_newer(value, "Download queue"),
     )
     .map_err(|error| format!("Queue file {} was not replaced: {error}", primary.display()))?;
-    // An unchanged snapshot keeps the existing backup. Rotating it would copy the
-    // primary over the previous generation. A missing or damaged backup is rebuilt.
-    let unchanged = crate::fs_util::read_bounded_bytes(primary, MAX_QUEUE_FILE_BYTES as u64)
-        .ok()
-        .flatten()
-        .is_some_and(|raw| raw == encoded);
-    if unchanged {
-        let backup_is_good = crate::fs_util::read_bounded(backup, MAX_QUEUE_FILE_BYTES as u64)
-            .ok()
-            .flatten()
-            .is_some_and(|raw| parses_as_list(&raw));
-        if backup_is_good {
+    let prior = crate::fs_util::read_bounded_bytes(primary, MAX_QUEUE_FILE_BYTES as u64)?;
+    let unchanged = prior.as_deref() == Some(encoded.as_slice());
+    if !unchanged {
+        crate::fs_util::atomic_write(primary, &encoded).map_err(|error| {
+            format!(
+                "Could not atomically write queue file {}: {error}",
+                primary.display()
+            )
+        })?;
+    }
+    // Commit the primary even when the backup is blocked. Refuse to replace a
+    // backup whose schema cannot be inspected within the read limit.
+    let backup_json = crate::fs_util::read_bounded_bytes(backup, MAX_QUEUE_FILE_BYTES as u64)
+        .map_err(|error| format!("Could not read queue backup {}: {error}", backup.display()))?
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+    let previous_good = prior.as_deref().filter(|bytes| parses_as_list(bytes));
+    if let Some(value) = backup_json {
+        if crate::fs_util::schema_version_is_newer(&value) {
+            notify_newer_backup_kept();
             return Ok(());
         }
-        return write_backup(backup, &encoded);
+        // Keep the last good generation if nothing changed, or if this save
+        // recovered a missing or damaged primary.
+        if (unchanged || previous_good.is_none()) && crate::fs_util::is_list_file(&value) {
+            return Ok(());
+        }
     }
-    // The previous good generation is read before the primary is replaced.
-    let previous = previous_generation(primary, backup);
-    crate::fs_util::atomic_write(primary, &encoded).map_err(|error| {
-        format!(
-            "Could not atomically write queue file {}: {error}",
-            primary.display()
-        )
-    })?;
-    write_backup(backup, previous.as_deref().unwrap_or(&encoded))
+    write_backup(backup, previous_good.unwrap_or(&encoded))
 }
 
-fn parses_as_list(raw: &str) -> bool {
-    serde_json::from_str::<Value>(raw)
+fn parses_as_list(raw: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(raw)
         .ok()
         .and_then(crate::fs_util::list_items)
         .is_some()
 }
 
-/// The newest good bytes on disk before this flush: the primary when it
-/// parses, else the existing backup when it parses. A blocked or unreadable
-/// backup is not a good generation.
-fn previous_generation(primary: &Path, backup: &Path) -> Option<Vec<u8>> {
-    // The guard already refused unreadable or oversized files. Undecodable
-    // bytes in the primary are damaged and get replaced, so they are not a
-    // good generation here either.
-    let good_primary = crate::fs_util::read_bounded(primary, MAX_QUEUE_FILE_BYTES as u64)
-        .ok()
-        .flatten()
-        .filter(|raw| parses_as_list(raw));
-    let good_backup = crate::fs_util::read_bounded(backup, MAX_QUEUE_FILE_BYTES as u64)
-        .ok()
-        .flatten()
-        .filter(|raw| parses_as_list(raw));
-    good_primary.or(good_backup).map(String::into_bytes)
+/// One warning per launch. The primary save succeeded, so this says so instead
+/// of reusing the refused-write wording that says changes were not kept.
+fn notify_newer_backup_kept() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static NOTIFIED: AtomicBool = AtomicBool::new(false);
+    if NOTIFIED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    crate::logging::warn(
+        "Kept the download queue backup written by a newer ROSI version; the current queue was saved to download-queue.json.",
+    );
+    crate::notices::show(
+        "Newer Queue Backup Kept",
+        "The download queue backup (download-queue.backup.json) was saved by a newer version of ROSI. This version kept that backup unchanged. The current queue is saved to download-queue.json. Reopen the newer ROSI version to work with its backup.",
+        crate::notices::NoticeKind::Warning,
+        false,
+    );
 }
 
 /// A flush that changes the queue writes the backup, and a failed backup write
 /// fails the flush. An unchanged flush writes it only when it is not good.
 /// The backup holds the previous good generation, or the latest snapshot when
-/// no good generation exists yet.
+/// no good generation exists yet. A newer-schema, unreadable, or oversized
+/// backup never reaches here; it is left as it was.
 fn write_backup(backup: &Path, contents: &[u8]) -> Result<(), String> {
     crate::fs_util::atomic_write(backup, contents).map_err(|error| {
         format!(
@@ -309,11 +320,46 @@ fn normalize_item(value: &Value, used_ids: &mut HashSet<String>) -> Option<Queue
     Some(item)
 }
 
-fn read_queue(path: &std::path::Path) -> Option<Vec<QueueItem>> {
-    let list = crate::fs_util::list_items(crate::fs_util::read_json(
-        path,
-        MAX_QUEUE_FILE_BYTES as u64,
-    )?)?;
+/// How a queue file read ended. A missing file and damaged bytes are handled
+/// by the existing fallback and recovery paths; an I/O error is a distinct
+/// unavailable state that must not be treated as an absent file.
+enum QueueRead {
+    Loaded(Vec<QueueItem>),
+    MissingOrDamaged,
+    Unavailable(String),
+}
+
+fn read_queue_file(path: &Path) -> QueueRead {
+    let bytes = match crate::fs_util::read_bounded_bytes(path, MAX_QUEUE_FILE_BYTES as u64) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return QueueRead::MissingOrDamaged,
+        Err(error) => {
+            crate::logging::warn(&format!("Could not read {}: {error}", path.display()));
+            return QueueRead::Unavailable(error);
+        }
+    };
+    // Invalid UTF-8 is damaged bytes, not an unavailable file: the normal save
+    // guard copies it to a recovery file before replacing it.
+    let raw = match String::from_utf8(bytes) {
+        Ok(raw) => raw,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Could not read {}: it is not valid UTF-8: {error}",
+                path.display()
+            ));
+            return QueueRead::MissingOrDamaged;
+        }
+    };
+    let value = match serde_json::from_str::<Value>(&raw) {
+        Ok(value) => value,
+        Err(error) => {
+            crate::logging::warn(&format!("Could not parse {}: {error}", path.display()));
+            return QueueRead::MissingOrDamaged;
+        }
+    };
+    let Some(list) = crate::fs_util::list_items(value) else {
+        return QueueRead::MissingOrDamaged;
+    };
     let mut used_ids = HashSet::new();
     let mut nonterminal = HashSet::new();
     let mut items = Vec::new();
@@ -347,20 +393,133 @@ fn read_queue(path: &std::path::Path) -> Option<Vec<QueueItem>> {
             )),
         }
     }
-    Some(items)
+    QueueRead::Loaded(items)
+}
+
+#[cfg(test)]
+fn read_queue(path: &Path) -> Option<Vec<QueueItem>> {
+    match read_queue_file(path) {
+        QueueRead::Loaded(items) => Some(items),
+        QueueRead::MissingOrDamaged | QueueRead::Unavailable(_) => None,
+    }
+}
+
+/// The queue loaded at startup and, when set, why an I/O error prevented a
+/// complete read. A missing or damaged file does not by itself set it.
+pub(crate) struct QueueLoad {
+    pub(crate) items: Vec<QueueItem>,
+    pub(crate) unavailable: Option<String>,
+}
+
+fn read_persisted_files() -> QueueLoad {
+    let mut unavailable = None;
+    match read_queue_file(&queue_path()) {
+        QueueRead::Loaded(items) => {
+            return QueueLoad {
+                items,
+                unavailable: None,
+            }
+        }
+        QueueRead::Unavailable(error) => {
+            unavailable = Some(format!("download-queue.json: {error}"));
+        }
+        QueueRead::MissingOrDamaged => {}
+    }
+    match read_queue_file(&backup_path()) {
+        QueueRead::Loaded(items) => {
+            crate::logging::warn(
+                "Primary queue file could not be read. Restoring queue from backup.",
+            );
+            QueueLoad { items, unavailable }
+        }
+        QueueRead::Unavailable(error) => {
+            if unavailable.is_none() {
+                unavailable = Some(format!("download-queue.backup.json: {error}"));
+            }
+            QueueLoad {
+                items: Vec::new(),
+                unavailable,
+            }
+        }
+        QueueRead::MissingOrDamaged => QueueLoad {
+            items: Vec::new(),
+            unavailable,
+        },
+    }
 }
 
 /// Read the persisted queue. Called once, by the first caller that starts the
 /// coordinator, so the coordinator thread itself never reads disk.
-pub(crate) fn load_persisted() -> Vec<QueueItem> {
-    if let Some(items) = read_queue(&queue_path()) {
-        return items;
+pub(crate) fn load_persisted() -> QueueLoad {
+    read_persisted_files()
+}
+
+fn notify_load_unavailable_once(reason: &str) {
+    static NOTIFIED: AtomicBool = AtomicBool::new(false);
+    if NOTIFIED.swap(true, Ordering::Relaxed) {
+        return;
     }
-    if let Some(items) = read_queue(&backup_path()) {
-        crate::logging::warn("Primary queue file could not be read. Restoring queue from backup.");
-        return items;
+    let message = format!(
+        "ROSI could not read the download queue ({reason}). Queue changes are paused so the existing file is not replaced. Make the file readable and try again, or restart ROSI."
+    );
+    crate::logging::warn(&message);
+    crate::notices::show(
+        "Download Queue Unavailable",
+        &message,
+        crate::notices::NoticeKind::Warning,
+        false,
+    );
+}
+
+/// What the caller may do after the writability check. A reconciled queue is
+/// the file the fallback hid, so only an append is safe without the user
+/// seeing it first.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QueueAccess {
+    Ready,
+    Reconciled,
+}
+
+/// Re-read the queue files after a failed startup read, on the caller's thread
+/// (the coordinator never reads disk). `Ok` means the coordinator owns the
+/// file's items and may apply and save the requested change.
+fn ensure_queue_writable() -> Result<QueueAccess, IpcError> {
+    let startup_reason = match coordinator::load_status() {
+        Ok(None) => return Ok(QueueAccess::Ready),
+        Ok(Some(reason)) => reason,
+        Err(error) => return Err(IpcError::new(crate::ipc::NOT_AVAILABLE, error)),
+    };
+    let load = read_persisted_files();
+    if let Some(current) = load.unavailable {
+        notify_load_unavailable_once(&current);
+        return Err(IpcError::new(
+            crate::ipc::NOT_AVAILABLE,
+            format!(
+                "The download queue could not be read ({current}). Queue changes are paused and the existing file is unchanged. Make the file readable and try again, or restart ROSI."
+            ),
+        ));
     }
-    Vec::new()
+    if coordinator::reconcile_loaded(load.items) {
+        crate::logging::warn(&format!(
+            "The download queue became readable after the startup read failed ({startup_reason}); reconciled it before applying changes."
+        ));
+    }
+    // Even when another caller won the reconcile, this caller's view was the
+    // fallback, so destructive commands must not act on the replacement yet.
+    Ok(QueueAccess::Reconciled)
+}
+
+/// Addition only appends to the reconciled items, so it may be transparent.
+/// Clear, remove, retry, reorder, start and cancel would act on a queue the
+/// user has not seen; refuse once so the published update can be reviewed.
+fn require_seen_queue(access: QueueAccess) -> Result<(), IpcError> {
+    match access {
+        QueueAccess::Ready => Ok(()),
+        QueueAccess::Reconciled => Err(IpcError::new(
+            crate::ipc::NOT_AVAILABLE,
+            "The download queue changed because its save file became readable again. Review the updated queue and try again.",
+        )),
+    }
 }
 
 /// Commands for the single queue writer. `Debounced` asks for a write after
@@ -410,6 +569,28 @@ fn writer_loop(receiver: std::sync::mpsc::Receiver<WriteRequest>) {
                 flushes.push(ack);
             }
         }
+        // Check after gathering this batch. A request that arrives after a
+        // reconcile must get its own check, so this batch's fallback decision
+        // can never acknowledge a newer accepted change as Ok(0). A missing
+        // coordinator is a failed check, never permission to write.
+        match coordinator::load_status() {
+            Err(error) => {
+                for ack in flushes {
+                    let _ = ack.send(Err(error.clone()));
+                }
+                continue;
+            }
+            Ok(Some(_)) => {
+                crate::logging::warn(
+                    "Skipped the queue save: the startup queue file is still unreadable and unchanged.",
+                );
+                for ack in flushes {
+                    let _ = ack.send(Ok(0));
+                }
+                continue;
+            }
+            Ok(None) => {}
+        }
         if flushes.is_empty() {
             let Some((revision, snapshot)) = coordinator::request(|reply| {
                 Command::Queue(QueueCommand::Snapshot { bump: false, reply })
@@ -447,7 +628,11 @@ pub(crate) fn schedule_persist() {
 
 /// Durably write the latest queue. A queue file owned by a newer ROSI version
 /// is never rewritten; it is already the preserved state, so its refusal does
-/// not block closing, restarting, or installing an update.
+/// not block closing, restarting, or installing an update. A newer backup is
+/// kept byte-for-byte while the current primary is still saved; an unreadable
+/// or oversized backup fails the flush without being replaced. While the
+/// startup read is unavailable and unreconciled the writer acknowledges
+/// without touching a file, so an untouched close is not trapped.
 pub fn flush() -> Result<(), String> {
     let (ack, acknowledged) = std::sync::mpsc::sync_channel(1);
     let result = match writer().send(WriteRequest::Flush(ack)) {
@@ -492,7 +677,10 @@ fn build_request(
     crate::download_options::resolve_queue_request(settings, url, overrides)
 }
 
-fn resolve_request(item: &QueueItem) -> DownloadRequestOptions {
+/// The stored snapshot, or a settings-derived request when the row has none.
+/// `settings` is `None` only for a cancel while settings are unreadable; that
+/// record never starts a request, so the documented defaults may fill it.
+fn resolve_request(item: &QueueItem, settings: Option<&Settings>) -> DownloadRequestOptions {
     let stored = item
         .request
         .as_ref()
@@ -502,8 +690,10 @@ fn resolve_request(item: &QueueItem) -> DownloadRequestOptions {
     {
         return request;
     }
-    let settings = crate::settings::load();
-    match build_request(&item.url, &settings, None) {
+    let Some(settings) = settings else {
+        return crate::download_options::request_from_settings(&item.url, &crate::settings::load());
+    };
+    match build_request(&item.url, settings, None) {
         Ok(request) => request,
         Err(_) => {
             // Settings-derived values can sit outside the strict path
@@ -513,7 +703,7 @@ fn resolve_request(item: &QueueItem) -> DownloadRequestOptions {
                 "Running queued {} from unvalidated settings-derived options.",
                 redact_url_for_diagnostics(&item.url)
             ));
-            crate::download_options::request_from_settings(&item.url, &settings)
+            crate::download_options::request_from_settings(&item.url, settings)
         }
     }
 }
@@ -716,9 +906,26 @@ pub(crate) fn run_queue() {
             });
             return;
         }
-        let request = resolve_request(&item);
-        let resolved =
-            crate::download_options::resolve_validated(&crate::settings::load(), request);
+        // A failed settings read must not run this item with defaults. Put it
+        // back to pending and end the run instead of stranding it as
+        // downloading; a later start can retry once settings are readable.
+        let settings = match crate::settings::load_for_network() {
+            Ok(settings) => settings,
+            Err(error) => {
+                crate::logging::error(&format!(
+                    "Queue run paused before the next item: settings could not be read: {error}"
+                ));
+                let _ = coordinator::request(|reply| {
+                    Command::Queue(QueueCommand::PauseRun {
+                        item_id: item.id.clone(),
+                        reply,
+                    })
+                });
+                return;
+            }
+        };
+        let request = resolve_request(&item, Some(&settings));
+        let resolved = crate::download_options::resolve_validated(&settings, request);
         let request = resolved.request.clone();
         let Some(progress) = coordinator::request(|reply| {
             Command::Queue(QueueCommand::Prepare {
@@ -1331,7 +1538,20 @@ fn add_to_queue_blocking(
         Value::Object(map) => Some(map),
         _ => return ipc::err(VALIDATION_ERROR, "Queue request options must be an object."),
     };
-    let settings = crate::settings::load();
+    if let Err(error) = ensure_queue_writable() {
+        return ipc::from_error(error);
+    }
+    // The row's request snapshot comes from these settings. Defaults here
+    // would make a later run use a proxy or destination the user never saved.
+    let settings = match crate::settings::load_for_network() {
+        Ok(settings) => settings,
+        Err(error) => {
+            crate::logging::error(&format!(
+                "Refused to queue a download because settings could not be read: {error}"
+            ));
+            return ipc::err(crate::ipc::INTERNAL_ERROR, error);
+        }
+    };
     let nonterminal = nonterminal_urls();
     let mut batch = HashSet::new();
     let mut pending = Vec::new();
@@ -1406,7 +1626,12 @@ fn typed_queue_item_id(id: FalliblePayload<String>) -> Result<String, IpcError> 
 #[tauri::command]
 pub async fn remove_from_queue(id: FalliblePayload<String>) -> IpcResult<()> {
     run_blocking(move || match typed_queue_item_id(id) {
-        Ok(id) => coordinator::remove_item(id),
+        Ok(id) => {
+            if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
+                return ipc::from_error(error);
+            }
+            coordinator::remove_item(id)
+        }
         Err(error) => ipc::from_error(error),
     })
     .await
@@ -1415,7 +1640,12 @@ pub async fn remove_from_queue(id: FalliblePayload<String>) -> IpcResult<()> {
 #[tauri::command]
 pub async fn retry_queue_item(id: FalliblePayload<String>) -> IpcResult<()> {
     run_blocking(move || match typed_queue_item_id(id) {
-        Ok(id) => coordinator::retry_item(id),
+        Ok(id) => {
+            if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
+                return ipc::from_error(error);
+            }
+            coordinator::retry_item(id)
+        }
         Err(error) => ipc::from_error(error),
     })
     .await
@@ -1426,7 +1656,12 @@ pub async fn reorder_queue_item(
     request: FalliblePayload<JsonObject<QueueReorderInput>>,
 ) -> IpcResult<()> {
     run_blocking(move || match validate_queue_reorder(request) {
-        Ok((id, up)) => coordinator::reorder_item(id, up),
+        Ok((id, up)) => {
+            if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
+                return ipc::from_error(error);
+            }
+            coordinator::reorder_item(id, up)
+        }
         Err(error) => ipc::from_error(error),
     })
     .await
@@ -1440,6 +1675,9 @@ pub async fn clear_queue() -> IpcResult<()> {
 }
 
 fn clear_queue_blocking() -> IpcResult<()> {
+    if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
+        return ipc::from_error(error);
+    }
     let Some(ticket) =
         coordinator::request(|reply| Command::Queue(QueueCommand::ClearBegin { reply }))
     else {
@@ -1466,12 +1704,17 @@ fn clear_queue_blocking() -> IpcResult<()> {
 /// stay, so this never interrupts a run.
 #[tauri::command]
 pub async fn clear_finished_queue() -> IpcResult<RemovedCount> {
-    run_blocking(|| match coordinator::clear_finished_items() {
-        Some(removed) => ipc::ok(RemovedCount { removed }),
-        None => ipc::err(
-            crate::ipc::INTERNAL_ERROR,
-            "Queue coordinator is not running.",
-        ),
+    run_blocking(|| {
+        if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
+            return ipc::from_error(error);
+        }
+        match coordinator::clear_finished_items() {
+            Some(removed) => ipc::ok(RemovedCount { removed }),
+            None => ipc::err(
+                crate::ipc::INTERNAL_ERROR,
+                "Queue coordinator is not running.",
+            ),
+        }
     })
     .await
 }
@@ -1495,7 +1738,19 @@ pub async fn get_queue() -> Vec<QueueItem> {
 
 #[tauri::command]
 pub async fn start_queue() -> IpcResult<Started> {
-    run_blocking(coordinator::start).await
+    run_blocking(start_queue_blocking).await
+}
+
+fn start_queue_blocking() -> IpcResult<Started> {
+    if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
+        return ipc::from_error(error);
+    }
+    // The runner reads settings for each item. Refuse to start with an
+    // unreadable file instead of pausing after the queue already started.
+    if let Err(error) = crate::settings::load_for_network() {
+        return ipc::err(crate::ipc::INTERNAL_ERROR, error);
+    }
+    coordinator::start()
 }
 
 #[derive(serde::Serialize)]
@@ -1513,6 +1768,10 @@ pub async fn cancel_queue() -> IpcResult<()> {
 }
 
 fn cancel_queue_blocking() -> IpcResult<()> {
+    if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
+        return ipc::from_error(error);
+    }
+    let settings = crate::settings::load_for_network();
     let Some(RunTicket {
         epoch,
         active_item,
@@ -1544,7 +1803,7 @@ fn cancel_queue_blocking() -> IpcResult<()> {
         .iter()
         .filter(|item| item.status == QueueStatus::Pending)
         .map(|item| {
-            let request = resolve_request(item);
+            let request = resolve_request(item, settings.as_ref().ok());
             (
                 item.id.clone(),
                 synthetic_completion(

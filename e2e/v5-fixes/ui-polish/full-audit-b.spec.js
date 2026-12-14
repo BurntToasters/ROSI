@@ -150,6 +150,29 @@ async function setAskEveryTime(value) {
   return current;
 }
 
+// The profile buttons that set downloadMode. Only Custom enables the format
+// pickers, which the fragment-normalization check needs.
+const PROFILE_BUTTONS = {
+  compatible: "profileCompatibleBtn",
+  "best-video": "profileBestVideoBtn",
+  audio: "profileAudioBtn",
+  custom: "profileCustomBtn",
+};
+
+async function setDownloadProfile(profile) {
+  const button = PROFILE_BUTTONS[profile];
+  if (!button) throw new Error(`no profile button for ${profile}`);
+  await browser.execute((id) => document.getElementById(id).click(), button);
+  await browser.waitUntil(
+    async () => (await readSettings()).downloadMode === profile,
+    {
+      timeout: 10_000,
+      interval: 150,
+      timeoutMsg: `downloadMode did not become ${profile}`,
+    },
+  );
+}
+
 // Reload the page and wait until its controls and bridge are installed.
 async function reloadApp() {
   await reloadRenderer();
@@ -486,6 +509,79 @@ describe("ROSI full audit B renderer fixes", () => {
           false,
         );
         return { overrides: overridesOf(run.calls[0]) };
+      }));
+
+    it("keeps the main URL's range and formats when the queue link differs only by fragment", async () =>
+      scenario("main-url-fragment-keeps-range-and-formats", [32], async () => {
+        const originalMode = (await readSettings()).downloadMode;
+        // The backend queue URL drops the fragment, so extraction returns this
+        // value while the main URL below still carries `#t=5`.
+        const mainUrl = `${MEDIA}/clip-one.mp4?audit-b=main-fragment#t=5`;
+        try {
+          await setDownloadProfile("custom");
+          await setUrlField(mainUrl);
+          await browser.pause(AUTO_PREVIEW_SETTLE_MS);
+          await applyPlaylistScope({ start: 2, end: 4 });
+          await restoreBridge();
+          // Seed format picker state through the real fetchFormats path.
+          await stubBridge("getFormats", {
+            ok: true,
+            data: {
+              formats: [
+                {
+                  formatId: "audit-video",
+                  streamKind: "video",
+                  displayLabel: "ID: audit-video",
+                },
+              ],
+            },
+          });
+          await browser.execute(() =>
+            document.getElementById("fetchFormatsBtn").click(),
+          );
+          await waitFor(
+            () =>
+              !document
+                .getElementById("fetchFormatsBtn")
+                .classList.contains("loading"),
+            "the format lookup did not finish",
+            10_000,
+          );
+          const videoFormat = await browser.execute(() => {
+            const select = document.getElementById("videoFormat");
+            const option = [...select.options].find((entry) => entry.value);
+            if (!option) throw new Error("no video format was listed");
+            select.value = option.value;
+            select.dispatchEvent(new Event("change", { bubbles: true }));
+            return option.value;
+          });
+
+          // runQueueAdd restores the bridge, stubs addToQueue, and adds the
+          // queue text through the visible Add control.
+          const run = await runQueueAdd({
+            mainUrl,
+            queueText: mainUrl,
+            scope: { start: 2, end: 4 },
+          });
+          assert.equal(run.calls.length, 1, `status was "${run.status}"`);
+          const overrides = overridesOf(run.calls[0]);
+          assert.deepEqual(
+            overrides.playlist,
+            { mode: "range", start: 2, end: 4 },
+            "the fragment-normalized main URL lost its playlist range",
+          );
+          assert.equal(
+            overrides.videoFormat,
+            videoFormat,
+            "the fragment-normalized main URL lost its format selection",
+          );
+          return { videoFormat, overrides };
+        } finally {
+          await restoreBridge();
+          await applyPlaylistScope(null);
+          await setUrlField("");
+          await setDownloadProfile(originalMode);
+        }
       }));
   });
 

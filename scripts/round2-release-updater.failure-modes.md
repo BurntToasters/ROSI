@@ -1,8 +1,10 @@
 # Round 2 updater and release failure inventory
 
 Written before production changes. `round2-release-updater.test.mjs` covers the
-release-gate and bundled-notice cases; `round2_*` Rust tests exercise the
-vendored updater install entry point and platform-safe cleanup ordering.
+release-gate and bundled-notice cases; `release-promotion-pr.test.mjs` covers
+the promotion scope and beta-feed publication ordering; `round2_*` Rust tests
+exercise the vendored updater install entry point and platform-safe cleanup
+ordering.
 
 ## Updater install lifecycle
 
@@ -152,3 +154,43 @@ vendored updater install entry point and platform-safe cleanup ordering.
 42. Flatpak metadata advertises browser-cookie extraction even though the
     Flatpak build disables that behavior. Its AppStream description must state
     the Flatpak-specific limitation.
+
+## Draft beta feed publication ordering
+
+43. A platform signs and uploads a beta draft. No `latest-*-beta-*.json` asset
+    on the latest stable release may change while the beta tag is a draft; the
+    draft's download URLs do not exist until publication.
+44. An upload path, including a rerun against an already-published beta, copies
+    beta manifests onto `/releases/latest`. Only the dedicated post-publication
+    sync may mutate that feed.
+45. `release:publish` syncs beta manifests before the publish PATCH succeeds or
+    before the published tag is verified to resolve to the release commit.
+    Sync only after both checks pass.
+46. The sync command finds the beta release still in draft, missing a published
+    timestamp, or fetched under a tag other than `package.json`'s version. Fail
+    closed before mutating the latest stable release.
+47. A published beta manifest is malformed, incomplete, references a missing
+    release asset, points outside the beta tag, or carries a signature that does
+    not match the referenced artifact. Fail before touching the stable feed.
+48. The beta feed sync is removed entirely from the publish path, leaving a
+    published beta undiscoverable. Keep the explicit publish-time and recovery
+    commands, but require verified publication.
+
+## Main promotion candidate scope
+
+49. A pull request to `main` uses a head branch that merely starts with `next-`
+    or whose `next-X.Y.Z` suffix differs from the beta version in its
+    `package.json`. Reject it; the only allowed branch is derived from that
+    beta version.
+50. The promotion head is already stable, malformed, or missing the beta
+    suffix. Reject it; stable metadata is a separate `release/X.Y.Z` PR.
+51. The promotion head comes from a fork, a deleted repository, or any
+    repository other than the intended canonical repository. Reject it even
+    when the branch name and version look correct.
+52. The promotion check replaces, widens, or skips the existing stable-metadata
+    `release/*` scope check. Keep both checks mutually exclusive.
+53. Promotion CI creates, moves, or deletes a release tag, or otherwise performs
+    a release action. Tags stay manual and immutable; draft verification and
+    publication retain their existing peeled-tag commit checks.
+54. A standalone Cargo audit of the vendored updater lockfile is missing while
+    the application lockfile is audited. Run both audits in the security job.

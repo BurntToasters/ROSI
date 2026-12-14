@@ -158,7 +158,7 @@ verify(
 // because the gate's renderer check count (scripts/e2e/runners/renderer-dom-checks.js)
 // is fixed at the 15 checks above. A failed guard makes run.cjs exit nonzero.
 // E-H7: a manual check during an update download is refused at once, with no
-// loading state and no modal (the 30 s timeout modal never gets a chance to open).
+// loading state and no modal (the manual-check timeout never gets a chance to open).
 guards.push({
   name: "updater-busy-refusal-immediate",
   status:
@@ -180,6 +180,58 @@ guards.push({
       ? "passed"
       : "failed",
   details: updater.backgroundKeepsManualCheck,
+});
+// E-H7/U4: an older command reply cannot settle a newer manual check.
+guards.push({
+  name: "updater-old-reply-cannot-settle-new-check",
+  status:
+    updater.oldReplyFenced.buttonLoadingAfterOldReply === true &&
+    updater.oldReplyFenced.toastShown === false
+      ? "passed"
+      : "failed",
+  details: updater.oldReplyFenced,
+});
+// M1: a successful restart flush must not install an identity that a manual
+// check retired while the flush was pending. Native reuses the downloaded
+// candidate id, so a reissued `downloaded` event restores the same id; the
+// ready prompt's identity, not the id alone, must fence the retired action.
+guards.push({
+  name: "updater-restart-revalidates-after-flush",
+  status:
+    updater.restartAfterRetiredCheck.installCallsAdded === 0 &&
+    updater.restartAfterRetiredCheck.buttonLoading === false &&
+    updater.restartAfterReissuedCandidate.reissuedPromptShown === true &&
+    updater.restartAfterReissuedCandidate.installCallsAdded === 0 &&
+    updater.restartAfterReissuedCandidate.modalActiveAfterRelease === false
+      ? "passed"
+      : "failed",
+  details: {
+    retired: updater.restartAfterRetiredCheck,
+    reissued: updater.restartAfterReissuedCandidate,
+  },
+});
+// M1: the busy outcome that settles a download-superseded manual check must
+// not close the download banner or replace it with an error prompt.
+guards.push({
+  name: "updater-download-supersede-keeps-banner",
+  status:
+    updater.downloadSupersede.buttonLoading === false &&
+    updater.downloadSupersede.bannerActive === true &&
+    updater.downloadSupersede.modalActive === false
+      ? "passed"
+      : "failed",
+  details: updater.downloadSupersede,
+});
+// M1: the busy outcome that settles an install-superseded manual check must not
+// open an error prompt or leave the Check button loading.
+guards.push({
+  name: "updater-install-supersede-keeps-install-ui",
+  status:
+    updater.installSupersede.buttonLoading === false &&
+    updater.installSupersede.modalActive === false
+      ? "passed"
+      : "failed",
+  details: updater.installSupersede,
 });
 
 // Changing the URL cancels A's lookup (cancelVideoInfo) and previews B without

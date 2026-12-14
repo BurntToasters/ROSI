@@ -534,7 +534,7 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
   it("names a blocking format choice next to Download and does not start", async () =>
     scenario("formats-blocker-next-to-download", async () => {
       await setFolderSettings({
-        askDownloadLocation: false,
+        askDownloadLocation: true,
         downloadFolder: "",
       });
       await clickById("profileCustomBtn");
@@ -559,6 +559,7 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
       assert.equal(hint.tone, "blocked");
       assert.match(hint.text, /Check available formats/);
 
+      await setPicker("cancel");
       await stubDownloadVideo();
       try {
         await clickById("downloadBtn");
@@ -577,11 +578,69 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
           0,
           "a blocked download reached the bridge",
         );
+        assert.equal(
+          await pickerCalls(),
+          0,
+          "format blocker opened the picker",
+        );
       } finally {
+        await restorePicker();
         await restoreDownloadVideo();
       }
       await clickById("profileCompatibleBtn");
       return { blocker: "formats", tone: hint.tone };
+    }));
+
+  it("names an invalid playlist range before offering a folder picker", async () =>
+    scenario("playlist-blocker-before-folder", async () => {
+      await setFolderSettings({
+        askDownloadLocation: true,
+        downloadFolder: "",
+      });
+      await clickById("profileCompatibleBtn");
+      await setUrl(`${MEDIA}/list.html`);
+      await waitFor(
+        () =>
+          !document
+            .getElementById("playlistScope")
+            .classList.contains("hidden"),
+        "the playlist was not recognized",
+        60_000,
+      );
+      await browser.execute(() => {
+        const radio = document.querySelector(
+          'input[name="playlist-scope"][value="range"]',
+        );
+        radio.checked = true;
+        radio.dispatchEvent(new Event("change", { bubbles: true }));
+        const end = document.getElementById("playlistRangeEnd");
+        end.value = "0";
+        end.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      await waitFor(
+        () =>
+          document
+            .getElementById("downloadReadiness")
+            .textContent.includes("Fix the playlist range"),
+        "the folder hint masked the playlist error",
+        10_000,
+      );
+      await setPicker("cancel");
+      try {
+        await clickById("downloadBtn");
+        await waitFor(
+          () =>
+            [...document.querySelectorAll(".toast-message")].some((node) =>
+              node.textContent.includes("Enter a playlist range"),
+            ),
+          "Download did not refuse the invalid range",
+          10_000,
+        );
+        assert.equal(await pickerCalls(), 0);
+      } finally {
+        await restorePicker();
+      }
+      return { blocker: "playlist" };
     }));
 
   it("keeps the failed effective-options reason and next action next to Download", async () =>

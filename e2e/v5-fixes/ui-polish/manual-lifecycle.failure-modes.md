@@ -115,4 +115,8 @@ the activity log. Scenarios are `manual-lifecycle-cancel-before-reply`,
 
 17. **A type error appears in an untouched file.** `downloadState.isDownloading`
     and `previewState.isFetchingPreview` are now `boolean`. Check with
-    `npm run typecheck`, which runs outside this spec.
+     `npm run typecheck`, which runs outside this spec.
+
+18. **Manual completion hides the next queue job.** Start a queued slow download
+    from the manual completion event. The progress card must remain visible through
+    the manual job's two-second hide deadline, even between queue progress ticks.

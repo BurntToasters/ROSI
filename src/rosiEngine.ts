@@ -17,7 +17,10 @@ import {
 import { initSettingsSearch, initSettingsSections } from './engine/bind/settings-sections';
 import { bindKeyboardShortcuts } from './engine/bind/shortcuts';
 import { bindUrlInput } from './engine/bind/url-input';
-import { cancelScheduledPreview } from './engine/preview-controller';
+import {
+  cancelScheduledPreview,
+  invalidatePreviewCookieContext,
+} from './engine/preview-controller';
 import { byId, refs } from './engine/refs';
 import {
   checkUpdatesOnStartup,
@@ -362,8 +365,9 @@ function applySettingsToControls() {
   } catch (e) {
     logError('Failed to update UI from settings', e);
   }
-  settingsStore.refreshSettingsControls = () => {
+  settingsStore.refreshSettingsControls = (privacyChanged) => {
     try {
+      if (privacyChanged) invalidatePreviewCookieContext({ reschedule: false });
       updateUIFromSettings();
     } catch (e) {
       logError('Failed to refresh settings controls', e);

@@ -83,6 +83,149 @@ browserChoice: "firefox" }` still passes no cookie arguments. Check
     passing preview-cookie observations, so a missing or skipped spec fails the
     area.
 
+## H2: failed browser-cookie disable (renderer)
+
+The cookie toggle and browser choice are privacy settings: Preview, Formats, and
+downloads read them from the saved file. A failed or rejected save must not be
+treated as a committed context change. Check names refer to
+`preview-cookies.spec.js` (WebDriver assertions, no new observation) and
+`ui-polish/settings-feedback.spec.js`.
+
+H2.1. **`persistCookieContextChange` ignores the save result.** Its
+`.then(() => ...)` runs on failure, so a refused disable still invalidates and
+auto-previews. Check `failed-cookie-disable-does-not-preview`: with
+`saveSettings` refused, the toggle-off must not add a recorded
+`--cookies-from-browser` lookup after the failure.
+H2.2. **Automatic preview uses the stored cookies after the failed disable.** The
+renderer shows cookies off while the file still says on, so any auto lookup uses
+the old private context. Same check: `get_video_info` stays absent from the
+capture log after the refused save.
+H2.3. **The old preview survives until the save answers.** Invalidation must be
+immediate: the cached title/thumbnail and any in-flight lookup belong to the old
+context. Not E2E: review that the change handler invalidates before awaiting
+`persistSettings`, so no save result can keep the old card alive.
+H2.4. **A format lookup started under the old context repaints after the
+change.** Invalidation must also cancel the in-flight format request. Not E2E:
+review that `invalidatePreviewCookieContext` calls `invalidateFormatRequest`.
+H2.5. **A failed save is retried by a preview, and the retry still uses stale
+cookies.** Preview and Formats must require confirmed current privacy settings;
+they may flush a pending privacy edit, and must dispatch nothing when that save
+fails or is rejected. Check `proxy-rejection-blocks-privacy-actions` in
+`ui-polish/settings-feedback.spec.js`, which starts each action while the proxy
+save is unconfirmed and asserts no Preview/Formats/Download/Queue-start call.
+H2.6. **A later confirmed save skips the fresh lookup.** Only after the save
+answers true may the renderer auto-schedule a new preview, using the now-current
+cookies. Not E2E: review of the success-only
+`reschedulePreviewAfterConfirmedCookieContext` call in
+`persistCookieContextChange`.
+H2.7. **Every preview writes settings.** Requiring confirmation must not turn
+Preview into an unconditional save. Not E2E: review that `confirmPrivacySettings`
+returns without saving when the privacy values already match the
+backend-confirmed snapshot.
+H2.8. **The stale-failure fallback uses saved cookies.** A failed confirmation
+must stop the lookup instead of letting `resolveNextDownloadCookieChoice` return
+null and Rust fall back to the saved setting. Check row H2.5.
+
+## H3: rejected or pending upstream proxy (renderer)
+
+A partial settings save can refuse `upstreamProxy` while storing the other
+fields. Renderer actions that read the saved file must see that rejection.
+
+H3.1. **The refused proxy resolves the save as successful.** The backend restores
+the old proxy and reports `VALIDATION_ERROR` with `["upstreamProxy"]`, but the
+waiter resolves true. Check `proxy-rejection-blocks-privacy-actions`: the
+immediate save resolves false.
+H3.2. **Download dispatches after the refusal.** Download awaits
+`persistSettings({ immediate: true })`; a true result starts it with the old
+proxy. Check: `downloadVideo` is not called after the refused edit.
+H3.3. **Pending proxy edits reach Preview or Formats.** Both used to resolve the
+cookie choice while the 300 ms save was pending, sending the stored choice or
+the direct route. Check: with the save unconfirmed, neither `getVideoInfo` nor
+`getFormats` is called; after the refusal the input is restored and they are
+still not called.
+H3.4. **Start Queue skips the flush.** The handler used to call `startQueue`
+directly. Check: with a pending queue item and a refused proxy save,
+`startQueue` is not called.
+H3.5. **A queued or in-flight save reports success for a rejected proxy.**
+Waiters enqueued before the rejection settle from that save. Check row H3.1 for
+the immediate waiter; `settleSettingsSaveWaiters` also marks the debounced
+waiter whose captured proxy is the rejected value. Not separately observable in
+WebDriver beyond H3.1.
+H3.6. **An unrelated partial save is discarded.** Only the refused privacy keys
+are restored; the other fields the backend stored stay saved. Not E2E: review of
+the existing `getSettings` reconcile in `drainSettingsSaves`, unchanged by this
+fix.
+H3.7. **`NEWER_VERSION` and close behavior change.** The newer-file path still
+resolves waiters false and lets lifecycle callers proceed through
+`newerVersionOwnsSettings()`. Covered by `ui-polish/settings-close-audit.spec.js`;
+the privacy rejection does not set that code.
+H3.8. **Revisions move because of the new waiters.** Privacy confirmation must
+not bump settings revisions or make a rejected edit look saved. Not E2E: review
+that restores stay inside `reconcilingSettings` and the rejection still uses the
+existing snapshot revision.
+H3.9. **A proxy edit leaves the old preview and format lookup alive.** The proxy
+`change` handler must invalidate immediately, and the Application section reset
+must do the same before its save. Only a confirmed save reschedules. Not E2E:
+review of `bindApplicationSectionControls` and `applySectionReset`; the proxy
+gate case covers the held-save dispatch path.
+H3.10. **A refusal is forgotten when an unrelated edit bumps the revision.** The
+immediate waiter is advanced to the newer revision at
+`settleSettingsSaveWaiters`, so the following save used to resolve it true. Not
+E2E: review that `privacyFailed` is set before the revision branches, so the flag
+survives the bump; the proxy gate case covers the basic refusal.
+H3.11. **An action that is already waiting misses a refusal.** Download captures
+a privacy token before extraction and awaits its confirmation afterward;
+replay, Add to Queue, Preview, Formats, and Queue start pass the same token. A
+refusal after capture resolves them false even after the refused value is
+restored. Check `proxy-rejection-blocks-privacy-actions`; Download and Queue
+start are the paths that wait before persisting.
+H3.12. **A quick toggle back looks confirmed while the first save is still in
+flight.** `confirmPrivacySettings` must count a privacy save in flight as
+unconfirmed and re-save the visible value. Not E2E: review of
+`privacySaveInFlight` and `hasPendingPrivacySave`; the proxy gate case proves the
+pending-save path does not dispatch.
+H3.13. **A failed preset resolve silently falls back to saved cookies.** With a
+preset selected, Preview and Formats must fail closed instead of sending no
+choice and letting Rust use the saved (possibly authenticated) cookies. Not E2E:
+the preset type has no cookie fields today, so the failure cannot be produced
+through the shipped controls; review of `NextDownloadCookieResolution`.
+H3.14. **A tokenless waiter for the refused value resolves true.** The refusal
+passes `rejectedPrivacy` to `settleSettingsSaveWaiters`, but the comparison was
+negated (`!settingsValuesMatch`), so waiters whose captured value is the refused
+one were not marked and resolved on the partial save's `saved = true`. Check
+`proxy-refusal-settles-tokenless-save`: a tokenless
+`persistSettings({ immediate: true })` started in the same page turn as a
+refused proxy edit resolves false, and the input is restored.
+H3.15. **An unrelated refusal fails a waiter holding a distinct value.** The
+same negated comparison marked waiters whose captured value was the corrected
+one, so a successful corrected edit reported false. Check
+`proxy-refusal-settles-tokenless-save`, which enqueues both waiters behind one
+held save: the waiter holding the refused value resolves false and the waiter
+holding the restored value resolves true.
+H3.16. **A scheduled auto-preview captures the refusal epoch too late.**
+`schedulePreview` armed the 450 ms timer, but `runVideoPreview` captured the
+epoch only when the timer fired, so a refusal between scheduling and the timer
+was invisible and the lookup ran with the restored route. Check
+`scheduled-preview-blocked-after-quick-refusal`: change the proxy and input a
+fresh URL in one page turn; after the debounce has passed, `getVideoInfo` was
+not called. The manual Preview click after the refusal still issues one lookup.
+H3.17. **A queued-again preview or a save callback drops its scheduling
+token.** When a lookup is already running, the deferred URL is stored in
+`pendingPreviewUrl` and run from the `finally` block; that path must reuse the
+token captured when it was scheduled. A successful change callback can also
+reschedule after an overlapping refusal (for example a successful cookie change
+whose waiter settles after a rejected proxy save), so the handler captures the
+epoch before it saves and passes it to
+`reschedulePreviewAfterConfirmedCookieContext`. Not E2E: review of
+`pendingPreviewPrivacyToken` and the token argument on the reschedule.
+H3.18. **A multi-link field reaches an automatic preview.** The URL field holds
+a queue batch such as `https://example.org/a https://other.invalid/b`;
+`isValidUrl` accepts that space-joined text as one URL, so a confirmed
+cookie/proxy change used to reschedule an automatic preview for the batch.
+`schedulePreview` now refuses a field with more than one valid token, reusing
+the same link rules as the URL input. Not E2E in this spec: the integration
+manager runs the runtime check; this row records the review of the guard.
+
 ## Beta.3 wave 2: IPv6 documentation range 3fff::/20 (ip_policy.rs)
 
 Covered by the `ipv6-documentation-literal` case in `network-policy.spec.js`.

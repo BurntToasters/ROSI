@@ -105,8 +105,14 @@ Limits to understand before enabling it:
   sends none upstream. A proxy that requires authentication will fail with 502
   (CONNECT) or its own 407 (HTTP).
 - **HTTP proxies only.** SOCKS is not supported.
-- **Changes apply to the next operation.** An operation already running keeps
-  the route it started with.
+- **Changes apply to the next operation.** A running download keeps its
+  original route. Changing the proxy or browser cookie context cancels pending
+  previews and format lookups and clears cached previews. New media requests
+  wait for the change to save. If ROSI refuses the change, the pending request
+  stops. Review the restored setting before trying again.
+- **Read errors pause media requests.** A missing settings file uses the
+  first-run defaults. If an existing file cannot be read or parsed as a JSON
+  object, ROSI blocks media requests rather than assuming a direct connection.
 
 ## Accepted risks
 

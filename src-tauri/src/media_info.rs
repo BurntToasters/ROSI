@@ -536,6 +536,20 @@ fn ytdlp_command(args: Vec<String>) -> std::process::Command {
     crate::process_util::command(crate::sidecars::ytdlp_path(), &args, &extra_env, true)
 }
 
+/// Settings for a request that will reach the network. A missing file keeps
+/// the documented defaults; an unreadable or damaged file fails closed so the
+/// request never runs with a direct connection the user did not choose.
+fn network_settings(
+    reservation: &TrackedReservation<'_>,
+    cancelled: &'static str,
+) -> Result<crate::types::Settings, FetchError> {
+    match crate::settings::load_for_network() {
+        Ok(settings) => Ok(settings),
+        Err(_) if reservation.is_cancelled() => Err(FetchError::Cancelled(cancelled)),
+        Err(error) => Err(FetchError::Other(error)),
+    }
+}
+
 fn tracked_error(
     error: TrackedError,
     cancelled: &'static str,
@@ -577,7 +591,7 @@ fn fetch_formats(
     if !ytdlp.exists() {
         return Err(format!("yt-dlp binary not found at {}", ytdlp.display()).into());
     }
-    let settings = crate::settings::load();
+    let settings = network_settings(&reservation, FORMAT_FETCH_CANCELLED)?;
     let guard = crate::network_security::NetworkSecurityGuard::start_with_cancel_signal(
         reservation.cancellation_flag(),
         &settings.upstream_proxy,
@@ -672,7 +686,7 @@ fn fetch_video_info(
     }
     let mode = resolve_playlist_mode(&url, playlist_mode.as_deref());
     let cancellation = reservation.cancellation_flag();
-    let settings = crate::settings::load();
+    let settings = network_settings(&reservation, VIDEO_INFO_CANCELLED)?;
     let guard = crate::network_security::NetworkSecurityGuard::start_with_cancel_signal(
         cancellation.clone(),
         &settings.upstream_proxy,

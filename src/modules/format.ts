@@ -32,6 +32,8 @@ export function hostFromUrl(url: string | null | undefined): string {
 /**
  * Link form for diagnostics. Drops credentials; a query or fragment becomes a
  * marker, since it can carry a signed token. Mirrors `redact_url_for_diagnostics`.
+ * A URL the parser rejects is replaced as a whole; partially parsing a broken
+ * authority could leak the part that failed.
  */
 export function redactUrl(url: string): string {
   try {
@@ -47,17 +49,70 @@ export function redactUrl(url: string): string {
     if (hasFragment) redacted += '#<redacted>';
     return redacted;
   } catch {
-    const cut = url.search(/[?#]/);
-    if (cut === -1) return url;
-    return `${url.slice(0, cut)}${url.charAt(cut) === '?' ? '?<redacted>' : '#<redacted>'}`;
+    return '<redacted-url>';
   }
 }
 
+function startsWithHttpScheme(text: string): boolean {
+  const head = text.slice(0, 8).toLowerCase();
+  return head.startsWith('https://') || head.startsWith('http://');
+}
+
+const URL_TOKEN_WHITESPACE = /\s/;
+
+/**
+ * A token ends at whitespace, quotes, or angle brackets. An apostrophe is part
+ * of the credential, path, query, or fragment unless it opens the next link.
+ */
+function urlTokenStopIndex(text: string): number {
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text.charAt(index);
+    const stop =
+      URL_TOKEN_WHITESPACE.test(character) ||
+      character === '"' ||
+      character === '<' ||
+      character === '>' ||
+      (character === "'" && startsWithHttpScheme(text.slice(index + 1)));
+    if (stop) return index;
+  }
+  return -1;
+}
+
+/** End of an http(s) token, including existing redaction markers. */
+function urlTokenEnd(tail: string): number {
+  const marker = '<redacted>';
+  let end = urlTokenStopIndex(tail);
+  if (end === -1) end = tail.length;
+  for (;;) {
+    const rest = tail.slice(end);
+    const last = tail.charAt(end - 1);
+    if (rest.startsWith(marker) && (last === '?' || last === '#')) {
+      end += marker.length;
+    } else if (rest.startsWith(`?${marker}`) || rest.startsWith(`#${marker}`)) {
+      end += marker.length + 1;
+    } else {
+      break;
+    }
+  }
+  const next = urlTokenStopIndex(tail.slice(end));
+  return next === -1 ? tail.length : end + next;
+}
+
+const TRAILING_URL_PUNCTUATION = /[)\]},.;']$/;
+
 /** Applies `redactUrl` to every http(s) link in free text. */
 export function redactUrlsInText(text: string): string {
-  return text.replace(/https?:\/\/[^\s"'<>]+/gi, (token) => {
-    const trailing = token.match(/[)\].,;]+$/)?.[0] ?? '';
-    const core = trailing ? token.slice(0, -trailing.length) : token;
-    return `${redactUrl(core)}${trailing}`;
-  });
+  let out = '';
+  let rest = text;
+  for (;;) {
+    const start = rest.search(/https?:\/\//i);
+    if (start === -1) break;
+    out += rest.slice(0, start);
+    const tail = rest.slice(start);
+    let token = tail.slice(0, urlTokenEnd(tail));
+    while (TRAILING_URL_PUNCTUATION.test(token)) token = token.slice(0, -1);
+    out += redactUrl(token);
+    rest = tail.slice(token.length);
+  }
+  return out + rest;
 }

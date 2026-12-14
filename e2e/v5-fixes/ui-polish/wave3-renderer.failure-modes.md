@@ -82,7 +82,7 @@ Scenario names are the `scenario(...)` names in `wave3-renderer.spec.js`.
 
 ## E-H7: update check while an update download runs (jsdom)
 
-13. **A manual check during a download waits for the 30 s timeout.** Guard
+13. **A manual check during a download waits for the manual-check timeout.** Guard
     `updater-busy-refusal-immediate` in `run.cjs`, fed by `updater.cjs`: with a download marked
     active, a manual check shows "An update is already downloading." at once,
     the button is not `loading`, no `check_for_updates` command is sent, and no
@@ -185,11 +185,12 @@ failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
     repaint it.** Check `audit-pr2-preview-follows-cookie-context`: hold one
     lookup, change the browser-cookie setting, and assert the stale result is
     ignored and the current URL is previewed with the new controlled response.
-32. **Finishing onboarding hides a pending Deno failure or silently suppresses
-    its reminder.** Check `audit-r5-deno-feedback-survives-finish`: hold the
-    installer across Finish, fail it, and assert a visible recovery action; on
-    systems without automatic install, finishing after a missing check must
-    show the normal startup reminder.
+32. **Finishing onboarding hides a pending Deno failure or reopens the prompt
+    the step already answered.** Check `audit-r5-deno-feedback-survives-finish`:
+    hold the installer across Finish, fail it, and assert a visible recovery
+    action; on systems without automatic install, the Deno step has already
+    shown the missing result, so Finish must not reopen the same startup
+    reminder (beta.4, see `deno-installer/failure-modes.md` item 24).
 33. **License notices load before the user opens Licenses, or reopening causes
     a second document load.** Check `audit-r6-license-frame-loads-on-demand`:
     before first open there are no package cards or notice source; first open
@@ -249,3 +250,12 @@ failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
     import reply of `imported: true` starts a new lookup for the current URL
     (the `getVideoInfo` call count grows). The import reply is stubbed at the
     bridge, so the native file dialog is not driven here.
+43. **The first-open fetch assertion depends on WebKit resource timing.** WKWebView
+    on the Tauri custom protocol does not reliably list `bundled-licenses.json`
+    in `performance.getEntriesByType("resource")`, even when the frame rendered
+    the cards. Check `audit-r6-license-frame-loads-on-demand`: first open must
+    render manifest-derived content instead: the FFmpeg component summary built
+    from `bundled-licenses.json`, the bundled notice labels, and package cards
+    under `#cargo-licenses-container`. At first open `window.__wave3.licenseLoadCount`
+    is exactly 1. Reopen must keep the count at 1 and reuse the tagged document.
+    Resource entries are recorded for diagnosis but are not required.

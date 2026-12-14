@@ -9,7 +9,7 @@ import { configureProgressPhases, showProgressBar } from './progress';
 import { icon, renderStatus } from '../modules/icons';
 import { api } from '../api';
 
-export { getModifierKeyName, isMac, isValidUrl } from '../modules/ui';
+export { batchHintUrls, getModifierKeyName, isMac, isValidUrl } from '../modules/ui';
 
 export function logError(context: string, error?: unknown) {
   const msg = error instanceof Error ? error.message : String(error || '');

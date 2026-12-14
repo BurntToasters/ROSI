@@ -419,11 +419,19 @@ describe("Updater engine: transfer stop, unknown size, and the install path", ()
     );
     assert.equal(after.installs - before.installs, 1, JSON.stringify(after));
     assert.equal(after.restarts - before.restarts, 1, JSON.stringify(after));
+    // The probe restart leaves the process alive, so the preflush marker must
+    // be released instead of blocking later state changes.
+    assert.equal(
+      after.shutdownStarted,
+      false,
+      "the simulated restart left the shutdown marker latched",
+    );
     record("U1-install-path-reaches-install-on-macos-and-linux", {
       platform: process.platform,
       candidateId,
       installs: after.installs - before.installs,
       restarts: after.restarts - before.restarts,
+      shutdownStartedAfterProbeRestart: after.shutdownStarted,
     });
   });
 });

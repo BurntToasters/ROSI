@@ -234,6 +234,12 @@ Stable releases reject this override.
 Windows creates the draft release (`release:draft`); macOS and Linux wait for it
 (`release:wait-draft`).
 
+Beta clients read `latest-*-beta-*.json` from `/releases/latest`. Signing or
+uploading a draft never changes that feed. `release:publish` syncs the manifests
+only after the release is published and its tag is verified. To recover a beta
+published outside that command, confirm the release is published and run
+`npm run release:sync-beta-manifests` against it.
+
 ## ROSI 4 update feed
 
 ROSI 4's electron-updater reads `latest.yml`, `latest-mac.yml`,

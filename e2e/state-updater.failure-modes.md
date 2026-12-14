@@ -29,6 +29,12 @@ replacement rules that cannot be exercised safely against an installed app.
    control mutation creates revision B. Close/restart/update acknowledgement
    must remain pending until B, not just A, is durably saved; a failed B save
    must refuse the dependent lifecycle action.
+9. A media action joins a normal save in flight. Its reply can reveal a
+   different proxy or cookie choice after settings recovery. The ordinary
+   save must still succeed, but the media waiter must fail. The renderer must
+   display the restored setting, invalidate old metadata, and keep any newer
+   edit. `settings-patch-preserves-backend-values` changes the proxy on disk
+   and verifies both results and the displayed proxy in the same turn.
 
 ## F11: Compatible profile wording
 
@@ -76,6 +82,32 @@ replacement rules that cannot be exercised safely against an installed app.
     to confirm the file stays empty. Checked by
     `persists an empty queue after rapid queue mutation` in
     `state-updater.spec.js`.
+11. A scenario that asserts on close or flush log lines must read only the
+    bytes appended after it starts. `<ROSI_E2E_DATA_DIR>/logs/rosi.log`
+    persists across launches, and the WebdriverIO Tauri launcher can restart the
+    app mid-run (for example when the embedded WebDriver port is unreachable).
+    The earlier instance's normal close then leaves a "Settings and download
+    queue flushed; closing main window." line before the scenario's own work,
+    so a whole-file read can satisfy a wait or fail a negative assertion while
+    the product behaved correctly. Record the file size (0 when missing) at
+    scenario start, read from that offset, and fall back to 0 if the file is now
+    shorter than the offset. Checked by
+    `keeps the app open when a renderer close flush outlives its deadline` in
+    `state-updater.spec.js`.
+12. A reset or restart flushes queue state successfully, then the settings
+    write fails and the app stays open. The completed shutdown marker must be
+    released so a later Deno install can start; a later close/restart must run
+    the real flush again instead of joining a stale completion. Checked by
+    `releases the shutdown marker when the reset save fails after its preflush`
+    in `state-updater.spec.js`, which reads `e2e_updater_probe.shutdownStarted`
+    after a reset whose `settings.json` path is a directory.
+13. Two operations share one completed shutdown: a held install owns a claim,
+    and a reset joins and then fails its save. Releasing the reset's claim must
+    leave the marker set for the install; the nested plugin-hook join must not
+    add a claim. When the install fails and releases the last claim, the marker
+    clears. Checked by `shutdown-claim-overlap` in `state-updater.spec.js`:
+    the marker stays true after the failed reset and turns false only after the
+    held install's refused restart.
 
 ## F13: macOS updater bundle safety
 
@@ -265,3 +297,8 @@ that fault is removed.
 5. Section reset and Reset All keep their existing paths: section reset reads
    `loadDefaultSettings()` (Rust, cached), and Reset All is handled by the Rust
    `reset_settings` command. Neither reads the startup fallback.
+6. A pre-download settings flush treats damaged JSON as a new profile. Even an
+   empty patch can then replace a configured proxy with direct access before
+   the download reads settings. `settings-corrupt-defaults` runs the renderer's
+   media flush before reloading. It must fail and preserve the exact damaged
+   bytes. A media waiter can have token zero, which still requires this guard.

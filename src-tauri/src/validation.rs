@@ -193,13 +193,10 @@ pub(crate) fn redact_url_for_diagnostics(raw: &str) -> String {
     redacted
 }
 
-/// A string that does not parse loses everything after its first `?` or `#`.
-fn redact_unparsed_url(raw: &str) -> String {
-    match raw.find(['?', '#']) {
-        Some(index) if raw[index..].starts_with('?') => format!("{}?<redacted>", &raw[..index]),
-        Some(index) => format!("{}#<redacted>", &raw[..index]),
-        None => raw.to_string(),
-    }
+/// A string that does not parse is not partially decoded; its whole token is
+/// replaced so no credentials or signed fragment can survive.
+fn redact_unparsed_url(_raw: &str) -> String {
+    "<redacted-url>".to_string()
 }
 
 fn starts_with_http_scheme(text: &str) -> bool {
@@ -209,7 +206,39 @@ fn starts_with_http_scheme(text: &str) -> bool {
     })
 }
 
-/// Redacts each http(s) link in free text; trailing `)`, `]`, `,`, `.`, `;` stay outside.
+/// A token ends at whitespace, quotes, or angle brackets. An apostrophe is part
+/// of the credential, path, query, or fragment unless it opens the next link.
+fn url_token_stop_index(text: &str) -> Option<usize> {
+    text.char_indices().find_map(|(index, character)| {
+        let stop = character.is_whitespace()
+            || matches!(character, '"' | '<' | '>')
+            || (character == '\''
+                && starts_with_http_scheme(&text[index + character.len_utf8()..]));
+        stop.then_some(index)
+    })
+}
+
+/// End of an http(s) token, including already-redacted marker suffixes so
+/// redacting the same text twice cannot add a second marker.
+fn url_token_end(tail: &str) -> usize {
+    const MARKER: &str = "<redacted>";
+    let mut end = url_token_stop_index(tail).unwrap_or(tail.len());
+    loop {
+        let rest = &tail[end..];
+        let last = tail[..end].chars().next_back();
+        if rest.starts_with(MARKER) && matches!(last, Some('?' | '#')) {
+            end += MARKER.len();
+        } else if rest.starts_with("?<redacted>") || rest.starts_with("#<redacted>") {
+            end += 1 + MARKER.len();
+        } else {
+            break;
+        }
+    }
+    url_token_stop_index(&tail[end..]).map_or(tail.len(), |index| end + index)
+}
+
+/// Redacts each http(s) link in free text; trailing `)`, `]`, `}`, `,`, `.`,
+/// `;`, and a closing `'` stay outside.
 pub(crate) fn redact_urls_in_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
@@ -220,10 +249,8 @@ pub(crate) fn redact_urls_in_text(text: &str) -> String {
     {
         out.push_str(&rest[..start]);
         let tail = &rest[start..];
-        let end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
-            .unwrap_or(tail.len());
-        let token = tail[..end].trim_end_matches([')', ']', ',', '.', ';']);
+        let token =
+            tail[..url_token_end(tail)].trim_end_matches([')', ']', '}', ',', '.', ';', '\'']);
         out.push_str(&redact_url_for_diagnostics(token));
         // The token is at least "http://", so this always advances.
         rest = &tail[token.len()..];

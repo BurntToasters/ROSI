@@ -309,8 +309,12 @@ pub async fn resolve_download_options(
 fn resolve_download_options_blocking(
     options: FalliblePayload<DownloadRequestInput>,
 ) -> IpcResult<DownloadRequestOptions> {
-    // Reads the settings file, so it runs off the async runtime.
-    let settings = crate::settings::load();
+    // Reads the settings file, so it runs off the async runtime. A failed
+    // read must not resolve a request from defaults the user never saved.
+    let settings = match crate::settings::load_for_network() {
+        Ok(settings) => settings,
+        Err(error) => return ipc::err(crate::ipc::INTERNAL_ERROR, error),
+    };
     match resolve_value(&settings, &options.into_value(), None) {
         Ok(resolved) => ipc::ok(resolved.request),
         Err(error) => ipc::from_error(error),
@@ -334,7 +338,10 @@ fn resolve_preset_options_blocking(
         Ok(input) => input,
         Err(error) => return ipc::from_error(error),
     };
-    let settings = crate::settings::load();
+    let settings = match crate::settings::load_for_network() {
+        Ok(settings) => settings,
+        Err(error) => return ipc::err(crate::ipc::INTERNAL_ERROR, error),
+    };
     match resolve_preset_preview(&settings, &input.preset_id) {
         Ok(resolved) => ipc::ok(resolved.request),
         Err(error) => ipc::from_error(error),

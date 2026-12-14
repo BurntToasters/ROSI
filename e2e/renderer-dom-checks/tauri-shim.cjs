@@ -6,8 +6,23 @@
 function createTauriShim() {
   const invocations = [];
   const listeners = new Map();
+  const heldReplies = new Map();
+  // Holds the next call to `command` until the returned handle is released.
+  // Used to prove that a late reply cannot settle a newer check.
+  function holdNext(command) {
+    let release = () => {};
+    const promise = new Promise((resolve) => {
+      release = resolve;
+    });
+    const queue = heldReplies.get(command) ?? [];
+    queue.push({ promise });
+    heldReplies.set(command, queue);
+    return { release };
+  }
   function invoke(command, args) {
     invocations.push({ command, args: args ?? null });
+    const held = heldReplies.get(command);
+    if (held?.length) return held.shift().promise;
     if (command === "download_update") {
       return Promise.resolve({ success: true, cancelled: false, error: null });
     }
@@ -30,7 +45,7 @@ function createTauriShim() {
       },
     },
   };
-  return { externals, invocations, emit };
+  return { externals, invocations, emit, holdNext };
 }
 
 module.exports = { createTauriShim };

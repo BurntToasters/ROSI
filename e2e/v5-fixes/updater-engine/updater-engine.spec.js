@@ -4,12 +4,18 @@ import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 import { browser } from "@wdio/globals";
 import {
+  api,
   clickModalButton,
   modalState,
   reloadRenderer,
   waitForAppReady,
   waitForModal,
 } from "../../helpers/ui.js";
+import { processesMatching } from "../../helpers/host.js";
+import {
+  deterministicBytes,
+  startMediaServer,
+} from "../../helpers/media-server.js";
 import { readListFile } from "../../helpers/persisted.js";
 import {
   captureUpdaterStatuses,
@@ -22,7 +28,7 @@ import {
 // Each scenario runs the Rust engine against a local signed update server. The
 // engine probe counts installs and restarts; scenarios read deltas because the
 // probe belongs to the app process.
-const EXPECTED_CHECKS = 27;
+const EXPECTED_CHECKS = 32;
 const BETA = "darwin-beta-aarch64-app";
 const MODAL_TIMEOUT = { timeout: 20_000 };
 const RESULT_STATUSES = ["available", "not-available", "error"];
@@ -181,6 +187,16 @@ async function waitForProbe(predicate, message) {
     interval: 100,
     timeoutMsg: message,
   });
+}
+
+/** Whether the Check button still shows the manual check's loading state. */
+async function manualCheckLoading() {
+  return browser.execute(
+    () =>
+      document
+        .getElementById("checkUpdateBtn")
+        ?.classList.contains("loading") === true,
+  );
 }
 
 /**
@@ -387,6 +403,13 @@ describe("Updater engine failure modes", () => {
     assert.equal(afterRefusal.installs - before.installs, 1);
     assert.equal(afterRefusal.refusedRestarts - before.refusedRestarts, 1);
     assert.equal(afterRefusal.restarts - before.restarts, 0);
+    // The preflush ran and must be given back: ROSI stays open after a refused
+    // restart, so a later Deno install has to be allowed to start.
+    assert.equal(
+      afterRefusal.shutdownStarted,
+      false,
+      "a refused restart left the shutdown marker latched",
+    );
 
     // The retry only restarts: the verified bytes are not installed again.
     const retry = await invoke("install_update", { candidateId });
@@ -398,10 +421,17 @@ describe("Updater engine failure modes", () => {
     const afterRetry = await engineProbe();
     assert.equal(afterRetry.installs - before.installs, 1);
     assert.equal(afterRetry.restarts - before.restarts, 1);
+    assert.equal(
+      afterRetry.shutdownStarted,
+      false,
+      "the simulated restart kept the marker after ROSI stayed alive",
+    );
     record("updater-engine-restart-refusal-retry", {
       candidateId,
       refusedRestarts: afterRetry.refusedRestarts - before.refusedRestarts,
       installsAfterRetry: afterRetry.installs - before.installs,
+      shutdownMarkerAfterRefusal: afterRefusal.shutdownStarted,
+      shutdownMarkerAfterRetry: afterRetry.shutdownStarted,
     });
   });
 
@@ -473,6 +503,11 @@ describe("Updater engine failure modes", () => {
       assert.equal(afterRefusal.installs - before.installs, 0);
       assert.equal(afterRefusal.restarts - before.restarts, 0);
       assert.equal(afterRefusal.refusedRestarts - before.refusedRestarts, 0);
+      assert.equal(
+        afterRefusal.shutdownStarted,
+        false,
+        "a refused preflush latched the shutdown marker",
+      );
       assert.equal(artifactRequestCount(), artifactsBefore);
 
       // Remove the fault. The retry installs the kept bytes without a new download.
@@ -488,6 +523,11 @@ describe("Updater engine failure modes", () => {
       assert.equal(afterRetry.installs - before.installs, 1);
       assert.equal(afterRetry.restarts - before.restarts, 1);
       assert.equal(afterRetry.refusedRestarts - before.refusedRestarts, 0);
+      assert.equal(
+        afterRetry.shutdownStarted,
+        false,
+        "the simulated restart left the shutdown marker latched",
+      );
       assert.equal(artifactRequestCount(), artifactsBefore);
       record("updater-engine-pre-install-flush-retry", {
         candidateId,
@@ -495,6 +535,8 @@ describe("Updater engine failure modes", () => {
         installsAfterRefusal: afterRefusal.installs - before.installs,
         installsAfterRetry: afterRetry.installs - before.installs,
         restartsAfterRetry: afterRetry.restarts - before.restarts,
+        shutdownMarkerAfterRefusal: afterRefusal.shutdownStarted,
+        shutdownMarkerAfterRetry: afterRetry.shutdownStarted,
         downloadsDuringRetry: artifactRequestCount() - artifactsBefore,
       });
     } finally {
@@ -612,6 +654,88 @@ describe("Updater engine failure modes", () => {
     const available = seen.indexOf("available");
     assert.ok(checking >= 0 && available > checking, JSON.stringify(seen));
     record("updater-engine-checking-before-result", { sequence: seen });
+  });
+
+  it("settles a manual check when a background check supersedes it", async () => {
+    // U4-1: a startup or channel recheck begins while the manual feed is held.
+    // The newer check adopts the manual origin, so the button is released by
+    // its one result; the fenced manual check emits nothing.
+    await startScenario({});
+    const held = holdResponse();
+    fixture.server.publish({
+      target: stableTarget(),
+      route: osName(),
+      version: "9.0.9",
+      payload: Buffer.from("manual supersede payload"),
+      fileName: "ROSI-9.0.9.bin",
+      manifestGate: held.gate,
+    });
+    const requestIndex = fixture.server.requests.length;
+    const statusIndex = (await statuses("engineStatuses")).length;
+    try {
+      await clickManualCheck();
+      await browser.waitUntil(
+        () => feedTargets(requestIndex).includes(osName()),
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the manual feed was not requested",
+        },
+      );
+      const manualChecking = (await statuses("engineStatuses"))
+        .slice(statusIndex)
+        .filter((event) => event.status === "checking");
+      assert.ok(
+        manualChecking.some((event) => event.origin === "manual"),
+        JSON.stringify(manualChecking),
+      );
+
+      // Not awaited: this background check is held with the manual request.
+      await startHeldCheck();
+      await browser.waitUntil(() => feedTargets(requestIndex).length >= 2, {
+        timeout: 20_000,
+        interval: 100,
+        timeoutMsg: "the background check did not request the feed",
+      });
+      held.release();
+      await waitForModal("Update Available!", MODAL_TIMEOUT);
+      await browser.waitUntil(
+        async () => (await manualCheckLoading()) === false,
+        {
+          timeout: 5_000,
+          interval: 100,
+          timeoutMsg:
+            "the manual check stayed loading after its adopted result",
+        },
+      );
+      const seen = (await statuses("engineStatuses")).slice(statusIndex);
+      const checking = seen.filter((event) => event.status === "checking");
+      assert.ok(
+        checking.filter((event) => event.origin === "manual").length >= 2,
+        JSON.stringify(checking),
+      );
+      const results = seen.filter(
+        (event) =>
+          RESULT_STATUSES.includes(event.status) ||
+          event.status === "downloaded",
+      );
+      const manualResults = results.filter(
+        (event) => event.origin === "manual",
+      );
+      assert.equal(manualResults.length, 1, JSON.stringify(seen));
+      assert.equal(manualResults[0].status, "available", JSON.stringify(seen));
+      await clickModalButton("Later");
+      record("updater-engine-manual-background-supersede", {
+        checkingOrigins: checking.map((event) => event.origin),
+        results: results.map((event) => ({
+          status: event.status,
+          origin: event.origin ?? null,
+        })),
+      });
+    } finally {
+      held.release();
+      await dismissModal();
+    }
   });
 
   it("reports a feed failure as a feed error and shows it for a manual check", async () => {
@@ -1125,6 +1249,61 @@ describe("Updater engine failure modes", () => {
     }
   });
 
+  it("reports a manual feed error whose target cannot be re-resolved", async () => {
+    // U4-2: the initial target resolves, then the channel save fails while the
+    // feed is in flight. The failed re-resolve after the feed error must not
+    // leave the manual check silent.
+    await startScenario({ channel: "beta" });
+    await settleRecheck();
+    const original = fs.readFileSync(settingsFile());
+    const held = holdResponse();
+    fixture.server.respond(BETA, 500, "held manual feed failure", {
+      gate: held.gate,
+    });
+    const requestIndex = fixture.server.requests.length;
+    const statusIndex = (await statuses("engineStatuses")).length;
+    try {
+      await clickManualCheck();
+      await browser.waitUntil(() => feedTargets(requestIndex).includes(BETA), {
+        timeout: 20_000,
+        interval: 100,
+        timeoutMsg: "the beta feed was not requested",
+      });
+      makeSettingsUnsavable();
+      await setUpdateChannel("beta");
+      held.release();
+      await browser.waitUntil(() => feedTargets(requestIndex).length >= 2, {
+        timeout: 20_000,
+        interval: 100,
+        timeoutMsg: "the feed error was not retried in place",
+      });
+      const modal = await waitForModal("Update Error", MODAL_TIMEOUT);
+      assert.ok(modal.message.length > 0, modal.message);
+      await clickModalButton("OK");
+      assert.equal(
+        await manualCheckLoading(),
+        false,
+        "the manual check stayed loading after the silent re-resolve",
+      );
+      const seen = (await statuses("engineStatuses")).slice(statusIndex);
+      const errors = seen.filter((event) => event.status === "error");
+      assert.equal(errors.length, 1, JSON.stringify(seen));
+      assert.equal(errors[0].kind, "feed");
+      assert.equal(errors[0].origin, "manual");
+      record("updater-engine-manual-feed-error-unresolved", {
+        feeds: feedTargets(requestIndex),
+        sequence: seen.map((event) => event.status),
+      });
+    } finally {
+      held.release();
+      fs.writeFileSync(settingsFile(), original);
+      // A successful save clears the unsaved channel and rechecks.
+      await setUpdateChannel("beta");
+      await settleEngine();
+      await dismissModal();
+    }
+  });
+
   it("reports an installed identity as downloaded without asking the feed", async () => {
     await startScenario({ restartRefusals: 1 });
     fixture.server.publish({
@@ -1495,6 +1674,115 @@ describe("Updater engine failure modes", () => {
     }
   });
 
+  it("bounds an explicit-target retry with one check deadline error", async () => {
+    // U4-5: the first attempt times out, the retry starts, and the whole-check
+    // deadline ends it once with a feed error instead of another retry window.
+    await startScenario({
+      channel: "beta",
+      checkTimeoutMs: 1500,
+      checkDeadlineMs: 2300,
+    });
+    await settleRecheck();
+    const held = holdResponse();
+    fixture.server.publish({
+      target: BETA,
+      version: "9.17.0-beta.1",
+      payload: Buffer.from("deadline payload"),
+      fileName: "ROSI-9.17.0-beta.1.bin",
+      manifestGate: held.gate,
+    });
+    const requestIndex = fixture.server.requests.length;
+    const statusIndex = (await statuses("engineStatuses")).length;
+    try {
+      const started = Date.now();
+      await clickManualCheck();
+      const modal = await waitForModal("Update Error", MODAL_TIMEOUT);
+      const elapsedMs = Date.now() - started;
+      assert.match(modal.message, /timed out/i);
+      await clickModalButton("OK");
+      assert.ok(elapsedMs < 10_000, `check ended after ${elapsedMs} ms`);
+      const seen = (await statuses("engineStatuses")).slice(statusIndex);
+      const errors = seen.filter((event) => event.status === "error");
+      assert.equal(errors.length, 1, JSON.stringify(seen));
+      assert.equal(errors[0].kind, "feed");
+      assert.equal(errors[0].origin, "manual");
+      const feeds = feedTargets(requestIndex);
+      assert.ok(feeds.length >= 2, JSON.stringify(feeds));
+      record("updater-engine-check-deadline", {
+        elapsedMs,
+        feeds,
+        message: errors[0].message,
+      });
+    } finally {
+      held.release();
+      await dismissModal();
+    }
+  });
+
+  it("does not time out a manual check while native retries are still running", async () => {
+    // U4-5: the old renderer timer fired at 30 s. A held request that is still
+    // inside the native limit must leave the button loading and then settle
+    // with the feed result, not a timeout modal.
+    await startScenario({
+      checkTimeoutMs: 90_000,
+      checkDeadlineMs: 150_000,
+    });
+    await settleRecheck();
+    const held = holdResponse();
+    fixture.server.publish({
+      target: stableTarget(),
+      route: osName(),
+      version: "9.18.0",
+      payload: Buffer.from("slow successful check payload"),
+      fileName: "ROSI-9.18.0.bin",
+      manifestGate: held.gate,
+    });
+    const statusIndex = (await statuses("engineStatuses")).length;
+    try {
+      const started = Date.now();
+      await clickManualCheck();
+      await waitForStatus(
+        "engineStatuses",
+        (event, index) =>
+          index >= statusIndex &&
+          event.status === "checking" &&
+          event.origin === "manual",
+        "the manual check did not announce itself",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 32_000));
+      const modalWhileHeld = await modalState();
+      assert.equal(
+        modalWhileHeld.active,
+        false,
+        `a modal opened while the native check was still running: ${modalWhileHeld.title}`,
+      );
+      assert.equal(
+        await manualCheckLoading(),
+        true,
+        "the manual check stopped loading before the native result",
+      );
+      held.release();
+      await waitForModal("Update Available!", MODAL_TIMEOUT);
+      const elapsedMs = Date.now() - started;
+      assert.ok(elapsedMs >= 32_000, `check ended after ${elapsedMs} ms`);
+      assert.equal(await manualCheckLoading(), false);
+      const seen = (await statuses("engineStatuses")).slice(statusIndex);
+      const results = seen.filter(
+        (event) =>
+          RESULT_STATUSES.includes(event.status) && event.origin === "manual",
+      );
+      assert.equal(results.length, 1, JSON.stringify(seen));
+      await clickModalButton("Later");
+      record("updater-engine-manual-timeout-covers-native-retries", {
+        elapsedMs,
+        results: results.map((event) => event.status),
+      });
+    } finally {
+      held.release();
+      await dismissModal();
+    }
+  });
+
   it("times out a download at its configured limit and keeps the candidate", async () => {
     await startScenario({ downloadTimeoutMs: 1_500 });
     fixture.server.publish({
@@ -1589,7 +1877,7 @@ describe("Updater engine failure modes", () => {
   });
 
   it("waits for an install that already started before honoring a channel change", async () => {
-    await startScenario({ installWriteHoldMs: 1_500 });
+    await startScenario({ installWriteHoldMs: 3_000 });
     await settleRecheck();
     fixture.server.publish({
       target: stableTarget(),
@@ -1612,6 +1900,11 @@ describe("Updater engine failure modes", () => {
     await clickModalButton("Later");
 
     const before = await engineProbe();
+    assert.equal(
+      before.shutdownStarted,
+      false,
+      "a previous scenario left the shutdown marker latched",
+    );
     const requestIndex = fixture.server.requests.length;
     // Not awaited: the command returns once the install has finished.
     await browser.execute((id) => {
@@ -1619,12 +1912,24 @@ describe("Updater engine failure modes", () => {
         .invoke("install_update", { candidateId: id })
         .catch(() => {});
     }, candidateId);
-    // The install holds 1.5 s after it confirms its target; change the channel inside that window.
+    // The install holds after it confirms its target and runs its preflush.
     await waitForInstallStarted(before.installStarts);
+    await waitForProbe(
+      (probe) => probe.shutdownStarted,
+      "the in-flight install did not latch the shutdown marker",
+    );
+    // Change the channel inside the write hold.
     await setUpdateChannel("beta");
     const midInstall = await engineProbe();
     assert.equal(midInstall.installs - before.installs, 0);
     assert.equal(midInstall.restarts - before.restarts, 0);
+    // The install confirmed its target and completed its preflush before the
+    // write hold, so the shutdown marker is owned by the in-flight install.
+    assert.equal(
+      midInstall.shutdownStarted,
+      true,
+      "the held install did not latch the shutdown marker",
+    );
     assert.deepEqual(feedTargets(requestIndex), []);
 
     await browser.waitUntil(
@@ -1638,6 +1943,11 @@ describe("Updater engine failure modes", () => {
     const done = await engineProbe();
     assert.equal(done.installs - before.installs, 1);
     assert.equal(done.refusedRestarts - before.refusedRestarts, 0);
+    assert.equal(
+      done.shutdownStarted,
+      false,
+      "the simulated restart kept the shutdown marker after ROSI stayed alive",
+    );
 
     // The held channel change rechecks the beta target once the install ends.
     await waitForModal("Beta Update Available!", MODAL_TIMEOUT);
@@ -1648,7 +1958,9 @@ describe("Updater engine failure modes", () => {
       midInstall: {
         installs: midInstall.installs - before.installs,
         restarts: midInstall.restarts - before.restarts,
+        shutdownStarted: midInstall.shutdownStarted,
       },
+      shutdownStartedAfterRestart: done.shutdownStarted,
       feeds,
     });
   });
@@ -1716,5 +2028,123 @@ describe("Updater engine failure modes", () => {
       installs: after.installs - before.installs,
       sequence: seen,
     });
+  });
+
+  it("settles a queue run started while an install holds its shutdown claim", async () => {
+    // G36: the hold sits after the install's claim and before the hook's join,
+    // so the join finds a completed shutdown and must still stop the run and
+    // save the queue and Activity.
+    await startScenario({ installWriteHoldMs: 12_000 });
+    await settleRecheck();
+    fixture.server.publish({
+      target: stableTarget(),
+      route: osName(),
+      version: "9.15.0",
+      payload: Buffer.from("settle during hold payload"),
+      fileName: "ROSI-9.15.0.bin",
+    });
+    await clickManualCheck();
+    await waitForModal("Update Available!", MODAL_TIMEOUT);
+    const { candidateId } = await latestCandidate();
+    await clickModalButton("Download & Install");
+    await waitForModal("Update Ready!", MODAL_TIMEOUT);
+    await clickModalButton("Later");
+
+    const media = await startMediaServer({
+      "/settle.mp4": {
+        body: deterministicBytes(2 * 1024 * 1024, "settle-during-hold"),
+        slow: true,
+      },
+    });
+    const url = `${media.baseUrl}/settle.mp4?run=${Date.now()}`;
+    const queueFile = path.join(DATA_DIR, "download-queue.json");
+    const activityFile = path.join(DATA_DIR, "download-activity.json");
+    try {
+      assert.equal((await api("cancelQueue")).ok, true);
+      assert.equal((await api("clearQueue")).ok, true);
+      const before = await engineProbe();
+      assert.equal(
+        before.shutdownStarted,
+        false,
+        "a previous scenario left the shutdown marker latched",
+      );
+      // Not awaited: the command returns once the install has finished.
+      await browser.execute((id) => {
+        window.__TAURI__.core
+          .invoke("install_update", { candidateId: id })
+          .catch(() => {});
+      }, candidateId);
+      await waitForInstallStarted(before.installStarts);
+      await waitForProbe(
+        (probe) => probe.shutdownStarted,
+        "the in-flight install did not latch the shutdown marker",
+      );
+
+      // Inside the hold: the window is usable, so a run can start now.
+      assert.equal((await api("addToQueue", [url])).data.added, 1);
+      assert.equal((await api("startQueue")).ok, true);
+      await browser.waitUntil(
+        async () =>
+          (await api("getQueue")).some(
+            (item) => item.url === url && item.status === "downloading",
+          ) && media.requests.some((request) => request.path === "/settle.mp4"),
+        {
+          timeout: 9_000,
+          interval: 100,
+          timeoutMsg: "the run did not start inside the install hold",
+        },
+      );
+      const midInstall = await engineProbe();
+      assert.equal(
+        midInstall.restarts - before.restarts,
+        0,
+        "the install finished before the run was observed",
+      );
+      assert.equal(midInstall.shutdownStarted, true);
+
+      await browser.waitUntil(
+        async () => (await engineProbe()).restarts - before.restarts === 1,
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the install did not restart",
+        },
+      );
+      const done = await engineProbe();
+      assert.equal(done.installs - before.installs, 1);
+      assert.equal(done.refusedRestarts - before.refusedRestarts, 0);
+      // The settle neither set nor kept the marker: the install released its
+      // own claim after the simulated restart.
+      assert.equal(done.shutdownStarted, false);
+
+      // The hook's join stopped the run before the install was recorded.
+      assert.deepEqual(processesMatching(media.baseUrl), []);
+      const queued = (await api("getQueue")).find((item) => item.url === url);
+      assert.notEqual(queued?.status, "downloading", JSON.stringify(queued));
+      // The flush ran before the install was recorded, so the files are
+      // current now, not after a debounce.
+      const onDisk = readListFile(queueFile).find((item) => item.url === url);
+      assert.ok(onDisk, "the queue file has no item for the run");
+      // A stop is an interruption: the item is requeued, not cancelled.
+      assert.equal(onDisk.status, "pending", JSON.stringify(onDisk));
+      assert.equal(onDisk.status, queued.status);
+      const activity = readListFile(activityFile).filter(
+        (entry) => entry.url === url,
+      );
+      assert.equal(activity.length, 1, JSON.stringify(activity));
+      assert.equal(activity[0].outcome, "cancelled", JSON.stringify(activity));
+      record("updater-engine-work-during-install-hold", {
+        installs: done.installs - before.installs,
+        shutdownStartedDuringHold: midInstall.shutdownStarted,
+        shutdownStartedAfterRestart: done.shutdownStarted,
+        queueStatusOnDisk: onDisk.status,
+        activityOutcomeOnDisk: activity[0].outcome,
+      });
+    } finally {
+      await api("cancelQueue");
+      await api("clearQueue");
+      await media.close();
+      await dismissModal();
+    }
   });
 });

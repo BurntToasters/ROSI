@@ -29,6 +29,12 @@ use tauri_plugin_updater::{Update, Updater, UpdaterExt};
 use tokio::sync::oneshot;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+/// One whole check stops here, including the explicit-target retry, the
+/// no-update second lookup and the compact-feed fallback. The renderer's
+/// failsafe timer is above this bound, so a manual check gets one outcome
+/// instead of a premature timeout followed by a late result.
+const CHECK_DEADLINE: Duration = Duration::from_secs(90);
+const CHECK_DEADLINE_MESSAGE: &str = "The update check timed out. Please try again later.";
 // Bundles carry yt-dlp and FFmpeg, so allow slow connections to finish.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(100);
@@ -74,6 +80,10 @@ struct State {
     /// Origin of the newest check. Stale checks never reach an emit, because
     /// their generation no longer matches `checks`.
     check_origin: Option<CheckOrigin>,
+    /// A manual check was accepted and its one manual-origin outcome has not
+    /// been emitted. Background checks that start meanwhile take over that
+    /// outcome instead of silently invalidating the waiting check.
+    manual_waiting: bool,
     /// Bumped by download start and cancel; a download is current only while it matches.
     downloads: u64,
     sequence: u64,
@@ -100,9 +110,17 @@ enum DownloadStart {
 }
 
 enum CheckStart {
-    Started(u64),
+    Started {
+        generation: u64,
+        /// The origin the check actually serves. A background check adopts
+        /// `Manual` while a manual outcome is still waiting.
+        origin: CheckOrigin,
+    },
     /// The engine is held by a live download or install. The caller is told why.
-    Refused(CheckRefusal),
+    Refused {
+        refusal: CheckRefusal,
+        generation: u64,
+    },
 }
 
 enum InstallStart {
@@ -165,6 +183,14 @@ enum Command {
         confirmed: Option<Result<Option<String>, String>>,
         message: String,
         reply: Sender<bool>,
+    },
+    /// A started check ended without emitting a status: a refusal returned to
+    /// its caller, or an adopted refusal that must become the manual error.
+    CheckEnded {
+        generation: u64,
+        /// Report this refusal as the waiting manual check's one feed error.
+        refusal: Option<String>,
+        reply: Sender<()>,
     },
     BeginDownload {
         candidate_id: u64,
@@ -290,6 +316,14 @@ impl State {
             } => {
                 let _ = reply.send(self.check_failed(generation, checked, confirmed, message));
             }
+            Command::CheckEnded {
+                generation,
+                refusal,
+                reply,
+            } => {
+                self.check_ended(generation, refusal);
+                let _ = reply.send(());
+            }
             Command::BeginDownload {
                 candidate_id,
                 reply,
@@ -361,16 +395,89 @@ impl State {
     }
 
     fn begin_check(&mut self, origin: CheckOrigin) -> CheckStart {
+        // A manual check owns the renderer's spinner until one manual-origin
+        // outcome is emitted. A background check that starts while it waits
+        // (startup, channel change, download recheck) takes over that outcome,
+        // so the manual wait is never stranded by the generation bump.
+        let adopted = origin == CheckOrigin::Background && self.manual_waiting;
+        let origin = if adopted { CheckOrigin::Manual } else { origin };
         self.checks += 1;
         self.check_origin = Some(origin);
         if self.busy() {
-            return CheckStart::Refused(CheckRefusal {
+            let refusal = CheckRefusal {
                 reason: CheckRefusalReason::Busy,
                 message: CHECK_BUSY_MESSAGE.into(),
-            });
+            };
+            if adopted {
+                // Nothing else will report for this generation; settle the
+                // waiting manual check once instead of leaving it loading.
+                self.check_ended(self.checks, Some(refusal.message.clone()));
+            }
+            return CheckStart::Refused {
+                refusal,
+                generation: self.checks,
+            };
+        }
+        if origin == CheckOrigin::Manual {
+            self.manual_waiting = true;
         }
         emit_status(UpdaterStatusEvent::Checking { origin });
-        CheckStart::Started(self.checks)
+        CheckStart::Started {
+            generation: self.checks,
+            origin,
+        }
+    }
+
+    /// Emits a feed-check outcome. A manual-origin outcome ends the one manual
+    /// check the renderer is waiting for; background outcomes stay silent.
+    fn emit_check_status(&mut self, event: UpdaterStatusEvent) {
+        if self.current_origin() == CheckOrigin::Manual {
+            self.manual_waiting = false;
+        }
+        emit_status(event);
+    }
+
+    /// Ends a started check that produced no status event. A refusal is
+    /// reported as a feed error when it belongs to a waiting manual check.
+    fn check_ended(&mut self, generation: u64, refusal: Option<String>) {
+        if self.checks != generation {
+            return;
+        }
+        if let Some(message) = refusal {
+            let origin = self.current_origin();
+            if origin == CheckOrigin::Manual {
+                // The settled wait already got its one outcome. A recheck that
+                // is refused after a download or install took the engine must
+                // not add a stale error for the manual check it superseded.
+                if !self.manual_waiting {
+                    return;
+                }
+                self.manual_waiting = false;
+            }
+            emit_status(UpdaterStatusEvent::Error {
+                message,
+                kind: UpdaterErrorKind::Feed,
+                origin: Some(origin),
+            });
+        } else if self.check_origin == Some(CheckOrigin::Manual) {
+            self.manual_waiting = false;
+        }
+    }
+
+    /// Ends a manual check whose generation a download or install is about to
+    /// invalidate. Neither action starts a replacement check, so the worker is
+    /// fenced and the one manual-origin outcome is emitted here. A download or
+    /// install already owns the rest of the UI.
+    fn settle_manual_check(&mut self) {
+        if !self.manual_waiting {
+            return;
+        }
+        self.manual_waiting = false;
+        emit_status(UpdaterStatusEvent::Error {
+            message: CHECK_BUSY_MESSAGE.into(),
+            kind: UpdaterErrorKind::Feed,
+            origin: Some(CheckOrigin::Manual),
+        });
     }
 
     /// The origin of the check the state thread is currently serving.
@@ -384,14 +491,18 @@ impl State {
         if self.checks != generation || self.busy() {
             return false;
         }
-        if let (Some(installed), Some(candidate)) = (self.installed, self.pending.as_ref()) {
-            if installed == candidate.sequence {
-                emit_status(UpdaterStatusEvent::Downloaded {
-                    candidate_id: candidate.sequence,
-                    version: candidate.version.clone(),
-                });
-                return false;
-            }
+        let installed_candidate = self.installed.and_then(|installed| {
+            self.pending
+                .as_ref()
+                .filter(|candidate| candidate.sequence == installed)
+                .map(|candidate| (candidate.sequence, candidate.version.clone()))
+        });
+        if let Some((candidate_id, version)) = installed_candidate {
+            self.emit_check_status(UpdaterStatusEvent::Downloaded {
+                candidate_id,
+                version,
+            });
+            return false;
         }
         if self.pending.as_ref().is_some_and(|c| c.target != target) {
             self.release();
@@ -419,31 +530,42 @@ impl State {
         }
         let Some(update) = candidate else {
             if self.pending.as_ref().is_some_and(|c| c.target == target) {
-                if let Some(pending) = self.pending.as_ref().filter(|c| c.bytes.is_some()) {
-                    emit_status(UpdaterStatusEvent::Downloaded {
-                        candidate_id: pending.sequence,
-                        version: pending.version.clone(),
+                let downloaded = self
+                    .pending
+                    .as_ref()
+                    .filter(|c| c.bytes.is_some())
+                    .map(|c| (c.sequence, c.version.clone()));
+                if let Some((candidate_id, version)) = downloaded {
+                    self.emit_check_status(UpdaterStatusEvent::Downloaded {
+                        candidate_id,
+                        version,
                     });
                     return false;
                 }
                 self.release();
             }
-            emit_status(UpdaterStatusEvent::NotAvailable {
+            let origin = self.current_origin();
+            self.emit_check_status(UpdaterStatusEvent::NotAvailable {
                 is_beta: is_beta_version(&current_version),
                 version: current_version,
-                origin: self.current_origin(),
+                origin,
             });
             return false;
         };
         let version = update.version.clone();
-        if let Some(pending) = self.pending.as_ref() {
-            if pending.version == version && pending.target == target && pending.bytes.is_some() {
-                emit_status(UpdaterStatusEvent::Downloaded {
-                    candidate_id: pending.sequence,
-                    version: pending.version.clone(),
-                });
-                return false;
-            }
+        let reused = self
+            .pending
+            .as_ref()
+            .filter(|pending| {
+                pending.version == version && pending.target == target && pending.bytes.is_some()
+            })
+            .map(|pending| (pending.sequence, pending.version.clone()));
+        if let Some((candidate_id, version)) = reused {
+            self.emit_check_status(UpdaterStatusEvent::Downloaded {
+                candidate_id,
+                version,
+            });
+            return false;
         }
         self.release();
         self.sequence += 1;
@@ -456,13 +578,16 @@ impl State {
             sequence,
             bytes: None,
         });
-        emit_status(UpdaterStatusEvent::Available {
+        let is_beta = is_beta_version(&version);
+        let manual_install = self.flatpak;
+        let origin = self.current_origin();
+        self.emit_check_status(UpdaterStatusEvent::Available {
             candidate_id: sequence,
-            is_beta: is_beta_version(&version),
+            is_beta,
             version,
             release_notes,
-            manual_install: self.flatpak,
-            origin: self.current_origin(),
+            manual_install,
+            origin,
         });
         false
     }
@@ -488,14 +613,25 @@ impl State {
                     return true;
                 }
                 Some(Ok(_)) => {}
-                // A failed re-resolve ends the check without a report.
-                Some(Err(_)) | None => return false,
+                // A failed re-resolve is silent for a background check, but a
+                // waiting manual check still needs its one outcome.
+                Some(Err(_)) | None => {
+                    if self.current_origin() == CheckOrigin::Manual {
+                        self.emit_check_status(UpdaterStatusEvent::Error {
+                            message: message.clone(),
+                            kind: UpdaterErrorKind::Feed,
+                            origin: Some(CheckOrigin::Manual),
+                        });
+                    }
+                    return false;
+                }
             }
         }
-        emit_status(UpdaterStatusEvent::Error {
+        let origin = self.current_origin();
+        self.emit_check_status(UpdaterStatusEvent::Error {
             message,
             kind: UpdaterErrorKind::Feed,
-            origin: Some(self.current_origin()),
+            origin: Some(origin),
         });
         false
     }
@@ -522,6 +658,7 @@ impl State {
         }
         let sequence = pending.sequence;
         let update = pending.update.clone();
+        self.settle_manual_check();
         self.checks += 1;
         self.downloads += 1;
         let generation = self.downloads;
@@ -723,6 +860,7 @@ impl State {
         let sequence = pending.sequence;
         let update = pending.update.clone();
         let already_installed = self.installed == Some(sequence);
+        self.settle_manual_check();
         self.checks += 1;
         self.installing = true;
         #[cfg(feature = "e2e")]
@@ -1019,11 +1157,20 @@ fn check_once(generation: u64) -> Step {
     if !known {
         return Step::Finished(None);
     }
-    let candidate =
-        match tauri::async_runtime::block_on(check_feed(&app, target.clone(), generation)) {
-            Ok(candidate) => candidate,
-            Err(message) => return fail(generation, Some(target), message),
-        };
+    let candidate = match tauri::async_runtime::block_on(async {
+        match tokio::time::timeout(
+            check_deadline(),
+            check_feed(&app, target.clone(), generation),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => Err(CHECK_DEADLINE_MESSAGE.to_string()),
+        }
+    }) {
+        Ok(candidate) => candidate,
+        Err(message) => return fail(generation, Some(target), message),
+    };
     let confirmed = match resolve_target(&app) {
         Ok(confirmed) => confirmed,
         Err(message) => return fail(generation, Some(target), message),
@@ -1052,23 +1199,39 @@ fn check_once(generation: u64) -> Step {
 fn start_check(origin: CheckOrigin) -> Option<CheckRefusal> {
     let mut rechecking = false;
     loop {
-        let generation = match request(|reply| Command::BeginCheck { origin, reply })? {
-            CheckStart::Started(generation) => generation,
-            CheckStart::Refused(refusal) => {
+        let (generation, effective) = match request(|reply| Command::BeginCheck { origin, reply })?
+        {
+            CheckStart::Started { generation, origin } => (generation, origin),
+            CheckStart::Refused {
+                refusal,
+                generation,
+            } => {
                 if !rechecking {
                     return Some(refusal);
                 }
-                emit_status(UpdaterStatusEvent::Error {
-                    message: refusal.message,
-                    kind: UpdaterErrorKind::Feed,
-                    origin: Some(origin),
+                let _ = request(|reply| Command::CheckEnded {
+                    generation,
+                    refusal: Some(refusal.message),
+                    reply,
                 });
                 return None;
             }
         };
         rechecking = true;
         match check_once(generation) {
-            Step::Finished(refusal) => return refusal,
+            Step::Finished(refusal) => {
+                let refusal = refusal?;
+                // A background check that adopted the waiting manual check
+                // cannot hand its refusal to the ignored background caller;
+                // report it as that manual check's feed error instead.
+                let adopted = origin != effective;
+                let _ = request(|reply| Command::CheckEnded {
+                    generation,
+                    refusal: adopted.then(|| refusal.message.clone()),
+                    reply,
+                });
+                return (!adopted).then_some(refusal);
+            }
             Step::Recheck => continue,
         }
     }
@@ -1145,6 +1308,11 @@ fn install_flow(candidate_id: u64) {
         return;
     };
     let finish = |outcome: InstallOutcome| submit(Command::FinishInstall { sequence, outcome });
+    // The pre-install flush is owned by this install. The plugin hook inside
+    // `update.install` joins the same completed run without taking its own
+    // claim; if the install or its restart fails while the app stays open, this
+    // claim gives the shutdown marker back. Another live claim keeps it set.
+    let mut shutdown: Option<crate::window::ShutdownClaim> = None;
     if !already_installed {
         e2e_hold(|config| config.install_confirm_hold_ms);
         let confirmed = resolve_target(&app);
@@ -1159,31 +1327,63 @@ fn install_flow(candidate_id: u64) {
             InstallGate::Fail(message) => return finish(InstallOutcome::Failed(message)),
             InstallGate::Proceed => {}
         }
+        // Verify before the flush: a corrupted cached bundle must not stop
+        // active work or latch the shutdown marker. `update.install` re-verifies
+        // before its hook (the vendored API has no preverified install), so this
+        // early check is the cost of keeping the flush behind the signature.
+        if let Err(message) = update
+            .verify(bytes.as_slice())
+            .map_err(|error| error.to_string())
+        {
+            return finish(InstallOutcome::Failed(message));
+        }
+        shutdown = match crate::window::shutdown() {
+            Ok(claim) => Some(claim),
+            Err(message) => return finish(InstallOutcome::Failed(message)),
+        };
         e2e_hold(|config| config.install_write_hold_ms);
         if let Err(message) = install_bytes(&update, bytes.as_slice()) {
+            release_install_shutdown(&mut shutdown);
             return finish(InstallOutcome::Failed(message));
         }
         let still_candidate =
             request(|reply| Command::InstallWritten { sequence, reply }).unwrap_or(false);
         if !still_candidate {
+            release_install_shutdown(&mut shutdown);
             return finish(InstallOutcome::Quiet);
         }
     }
     // Windows installers exit the app themselves. Elsewhere the restart flushes
     // queue state first; a refused restart keeps the installed identity for retry.
     match restart_app(&app) {
-        Ok(()) => finish(InstallOutcome::Restarted),
-        Err(message) => finish(InstallOutcome::Failed(message)),
+        Ok(()) => {
+            // Only the E2E probe returns here: the simulated restart leaves the
+            // process alive, so the install's claim must be given back as well.
+            release_install_shutdown(&mut shutdown);
+            finish(InstallOutcome::Restarted)
+        }
+        Err(message) => {
+            release_install_shutdown(&mut shutdown);
+            finish(InstallOutcome::Failed(message))
+        }
+    }
+}
+
+/// Gives back a completed pre-install flush when the install does not leave the
+/// app. A claim without a completed run is a no-op.
+fn release_install_shutdown(shutdown: &mut Option<crate::window::ShutdownClaim>) {
+    if let Some(claim) = shutdown.take() {
+        claim.release();
     }
 }
 
 fn install_bytes(update: &Update, bytes: &[u8]) -> Result<(), String> {
     if e2e_install_probe_active() {
-        // Same order as the plugin's install: verify, then the before-exit
-        // flush (the hook main.rs registers), then the install. The install
-        // itself is only recorded.
-        update.verify(bytes).map_err(|error| error.to_string())?;
-        crate::window::shutdown()?;
+        // `install_flow` verified the bytes and took the flush claim in the
+        // plugin's order. Emulate the registered before-exit hook here: it
+        // joins without retaining a claim, so a later failure can clear the
+        // marker once the install's own claim is released.
+        crate::window::join_shutdown()?;
         e2e_record_install();
         return Ok(());
     }
@@ -1193,9 +1393,12 @@ fn install_bytes(update: &Update, bytes: &[u8]) -> Result<(), String> {
 fn restart_app(app: &AppHandle) -> Result<(), String> {
     if e2e_install_probe_active() {
         // The real shutdown flush still runs, so a refused queue backup refuses
-        // the restart. Only the process restart is replaced by the probe.
-        crate::window::shutdown()?;
-        return e2e_restart_probe();
+        // the restart. Only the process restart is replaced by the probe; the
+        // probe keeps ROSI running, so it releases the claim it joined.
+        let claim = crate::window::shutdown()?;
+        let result = e2e_restart_probe();
+        claim.release();
+        return result;
     }
     crate::window::restart(app)
 }
@@ -1312,8 +1515,10 @@ pub struct E2eUpdaterConfig {
     /// Restart attempts the probe refuses before it accepts one.
     #[serde(default)]
     pub restart_refusals: u32,
-    /// Replaces the 30 s check timeout.
+    /// Replaces the 30 s per-request check timeout.
     pub check_timeout_ms: Option<u64>,
+    /// Replaces the 90 s whole-check deadline.
+    pub check_deadline_ms: Option<u64>,
     /// Replaces the 30 min download timeout.
     pub download_timeout_ms: Option<u64>,
     /// Pauses an install before it confirms its target.
@@ -1343,6 +1548,9 @@ mod e2e_probe {
         pub install_starts: u64,
         pub restarts: u64,
         pub refused_restarts: u64,
+        /// True while a successful pre-install flush is still latched. The app
+        /// must release it when the install leaves ROSI open.
+        pub shutdown_started: bool,
     }
 
     pub fn configure(restart_refusals: u32) {
@@ -1377,6 +1585,7 @@ mod e2e_probe {
             install_starts: INSTALL_STARTS.load(Ordering::SeqCst),
             restarts: RESTARTS.load(Ordering::SeqCst),
             refused_restarts: REFUSED.load(Ordering::SeqCst),
+            shutdown_started: crate::window::shutdown_started(),
         }
     }
 }
@@ -1398,6 +1607,11 @@ fn e2e_override<T>(pick: impl FnOnce(&E2eUpdaterConfig) -> Option<T>) -> Option<
 fn check_timeout() -> Duration {
     e2e_override(|config| config.check_timeout_ms.map(Duration::from_millis))
         .unwrap_or(CHECK_TIMEOUT)
+}
+
+fn check_deadline() -> Duration {
+    e2e_override(|config| config.check_deadline_ms.map(Duration::from_millis))
+        .unwrap_or(CHECK_DEADLINE)
 }
 
 fn download_timeout() -> Duration {

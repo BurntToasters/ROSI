@@ -44,7 +44,7 @@ export const WIZARD_SETTING_KEYS = [
 
 export interface WizardOutcome {
   skipped: boolean;
-  /** Deno is installed, or an installation is still responsible for feedback. */
+  /** A Deno result was shown on its step, or an install still owns feedback. */
   denoReviewed: boolean;
 }
 
@@ -284,7 +284,10 @@ function setupExtrasStep(settings: RosiSettings): WizardStep & { validate(): boo
   };
 }
 
-/** YouTube helper step: check for Deno the first time the step is shown. */
+/**
+ * YouTube helper step: check for Deno the first time the step is shown. Any
+ * settled result shown here counts as reviewed, so startup does not ask again.
+ */
 function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
   const stepIndex = findStepIndex(steps, 'deno');
   const denoStatus = document.getElementById('wizard-deno-status');
@@ -327,6 +330,8 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
   }
 
   function showDenoMissing() {
+    // The step showed the user the check's answer, so startup has nothing to add.
+    denoReviewed = true;
     setDenoStatus('missing', UI_MESSAGES.wizard.denoMissing);
     if (isLinuxPlatform()) {
       setDenoAction(UI_MESSAGES.wizard.installInstructions, () => {
@@ -364,6 +369,7 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
       }
       const message =
         failure ?? (result?.error || 'Deno installation did not complete successfully.');
+      denoReviewed = true;
       setDenoStatus('error', UI_MESSAGES.wizard.denoInstallFailed(message));
       setDenoAction(UI_MESSAGES.wizard.installInstructions, () => {
         void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
@@ -399,6 +405,8 @@ function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
       }
     } catch (error) {
       logError('Wizard Deno check failed', error);
+      // The check failed, but its outcome was shown; startup would repeat it.
+      denoReviewed = true;
       setDenoStatus('error', UI_MESSAGES.wizard.denoCheckFailed);
       setDenoAction(UI_MESSAGES.wizard.installInstructions, () => {
         void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');

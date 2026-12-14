@@ -1,6 +1,7 @@
 // Update banner, update dialogs, and updater event wiring. The Rust updater
 // (src-tauri/src/updater.rs) decides every transition; this module draws them
-// and calls the updater commands. Failure modes: e2e/v5-fixes/updater-engine/failure-modes.md.
+// and calls the updater commands. Failure modes: e2e/v5-fixes/updater-engine/failure-modes.md
+// and e2e/v5-fixes/ui-polish/beta4-renderer.failure-modes.md.
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { call, fire } from '../commands';
 import type { CheckOrigin, UpdaterProgressEvent, UpdaterStatusEvent } from '../generated/ipc-types';
@@ -14,14 +15,46 @@ import { api } from '../api';
 // The public ROSI website, the same host as the website and support links.
 const ROSI_WEBSITE_URL = 'https://rosie.run';
 
+// Native (src-tauri/src/updater.rs) bounds one whole check, including the
+// explicit-target retry, the no-update second lookup and the compact fallback,
+// to 90 s. This timer is only a failsafe above that bound: it must not report
+// a timeout while native is still trying. Every manual `checking` event
+// re-arms it, so a recheck near the bound gets its own window.
+const MANUAL_CHECK_TIMEOUT_MS = 105_000;
+
 // True while the user's Check button waits for its result. Only the Check
 // button sets it, and only a manual-origin event from Rust clears it.
 export let isManualUpdateCheck = false;
 export let updateCheckTimeout: ReturnType<typeof setTimeout> | null = null;
 export let updateCheckBtnRef: HTMLButtonElement | null = null;
 
+// The accepted manual check's identity. A command reply or event from an
+// older invocation must not settle a newer check.
+let manualCheckEpoch = 0;
+// Set by this manual check's own `checking` event. `downloaded` carries no
+// origin, so it may only settle a check that announced itself first.
+let manualCheckAnnounced = false;
+
+function armManualCheckTimeout() {
+  if (!isManualUpdateCheck) return;
+  if (updateCheckTimeout) clearTimeout(updateCheckTimeout);
+  const epoch = manualCheckEpoch;
+  updateCheckTimeout = setTimeout(() => {
+    if (!isManualUpdateCheck || manualCheckEpoch !== epoch) return;
+    finishManualUpdateCheck();
+    showModal({
+      title: 'Update Check Timed Out',
+      message: 'Checking for updates took too long. Please try again later.',
+      buttons: [{ label: 'OK', primary: true }],
+      priority: true,
+    });
+  }, MANUAL_CHECK_TIMEOUT_MS);
+}
+
 export function finishManualUpdateCheck() {
   isManualUpdateCheck = false;
+  manualCheckAnnounced = false;
+  manualCheckEpoch += 1;
   if (updateCheckTimeout) {
     clearTimeout(updateCheckTimeout);
     updateCheckTimeout = null;
@@ -67,27 +100,21 @@ export async function checkForUpdates() {
   if (isManualUpdateCheck) return;
 
   isManualUpdateCheck = true;
+  manualCheckAnnounced = false;
+  const epoch = ++manualCheckEpoch;
   const checkBtn = document.getElementById('checkUpdateBtn') as HTMLButtonElement | null;
   updateCheckBtnRef = checkBtn;
   if (checkBtn) {
     setButtonLoading(checkBtn, true);
   }
-
-  updateCheckTimeout = setTimeout(() => {
-    if (!isManualUpdateCheck) return;
-    finishManualUpdateCheck();
-    showModal({
-      title: 'Update Check Timed Out',
-      message: 'Checking for updates took too long. Please try again later.',
-      buttons: [{ label: 'OK', primary: true }],
-      priority: true,
-    });
-  }, 30000);
+  armManualCheckTimeout();
 
   try {
     // Null means the check started; its result arrives as a manual-origin
     // updater-status event. A refusal is returned, never silently dropped.
     const refusal = await call('check_for_updates', { manual: true });
+    // A newer check owns the spinner now; this reply must not settle it.
+    if (!isManualUpdateCheck || manualCheckEpoch !== epoch) return;
 
     if (refusal?.reason === 'busy') {
       // Installing or downloading: the check is refused at once, so no spinner or timeout.
@@ -118,6 +145,7 @@ export async function checkForUpdates() {
       });
     }
   } catch {
+    if (!isManualUpdateCheck || manualCheckEpoch !== epoch) return;
     finishManualUpdateCheck();
     showModal({
       title: 'Update Check Failed',
@@ -157,14 +185,52 @@ function setBannerInert(banner: HTMLElement, isInert: boolean) {
 // the banner shows. The Rust updater is busy for this span.
 let updateDownloadActive = false;
 
+// True from the Restart Now install dispatch until that command returns. A
+// manual check accepted in that window is settled by Rust before its generation
+// is fenced; the install owns the UI, so its busy outcome must not add a prompt.
+let updateInstallActive = false;
+
 /** Whether an update download is running, so checks and restarts must wait or ask. */
 export function isUpdateDownloadActive(): boolean {
   return updateDownloadActive;
 }
 
 // The pulse that shows an unknown download size. Web Animations keep it here, so
-// no stylesheet rule is needed for it.
+// no stylesheet rule is needed for it. They also bypass the reduced-motion CSS
+// rule, so the pulse is skipped while the user asks for less motion.
 let indeterminateAnimation: Animation | null = null;
+
+// Watch motion changes while progress is indeterminate, including stalled transfers.
+let reducedMotionQuery: MediaQueryList | null = null;
+let indeterminateBar: HTMLElement | null = null;
+
+/** Applies the watched preference to an already-indeterminate bar. */
+function applyIndeterminatePulse(bar: HTMLElement) {
+  if (reducedMotionQuery?.matches) {
+    // A static full-width bar: no animation, and no opacity left behind.
+    indeterminateAnimation?.cancel();
+    indeterminateAnimation = null;
+    bar.style.opacity = '';
+  } else if (!indeterminateAnimation && typeof bar.animate === 'function') {
+    indeterminateAnimation = bar.animate([{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }], {
+      duration: 1500,
+      iterations: Infinity,
+      easing: 'ease-in-out',
+    });
+  }
+}
+
+/** The stable listener for the one watched list; also guards stale callbacks. */
+function handleReducedMotionChange() {
+  if (indeterminateBar) applyIndeterminatePulse(indeterminateBar);
+}
+
+/** Stops following changes without touching the bar. */
+function stopIndeterminateMotionWatch() {
+  indeterminateBar = null;
+  reducedMotionQuery?.removeEventListener('change', handleReducedMotionChange);
+  reducedMotionQuery = null;
+}
 
 /** Pulses the banner bar while the size is unknown: full width, no value. */
 function setBannerIndeterminate(
@@ -175,16 +241,17 @@ function setBannerIndeterminate(
   if (indeterminate) {
     if (bar) {
       bar.style.width = '100%';
-      if (!indeterminateAnimation && typeof bar.animate === 'function') {
-        indeterminateAnimation = bar.animate(
-          [{ opacity: 0.35 }, { opacity: 1 }, { opacity: 0.35 }],
-          { duration: 1500, iterations: Infinity, easing: 'ease-in-out' }
-        );
+      if (!reducedMotionQuery && typeof window.matchMedia === 'function') {
+        reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+        reducedMotionQuery.addEventListener('change', handleReducedMotionChange);
       }
+      indeterminateBar = bar;
+      applyIndeterminatePulse(bar);
     }
     wrapper?.removeAttribute('aria-valuenow');
     return;
   }
+  stopIndeterminateMotionWatch();
   indeterminateAnimation?.cancel();
   indeterminateAnimation = null;
   if (bar) bar.style.opacity = '';
@@ -295,8 +362,21 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
     });
   }
 
+  // Each ready prompt has its own identity. Native reuses a downloaded
+  // candidate id for the same pending update (`decide` re-emits `downloaded`
+  // with the pending sequence, updater.rs:533,555), so the id alone cannot tell
+  // a reissued prompt from the retired one whose Restart Now flush is still
+  // pending. Every new prompt supersedes the previous identity, even when the
+  // candidate id is the same.
+  let currentReadyPrompt = 0;
+
   // Built in one place so a failed restart flush can offer the same prompt again.
   function showUpdateReadyPrompt(candidateId: number, version: string) {
+    const promptId = ++currentReadyPrompt;
+    // The candidate fence alone is not enough: a reissued `downloaded` restores
+    // the same id, so the prompt identity is checked with it at every step.
+    const isCurrentPrompt = () =>
+      currentReadyPrompt === promptId && updaterCandidateId === candidateId;
     showModal({
       title: 'Update Ready!',
       key: 'updater-downloaded',
@@ -306,16 +386,29 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           label: 'Restart Now',
           primary: true,
           action: async () => {
-            if (updaterCandidateId !== candidateId) return;
+            if (!isCurrentPrompt()) return;
             try {
               if (await flushSettingsBeforeRestart()) {
-                await call('install_update', { candidateId });
-              } else if (updaterCandidateId === candidateId) {
+                // The flush waits on the settings save. A manual check or a
+                // reissued `downloaded` event can retire this prompt meanwhile;
+                // installing it after that would bind the retired identity
+                // (possibly reused by the newer prompt) to the newer state.
+                if (!isCurrentPrompt()) return;
+                updateInstallActive = true;
+                try {
+                  await call('install_update', { candidateId });
+                } finally {
+                  updateInstallActive = false;
+                }
+              } else if (isCurrentPrompt()) {
                 // Keep Downloading or a failed save closed the prompt. Offer it
-                // again, unless a newer status replaced this candidate meanwhile.
+                // again, unless a newer status replaced this prompt meanwhile.
                 showUpdateReadyPrompt(candidateId, version);
               }
             } catch (error) {
+              // A failure for a prompt that a newer status retired must not
+              // reopen an error over the state that replaced it.
+              if (!isCurrentPrompt()) return;
               hideUpdateBanner();
               showUpdateError(errorMessage(error));
             }
@@ -330,19 +423,35 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
   updaterCleanupFunctions.push(
     subscribe<UpdaterStatusEvent>('updater-status', (data) => {
       // Only a manual-origin result settles the user's Check button. A background
-      // or startup result never consumes it. A downloaded event has no origin:
-      // Rust emits it when a check finds a kept candidate, and a check cannot start
-      // while a download runs, so while a manual check waits it is that check's result.
+      // or startup result never consumes it. A downloaded event has no origin,
+      // so it settles only after this manual check's own `checking` event:
+      // an older download must not end a newer wait. Every manual `checking`
+      // event re-arms the failsafe, including a background check that adopted
+      // the manual origin.
       const isManualEvent = eventOrigin(data) === 'manual';
+      if (isManualEvent && data.status === 'checking' && isManualUpdateCheck) {
+        manualCheckAnnounced = true;
+        armManualCheckTimeout();
+      }
+      // A terminal event settles only the check whose `checking` event arrived
+      // first. An older manual or downloaded event cannot end a newer wait.
       const settlesManualCheck =
-        isManualEvent || (data.status === 'downloaded' && isManualUpdateCheck);
-      if (settlesManualCheck && data.status !== 'checking') {
+        isManualUpdateCheck &&
+        manualCheckAnnounced &&
+        data.status !== 'checking' &&
+        (isManualEvent || data.status === 'downloaded');
+      if (settlesManualCheck) {
         finishManualUpdateCheck();
       }
 
       switch (data.status) {
         case 'checking':
-          updaterCandidateId = null;
+          // A check accepted just before a download or install began is
+          // superseded by that action, so it must not forget the candidate the
+          // action owns. The busy outcome below leaves that action's UI alone.
+          if (!updateDownloadActive && !updateInstallActive) {
+            updaterCandidateId = null;
+          }
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
           break;
@@ -431,6 +540,17 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           break;
 
         case 'error':
+          // A manual check accepted just before a download or install began is
+          // settled by Rust before its generation is fenced. That action owns
+          // the UI, so its busy outcome must not close the banner or open an
+          // error prompt for the check it superseded.
+          if (
+            isManualEvent &&
+            data.kind === 'feed' &&
+            (updateDownloadActive || updateInstallActive)
+          ) {
+            break;
+          }
           updaterCandidateId = null;
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
@@ -488,6 +608,9 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
 }
 
 export function cleanupUpdaterListeners() {
+  stopIndeterminateMotionWatch();
+  indeterminateAnimation?.cancel();
+  indeterminateAnimation = null;
   updaterCleanupFunctions.forEach((cleanup) => {
     if (typeof cleanup === 'function') {
       try {

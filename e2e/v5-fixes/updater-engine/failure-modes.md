@@ -11,15 +11,18 @@ Line numbers refer to `src/updater.ts` at the start of this change.
 
 ## Status
 
-Rows marked "(passes)" have a scenario that ran against the real engine on macOS: 27 in
-`e2e/v5-fixes/updater-engine/updater-engine.spec.js`. Eleven were there first (dev-mode refusal,
-retired package, candidate mismatch, restart refusal with retry, download cancel, checking order,
-feed error, download error, compact routing, stale check after a channel change, channel save
-failure). Sixteen cover the remaining guards (channel change during install, install identity
-stale, feed empty retry, feed error retry, target changed during feed, feed error recheck, feed
-error unresolved, installed identity reported, same candidate redownload skipped, not-available
-releases candidate, event variants, download progress throttle, check timeout, download timeout,
-download failure releases candidate, pre-install flush refusal with retry). Also `updater-compact-target-fallback` and
+Rows marked "(passes)" have a scenario that ran against the real engine on macOS: 32 in
+`e2e/v5-fixes/updater-engine/updater-engine.spec.js`. The original scenarios cover dev-mode
+refusal, retired package, candidate mismatch, restart refusal with retry, download cancel,
+checking order, feed error, download error, compact routing, stale check after a channel change,
+channel save failure, channel change during install, install identity stale, feed empty retry,
+feed error retry, target changed during feed, feed error recheck, feed error unresolved,
+installed identity reported, same candidate redownload skipped, not-available releases
+candidate, event variants, download progress throttle, check timeout, download timeout,
+download failure releases candidate, pre-install flush refusal with retry, and work during the
+install hold. The four U4 scenarios cover manual/background supersession, a manual error whose
+target cannot be re-resolved, the whole-check deadline, and the renderer failsafe surviving
+native retries. Also `updater-compact-target-fallback` and
 `updater-generation-retry` in `e2e/state-updater.spec.js`, `updater-channel-and-singleflight`
 in `e2e/renderer-updates.spec.js`, and the four flatpak scenarios in
 `e2e/v5-fixes/flatpak-updates`. G33 is proven by the pre-install flush scenario: the probe runs the plugin's before-exit hook in the plugin's order.
@@ -56,12 +59,91 @@ in `e2e/renderer-updates.spec.js`, and the four flatpak scenarios in
 | G26 | No update for the same target while downloaded: `downloaded`; otherwise the pending identity is released and `not-available` is emitted                                                                                                                                                                                | L335-355                                                  | `Command::Decide`                                                                  | `updater-engine-not-available-releases-candidate` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
 | G27 | `not-available` and `available` carry `isBeta` computed from the version string, not from the renderer                                                                                                                                                                                                                 | L23, L353, L384                                           | `is_beta_version`                                                                  | `updater-engine-event-variants` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | G28 | Download progress is emitted only for the current download, and at most every 100 ms; percent is clamped to 100                                                                                                                                                                                                        | L38, L447, L454, L458                                     | `Command::DownloadProgress`                                                        | `updater-engine-download-progress-throttle` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| G29 | Check timeout is 30 s; download timeout is 30 min                                                                                                                                                                                                                                                                      | L35-37, L244, L464                                        | `check_target`, `download_worker`                                                  | `updater-engine-check-timeout` (30 s, no override) and `updater-engine-download-timeout` (override) (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| G29 | Each feed request times out at 30 s, one whole check (retries, second lookup, compact fallback) at 90 s, and a download at 30 min                                                                                                                                                                                                                       | L35-37, L244, L464                                        | `check_target`, `check_deadline`, `download_worker`                                | `updater-engine-check-timeout` (30 s, no override), `updater-engine-check-deadline` (whole-check override) and `updater-engine-download-timeout` (override) (passes)                                                                                                                                                                                                                                                                                                                                                                                          |
 | G30 | A download that fails after completing releases the candidate; one that fails before completing keeps it                                                                                                                                                                                                               | L486-491                                                  | `Command::FinishDownload`                                                          | `updater-engine-download-timeout` (fails before completing keeps it) and `updater-engine-download-failure-releases-candidate` (fails after completing releases it) (passes)                                                                                                                                                                                                                                                                                                                                                                                   |
 | G31 | Finally block: a download that held the candidate releases it on cancel or recheck, and clears the single-flight lock                                                                                                                                                                                                  | L492-506                                                  | `Command::FinishDownload`                                                          | `updater-engine-download-cancel-discards` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 | G32 | Install failure keeps the candidate only while it is still pending; the error is an `install` error                                                                                                                                                                                                                    | L560-563                                                  | `Command::FinishInstall`                                                           | `updater-engine-restart-refusal-retry` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | G33 | The plugin's `on_before_exit` flush can refuse before an install; the candidate and its bytes are kept for retry                                                                                                                                                                                                       | vendored `updater.rs` (`run_preinstall_flush`), `main.rs` | `install_flow` (plugin `install`)                                                  | (passes) `updater-engine-pre-install-flush-retry`: the install probe runs the same hook main.rs registers (`crate::window::shutdown`) after the signature check and before it records the install, which is the plugin's order (`install`: verify, `run_preinstall_flush`, install). A refused flush (queue backup path blocked) records no install and no restart, and the candidate stays pending; with the fault removed the retry installs the kept bytes (no new download) and restarts. Also `updater-generation-retry` in `e2e/state-updater.spec.js`. |
 | G34 | Compact routing: a stable compact target is asked once and used; a failed compact feed falls back to the default target once (no in-place retry); a compact feed that answers with no update is asked again but never falls back; with no compact target, stable asks the default target and beta asks the beta target | L147-153, L205-216, L257-259                              | `resolve_target`, `check_feed`, `check_target`                                     | `updater-engine-compact-routing` (passes)                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| G35 | A completed preflush latches the shutdown marker for every operation that owns a claim; a refused restart, failed install, or failed post-shutdown save releases only its own claim, while a claim-less join (plugin hook, final Exit) does not extend the marker and a concurrent real shutdown joins instead of flushing again (G36 covers the settle a join runs) | `main.rs` (`on_before_exit`), `window::shutdown` | `ShutdownClaim`, `shutdown_with_close_generation`, `join_shutdown`, `install_flow` | `updater-engine-channel-change-during-install` (marker true during the hold), `updater-engine-restart-refusal-retry` (false after refusal and retry), `updater-engine-pre-install-flush-retry`, `shutdown-claim-overlap` (a failed reset cannot clear a held install's claim), and the settings-reset failure case in `e2e/state-updater.spec.js` |
+| G36 | A claim-less join of a completed shutdown settles work started after the preflush: it stops active work, then flushes the queue and Activity again, and returns Err when a flush fails; it never changes the marker, the claim count, the epoch, or `shutdownStarted`, and a real shutdown cannot interleave with it | `main.rs` (`on_before_exit`, `RunEvent::Exit`), `restart_with` | `join_shutdown`, `stop_active_work`, `install_flow` | `updater-engine-work-during-install-hold` (a queue run started in the hold is stopped, requeued on disk and recorded in Activity by the hook's join; `shutdownStarted` follows the claim rules) |
+
+## G35: shutdown marker ownership after a completed preflush
+
+Written before the fix. A successful preflush latches the process-wide shutdown
+marker so no Deno install can start while the app is leaving. Every operation
+that may decide to stay open owns a separate claim on that run. The marker
+clears only when the last live claim is released, so releasing a failed reset or
+install cannot clear a claim held by an overlapping close or install. The plugin
+before-exit hook and the final `RunEvent::Exit` join without a claim: a nested
+call must not outlive the operation that owns the marker.
+
+1. **Refused restart after a successful preflush.** The install's flush
+   succeeds, then the restart probe refuses (the production analogue is a
+   failed installer launch or restart). The app stays open, so the install's
+   claim is released; the next Deno install must be able to start. The
+   downloaded candidate and its bytes stay pending for the retry. Check
+   `updater-engine-restart-refusal-retry`: `shutdownStarted` is false after the
+   refusal and after the retry; `updater-engine-channel-change-during-install`
+   observes it true while an install holds.
+2. **Failed install after a successful preflush.** The install step fails after
+   the before-exit hook (permissions, package launch, signature-at-install).
+   The install reports an error, keeps the candidate, and releases its claim
+   so the app remains usable. The probe calls the same claim-less join the hook
+   uses, so a retained hook claim would fail the marker assertions.
+3. **Overlapping claims.** A held install owns a claim while a reset joins the
+   completed preflush, then fails its save. The reset releases only its claim;
+   the marker must stay set until the install's refused restart releases the
+   last claim. Check `shutdown-claim-overlap`.
+4. **Concurrent real shutdown.** `RunEvent::Exit` can request shutdown after
+   the close flow already completed one. It joins without a claim and runs the G36
+   settle instead of the full steps, so a failure there cannot clear a marker
+   owned by the first run (the exit then skips the clean-exit notice). A failed first run still
+   clears its own marker and stays retryable.
+5. **Failed preflush.** No marker or claim is left set (existing behavior);
+   ROSI can install Deno again while it stays open. Covered by
+   `updater-engine-pre-install-flush-retry`.
+6. **E2E probe keeps the process.** The install probe's simulated restart
+   leaves the app running, so both the restart join and the install claim are
+   released after recording the restart; later close/restart scenarios still
+   run the real flush instead of joining a stale completion.
+
+## G36: settle pass when a join finds a completed shutdown
+
+Written before the fix. `install_flow` takes a shutdown claim before it writes
+the update bundle, and the "Update Ready" modal closes when Restart Now is
+pressed, so the window stays usable for as long as the write takes (unbounded
+on macOS with an administrator prompt). The plugin before-exit hook,
+`restart_with` and the final `RunEvent::Exit` then call `join_shutdown`, which
+used to return at once because a shutdown had completed. Work started in that
+gap was never stopped gracefully: the watchdog killed it at exit, no Activity
+record was written, staging went through crash recovery, and queue edits inside
+the persist debounce were lost. A join of a completed shutdown now runs a settle
+pass: `stop_active_work`, then the queue flush, then the Activity flush, under
+the same state lock the real steps use.
+
+1. **Work started during the install hold is still running after the hook.**
+   A queue run or download started between the claim and the hook's join must be
+   cancelled by the join. Check `updater-engine-work-during-install-hold`: the
+   downloader is idle after the install is recorded.
+2. **A queue edit made in the hold is not on disk.** The queue file must carry
+   the stopped state of the item after the join (an interruption requeues it
+   as pending), not `downloading` from before the debounce fired.
+3. **No Activity record for the stopped download.** The record must exist on
+   disk after the join, written by the settle's Activity flush.
+4. **A settle failure clears a marker or claim another operation owns.** The
+   settle returns Err on a failed flush and nothing else: it does not touch the
+   completed run, the claim count or the epoch, so the install's own claim
+   release (after an aborted hook) and an overlapping reset keep the G35 rules.
+5. **The settle runs when no shutdown completed (double flush).** With no
+   completed run a join runs the real shutdown steps once and only that; the
+   settle is for the completed branch alone.
+6. **The settle path changes `shutdownStarted`.** It must not set or clear the
+   marker: it stays true while the install holds its claim and false after a
+   refused restart releases it (the G35 assertions are unchanged).
+7. **A concurrent real shutdown interleaves with the settle.** The settle holds
+   the state lock like `run_shutdown_steps`, so a close or install that arrives
+   meanwhile waits and then joins the completed run with its claim.
 
 ## Ordering rules that carry over
 
@@ -100,13 +182,17 @@ update", to cover the beta-to-stable asset rename window.
   bytes), and the replacement step is recorded instead of run.
 - Restart is never performed in an E2E build. The probe answers restart with a
   configurable number of refusals, then success.
-- The E2E build also takes `checkTimeoutMs`, `downloadTimeoutMs`,
-  `installConfirmHoldMs` and `installWriteHoldMs` (`E2eUpdaterConfig`). They
-  shorten the timeouts or hold an install at one point, so G07, G13 and G29 can
-  be exercised without races. Production never sets them.
-- The E2E install probe runs the same before-exit flush the plugin runs
+- The E2E build also takes `checkTimeoutMs`, `checkDeadlineMs`,
+  `downloadTimeoutMs`, `installConfirmHoldMs` and `installWriteHoldMs`
+  (`E2eUpdaterConfig`). They shorten the timeouts or hold an install at one
+  point, so G07, G13, G29 and U4-5 can be exercised without races. Production
+  never sets them.
+- The E2E install probe runs the same before-exit flush the plugin hook runs
   (`window::shutdown()`), after the signature check and before it records the
-  install, so G33 is exercised. Only the bundle replacement itself is skipped.
+  install, so G33 is exercised. The install owns the flush claim, and the probe
+  calls the hook's claim-less `join_shutdown()` as the plugin does; a refused
+  simulated restart can release the claim while the process stays alive. Only
+  the bundle replacement itself is skipped.
 - Signatures come from a minisign key generated at test time into the
   scenario's temporary directory (`e2e/helpers/updater-signing.js`). No private
   key is committed.
@@ -136,3 +222,138 @@ vendored crate's own `cargo test` run on the target platform, not by E2E.
 | U3-1  | Unknown download size is sent as `total = transferred`, so the UI shows "X / X" and 0%                                                                       | `download_progress` sends `total: 0` when the server sent no Content-Length                                                                                             | `transfer-stop.spec.js` U3 case: progress events with no Content-Length carry `total: 0` and `transferred > 0`.   |
 | U3-2  | The banner shows a determinate bar at 0% and "X / X" while the size is unknown                                                                              | Unknown size: the bar pulses (Web Animations, no `aria-valuenow`), the info line shows received bytes and speed, with no total                                         | `transfer-stop.spec.js` U3 case: the info text has `/s` and no ` / `; the bar has a running animation.              |
 | U3-3  | A total that becomes known mid-transfer keeps the pulse running                                                                                             | The first event with a total stops the pulse, restores width and `aria-valuenow`                                                                                       | Not automated: the server sends a length or not for a whole transfer. Code review.                                 |
+
+## U4: manual check ownership and bounded retries (2026-12)
+
+Written before the change. A manual check owns the renderer's Check button and
+failsafe timer until one manual-origin outcome arrives. Background checks
+(startup delay, channel recheck, download recheck) start through the same
+`BeginCheck` generation counter, so before this change any of them invalidated
+a manual check in flight. The manual check then returned with no event, and the
+button stayed loading until the independent 30 s renderer timer. The native
+side also retries explicit targets, repeats a "no update" lookup and falls back
+from a compact feed; those attempts legitimately outlive 30 s, so the renderer
+could report a timeout while Rust was still checking and then report a second
+outcome.
+
+1. **A startup or channel check starts while the manual feed is in flight.**
+   `BeginCheck` bumps `checks`, the manual generation stops being current, and
+   every later manual decision is dropped. Guard: the state thread tracks a
+   waiting manual check; a background `BeginCheck` that arrives while it waits
+   adopts the manual origin, and its single terminal event settles the button.
+   Proof: `updater-engine-manual-background-supersede` (at least two manual
+   `checking` events; exactly one manual terminal event; button not loading).
+2. **The adopted check ends without a report.** A refused recheck, or a feed
+   error whose target cannot be re-resolved, used to return silently. Guard:
+   `Command::CheckEnded` emits one manual feed error when the waiting manual
+   check adopted a check that cannot report, and a failed re-resolve is no
+   longer silent for a manual wait. Background waits keep their silence.
+   Proof: `updater-engine-manual-feed-error-unresolved` (one manual feed error
+   and the button released, while `updater-engine-feed-error-unresolved` stays
+   silent).
+3. **A stale command reply settles the next manual check.** The command from a
+   manual check that already timed out can resolve after the user has started a
+   new check; its refusal would clear the new spinner and show a toast/modal.
+   Guard: the renderer keeps an epoch per accepted manual check; an old reply
+   is ignored unless it still owns the epoch. Proof: DOM guard
+   `updater-old-reply-cannot-settle-new-check`.
+4. **A terminal event from before the manual check settles it.** A late
+   manual-origin event, or a `downloaded` event (which carries no origin), must
+   not end a newer wait. The renderer settles only after the current check's own
+   `checking` event, so event order fences the old terminal. The background
+   event guard `updater-background-status-keeps-manual-check` is unchanged.
+5. **The renderer failsafe fires while native retries are still running.** One
+   explicit-target check can retry in place, repeat a no-update lookup, and
+   fall back from a compact target; with the production endpoint list this is
+   several 30 s requests. Guard: `CHECK_DEADLINE` bounds one whole check to
+   90 s and emits one feed error; the renderer timer is a 105 s failsafe above
+   that bound and is re-armed by every manual `checking` event, so a recheck
+   near the bound gets its own window. Proof:
+   `updater-engine-check-deadline` (retry cut at the deadline, one manual feed
+   error) and `updater-engine-manual-timeout-covers-native-retries` (a held
+   successful check survives past 30 s, no timeout modal, then settles).
+6. **Adoption disturbs the candidate identity.** Taking over the origin must
+   not release a pending candidate, change a sequence, or forget an installed
+   identity. Guard: only `check_origin`/`manual_waiting` change; `TargetKnown`,
+   `Decide`, `CheckFailed`, `FinishDownload` and the sequence comparisons are
+   untouched. Proof: the existing `updater-engine-installed-identity-reported`,
+   `updater-engine-same-candidate-redownload-skipped`,
+   `updater-engine-not-available-releases-candidate` and
+   `updater-engine-stale-check-after-channel-change` rows still pass.
+7. **A channel change during a manual wait is not adopted.** The old channel
+   check is fenced by `channel_changed` and a new background check starts; that
+   new check must adopt the wait, while the old transfer/candidate release
+   rules stay exactly as before. Proof: the adoption scenario above with a
+   channel-free background `BeginCheck`, plus the existing
+   `updater-generation-retry` and `updater-engine-channel-change-during-install`
+   rows for the release rules.
+
+## U5: a download or install supersedes a manual wait (2026-12)
+
+Written before the change. `Restart Now` awaits the settings flush before it
+calls `install_update`, and the macOS menu starts the same manual check as the
+Check button. A check accepted during that flush retires the ready prompt and
+sets `updaterCandidateId` to null, but the old action still installed the
+retired identity when the flush returned true. If that install found the same
+pending candidate, `BeginInstall` bumped `checks` and fenced the manual check;
+its worker emitted nothing, `manual_waiting` stayed set, and the Check button
+waited for the 105 s failsafe. A later install error carries `origin: null`, so
+it cannot settle that wait either.
+
+1. **The flush outlives the prompt.** `Restart Now` must revalidate the prompt's
+   candidate after the flush and before it dispatches `install_update`; a
+   retired candidate installs nothing, and the check can report the still
+   pending candidate again. Proof: DOM guard
+   `updater-restart-revalidates-after-flush`.
+2. **An install or download bumps the check generation while a manual wait is
+   accepted.** Both actions start without a replacement check, so no adopted
+   outcome can arrive. Guard: `State::settle_manual_check` runs before the
+   `checks` bump in `begin_download` and `begin_install` and emits one
+   manual-origin feed outcome with the existing busy message; the fenced worker
+   still emits nothing. The renderer diagnostic drives that outcome for the
+   install case in `updater-install-supersede-keeps-install-ui`; it cannot run
+   the state thread, so the native emission itself is checked by manager
+   integration.
+3. **The settled wait reports a second, stale error.** The old worker's
+   `TargetKnown`, `Decide`, `CheckFailed` and `CheckEnded` all keep their
+   generation checks, so the late feed result is dropped. A recheck that was
+   already accepted before the install re-enters `BeginCheck`, is refused as
+   busy, and must not report again: `check_ended` emits a manual refusal only
+   while the manual wait is still recorded. The one outcome from rule 2 stands.
+4. **The busy outcome opens a prompt or closes an active download banner.** A
+   download or install can start just after a manual check is accepted. The
+   renderer leaves the install and download UI, and the candidate that action
+   owns, alone when the check's `checking` event or its manual-origin busy
+   outcome arrives while `updateInstallActive` or `updateDownloadActive` is
+   true; the action's own result still owns the UI. Proof: DOM guards
+   `updater-install-supersede-keeps-install-ui` and
+   `updater-download-supersede-keeps-banner`.
+5. **Cancellation releases or double-settles the wait.** A cancelled transfer
+   already releases its candidate and emits one `cancelled`; the settled manual
+   check must not add another terminal or keep the engine busy. `cancel_download`
+   is unchanged.
+6. **Channel changes stop adopting the wait.** `channel_changed` still spawns a
+   background check, which adopts only while `manual_waiting` is set. Settling
+   before a download/install bump does not touch that path or the channel claim
+   and save ordering.
+7. **Installed retries install twice or skip verification.** `begin_install`
+   keeps its `already_installed` retry, `ConfirmInstall`, verify-before-flush,
+   shutdown claim, write and restart order. Only the manual wait is settled
+   before the generation bump.
+8. **The same candidate id is downloaded again while the retired prompt's
+   flush is pending.** Native reuses the pending download's candidate id:
+   `decide` re-emits `downloaded` with the stored sequence
+   (`src-tauri/src/updater.rs:533,555`), so a reissued `downloaded` event
+   restores `updaterCandidateId` to the id the retired Restart Now already
+   captured. If the reissued prompt is then dismissed with Later, the
+   candidate-only check after the flush still passes and the retired action
+   installs an update with no prompt on screen. Guard: `setupAutoUpdater` keeps
+   one identity per ready prompt (`currentReadyPrompt`); `showUpdateReadyPrompt`
+   captures it in its Restart Now action, and the action checks identity and
+   candidate before the flush, after it, before re-prompting, and before
+   reporting a failure, so only the prompt currently on screen can act. Proof:
+   DOM guard `updater-restart-revalidates-after-flush` (`reissued` details):
+   the reissued prompt appears before the held flush resolves, Later dismisses
+   it, and releasing the flush adds no `install_update` call and opens no
+   prompt. With the candidate fence alone the same diagnostic records one
+   extra install.

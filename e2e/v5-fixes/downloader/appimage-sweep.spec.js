@@ -106,4 +106,51 @@ describe("V5 C6: AppImage update backup sweep (Linux)", () => {
       return { kept: manifest.nonNumeric };
     });
   });
+
+  it("removes a stale stage file beside the AppImage and keeps everything else", async () => {
+    await check("stale stage file removed", async () => {
+      await waitForAbsent(manifest.stageStale, "stale stage file");
+      return { removed: manifest.stageStale };
+    });
+    await check("stage symlink retained", async () => {
+      assert.ok(
+        fs.lstatSync(manifest.stageSymlink).isSymbolicLink(),
+        "the stage-named symlink was removed or replaced",
+      );
+      assert.equal(
+        fs.readFileSync(manifest.stageSymlinkTarget, "utf8"),
+        "LINKED-STAGE",
+        "the stage symlink target was removed or changed through the link",
+      );
+      return { kept: manifest.stageSymlink };
+    });
+    await check("stage directory retained", async () => {
+      assert.ok(
+        fs.existsSync(path.join(manifest.stageDirectory, "inside.bin")),
+        "the stage-named directory or its content was removed",
+      );
+      return { kept: manifest.stageDirectory };
+    });
+    await check("malformed stage names retained", async () => {
+      for (const file of manifest.stageMalformed) {
+        assert.ok(
+          fs.existsSync(file),
+          `a malformed stage name was removed: ${file}`,
+        );
+      }
+      return { kept: manifest.stageMalformed };
+    });
+    await check(
+      "stage files outside the AppImage folder retained",
+      async () => {
+        for (const file of manifest.stageOutside) {
+          assert.ok(
+            fs.existsSync(file),
+            `a stage file outside the AppImage folder was removed: ${file}`,
+          );
+        }
+        return { kept: manifest.stageOutside };
+      },
+    );
+  });
 });

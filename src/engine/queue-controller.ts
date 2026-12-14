@@ -10,7 +10,7 @@ import {
 import { isPlaylistScopeVisible, resolvePlaylistSelection } from './playlist';
 import { buildRequestOverrides, readAdvancedFormatSelections } from './presets';
 import { refs } from './refs';
-import { persistSettings, settingsStore } from './settings-store';
+import { capturePrivacyActionToken, persistSettings, settingsStore } from './settings-store';
 import { ToastType, showToast } from './ui-helpers';
 import { redactUrl, redactUrlsInText } from '../modules/format';
 import { api } from '../api';
@@ -45,6 +45,24 @@ export function buildQueueRequestOverrides(
 }
 
 /**
+ * The queue URL the backend will store: parsed and without its fragment.
+ * `add_to_queue` and `extract_queue_urls` normalize every link this way, so the
+ * renderer must compare the same form when deciding whether a queued link is
+ * the main URL the visible range and formats belong to.
+ */
+function canonicalQueueUrl(value: string): string | null {
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const url = new URL(trimmed);
+    url.hash = '';
+    return url.href;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * With "Ask every time" enabled, prompt once for the whole batch rather than
  * per item, so a queue run is never interrupted by folder pickers.
  */
@@ -63,16 +81,23 @@ export async function resolveQueueDestination(): Promise<{
   }
 }
 
-export async function addUrlsToQueue(urls: string[], rejected = 0) {
+export async function addUrlsToQueue(urls: string[], rejected = 0, privacyToken?: number) {
   // Guard here as well as in the button handler: the folder prompt below is
   // awaited, and without the lock a second click could queue the batch twice.
   if (queueController.queueActionLocks > 0) return false;
+  const token = privacyToken ?? capturePrivacyActionToken();
   const endQueueAction = beginQueueAction();
   const currentUrl =
     (document.getElementById('url') as HTMLInputElement | null)?.value.trim() ?? '';
   // Format and playlist settings belong to the main URL, so they apply only when
-  // the queue holds that one link and nothing else.
-  const isMainUrl = urls.length === 1 && urls[0]?.trim() === currentUrl;
+  // the queue holds that one link and nothing else. The backend strips the
+  // fragment before storing the queued link, so compare canonical forms; the raw
+  // typed value still keys the format picker state.
+  const currentCanonical = canonicalQueueUrl(currentUrl);
+  const isMainUrl =
+    urls.length === 1 &&
+    currentCanonical !== null &&
+    canonicalQueueUrl(urls[0] ?? '') === currentCanonical;
   const formatSelections = isMainUrl ? readAdvancedFormatSelections(currentUrl) : {};
   try {
     const built = buildQueueRequestOverrides(undefined, formatSelections, isMainUrl);
@@ -87,7 +112,7 @@ export async function addUrlsToQueue(urls: string[], rejected = 0) {
     }
     // Main snapshots from disk. Flush the 300ms settings debounce so convert,
     // GPU, and profile toggles made just before Queue are what get stored.
-    const saved = await persistSettings({ immediate: true });
+    const saved = await persistSettings({ immediate: true, privacyToken: token });
     if (!saved) {
       const message = 'Could not save download settings. Please try again.';
       setQueueStatusMessage(message);

@@ -46,24 +46,44 @@ export function showPlaylistScope(itemCount: number | null) {
   syncPlaylistRangeVisibility();
 }
 
-/**
- * Validates the playlist scope. Updates the inline error text but never shows a
- * toast, so passive refreshes (the options summary) can call it freely.
- */
-export function validatePlaylistSelection():
-  { ok: true; selection: RosiPlaylistSelection } | { ok: false; message: string } {
-  if (!refs.playlistScope || refs.playlistScope.classList.contains('hidden')) {
-    setRangeInvalid(false);
-    return { ok: true, selection: { mode: 'current' } };
-  }
-  const mode = getPlaylistMode();
-  if (mode !== 'range') {
-    if (refs.playlistScopeError) refs.playlistScopeError.textContent = '';
-    setRangeInvalid(false);
-    return { ok: true, selection: { mode } };
-  }
-  const start = Number(refs.playlistRangeStart?.value);
-  const end = Number(refs.playlistRangeEnd?.value);
+/** The playlist controls at one instant, captured before an async request. */
+export interface PlaylistScopeSnapshot {
+  visible: boolean;
+  mode: 'current' | 'all' | 'range';
+  startValue: string;
+  endValue: string;
+}
+
+export type PlaylistValidation =
+  { ok: true; selection: RosiPlaylistSelection } | { ok: false; message: string };
+
+/** Reads the scope without validating it or touching its inline feedback. */
+export function capturePlaylistScope(): PlaylistScopeSnapshot {
+  return {
+    visible: isPlaylistScopeVisible(),
+    mode: getPlaylistMode(),
+    startValue: refs.playlistRangeStart?.value ?? '',
+    endValue: refs.playlistRangeEnd?.value ?? '',
+  };
+}
+
+/** True while the controls still show the captured scope values. */
+export function playlistScopeMatches(snapshot: PlaylistScopeSnapshot): boolean {
+  const current = capturePlaylistScope();
+  return (
+    current.visible === snapshot.visible &&
+    current.mode === snapshot.mode &&
+    current.startValue === snapshot.startValue &&
+    current.endValue === snapshot.endValue
+  );
+}
+
+/** Validates a captured scope, so a request keeps the controls it started with. */
+export function validatePlaylistSnapshot(snapshot: PlaylistScopeSnapshot): PlaylistValidation {
+  if (!snapshot.visible) return { ok: true, selection: { mode: 'current' } };
+  if (snapshot.mode !== 'range') return { ok: true, selection: { mode: snapshot.mode } };
+  const start = Number(snapshot.startValue);
+  const end = Number(snapshot.endValue);
   if (
     !Number.isInteger(start) ||
     !Number.isInteger(end) ||
@@ -71,14 +91,36 @@ export function validatePlaylistSelection():
     end < start ||
     end > MAX_PLAYLIST_INDEX
   ) {
-    const message = `Enter a playlist range using whole numbers from 1 to ${MAX_PLAYLIST_INDEX}, with the first value no larger than the second.`;
-    if (refs.playlistScopeError) refs.playlistScopeError.textContent = message;
-    setRangeInvalid(true);
-    return { ok: false, message };
+    return {
+      ok: false,
+      message: `Enter a playlist range using whole numbers from 1 to ${MAX_PLAYLIST_INDEX}, with the first value no larger than the second.`,
+    };
   }
-  if (refs.playlistScopeError) refs.playlistScopeError.textContent = '';
-  setRangeInvalid(false);
   return { ok: true, selection: { mode: 'range', start, end } };
+}
+
+/** Applies a validation result to the controls and inline error. */
+export function applyPlaylistValidation(result: PlaylistValidation) {
+  if (result.ok) {
+    if (refs.playlistScopeError) refs.playlistScopeError.textContent = '';
+    setRangeInvalid(false);
+    return;
+  }
+  if (refs.playlistScopeError) refs.playlistScopeError.textContent = result.message;
+  setRangeInvalid(true);
+}
+
+/**
+ * Validates the playlist scope. Updates the inline error text but never shows a
+ * toast, so passive refreshes (the options summary) can call it freely.
+ */
+export function validatePlaylistSelection(): PlaylistValidation {
+  const snapshot = capturePlaylistScope();
+  const result = validatePlaylistSnapshot(snapshot);
+  // A hidden scope leaves any stale inline error alone, as before.
+  if (snapshot.visible) applyPlaylistValidation(result);
+  else setRangeInvalid(false);
+  return result;
 }
 
 /** Same result as resolvePlaylistSelection, with no toast. For passive refreshes. */

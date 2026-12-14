@@ -476,6 +476,16 @@ test("full E2E proof checks the canonical suite, successful outcomes, and exact 
       (report) => {
         report.screenshots.pop();
       },
+      (report) => {
+        delete report.npmInstallIdentity.lockPackages;
+        delete report.npmInstallIdentityAtEnd.lockPackages;
+      },
+      (report) => {
+        const pathKey = "node_modules/@npmcli/promise-spawn";
+        report.npmInstallIdentity.lockPackages[pathKey].installed = "9.0.2";
+        report.npmInstallIdentityAtEnd.lockPackages[pathKey].installed =
+          "9.0.2";
+      },
     ]) {
       fs.rmSync(directory, { recursive: true, force: true });
       fs.mkdirSync(directory, { recursive: true });
@@ -1097,10 +1107,26 @@ test("D2: release draft rejects duplicate and unmanaged assets and incomplete op
   );
 });
 
+function writeInstalledPackage(directory, lockPath, name, version) {
+  const packageDirectory = path.join(directory, ...lockPath.split("/"));
+  fs.mkdirSync(packageDirectory, { recursive: true });
+  fs.writeFileSync(
+    path.join(packageDirectory, "package.json"),
+    JSON.stringify({ name, version }),
+  );
+}
+
 function writeNpmInstallFixture(directory, { viteInstalled = "8.3.6" } = {}) {
+  // A package for the other desktop OS exercises a missing host-incompatible
+  // lock entry without depending on the machine running the test.
+  const otherHostOs = process.platform === "darwin" ? "win32" : "darwin";
   const packageJson = {
     dependencies: {},
-    devDependencies: { vite: "8.3.6", "@tauri-apps/cli": "2.12.4" },
+    devDependencies: {
+      vite: "8.3.6",
+      "@tauri-apps/cli": "2.12.4",
+      "string-width-cjs": "npm:string-width@4.2.3",
+    },
   };
   const packageLock = {
     name: "fixture",
@@ -1109,6 +1135,26 @@ function writeNpmInstallFixture(directory, { viteInstalled = "8.3.6" } = {}) {
       "": { devDependencies: packageJson.devDependencies },
       "node_modules/vite": { version: "8.3.6", dev: true },
       "node_modules/@tauri-apps/cli": { version: "2.12.4", dev: true },
+      "node_modules/@npmcli/promise-spawn": { version: "9.0.3", dev: true },
+      "node_modules/vite/node_modules/isexe": { version: "4.0.0", dev: true },
+      "node_modules/@tauri-apps/cli/node_modules/isexe": {
+        version: "3.0.0",
+        dev: true,
+      },
+      "node_modules/string-width-cjs": {
+        name: "string-width",
+        version: "4.2.3",
+        dev: true,
+      },
+      "node_modules/fsevents": {
+        version: "2.3.3",
+        optional: true,
+        os: ["darwin"],
+      },
+      "node_modules/host-excluded-native": {
+        version: "1.0.0",
+        os: [otherHostOs],
+      },
     },
   };
   fs.writeFileSync(
@@ -1119,21 +1165,37 @@ function writeNpmInstallFixture(directory, { viteInstalled = "8.3.6" } = {}) {
     path.join(directory, "package-lock.json"),
     JSON.stringify(packageLock),
   );
-  for (const [name, version] of Object.entries({
-    vite: viteInstalled,
-    "@tauri-apps/cli": "2.12.4",
-  })) {
-    const packageDirectory = path.join(
-      directory,
-      "node_modules",
-      ...name.split("/"),
-    );
-    fs.mkdirSync(packageDirectory, { recursive: true });
-    fs.writeFileSync(
-      path.join(packageDirectory, "package.json"),
-      JSON.stringify({ name, version }),
-    );
-  }
+  writeInstalledPackage(directory, "node_modules/vite", "vite", viteInstalled);
+  writeInstalledPackage(
+    directory,
+    "node_modules/@tauri-apps/cli",
+    "@tauri-apps/cli",
+    "2.12.4",
+  );
+  writeInstalledPackage(
+    directory,
+    "node_modules/@npmcli/promise-spawn",
+    "@npmcli/promise-spawn",
+    "9.0.3",
+  );
+  writeInstalledPackage(
+    directory,
+    "node_modules/vite/node_modules/isexe",
+    "isexe",
+    "4.0.0",
+  );
+  writeInstalledPackage(
+    directory,
+    "node_modules/@tauri-apps/cli/node_modules/isexe",
+    "isexe",
+    "3.0.0",
+  );
+  writeInstalledPackage(
+    directory,
+    "node_modules/string-width-cjs",
+    "string-width",
+    "4.2.3",
+  );
 }
 
 test("V3: installed npm build tools are recorded and compared with the lock", () => {
@@ -1163,6 +1225,141 @@ test("V3: installed npm build tools are recorded and compared with the lock", ()
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+test("V3: transitive packages are recorded by lock path, including nested duplicates and aliases", () => {
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "rosi-npm-identity-paths-"),
+  );
+  try {
+    writeNpmInstallFixture(directory);
+    const identity = readNpmInstallIdentity(directory);
+    assert.equal(identity.format, "rosi-npm-install-identity-v2");
+    assert.deepEqual(npmInstallIdentityProblems(identity), []);
+    // The same package name appears at two depths. Both lock paths survive.
+    assert.deepEqual(
+      identity.lockPackages["node_modules/vite/node_modules/isexe"],
+      {
+        locked: "4.0.0",
+        installed: "4.0.0",
+      },
+    );
+    assert.deepEqual(
+      identity.lockPackages["node_modules/@tauri-apps/cli/node_modules/isexe"],
+      { locked: "3.0.0", installed: "3.0.0" },
+    );
+    // The install path is an alias for a differently named package.
+    assert.deepEqual(identity.lockPackages["node_modules/string-width-cjs"], {
+      locked: "4.2.3",
+      installed: "4.2.3",
+      name: "string-width",
+    });
+    assert.equal(identity.packages["string-width-cjs"].installed, "4.2.3");
+    // Optional and host-incompatible packages may be absent, but the locked
+    // version is still recorded.
+    assert.deepEqual(identity.lockPackages["node_modules/fsevents"], {
+      locked: "2.3.3",
+      installed: null,
+      allowedMissing: "optional",
+    });
+    assert.deepEqual(
+      identity.lockPackages["node_modules/host-excluded-native"],
+      {
+        locked: "1.0.0",
+        installed: null,
+        allowedMissing: "platform",
+      },
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("V3: a transitive version drift is rejected while direct packages still match", () => {
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "rosi-npm-identity-transitive-"),
+  );
+  try {
+    writeNpmInstallFixture(directory);
+    writeInstalledPackage(
+      directory,
+      "node_modules/@npmcli/promise-spawn",
+      "@npmcli/promise-spawn",
+      "9.0.2",
+    );
+    const stale = readNpmInstallIdentity(directory);
+    assert.equal(stale.packages.vite.installed, "8.3.6");
+    const problems = npmInstallIdentityProblems(stale);
+    assert.ok(
+      problems.some(
+        (problem) =>
+          problem.includes("node_modules/@npmcli/promise-spawn") &&
+          problem.includes("9.0.2") &&
+          problem.includes("9.0.3"),
+      ),
+      JSON.stringify(problems),
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("V3: a missing required transitive package fails by lock path", () => {
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "rosi-npm-identity-missing-"),
+  );
+  try {
+    writeNpmInstallFixture(directory);
+    fs.rmSync(
+      path.join(
+        directory,
+        "node_modules",
+        "vite",
+        "node_modules",
+        "isexe",
+        "package.json",
+      ),
+    );
+    assert.throws(
+      () => readNpmInstallIdentity(directory),
+      /node_modules\/vite\/node_modules\/isexe/,
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("V3: a direct-only identity is rejected as stale", () => {
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "rosi-npm-identity-stale-"),
+  );
+  try {
+    writeNpmInstallFixture(directory);
+    const current = readNpmInstallIdentity(directory);
+    const stale = {
+      packageLockSha256: current.packageLockSha256,
+      packages: current.packages,
+    };
+    const problems = npmInstallIdentityProblems(stale);
+    assert.ok(
+      problems.some((problem) =>
+        /format|transitive|lock package/i.test(problem),
+      ),
+      JSON.stringify(problems),
+    );
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("B1: workspace bootstrap refreshes every tracked yt-dlp asset", () => {
+  const scripts = JSON.parse(
+    fs.readFileSync(path.join(root, "package.json"), "utf8"),
+  ).scripts;
+  const bootstrap = scripts["workspace:bootstrap"];
+  assert.match(bootstrap, /npm run ytdlp:fetch:all(?:\s|&&|$)/);
+  assert.doesNotMatch(bootstrap, /npm run ytdlp:fetch(?:\s|&&|$)/);
+  assert.match(bootstrap, /npm run ytdlp:check/);
 });
 
 test("R2: the type declarations export the build-record API", () => {

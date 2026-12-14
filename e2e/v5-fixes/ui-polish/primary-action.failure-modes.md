@@ -143,3 +143,118 @@ Enter through WebDriver, and records a hashed `report.json` under
     from an earlier scenario, or a textarea left in the page, fails the check.
     `restoreStubs` in `afterEach` and the copy check's own `finally` restore the
     overrides.
+
+## Typed batch intent on the Download button (D1)
+
+24. **Backend dedupe turns "Add N" into a manual download path.** Two
+    fragment variants of one link show "Add 2 to Queue", but extraction
+    normalizes the fragment away and returns one URL. Check
+    `primary-action-batch-typed-intent`: the one normalized URL is queued, no
+    `downloadVideo` request is sent, no activity entry is written, and the
+    field clears after the add.
+25. **Extraction failure falls through to the single-download path.** With the
+    button showing "Add 2 to Queue" and `extractQueueUrls` refusing, the click
+    must report the backend reason, leave the queue empty, keep the typed text
+    in the field, and send no `downloadVideo` request. Check
+    `primary-action-batch-typed-intent`.
+26. **All links rejected falls through to the single-download path.** Two
+    fragment variants on private hosts still show "Add 2 to Queue". Check
+    `primary-action-batch-typed-intent`: the warning says no valid links were
+    found, the queue stays empty, and no download starts.
+
+## Async URL paste and drop (D2)
+
+27. **A pending paste overwrites later typing.** Check
+    `primary-action-url-input-races`: a held `extractQueueUrls` reply resolves
+    after the URL field was typed into, and the typed value remains.
+28. **A pending paste refills a cleared field.** Check the same scenario: Clear
+    runs while the extraction reply is held, and the field stays empty.
+29. **An earlier paste overwrites a later paste.** Check the same scenario: two
+    pastes are held, the later reply resolves first, then the earlier reply
+    resolves; the later pasted URL remains.
+30. **A pending drop overwrites later typing.** Check the same scenario: a held
+    drop reply resolves after a typed edit, and the typed value remains.
+31. **An earlier drop overwrites a later drop.** Check the same scenario: two
+    drops are held, the later reply resolves first, then the earlier reply
+    resolves; the later dropped URL remains. The same guard covers a Clear
+    during a held drop.
+
+## Pasted and dropped batch intent (H7)
+
+32. **Pasted fragment variants lose their batch.** Extraction normalizes both
+    `#t=5` variants to one URL, and writing that one link back turns the
+    primary action into a manual Download. Check
+    `primary-action-url-input-races`: a held paste reply carrying one URL
+    leaves both pasted tokens in the field, the button reads "Add 2 to Queue",
+    and a submit re-extracts and queues exactly one normalized URL with no
+    `downloadVideo` request.
+33. **Dropped fragment variants lose their batch.** Check the same scenario
+    with a held `text/uri-list` drop reply that has a comment line: the field
+    keeps both tokens, the button reads "Add 2 to Queue", and the submit queues
+    one normalized URL.
+34. **The rejected count is lost before submit.** A paste or drop with valid
+    fragment variants and a private-host token must carry that token to submit,
+    where the backend's `rejectedCount` reports "1 ignored as invalid." Check
+    `primary-action-url-input-races`: the field keeps all link tokens, the
+    queue receives only the normalized link, and the status includes the
+    ignored count.
+35. **Comments, prose, single URLs, or an all-rejected drop stop normalizing.**
+    Comment lines, blank lines, and non-link prose stay out of the field; a
+    pasted single URL with a fragment is written back normalized; a drop with
+    no valid links leaves the existing field alone and shows the warning.
+    Check `primary-action-url-input-races`: a paste of `# note` plus one
+    fragmented URL leaves only the normalized URL, and an all-rejected drop
+    keeps the typed URL.
+36. **A held paste or drop overwrites a newer edit.** The generation guard
+    still drops every reply that is not the latest action. The existing checks
+    in `primary-action-url-input-races` keep the typed, cleared, later-pasted,
+    and later-dropped values after the H7 changes.
+
+## Delayed extraction on the Download button (H8)
+
+37. **A newer URL changes the submitted playlist range.** With A's visible
+    playlist range 2-4, a held `extractQueueUrls` reply and a typed B must
+    still send A with `{ mode: "range", start: 2, end: 4 }`. Check
+    `primary-action-url-input-races`: the recorded `downloadVideo` request has
+    A's URL and range.
+38. **A newer URL clears the submitted format.** The same check selects a
+    format for A before the click, types B while the reply is held, and
+    asserts the request keeps A's `videoFormat`.
+39. **A batch path validates or toasts for an unrelated scope.** Extraction can
+    return two links for a click that looked like a single link. With a visible
+    invalid range, that path is a queue add, not a range error. Check
+    `primary-action-url-input-races`: the queue receives both links, no
+    playlist warning appears, and a newer typed URL stays in the field.
+
+## Native paste on the single-line URL field (H7 follow-up)
+
+40. **A multiline paste concatenates its links.** `#url` is an
+    `<input type="text">`, so the browser drops the newlines of a pasted batch
+    and joins the tokens (`<link>#one<link>#two`). The joined token is not a
+    valid URL and has no batch intent. Check `primary-action-url-input-races`: a
+    cancelable `paste` event with a `clipboardData` fixture holding two fragment
+    variants on distinct lines is cancelled (`defaultPrevented` is true) and the
+    field holds both raw tokens separated by one space. The button reads
+    "Add 2 to Queue" without a click, so the paste ran the shared input
+    listener rather than a private validation path.
+41. **The paste handler takes over ordinary pastes.** A single-line paste, a
+    single URL, or text with fewer than two distinct valid URLs must keep the
+    browser's native paste. Check `primary-action-url-input-races`: the same
+    fixture with one URL is not cancelled and leaves the field unchanged. A
+    synthetic event has no default insertion, so any write by the handler would
+    show in the field.
+42. **Comments or prose become links.** The replacement must reuse the
+    `linkTokens` rules, so `#` comment lines, blank lines, and prose stay out.
+    Check `primary-action-url-input-races`: the paste fixture has a comment line
+    between the two variants and the field holds only the two tokens.
+43. **The replacement loses typed text, the selection, or the caret.** The edit
+    must replace only the current selection, keep the surrounding typed text,
+    and leave the caret after the inserted batch. Check
+    `primary-action-url-input-races`: the field starts as `prefix ` with the
+    caret at its end; after the paste the value is
+    `prefix <token1> <token2>` and both selection ends are at the value's end.
+44. **A held paste reply overwrites the native paste.** Writing the field
+    without dispatching `input` would skip the generation bump, so an earlier
+    async paste or drop could later replace the new batch. Check
+    `primary-action-url-input-races`: a held Paste-button extraction resolves
+    after the native paste and the field keeps the batch.

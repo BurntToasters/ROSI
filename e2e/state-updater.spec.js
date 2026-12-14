@@ -34,6 +34,23 @@ function record(name, details) {
   }
 }
 
+// The app log persists across launches in the shared data directory, and the
+// WebdriverIO Tauri launcher can restart the app mid-run. Read only what this
+// scenario appended, so an earlier instance's close line cannot satisfy a wait
+// or fail a negative assertion.
+function readLogSince(filePath, offset) {
+  let contents;
+  try {
+    contents = fs.readFileSync(filePath);
+  } catch (error) {
+    if (error.code === "ENOENT") return "";
+    throw error;
+  }
+  // Rotation or truncation can leave a shorter file; then start over from 0.
+  const start = contents.length < offset ? 0 : offset;
+  return contents.subarray(start).toString("utf8");
+}
+
 async function waitForStoredSetting(key, value, timeoutMsg) {
   const settingsFile = path.join(DATA_DIR, "settings.json");
   await browser.waitUntil(
@@ -1250,6 +1267,11 @@ describe("state and updater repair E2E", () => {
       // Measured from the refusal: the refused flush recorded no install.
       assert.equal(afterRetry.installs - afterRefusal.installs, 1);
       assert.equal(afterRetry.restarts - afterRefusal.restarts, 1);
+      assert.equal(
+        afterRetry.shutdownStarted,
+        false,
+        "the simulated restart left the shutdown marker latched",
+      );
       record("updater-generation-retry", {
         feedTargets: fixture.server.requests
           .map((request) => request.path)
@@ -1259,6 +1281,7 @@ describe("state and updater repair E2E", () => {
         refusedInstallBytesKept: true,
         retryRestarts: afterRetry.restarts - afterRefusal.restarts,
         installsAfterRefusal: afterRefusal.installs - probeBefore.installs,
+        shutdownMarkerAfterRetry: afterRetry.shutdownStarted,
       });
     } finally {
       releaseB();
@@ -1494,9 +1517,233 @@ describe("state and updater repair E2E", () => {
     }
   });
 
+  it("releases the shutdown marker when the reset save fails after its preflush", async () => {
+    assert.ok(DATA_DIR, "ROSI_E2E_DATA_DIR is not set");
+    const settingsFile = path.join(DATA_DIR, "settings.json");
+    const original = fs.readFileSync(settingsFile);
+    // The reset's write must be the one that fails, not a debounced save.
+    await waitForSettingsSaved(
+      "settings did not settle before the reset fault",
+    );
+    const probeBefore = await engineProbe();
+    assert.equal(
+      probeBefore.shutdownStarted,
+      false,
+      "a previous scenario left the shutdown marker latched",
+    );
+    try {
+      // Fault: settings.json is a directory, so save_all cannot replace it.
+      // The queue and activity preflush has already succeeded at this point.
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.mkdirSync(settingsFile);
+      let failure = null;
+      try {
+        await api("resetSettings");
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
+      }
+      assert.ok(
+        failure !== null,
+        "reset settings succeeded with an unwritable path",
+      );
+      assert.match(
+        failure,
+        /settings|regular file|Is a directory|directory|denied|os error/i,
+        `reset failed for an unrelated reason: ${failure}`,
+      );
+      const afterReset = await engineProbe();
+      assert.equal(
+        afterReset.shutdownStarted,
+        false,
+        "the failed reset left the shutdown marker latched",
+      );
+      // The app still answers, and the shutdown worker released its fence.
+      const defaults = await api("getDefaultSettings");
+      assert.equal(typeof defaults.data?.settingsVersion, "number");
+      record("settings-reset-shutdown-release", {
+        failure,
+        shutdownBefore: probeBefore.shutdownStarted,
+        shutdownAfter: afterReset.shutdownStarted,
+      });
+    } finally {
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.writeFileSync(settingsFile, original);
+      await reloadRenderer();
+      const restored = await api("getSettings");
+      assert.equal(typeof restored.settingsVersion, "number");
+    }
+  });
+
+  it("keeps another operation's shutdown claim when the held install fails", async () => {
+    assert.ok(DATA_DIR, "ROSI_E2E_DATA_DIR is not set");
+    const settingsFile = path.join(DATA_DIR, "settings.json");
+    const original = fs.readFileSync(settingsFile);
+    const platformOs =
+      process.platform === "darwin"
+        ? "darwin"
+        : process.platform === "linux"
+          ? "linux"
+          : "windows";
+    const platformArch = { arm64: "aarch64", x64: "x86_64" }[process.arch];
+    await setUpdateChannel("stable");
+    await settleChannelRecheck();
+    const fixture = await startUpdaterFixture({
+      installWriteHoldMs: 6_000,
+      restartRefusals: 1,
+    });
+    await captureUpdaterStatuses("claimStatuses");
+    try {
+      fixture.server.publish({
+        target: `${platformOs}-${platformArch}`,
+        route: platformOs,
+        version: "9.14.0",
+        payload: Buffer.from("shutdown claim overlap payload"),
+        fileName: "ROSI-9.14.0.bin",
+      });
+      await clickManualCheck();
+      await browser.waitUntil(
+        () =>
+          browser.execute(() =>
+            window.claimStatuses.some(
+              (event) =>
+                event.status === "available" && event.version === "9.14.0",
+            ),
+          ),
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the claim-overlap update was not offered",
+        },
+      );
+      const candidateId = await browser.execute(
+        () =>
+          window.claimStatuses
+            .filter(
+              (event) =>
+                event.status === "available" && event.version === "9.14.0",
+            )
+            .at(-1).candidateId,
+      );
+      await dismissModal("Update Available", "Later");
+      const download = await engineInvoke("download_update", { candidateId });
+      assert.equal(download.data?.success, true, JSON.stringify(download));
+      await dismissModal("Update Ready", "Later");
+      // Finish any debounced save before the reset fault, so the reset's write
+      // is the only one that runs while the install holds.
+      await waitForSettingsSaved(
+        "settings did not settle before the overlapping reset",
+      );
+      const beforeInstall = await engineProbe();
+      assert.equal(
+        beforeInstall.shutdownStarted,
+        false,
+        "a previous scenario left the shutdown marker latched",
+      );
+
+      // Not awaited: the install holds after its successful preflush.
+      await browser.execute((id) => {
+        window.claimInstallSettled = false;
+        window.__TAURI__.core
+          .invoke("install_update", { candidateId: id })
+          .catch(() => {})
+          .finally(() => {
+            window.claimInstallSettled = true;
+          });
+      }, candidateId);
+      await browser.waitUntil(
+        async () => (await engineProbe()).shutdownStarted === true,
+        {
+          timeout: 10_000,
+          interval: 100,
+          timeoutMsg: "the held install did not claim the shutdown",
+        },
+      );
+
+      // A reset joins the held install, then fails its own save. It must give
+      // back only its claim: the marker still belongs to the install.
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.mkdirSync(settingsFile);
+      let resetFailure = null;
+      try {
+        await api("resetSettings");
+      } catch (error) {
+        resetFailure = error instanceof Error ? error.message : String(error);
+      } finally {
+        fs.rmSync(settingsFile, { recursive: true, force: true });
+        fs.writeFileSync(settingsFile, original);
+      }
+      assert.ok(
+        resetFailure !== null,
+        "the overlapping reset unexpectedly succeeded",
+      );
+      assert.equal(
+        (await engineProbe()).shutdownStarted,
+        true,
+        "the failed reset cleared the install's shutdown claim",
+      );
+
+      // The refused restart releases the install's claim; the marker clears.
+      await browser.waitUntil(
+        () => browser.execute(() => window.claimInstallSettled === true),
+        {
+          timeout: 20_000,
+          interval: 100,
+          timeoutMsg: "the held install did not settle",
+        },
+      );
+      await dismissModal("Update Error", "OK");
+      await browser.waitUntil(
+        async () => (await engineProbe()).shutdownStarted === false,
+        {
+          timeout: 10_000,
+          interval: 100,
+          timeoutMsg: "the failed install left a shutdown claim",
+        },
+      );
+      record("shutdown-claim-overlap", {
+        resetFailure,
+        installClaimVisibleDuringReset: true,
+        markerClearedAfterInstallFailure: true,
+      });
+    } finally {
+      fs.rmSync(settingsFile, { recursive: true, force: true });
+      fs.writeFileSync(settingsFile, original);
+      try {
+        // If the main path failed mid-install, let the held install settle
+        // before the next scenario starts on this app process.
+        await browser.waitUntil(
+          () => browser.execute(() => window.claimInstallSettled !== false),
+          {
+            timeout: 20_000,
+            interval: 100,
+            timeoutMsg: "the held install did not settle before cleanup",
+          },
+        );
+      } catch {
+        // The scenario's own failure is reported; cleanup still runs.
+      }
+      await fixture.close();
+      await browser.execute(() => {
+        if (
+          document.getElementById("app-modal")?.classList.contains("active")
+        ) {
+          const close = [
+            ...document.querySelectorAll("#modal-buttons button"),
+          ].find((button) =>
+            ["Later", "OK"].includes(button.textContent.trim()),
+          );
+          close?.click();
+        }
+      });
+    }
+  });
+
   it("keeps the app open when a renderer close flush outlives its deadline", async () => {
     assert.ok(DATA_DIR, "ROSI_E2E_DATA_DIR is not set");
     const logFile = path.join(DATA_DIR, "logs", "rosi.log");
+    // The shared log outlives app launches, and the launcher may have restarted
+    // the app. Only lines appended from here on belong to this scenario.
+    const logOffset = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
     await browser.execute(() => {
       window.auditOriginalSaveSettings = window.__ROSI_E2E__.api.saveSettings;
       window.auditOriginalNotifySettingsFlushed =
@@ -1534,9 +1781,7 @@ describe("state and updater repair E2E", () => {
       );
       await browser.waitUntil(
         () => {
-          const log = fs.existsSync(logFile)
-            ? fs.readFileSync(logFile, "utf8")
-            : "";
+          const log = readLogSince(logFile, logOffset);
           return log.includes(
             "Timed out waiting for renderer settings flush; leaving the app open.",
           );
@@ -1587,7 +1832,7 @@ describe("state and updater repair E2E", () => {
         "the expired close rejection opened the webview modal",
       );
       await api("getSettings");
-      const log = fs.readFileSync(logFile, "utf8");
+      const log = readLogSince(logFile, logOffset);
       assert.doesNotMatch(
         log,
         /Settings and download queue flushed; closing main window\./,
@@ -1614,14 +1859,31 @@ describe("state and updater repair E2E", () => {
   });
 
   it("renders the Rust defaults when settings.json is corrupt at startup", async () => {
+    await waitForSettingsSaved(
+      "an earlier edit was still saving before the damage fixture",
+    );
     const settingsFile = path.join(DATA_DIR, "settings.json");
     const original = fs.readFileSync(settingsFile);
     try {
       const seeded = JSON.parse(original.toString("utf8"));
-      fs.writeFileSync(
-        settingsFile,
-        '{"theme":"purple","B3_DAMAGED_SETTINGS":',
-      );
+      const damaged = '{"theme":"purple","B3_DAMAGED_SETTINGS":';
+      fs.writeFileSync(settingsFile, damaged);
+      const mediaFlush = await browser.executeAsync((done) => {
+        const settings = window.__ROSI_E2E__.modules.settings;
+        settings
+          .persistSettings({
+            immediate: true,
+            privacyToken: settings.capturePrivacyActionToken(),
+          })
+          .then((saved) =>
+            done({
+              saved,
+              code: settings.settingsStore.lastSettingsSaveErrorCode,
+            }),
+          );
+      });
+      assert.deepEqual(mediaFlush, { saved: false, code: "INTERNAL_ERROR" });
+      assert.equal(fs.readFileSync(settingsFile, "utf8"), damaged);
       // A renderer reload runs startup again: get_settings reads the damaged
       // file from disk and answers with the Rust defaults.
       await reloadRenderer();
@@ -1683,6 +1945,7 @@ describe("state and updater repair E2E", () => {
 
       record("settings-corrupt-defaults", {
         settingsFile: "settings.json",
+        mediaFlush,
         recoveryNotice: recovery.message,
         defaultsSource: "get_default_settings",
         controlsCompared: SIDEBAR_CONTROLS.map((control) => control.id),
@@ -1707,9 +1970,12 @@ describe("state and updater repair E2E", () => {
     };
 
     try {
-      // The renderer keeps its loaded copy. The new preset exists only on disk.
+      // The renderer keeps its loaded copy. Only the file has the new preset and proxy.
       const stored = JSON.parse(original.toString("utf8"));
       stored.downloadPresets = [...(stored.downloadPresets ?? []), addedPreset];
+      stored.upstreamProxy = before.upstreamProxy
+        ? ""
+        : "http://127.0.0.1:8888";
       fs.writeFileSync(settingsFile, JSON.stringify(stored, null, 2));
 
       await browser.execute(() => {
@@ -1721,11 +1987,29 @@ describe("state and updater repair E2E", () => {
           return window.auditPatchOriginalSave(copy);
         };
       });
-      await browser.execute((value) => {
+      const flushes = await browser.executeAsync((value, done) => {
         const toggle = document.getElementById("notificationsToggle");
         toggle.checked = value;
         toggle.dispatchEvent(new Event("change", { bubbles: true }));
+        const settings = window.__ROSI_E2E__.modules.settings;
+        const edit = settings.persistSettings({ immediate: true });
+        const media = settings.persistSettings({
+          immediate: true,
+          privacyToken: settings.capturePrivacyActionToken(),
+        });
+        Promise.all([edit, media]).then(([saved, mayStart]) =>
+          done({
+            saved,
+            mayStart,
+            displayedProxy: document.getElementById("upstreamProxyInput").value,
+          }),
+        );
       }, desiredNotifications);
+      assert.deepEqual(flushes, {
+        saved: true,
+        mayStart: false,
+        displayedProxy: stored.upstreamProxy,
+      });
       await waitForStoredSetting(
         "notifications",
         desiredNotifications,
@@ -1750,6 +2034,7 @@ describe("state and updater repair E2E", () => {
       assert.equal(persisted.notifications, desiredNotifications);
       record("settings-patch-preserves-backend-values", {
         addedPresetId: addedPreset.id,
+        flushes,
         changedKey: "notifications",
         sentKeysPerSave: sentKeys,
         storedNotifications: persisted.notifications,

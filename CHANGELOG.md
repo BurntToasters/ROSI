@@ -5,8 +5,8 @@
 
 | <img height="20" src="https://github.com/user-attachments/assets/340d360e-79b1-4c70-bfab-d944085f75df" /> Windows                                                                                                  | <img height="20" src="https://github.com/user-attachments/assets/42d7e887-4616-4e8c-b1d3-e44e01340f8c" /> macOS                                                                                                                                                                                                              | <img height="20" src="https://github.com/user-attachments/assets/e0cc4f33-4516-408b-9c5c-be71a3ac316b" /> Linux    |
 | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- |
-| **EXE: [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-Windows-arm64.exe)** | **DMG: [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-arm64.dmg) / [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-x64.dmg) / [universal](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-universal.dmg)** | **AppImage:** [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-Linux-x64.AppImage) |
-| <div align="center"><a href="https://apps.microsoft.com/detail/9p4q134b2jw3?referrer=appbadge&mode=direct"><img src="https://get.microsoft.com/images/en-us%20dark.svg" width="150"/></a></div>                    | **ZIP: [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-arm64.zip) / [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-x64.zip) / [universal](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-MacOS-universal.zip)** | **Flatpak:** [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.3/ROSI-Linux-x64.flatpak)   |
+| **EXE: [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-Windows-x64.exe) / [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-Windows-arm64.exe)** | **DMG: [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-MacOS-arm64.dmg) / [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-MacOS-x64.dmg) / [universal](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-MacOS-universal.dmg)** | **AppImage:** [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-Linux-x64.AppImage) |
+| <div align="center"><a href="https://apps.microsoft.com/detail/9p4q134b2jw3?referrer=appbadge&mode=direct"><img src="https://get.microsoft.com/images/en-us%20dark.svg" width="150"/></a></div>                    | **ZIP: [arm64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-MacOS-arm64.zip) / [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-MacOS-x64.zip) / [universal](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-MacOS-universal.zip)** | **Flatpak:** [x64](https://github.com/BurntToasters/ROSI/releases/download/v5.1.0-beta.4/ROSI-Linux-x64.flatpak)   |
 
 > macOS downloads require macOS 15 or later.
 > Native arm64 builds run on Apple silicon; native x64 builds run on Intel and
@@ -23,6 +23,34 @@
 ### ℹ️ Enjoying ROSI? Consider [❤️ Supporting Me! ❤️](https://rosie.run/support)
 
 ROSI! A cross platform yt-dlp GUI built on Tauri V2!
+
+## Changes in `v5.1.0-beta.4:`
+
+- **YT-DLP:** Updated yt-dlp to `2026.12.06`.
+- **Downloads:** Many failed downloads in one session no longer block every later download. A download that fails partway now cleans up its unfinished files, and a full recovery list no longer stops new downloads. Completed video or audio streams from a failed merge are still kept for recovery.
+- **Downloads:** After a crash, separate video and audio files are kept even when the merged file also survived, so you may see both. Delete the extra copies if you don't need them.
+- **Downloads:** If one playlist entry fails, ROSI keeps its completed video and audio streams even when other entries finish converting. The error shows the recovery folder.
+- **Formats:** A saved Custom preset or queued download that pairs a video format already containing audio with a separate audio format now downloads the video format on its own instead of failing.
+- **Formats:** Download uses the playlist range and format selected when you clicked, even if you edit the URL while ROSI reads the links.
+- **Formats:** When a source offers only unsupported transports, the failure names that restriction and points to HTTP(S) media instead of suggesting Best Video.
+- **Windows:** ROSI checks for the WebView2 runtime without running `reg.exe`, so it starts on systems where registry tools are blocked or a fixed-version runtime is used.
+- **Privacy:** Logs, the Console panel, and copied queue diagnostics hide query strings, fragments, and sign-in details, including in links with apostrophes. Queue and Activity entries keep the full link for replay.
+- **Privacy:** Preview, Formats, Download, and Queue wait for cookie and proxy changes to save. If a change fails, the pending action stops.
+- **Queue:** A queue backup saved by a newer ROSI version is kept unchanged. ROSI still saves the current queue and shows one notice per launch.
+- **Queue:** If ROSI cannot read your queue at startup, it pauses changes to protect the file. Once the file is readable, retrying reloads the saved items.
+- **Queue:** Adding several links by typing, pasting, or dropping them stays a queue action even when they resolve to one item. ROSI skips comment lines and counts rejected links.
+- **Queue:** Queuing the same playlist shown in the main field keeps its selected range and formats when the link has a `#fragment`.
+- **Downloads:** A delayed paste or drop keeps a newer edit to the URL field. Queue progress stays visible when a manual download has just finished, and Custom mode asks for a missing format before asking for a folder.
+- **Settings:** If ROSI cannot read your settings file, it pauses previews, format lookups, and new downloads. The error names the file and ROSI leaves it unchanged.
+- **Activity:** Common failures (HTTP 403, 404, 429 and unsupported links) show a plain explanation, with the original error underneath.
+- **Activity:** A temporary failure to read history at startup no longer lets the next download replace earlier entries.
+- **Updater:** A background check no longer strands a manual check, and slow feed retries no longer show a timeout followed by a successful result.
+- **Updater:** Checking again while an update downloads or installs no longer leaves Check spinning. Choosing Later on a new prompt cancels a pending Restart Now from the previous prompt.
+- **Setup:** Finishing setup after the Deno step showed its result no longer asks about Deno a second time.
+- **Deno:** Installing Deno from the startup prompt uses the same cancellation and failure messages as setup, including a Retry button.
+- **Deno:** yt-dlp uses the exact Deno executable that passed the version check, so an older Deno earlier on PATH cannot replace it. A finished install refreshes the path.
+- **Accessibility:** The update progress bar no longer pulses when the system asks for reduced motion.
+- **Known limitation:** On macOS, an update that needs an administrator password (for example on a standard account) still replaces the app in two steps, so an interruption at that moment can leave the app needing a reinstall.
 
 ## Changes in `v5.1.0-beta.3:`
 
@@ -96,7 +124,7 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 - **Queue:** Retrying a failed or cancelled entry is refused while the same link is already queued, instead of downloading it twice.
 - **Queue:** Closing ROSI with an unchanged queue no longer overwrites the queue's backup copy. Cancelled entries keep their message, such as where recovery files were kept, after a restart.
 - **Activity:** Clearing Activity while a download finishes no longer hides the new entry.
-- **Accessibility:** In Windows High Contrast, selected toggles, checkboxes and segmented buttons use the theme's highlight text colour so their labels stay readable.
+- **Accessibility:** In Windows High Contrast, selected toggles, checkboxes and segmented buttons use the theme's highlight text color so their labels stay readable.
 - **Privacy:** Copy Details, the download console and the log no longer include a link's query string, fragment or sign-in details, which can grant access to private media. Replaying a download and copying its source link still use the full link.
 
 ## Changes in `v5.1.0-beta.2:`

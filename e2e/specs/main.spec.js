@@ -2003,7 +2003,7 @@ describe("ROSI main window", () => {
     });
   });
 
-  it("Compatible explains the video-only fallback when no supported format exists", async function () {
+  it("Compatible explains the shared transport restriction when no supported format exists", async function () {
     if (skipWithoutFfmpeg(this, "compatible-no-supported-format")) return;
     const url = `${MEDIA}/unsupported.html?compatible-fallback=1`;
     const startedAt = Date.now();
@@ -2018,10 +2018,12 @@ describe("ROSI main window", () => {
       "unsupported Compatible source did not finish",
     );
     assert.equal(entry.outcome, "failed", JSON.stringify(entry));
-    assert.match(
-      entry.error ?? entry.statusMessage,
-      /choose Best Video to download a video-only rendition/i,
-    );
+    const message = entry.error ?? entry.statusMessage;
+    // Best Video uses the same transport allowlist, so the old "video-only
+    // rendition" advice promised a fallback that cannot work for this source.
+    assert.match(message, /Best Video uses the same transport restrictions/i);
+    assert.match(message, /HTTP\(S\) media/i);
+    assert.doesNotMatch(message, /video-only rendition/i);
     record("compatible-no-supported-format", {
       error: entry.error,
       outcome: entry.outcome,
@@ -2110,8 +2112,14 @@ describe("ROSI main window", () => {
         .readdirSync(recoveryDirectory)
         .filter((name) => name.startsWith(".rosi-stage-")),
     );
-    const outputDirectory = path.join(DATA_DIR, "one-time-output");
-    fs.mkdirSync(outputDirectory, { recursive: true });
+    // The app data directory is outside the E2E HOME on macOS, where download
+    // paths are rejected. A fresh folder under HOME, outside the configured
+    // downloads folder, is still a true first-use destination.
+    const homeDirectory = env.HOME || env.USERPROFILE;
+    assert.ok(homeDirectory, "the E2E home directory is not set");
+    const outputDirectory = fs.mkdtempSync(
+      path.join(homeDirectory, "one-time-output-"),
+    );
     const url = `${MEDIA}/clip-one.mp4?m7-first-use=${Date.now()}`;
     const startedAt = Date.now();
     const started = await api("downloadVideo", {

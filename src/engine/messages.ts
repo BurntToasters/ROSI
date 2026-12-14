@@ -81,6 +81,14 @@ export const UI_MESSAGES = {
     partialCount: (successes: number, total: number) =>
       `${successes} of ${total} entries completed`,
     filesSaved: (count: number) => `${count} files saved`,
+    // Only these common yt-dlp failures get a plain summary; the raw error stays
+    // in the row underneath it.
+    errors: {
+      forbidden: 'The site refused access (HTTP 403).',
+      notFound: 'The page or video was not found (HTTP 404).',
+      rateLimited: 'The site is rate-limiting requests (HTTP 429). Try again later.',
+      unsupportedUrl: 'This link is not a supported video page.',
+    },
   },
   readiness: {
     formats:

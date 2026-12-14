@@ -30,9 +30,9 @@ name in the Check column. Rows marked "not automated" name the reason.
    `hidden-scope-sends-no-playlist`: with the scope hidden, the main URL alone is
    queued with no `playlist` key.
 8. **Format selections for other links start leaking or stop applying.** Not
-   automated: the format branch is unchanged, and the test profile has no format
-   selections set, so a leak would not show in the overrides. The existing
-   ui-polish and presets specs cover the format path.
+   automated for other links: the test profile has no format selections set, so
+   a leak would not show in the overrides. The existing ui-polish and presets
+   specs cover the format path. The main URL's format is covered by row 32.
 
 ## U5: focus stays on a failed or cancelled row's details summary
 
@@ -122,3 +122,14 @@ name in the Check column. Rows marked "not automated" name the reason.
 31. **The forced-colors rendering itself is not shown.** Not automated: WebDriver
     cannot turn on forced colors for this WebKit window. The check reads the
     computed CSS rules, not the painted pixels.
+
+## U3 follow-up: fragment-normalized main URL keeps its range and formats
+
+32. **The backend strips a fragment, so the typed main URL stops matching the
+    queued link.** The main URL carries `#t=5`, the queue text holds the same
+    link, and extraction returns it without the fragment. The comparison must
+    ignore the fragment before deciding the link is the main URL. Check
+    `main-url-fragment-keeps-range-and-formats`: `addToQueue` receives the
+    visible range `{ mode: "range", start: 2, end: 4 }` and the selected video
+    format ID for that one link. Before the fix both keys are absent because the
+    raw values differ by the fragment.

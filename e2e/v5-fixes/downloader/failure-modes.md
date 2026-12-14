@@ -612,6 +612,35 @@ sets `APPIMAGE` and `HOME` to its profile), then waits for the sweep.
 10. The sweep runs asynchronously after startup. The spec polls with a bounded
     wait (30 s) and fails if the removal never happens.
 
+### Stage files (`.tauri-appimage-stage-<pid>-<seq>`), written before the code
+
+The vendored updater writes a full-size hidden file
+`.tauri-appimage-stage-<pid>-<seq>` beside the AppImage and renames it over the
+AppImage. A crash or kill during the write leaves it behind. The sweep removes
+such files in the AppImage's parent folder only. Same case and spec as above.
+
+1. A stage file of the running process is removed. Not planted (the app pid is
+   not known before launch); the pid comparison is the same one the directory
+   rule uses.
+2. A symlink with a stage name is removed or followed. Planted, with a target
+   file elsewhere. Checks "stage symlink retained" (link still a link, target
+   untouched).
+3. A directory with a stage name is removed. Planted with a file inside. Check
+   "stage directory retained".
+4. Another user's file is removed. Cannot be seeded without root; not tested.
+   The owner check (`uid` equals the effective uid) is the same one the
+   directory rule uses.
+5. A name with a non-numeric pid or sequence, or an extra suffix, is matched.
+   Planted as `-pid-1`, `-900011-x` and `-900012-1.part`. Check "malformed
+   stage names retained".
+6. A stage-named file in the cache or temp root is touched. Planted in both.
+   Check "stage files outside the AppImage folder retained".
+7. A stale stage file beside the AppImage is left in place. Planted as
+   `.tauri-appimage-stage-900010-1`. Check "stale stage file removed" (bounded
+   30 s wait, the sweep is asynchronous).
+8. The case runs on Linux only, so its proof comes from the CI native E2E run;
+   macOS only compiles the sweep.
+
 ## Beta.3 backend: stale session id on cancel_download
 
 Covered in `cancel-ownership.spec.js`, case (c). `cancel_download({sessionId})`
@@ -687,9 +716,9 @@ the absence.
 records can block every download. Records that can never be recovered are
 removed at launch.
 
-1. Corrupt JSON, wrong record version (`version: 2`), relative `stagePath`, and
-   an invalid stage name each are removed at launch. Check: "never-recoverable
-   records removed".
+1. Corrupt JSON, an unsupported record version (`version: 0`), relative
+   `stagePath`, and an invalid stage name each are removed at launch. Check:
+   "never-recoverable records removed".
 2. A ROSI-named record file larger than 4096 bytes can never be read, so it is
    removed. Check: the same invariant.
 3. A directory with a record name is not a file. It is left as it is. Check:
@@ -706,3 +735,130 @@ removed at launch.
    It is kept intact at launch so a downgrade never deletes it. Version 0, a
    missing version, or a non-integer version is removed. Check: "recent newer-
    version record kept".
+
+### N4: the recovery record cap must not block downloads
+
+`register_recovery_stage` stops accepting records after 32. A failed download
+that keeps its stage makes one record, so repeated network failures in one
+session can reach the cap and, before the fix, fail every later download and
+queue row. Covered by `staging-cap.spec.js` and
+`retained-format-stream.spec.js`; the 32 records are planted by `run.mjs` before
+launch.
+
+1. 32 valid recent records point at absent download folders. The launch keeps
+   every record. A new download started while the cap is reached must not fail:
+   registration degrades to a warning, the stage runs unregistered, and the
+   download completes. Check: "download succeeds at the recovery record cap".
+2. The unregistered stage still retires on success: no `.rosi-download-*` folder
+   is left and the planted count stays 32. Check: the same case.
+3. A non-cancelled failed exit with complete helper diagnostics whose stage
+   holds only the path-output file and yt-dlp intermediates (`.part`, `.ytdl`,
+   `.part-Frag<N>`, `.temp.*`) is discarded, so its stage is retired and its own
+   record removed. Check: "failed mid-transfer download leaves no stage or
+   record".
+4. A failed merge can leave completed `.f<id>.<ext>` format streams (for
+   example `.f137.mp4` and `.f140.m4a`) with no merged output. Those streams are
+   finished user data (audit M1) and keep the whole stage and its record for
+   recovery; the failed path discards only intermediates. Check: "failed merge
+   retains a completed format stream", in `retained-format-stream.spec.js`.
+5. Embed sidecars and any other non-intermediate file have the same effect: one
+   entry that is not an intermediate keeps the whole stage. Recovery of finished
+   media from a preserved stage remains covered by `orphan-sweep.spec.js`.
+6. A failed exit whose pipes stayed open (`diagnostics_complete == false`) keeps
+   its stage, because the partial listing may be incomplete. Existing
+   `finish_pipes_open_exit` behavior; no new E2E case.
+7. A cancelled exit keeps its existing discard behavior: after diagnostics
+   drain, intermediates, format streams, and embed sidecars may be discarded.
+   The failed path is stricter and never discards a completed stream.
+8. Identity and ownership checks in `DownloadStage::drop` must still run for an
+   unregistered or discarded stage: a changed entry or a changed directory
+   identity keeps the files.
+9. Any other registration error (unwritable app data, unreadable record
+   directory, oversized path) also logs a warning and proceeds unregistered.
+   The download must not fail because its recovery aid is unavailable. Not
+   automated: the E2E profile's app data stays writable.
+10. A stage with no owned entries, or only the path-output file, is removed.
+11. A stage that cannot be retired is preserved as today; the destructor never
+    deletes entries that do not match its snapshot.
+
+### N5: failed-exit diagnostics and console output must not show raw URLs
+
+`finish_failed_exit` logs the last stderr lines. yt-dlp can name the full source
+URL, including a signed query string, in its `ERROR:` line. The renderer also
+echoes stderr to the console, so both surfaces are redacted. Covered by
+`log-redaction.spec.js`.
+
+1. A failing download whose URL carries unique query and fragment markers
+   leaves both absent from `<data dir>/logs/rosi.log`. Check: "failure log
+   redacts the source URL".
+2. The backend `progress` event still carries both raw markers in its
+   `[yt-dlp stderr]` line, but the console text is redacted. The stderr line
+   still shows the host, path, and `?<redacted>#<redacted>`, so the console
+   keeps useful context while the renderer, not the stored request, owns
+   redaction. Check: "console redacts the source URL at the render boundary".
+3. The exit log line still exists and still carries the exit code, the URL
+   host and path, both redaction markers, and the non-URL tail text, so the log
+   stays useful. Check: the first case.
+4. The activity entry keeps the canonical request URL (the app drops the
+   fragment before storing it), and replaying that stored URL starts another
+   attempt, so redaction never mutates the stored request. The replay also
+   leaves the console redacted. Check: "replay keeps the stored URL and stays
+   out of the log".
+5. A URL that does not parse is replaced as a whole with `<redacted-url>` in
+   both Rust and TypeScript. The renderer probe feeds a malformed URL with
+   credentials and a token through `appendConsoleOutput`; the Rust log path uses
+   the same fixed marker. Check: "console is idempotent and replaces malformed
+   URLs with a fixed marker".
+6. The failure URL carries both a query marker and a fragment marker. Neither
+   reaches the log or console, both become `?<redacted>#<redacted>`, and the
+   URL host, path, exit code, and non-URL tail stay readable. Check: the first
+   three console/log cases.
+7. Redaction is idempotent. Backend progress lines and command echoes already
+   contain `?<redacted>` or `#<redacted>`; re-rendering them must not produce
+   `?<redacted>?<redacted>` or `#<redacted>#<redacted>`. The renderer probe
+   covers query-only, fragment-only, both, and trailing punctuation. Check:
+   "console is idempotent and replaces malformed URLs with a fixed marker".
+8. Several URLs on one stderr line are each redacted; non-URL words between
+   them survive. The renderer probe includes two links separated by punctuation.
+   Check: "console is idempotent and replaces malformed URLs with a fixed
+   marker".
+9. Successful downloads log nothing through this path, so their diagnostics are
+   unchanged.
+10. Only http(s) URL tokens in console text are redacted; status emoji,
+    progress summaries, file paths, and non-URL words are unchanged.
+
+### N5a: an apostrophe must not split a URL token (written before the change)
+
+Both tokenizers ended a token at `'`, so a valid URL such as
+`ERROR: https://example.org/O'Brien?token=...` was matched only through `O` and
+left `'Brien?token=...` raw. The scanners below now keep apostrophes inside a
+token, stop before an apostrophe that opens the next http(s) scheme, and still
+strip a trailing apostrophe with the existing punctuation. Covered by
+`log-redaction.spec.js`.
+
+1. Path apostrophe: the reported line keeps host and path `O'Brien`, replaces
+   the query, and leaves no `token=` text in either surface.
+2. Credential apostrophe (`https://user:pa'ss@host/...?token=...`): the whole
+   token is matched, so userinfo is dropped rather than printed after the quote.
+3. Query and fragment apostrophes stay inside the token; both parts become
+   markers and no suffix after the quote survives.
+4. Surrounding single quotes stay outside the redacted link:
+   `'https://...'` becomes `'https://...?<redacted>'`. A closing quote with
+   `.,;)]}` keeps its existing position.
+5. Several apostrophe links on one line are each redacted and the text between
+   them survives. An apostrophe immediately before a new http(s) scheme ends
+   the first token, so adjacent quoted links cannot expose the next userinfo.
+6. An unparsable URL containing an apostrophe becomes `<redacted-url>` as a
+   whole; an unbalanced quote cannot leave a raw suffix.
+7. Re-rendering an already marked apostrophe URL is unchanged and does not
+   double `?<redacted>` or `#<redacted>`.
+8. Queue and Activity requests keep the full URL and destination validation is
+   unchanged; only display text is redacted. An apostrophe followed by a letter
+   is absorbed into the token, so a possessive after a host can over-redact to
+   `<redacted-url>`, but no suffix leaks.
+
+E2E: the console probe adds path, credential, query, fragment, quoted,
+punctuated, multiple, malformed, and idempotent apostrophe lines. The spec also
+fails a download whose path is `/o'brien.html` and asserts the log and console
+lose the unique markers while keeping the path and redaction markers. The
+report records whether yt-dlp echoed `o'brien.html` raw or percent-encoded.

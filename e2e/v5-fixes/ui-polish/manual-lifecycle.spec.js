@@ -666,6 +666,74 @@ describe("ROSI manual download lifecycle: cancel timing and progress", () => {
     );
   });
 
+  it("keeps queue progress visible past the preceding manual completion timer", async function () {
+    this.timeout(180_000);
+    await scenario(
+      "manual-lifecycle-queue-progress-handoff",
+      [18],
+      async () => {
+        const url = `${MEDIA}/clip-one.mp4?manual-lifecycle=handoff`;
+        const queued = `${MEDIA}/slow.mp4?manual-lifecycle=handoff`;
+        assert.equal((await api("addToQueue", [queued])).data.added, 1);
+        await browser.execute((manualUrl) => {
+          const state = { hidden: false, started: false };
+          const card = document.getElementById("progress-container");
+          const observer = new MutationObserver(() => {
+            if (!card.classList.contains("visible")) state.hidden = true;
+          });
+          const stop = window.__ROSI_E2E__.api.onDownloadComplete((result) => {
+            if (result.url !== manualUrl || result.outcome !== "success")
+              return;
+            observer.observe(card, {
+              attributes: true,
+              attributeFilter: ["class"],
+            });
+            state.started = true;
+            document.getElementById("startQueueBtn").click();
+          });
+          window.__queueHandoff = {
+            state,
+            cleanup: () => {
+              observer.disconnect();
+              stop();
+            },
+          };
+        }, url);
+        try {
+          await startUiDownload(url);
+          await waitFor(
+            () => window.__queueHandoff.state.started,
+            "manual completion did not start the queue",
+            120_000,
+          );
+          // A later progress tick can reopen the bar; keep the observer running across the deadline.
+          await browser.pause(2300);
+          const queue = await api("getQueue");
+          assert.equal(
+            queue.find((item) => item.url === queued)?.status,
+            "downloading",
+          );
+          const hidden = await browser.execute(
+            () => window.__queueHandoff.state.hidden,
+          );
+          assert.equal(
+            hidden,
+            false,
+            "manual completion hid the running queue's progress",
+          );
+          assert.equal(await progressBarVisible(), true);
+          return { hiddenDuringHandoff: hidden };
+        } finally {
+          await browser.execute(() => {
+            window.__queueHandoff.cleanup();
+            delete window.__queueHandoff;
+          });
+          await resetQueue();
+        }
+      },
+    );
+  });
+
   it("clears the progress details text when a download completes", async function () {
     this.timeout(180_000);
     await scenario(

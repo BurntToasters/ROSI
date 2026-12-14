@@ -172,6 +172,19 @@ fn is_runnable_file(path: &Path) -> bool {
     }
 }
 
+/// Adds the exact Deno executable that detection accepted. yt-dlp otherwise
+/// resolves a bare `deno` from PATH, which can pick an older installation that
+/// precedes the supported one. Flatpak cannot run a host Deno, so its bundled
+/// Node entry remains the only runtime added there.
+fn deno_runtime_args_for(flatpak: bool) -> Vec<String> {
+    if flatpak {
+        return Vec::new();
+    }
+    crate::deno::runtime_path_for_command()
+        .map(|path| vec!["--js-runtimes".into(), format!("deno:{}", path.display())])
+        .unwrap_or_default()
+}
+
 /// Runtime flags shared by every yt-dlp operation. Configuration files and
 /// plugin discovery are disabled so user-controlled downloader settings
 /// cannot replace the attempt-owned proxy or add a network path around it.
@@ -197,10 +210,12 @@ pub fn build_ytdlp_runtime_args() -> Vec<String> {
         "--downloader".into(),
         "dash:native".into(),
     ];
+    let flatpak = crate::platform::flatpak();
     args.extend(js_runtime_args_for(
-        crate::platform::flatpak(),
+        flatpak,
         Path::new(FLATPAK_JS_RUNTIME_PATH),
     ));
+    args.extend(deno_runtime_args_for(flatpak));
     #[cfg(feature = "e2e")]
     {
         if ytdlp_e2e_ca_path().is_some() {
@@ -244,6 +259,10 @@ fn protocol_guarded_format(format: &str) -> String {
 
 fn protocol_guarded_video_only_format(format: &str) -> String {
     format!("{format}[acodec=?none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
+}
+
+fn protocol_guarded_muxed_format(format: &str) -> String {
+    format!("{format}[vcodec!=none][acodec!=none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
 }
 
 fn default_video_format(best_quality: bool) -> String {
@@ -502,12 +521,22 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         .filter(|id| is_format_id(id));
     match (video, audio) {
         (Some(video), Some(audio)) => {
+            // A beta.3 preset or queued request can pair a muxed (audio+video)
+            // format with a separate audio ID. The video-only guard makes that
+            // pair unavailable, so the last alternative accepts only a video
+            // format known to carry both streams and uses it on its own. A
+            // video-only ID never falls back to a silent audio-less download,
+            // and every branch keeps the transport guard.
             args[format_index + 1] = format!(
-                "{}+{}",
+                "{}+{}/{}",
                 protocol_guarded_video_only_format(video),
-                protocol_guarded_format(audio)
+                protocol_guarded_format(audio),
+                protocol_guarded_muxed_format(video)
             );
             status.push(format!("📹 Using formats: video={video}, audio={audio}"));
+            status.push(format!(
+                "📹 If video format {video} already includes audio, it is used on its own."
+            ));
         }
         (Some(video), None) => {
             args[format_index + 1] = protocol_guarded_format(video);

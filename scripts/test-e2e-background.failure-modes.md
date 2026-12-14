@@ -173,4 +173,9 @@ in `window.rs`. tao references are to tao 0.37.1 under the Cargo registry.
 35. `hwnd()` fails, or the reveal runs on a window that was destroyed. Tauri
     returns an error only when the window is gone. The reveal logs a warning and
     returns. Nothing is shown, and the run fails at the ready wait (row 22), not
-    silently.
+     silently.
+36. A standalone runner launches a fresh test profile without the orchestrator.
+    Its default must match the full gate, including the explicit foreground opt-out.
+37. macOS activates ROSI before the main window is ready, or makes it key while
+    showing it. A local run with another app active should record no ROSI activation
+    across app launch and reveal, and WebDriver must still see and operate the window.

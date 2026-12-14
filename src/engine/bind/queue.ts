@@ -15,6 +15,7 @@ import {
 } from '../queue-controller';
 import { configureProgressPhases, showProgressBar } from '../progress';
 import { refs } from '../refs';
+import { capturePrivacyActionToken, persistSettings } from '../settings-store';
 import { showToast } from '../ui-helpers';
 import { api } from '../../api';
 
@@ -88,6 +89,7 @@ export function bindQueueControls() {
 
     addToQueueBtn.addEventListener('click', async () => {
       if (queueController.queueActionLocks > 0) return;
+      const privacyToken = capturePrivacyActionToken();
       const raw = queueUrlInput.value.trim();
       if (!raw) {
         const message = 'Enter one or more URLs, one per line.';
@@ -116,7 +118,7 @@ export function bindQueueControls() {
         showToast(message, { type: 'warning' });
         return;
       }
-      const added = await addUrlsToQueue(urls, rejectedCount);
+      const added = await addUrlsToQueue(urls, rejectedCount, privacyToken);
       if (added) queueUrlInput.value = '';
     });
   }
@@ -124,8 +126,18 @@ export function bindQueueControls() {
   if (startQueueBtn) {
     startQueueBtn.addEventListener('click', async () => {
       if (queueController.queueActionLocks > 0) return;
+      const privacyToken = capturePrivacyActionToken();
       const endQueueAction = beginQueueAction();
       try {
+        // A queued run reads proxy, cookie, and download settings from disk.
+        // Flush first and do not start when a privacy value was refused.
+        const saved = await persistSettings({ immediate: true, privacyToken });
+        if (!saved) {
+          const message = 'Could not save download settings. Please try again.';
+          setQueueStatusMessage(message);
+          showToast(message, { type: 'error' });
+          return;
+        }
         const result = await api.startQueue();
         if (result && result.ok) {
           // The queue start reply carries no phase flags, and global settings may not

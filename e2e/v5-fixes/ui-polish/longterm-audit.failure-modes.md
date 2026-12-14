@@ -90,7 +90,8 @@ Test seams used, and what they do not prove:
 22. **The reason is kept but the exit code is dropped.** Same check: the error must
     still contain `code 1`, as a whole word.
 23. **The reason is in the console only, not in the Activity row.** Same check: the
-    row's `.history-error` text must contain `HTTP Error 404`.
+    row's `.history-error` shows the beta.4 plain summary with `(HTTP 404)`, and
+    `.history-error-detail` keeps `HTTP Error 404` as readable text.
 24. **The download outcome changes to success or cancelled.** Same check: the entry's
     `outcome` must be `failed`.
 25. **The stored error is unbounded.** Not automated: the audit gives no cap value, so
