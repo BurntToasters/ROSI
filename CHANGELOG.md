@@ -26,7 +26,8 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 
 ## Changes in `v5.1.0-beta.5:`
 
-- **Fix:** (add release notes)
+- **YT-DLP:** Updated `yt-dlp` to `2026.12.12`.
+- **PKG:** Updated packages.
 
 ## Changes in `v5.1.0-beta.4:`
 
