@@ -9,7 +9,10 @@ type Envelope<T> = { ok: true; data: T } | { ok: false; error: Ipc.IpcError };
 export interface Commands {
   get_settings: { args: void; result: Ipc.Settings };
   get_default_settings: { args: void; result: Envelope<Ipc.Settings> };
-  save_settings: { args: { settings: Partial<Ipc.Settings> }; result: Envelope<Ipc.Settings> };
+  save_settings: {
+    args: { settings: Partial<Ipc.Settings>; forMedia?: boolean };
+    result: Envelope<Ipc.Settings>;
+  };
   reset_settings: { args: void; result: void };
   export_settings: { args: void; result: Envelope<Ipc.Exported> };
   import_settings: { args: void; result: Envelope<Ipc.Imported> };

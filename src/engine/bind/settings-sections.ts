@@ -2,9 +2,17 @@
 import { RosiSettings } from '../core';
 import { UI_MESSAGES } from '../messages';
 import { showModal } from '../overlays';
-import { invalidatePreviewCookieContext } from '../preview-controller';
+import {
+  invalidatePreviewCookieContext,
+  reschedulePreviewAfterConfirmedCookieContext,
+} from '../preview-controller';
 import { byId, refs } from '../refs';
-import { loadDefaultSettings, persistSettings, settingsStore } from '../settings-store';
+import {
+  loadDefaultSettings,
+  capturePrivacyActionToken,
+  persistSettings,
+  settingsStore,
+} from '../settings-store';
 import {
   applySettingsSearch,
   setSettingsSectionCollapsed,
@@ -130,16 +138,23 @@ async function applySectionReset(keys: string[]) {
     if (subtitleLangsError) subtitleLangsError.textContent = '';
   }
   applyTheme(settingsStore.settings.theme ?? 'system');
+  // The reset already changed the on-screen privacy values. Drop metadata from
+  // the old context now, but schedule a fresh lookup only after the save
+  // confirms the reset.
+  const privacyReset =
+    keys.includes('hookBrowser') ||
+    keys.includes('browserChoice') ||
+    keys.includes('upstreamProxy');
+  if (privacyReset) invalidatePreviewCookieContext({ reschedule: false });
   // The updater learns the new channel only after the reset is saved. Rust writes the
   // channel to disk on this notice, so a failed reset must not change it.
+  const privacyToken = capturePrivacyActionToken();
   const saved = await persistSettings({ immediate: true });
   if (saved) {
     // Same notice as the channel select, so the updater retires a candidate from the old channel.
     notifyChannelIfChanged(previousChannel, settingsStore.settings.updateChannel);
     // A cached preview may hold metadata fetched with the browser cookies just reset.
-    if (keys.includes('hookBrowser') || keys.includes('browserChoice')) {
-      invalidatePreviewCookieContext();
-    }
+    if (privacyReset) reschedulePreviewAfterConfirmedCookieContext(privacyToken);
   }
   showToast(saved ? UI_MESSAGES.settings.resetSaved : UI_MESSAGES.settings.resetFailed, {
     type: saved ? 'success' : 'error',

@@ -50,6 +50,23 @@ export function isValidUrl(value: string) {
   }
 }
 
+/**
+ * Links to count while typing. Only `isValidUrl` decides here, so the hint may
+ * show a link the backend refuses. The add path uses the backend result.
+ * Auto-preview must use the same count: a space-joined batch can parse as one URL.
+ */
+export function batchHintUrls(raw: string): string[] {
+  const seen = new Set<string>();
+  raw.split(/\r?\n/).forEach((line) => {
+    const trimmedLine = line.trim();
+    if (!trimmedLine || trimmedLine.startsWith('#')) return;
+    trimmedLine.split(/\s+/).forEach((token) => {
+      if (isValidUrl(token)) seen.add(token);
+    });
+  });
+  return [...seen];
+}
+
 /** The console lives in the dock; showing it means offering its tab. */
 export function updateConsoleVisibility(show: boolean) {
   const consoleSection = document.getElementById('console-section');

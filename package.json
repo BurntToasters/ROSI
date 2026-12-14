@@ -142,7 +142,7 @@
     "rust:targets:linux": "node scripts/rust-toolchain.mjs --target x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu",
     "rust:target:linux:x64": "node scripts/rust-toolchain.mjs --target x86_64-unknown-linux-gnu",
     "rust:target:linux:arm64": "node scripts/rust-toolchain.mjs --target aarch64-unknown-linux-gnu",
-    "workspace:bootstrap": "npm run rust:update && npm ci --ignore-scripts && npm run sync-version && npm run ytdlp:fetch && npm run ytdlp:check && npm run ffmpeg:ensure && npm run prepare:sidecars",
+    "workspace:bootstrap": "npm run rust:update && npm ci --ignore-scripts && npm run sync-version && npm run ytdlp:fetch:all && npm run ytdlp:check && npm run ffmpeg:ensure && npm run prepare:sidecars",
     "workspace:prepare": "npm run workspace:bootstrap && npm run test:all -- --require-clean-proof",
     "release:prepare": "npm run workspace:bootstrap && npm run test:all -- --require-clean-proof --skip-e2e && npm run dist:clean-release-artifacts",
     "release:session:verify": "node scripts/release-session.js",

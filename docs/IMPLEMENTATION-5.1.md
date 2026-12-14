@@ -2,21 +2,39 @@
 
 ## Current state
 
-- Source revision: HEAD `aa7012b` ("bump yt-dlp to 2026.11.23") on branch
-  `next-5.1.0`, plus uncommitted stable-readiness fixes in the tree. The statements below were checked against that tree.
-- Version metadata: `5.1.0-beta.3` (package, lockfile, Cargo, Tauri config,
-  AppStream release entry). No beta.3 artifact has been built or published, and
-  no beta.3 release proof exists.
+- Source baseline: `0f7f9c9` ("Codebase: Fix queue, activity, and updater
+  races.") on branch `next-5.1.0`.
+- Version metadata: `5.1.0-beta.4` (package, lockfile, Cargo, Tauri config,
+  AppStream release entry). Beta.4 is a release candidate. This ledger records
+  no built or published beta.4 artifact and no beta.4 release proof.
 - Scope: `5.1.0` is a lean stabilization release. The items it defers are in
   [Deferred beyond 5.1.0](#deferred-beyond-510). The roadmap status for each
   item is in [ROADMAP-5.1.md](ROADMAP-5.1.md).
 
 Evidence is tied to the commit that produced it. Anything recorded at an older
-commit says so, and it is not evidence for HEAD. No beta.3 artifact has been
-built or published. No platform has a full-gate E2E report for the current tree
-(HEAD `aa7012b` plus the uncommitted fixes). The only full-gate pass recorded for
-this milestone set is macOS arm64 at `9e60f970d2a62d636a019d7b15975c9814364dde`,
-which predates HEAD.
+commit says so, and it is not evidence for the baseline or the beta.4 candidate.
+The historical macOS arm64 full gate at
+`9e60f970d2a62d636a019d7b15975c9814364dde` passed 120 expected scenarios before
+the baseline; it is retained as history, not as proof for the candidate. No
+beta.4 full-gate E2E report is recorded for the baseline in this ledger.
+
+### Beta.4 verification
+
+The candidate includes fixes beyond `0f7f9c9`. The downloader suite checks
+that a partially successful playlist preserves completed streams both with and
+without conversion. The persistence suite covers unreadable queue and settings
+files. The network, UI, and renderer suites cover cookie and proxy changes,
+delayed link extraction, and overlapping update actions.
+
+`workspace:bootstrap` refreshes all five pinned yt-dlp binaries before checking
+them. Full E2E evidence now records installed versions by lockfile path,
+including nested dependencies, at the start and end of the run. Reports with
+only direct dependency versions cannot prove this candidate.
+
+Run `npm run test:all -- --require-clean-proof` on the clean candidate. A
+working-tree run can verify behavior, but cannot supply release proof.
+`release:prepare` skips native E2E. Record platform runs and packaged-artifact
+checks separately as described in [RELEASE-STABLE.md](RELEASE-STABLE.md).
 
 ## Accepted delivery
 

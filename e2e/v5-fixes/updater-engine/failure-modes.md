@@ -287,3 +287,73 @@ outcome.
    channel-free background `BeginCheck`, plus the existing
    `updater-generation-retry` and `updater-engine-channel-change-during-install`
    rows for the release rules.
+
+## U5: a download or install supersedes a manual wait (2026-12)
+
+Written before the change. `Restart Now` awaits the settings flush before it
+calls `install_update`, and the macOS menu starts the same manual check as the
+Check button. A check accepted during that flush retires the ready prompt and
+sets `updaterCandidateId` to null, but the old action still installed the
+retired identity when the flush returned true. If that install found the same
+pending candidate, `BeginInstall` bumped `checks` and fenced the manual check;
+its worker emitted nothing, `manual_waiting` stayed set, and the Check button
+waited for the 105 s failsafe. A later install error carries `origin: null`, so
+it cannot settle that wait either.
+
+1. **The flush outlives the prompt.** `Restart Now` must revalidate the prompt's
+   candidate after the flush and before it dispatches `install_update`; a
+   retired candidate installs nothing, and the check can report the still
+   pending candidate again. Proof: DOM guard
+   `updater-restart-revalidates-after-flush`.
+2. **An install or download bumps the check generation while a manual wait is
+   accepted.** Both actions start without a replacement check, so no adopted
+   outcome can arrive. Guard: `State::settle_manual_check` runs before the
+   `checks` bump in `begin_download` and `begin_install` and emits one
+   manual-origin feed outcome with the existing busy message; the fenced worker
+   still emits nothing. The renderer diagnostic drives that outcome for the
+   install case in `updater-install-supersede-keeps-install-ui`; it cannot run
+   the state thread, so the native emission itself is checked by manager
+   integration.
+3. **The settled wait reports a second, stale error.** The old worker's
+   `TargetKnown`, `Decide`, `CheckFailed` and `CheckEnded` all keep their
+   generation checks, so the late feed result is dropped. A recheck that was
+   already accepted before the install re-enters `BeginCheck`, is refused as
+   busy, and must not report again: `check_ended` emits a manual refusal only
+   while the manual wait is still recorded. The one outcome from rule 2 stands.
+4. **The busy outcome opens a prompt or closes an active download banner.** A
+   download or install can start just after a manual check is accepted. The
+   renderer leaves the install and download UI, and the candidate that action
+   owns, alone when the check's `checking` event or its manual-origin busy
+   outcome arrives while `updateInstallActive` or `updateDownloadActive` is
+   true; the action's own result still owns the UI. Proof: DOM guards
+   `updater-install-supersede-keeps-install-ui` and
+   `updater-download-supersede-keeps-banner`.
+5. **Cancellation releases or double-settles the wait.** A cancelled transfer
+   already releases its candidate and emits one `cancelled`; the settled manual
+   check must not add another terminal or keep the engine busy. `cancel_download`
+   is unchanged.
+6. **Channel changes stop adopting the wait.** `channel_changed` still spawns a
+   background check, which adopts only while `manual_waiting` is set. Settling
+   before a download/install bump does not touch that path or the channel claim
+   and save ordering.
+7. **Installed retries install twice or skip verification.** `begin_install`
+   keeps its `already_installed` retry, `ConfirmInstall`, verify-before-flush,
+   shutdown claim, write and restart order. Only the manual wait is settled
+   before the generation bump.
+8. **The same candidate id is downloaded again while the retired prompt's
+   flush is pending.** Native reuses the pending download's candidate id:
+   `decide` re-emits `downloaded` with the stored sequence
+   (`src-tauri/src/updater.rs:533,555`), so a reissued `downloaded` event
+   restores `updaterCandidateId` to the id the retired Restart Now already
+   captured. If the reissued prompt is then dismissed with Later, the
+   candidate-only check after the flush still passes and the retired action
+   installs an update with no prompt on screen. Guard: `setupAutoUpdater` keeps
+   one identity per ready prompt (`currentReadyPrompt`); `showUpdateReadyPrompt`
+   captures it in its Restart Now action, and the action checks identity and
+   candidate before the flush, after it, before re-prompting, and before
+   reporting a failure, so only the prompt currently on screen can act. Proof:
+   DOM guard `updater-restart-revalidates-after-flush` (`reissued` details):
+   the reissued prompt appears before the held flush resolves, Later dismisses
+   it, and releasing the flush adds no `install_update` call and opens no
+   prompt. With the candidate fence alone the same diagnostic records one
+   extra install.

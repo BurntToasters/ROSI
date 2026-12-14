@@ -29,18 +29,26 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 - **YT-DLP:** Updated yt-dlp to `2026.12.06`.
 - **Downloads:** Many failed downloads in one session no longer block every later download. A download that fails partway now cleans up its unfinished files, and a full recovery list no longer stops new downloads. Completed video or audio streams from a failed merge are still kept for recovery.
 - **Downloads:** After a crash, separate video and audio files are kept even when the merged file also survived, so you may see both. Delete the extra copies if you don't need them.
+- **Downloads:** If one playlist entry fails, ROSI keeps its completed video and audio streams even when other entries finish converting. The error shows the recovery folder.
 - **Formats:** A saved Custom preset or queued download that pairs a video format already containing audio with a separate audio format now downloads the video format on its own instead of failing.
+- **Formats:** Download uses the playlist range and format selected when you clicked, even if you edit the URL while ROSI reads the links.
+- **Formats:** When a source offers only unsupported transports, the failure names that restriction and points to HTTP(S) media instead of suggesting Best Video.
 - **Windows:** ROSI checks for the WebView2 runtime without running `reg.exe`, so it starts on systems where registry tools are blocked or a fixed-version runtime is used.
-- **Privacy:** yt-dlp error lines written to the log no longer include a link's query string or sign-in details.
-- **Privacy:** The Console panel and copied queue diagnostics show links without their query string or sign-in details. Queue and Activity entries keep the full link so downloads can be replayed.
+- **Privacy:** Logs, the Console panel, and copied queue diagnostics hide query strings, fragments, and sign-in details, including in links with apostrophes. Queue and Activity entries keep the full link for replay.
+- **Privacy:** Preview, Formats, Download, and Queue wait for cookie and proxy changes to save. If a change fails, the pending action stops.
 - **Queue:** A queue backup saved by a newer ROSI version is kept unchanged. ROSI still saves the current queue and shows one notice per launch.
-- **Queue:** Adding several links stays a queue action even when they resolve to one item. Queuing the same playlist shown in the main field keeps its selected range and formats when the link has a `#fragment`.
+- **Queue:** If ROSI cannot read your queue at startup, it pauses changes to protect the file. Once the file is readable, retrying reloads the saved items.
+- **Queue:** Adding several links by typing, pasting, or dropping them stays a queue action even when they resolve to one item. ROSI skips comment lines and counts rejected links.
+- **Queue:** Queuing the same playlist shown in the main field keeps its selected range and formats when the link has a `#fragment`.
 - **Downloads:** A delayed paste or drop keeps a newer edit to the URL field. Queue progress stays visible when a manual download has just finished, and Custom mode asks for a missing format before asking for a folder.
+- **Settings:** If ROSI cannot read your settings file, it pauses previews, format lookups, and new downloads. The error names the file and ROSI leaves it unchanged.
 - **Activity:** Common failures (HTTP 403, 404, 429 and unsupported links) show a plain explanation, with the original error underneath.
 - **Activity:** A temporary failure to read history at startup no longer lets the next download replace earlier entries.
 - **Updater:** A background check no longer strands a manual check, and slow feed retries no longer show a timeout followed by a successful result.
+- **Updater:** Checking again while an update downloads or installs no longer leaves Check spinning. Choosing Later on a new prompt cancels a pending Restart Now from the previous prompt.
 - **Setup:** Finishing setup after the Deno step showed its result no longer asks about Deno a second time.
 - **Deno:** Installing Deno from the startup prompt uses the same cancellation and failure messages as setup, including a Retry button.
+- **Deno:** yt-dlp uses the exact Deno executable that passed the version check, so an older Deno earlier on PATH cannot replace it. A finished install refreshes the path.
 - **Accessibility:** The update progress bar no longer pulses when the system asks for reduced motion.
 - **Known limitation:** On macOS, an update that needs an administrator password (for example on a standard account) still replaces the app in two steps, so an interruption at that moment can leave the app needing a reinstall.
 

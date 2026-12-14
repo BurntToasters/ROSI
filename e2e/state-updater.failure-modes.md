@@ -29,6 +29,12 @@ replacement rules that cannot be exercised safely against an installed app.
    control mutation creates revision B. Close/restart/update acknowledgement
    must remain pending until B, not just A, is durably saved; a failed B save
    must refuse the dependent lifecycle action.
+9. A media action joins a normal save in flight. Its reply can reveal a
+   different proxy or cookie choice after settings recovery. The ordinary
+   save must still succeed, but the media waiter must fail. The renderer must
+   display the restored setting, invalidate old metadata, and keep any newer
+   edit. `settings-patch-preserves-backend-values` changes the proxy on disk
+   and verifies both results and the displayed proxy in the same turn.
 
 ## F11: Compatible profile wording
 
@@ -291,3 +297,8 @@ that fault is removed.
 5. Section reset and Reset All keep their existing paths: section reset reads
    `loadDefaultSettings()` (Rust, cached), and Reset All is handled by the Rust
    `reset_settings` command. Neither reads the startup fallback.
+6. A pre-download settings flush treats damaged JSON as a new profile. Even an
+   empty patch can then replace a configured proxy with direct access before
+   the download reads settings. `settings-corrupt-defaults` runs the renderer's
+   media flush before reloading. It must fail and preserve the exact damaged
+   bytes. A media waiter can have token zero, which still requires this guard.

@@ -14,6 +14,10 @@ import {
   stubCalls,
   waitForAppReady,
 } from "../../helpers/ui.js";
+import {
+  deterministicBytes,
+  startMediaServer,
+} from "../../helpers/media-server.js";
 
 // Acceptance for the Deno installer fix: a missing package manager fails
 // before any native dialog, and every failure path offers the official
@@ -32,6 +36,7 @@ function requiredEnv(name) {
 const directory = requiredEnv("ROSI_V5_FIX_ARTIFACTS");
 requiredEnv("ROSI_E2E_DENO_INSTALLER_DIR");
 const PROBE_DIR = requiredEnv("ROSI_E2E_DENO_PROBE_DIR");
+const DOWNLOADS = requiredEnv("ROSI_E2E_DOWNLOADS");
 
 const DOCS_URL = "https://docs.deno.com/runtime/getting_started/installation/";
 const OFFICIAL_SENTENCE = "Install Deno with the official instructions";
@@ -384,7 +389,7 @@ async function waitForToast(fragment) {
 describe("V5 fix: a Deno older than 2.3.0 is not installed (N1)", () => {
   after(() => removeProbe());
 
-  it("accepts only 2.3.0 or newer, compared as numbers, first line only", async () => {
+  it("accepts only 2.3.0 or newer and names that executable for yt-dlp", async () => {
     await scenario("version-floor-fixtures", async () => {
       if (IS_WINDOWS) {
         return { skipped: true, invariantPassed: null, reason: WINDOWS_SKIP };
@@ -400,7 +405,72 @@ describe("V5 fix: a Deno older than 2.3.0 is not installed (N1)", () => {
           `probe ${JSON.stringify(text)} gave ${installed}`,
         );
       }
-      return { outcomes };
+
+      // M2: the supported executable detection just accepted must be the one
+      // yt-dlp is told to run, not whichever bare `deno` PATH resolves first.
+      writeProbe("deno 2.5.1 (stable, release)");
+      assert.equal(await api("checkDenoInstalled"), true);
+      const server = await startMediaServer({
+        "/runtime.mp4": {
+          body: deterministicBytes(64 * 1024, "deno-runtime"),
+        },
+      });
+      let runtimeArgCount = 0;
+      try {
+        const url = `${server.baseUrl}/runtime.mp4`;
+        const started = await api("downloadVideo", {
+          url,
+          outputPath: DOWNLOADS,
+          convertEnabled: false,
+          hookBrowser: false,
+          gpuAcceleration: false,
+        });
+        assert.equal(started.ok, true, started.error?.message);
+        assert.equal(started.data.started, true, JSON.stringify(started.data));
+        let consoleText = "";
+        await browser.waitUntil(
+          async () => {
+            consoleText = await browser.execute(
+              () => document.getElementById("output")?.textContent ?? "",
+            );
+            return consoleText.includes(`--js-runtimes deno:${probeFile}`);
+          },
+          {
+            timeout: 30_000,
+            timeoutMsg: "yt-dlp did not receive the probed Deno executable",
+          },
+        );
+        runtimeArgCount = consoleText.split("--js-runtimes").length - 1;
+        assert.equal(
+          runtimeArgCount,
+          1,
+          `--js-runtimes appears ${runtimeArgCount} times`,
+        );
+        assert.ok(
+          !consoleText.includes("--no-js-runtimes"),
+          "the default JavaScript runtimes were disabled",
+        );
+        // Let the session finish before the next scenario reuses the app.
+        await browser.waitUntil(
+          async () => {
+            const activity = await api("getDownloadActivity");
+            return (activity?.data?.entries ?? []).some(
+              (entry) => entry.url === url && entry.completedAt,
+            );
+          },
+          {
+            timeout: 60_000,
+            timeoutMsg: "the Deno runtime probe download never finished",
+          },
+        );
+      } finally {
+        await server.close();
+      }
+      return {
+        outcomes,
+        runtimeArg: `deno:${probeFile}`,
+        runtimeArgCount,
+      };
     });
   });
 

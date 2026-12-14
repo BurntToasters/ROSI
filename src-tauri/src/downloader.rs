@@ -23,8 +23,8 @@ use crate::constants::*;
 use crate::ipc::{self, DownloadRequestInput, FalliblePayload, IpcResult, NOT_AVAILABLE};
 use crate::progress::{self, Metrics, Reporter};
 use crate::staging::{
-    format_stream_stem, is_ytdlp_intermediate, reserve_download_stage, reserve_path_output_file,
-    DownloadStage,
+    format_stream_stem, is_bookkeeping_name, is_rename_probe_name, is_ytdlp_intermediate,
+    reserve_download_stage, reserve_path_output_file, DownloadStage,
 };
 use crate::types::{
     DownloadCompletion, DownloadRequestOptions, JobProgressEvent, Outcome, Owner, Phase,
@@ -1537,6 +1537,72 @@ fn install_downloaded_file_paths(
     (paths, failed_paths, errors)
 }
 
+/// Staged entries that the startup recovery sweep would return to the user: a
+/// non-empty regular file that is not a yt-dlp intermediate or a ROSI
+/// bookkeeping/probe name. An entry that cannot be inspected is kept: a
+/// transient stat failure must not let `DownloadStage::drop` delete it.
+fn recoverable_stage_entries(
+    stage: &DownloadStage,
+    path_output_file: Option<&Path>,
+) -> Vec<PathBuf> {
+    let Some(entries) = stage.owned_entries.as_ref() else {
+        return Vec::new();
+    };
+    let mut recoverable = entries
+        .keys()
+        .map(|relative| stage.directory.join(relative))
+        .filter(|path| {
+            if path_output_file.is_some_and(|output| output == path) {
+                return false;
+            }
+            let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+                return false;
+            };
+            if is_bookkeeping_name(&name) {
+                return false;
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) => {
+                    metadata.file_type().is_file()
+                        && metadata.len() > 0
+                        && !is_ytdlp_intermediate(&name)
+                        && !(is_rename_probe_name(&name) && metadata.len() <= 1)
+                }
+                // The observed entry is gone, not awaiting recovery.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        })
+        .collect::<Vec<_>>();
+    recoverable.sort();
+    recoverable
+}
+
+/// Keep a stage that still holds completed media or sidecars after the files
+/// yt-dlp reported were published. `DownloadStage::drop` otherwise verifies and
+/// removes the whole stage, which would discard a failed entry's completed
+/// format streams (audit H1). Returns the recovery note for the completion.
+fn retain_recoverable_leftovers(
+    id: u64,
+    stage: &mut DownloadStage,
+    path_output_file: Option<&Path>,
+) -> Option<String> {
+    let leftovers = recoverable_stage_entries(stage, path_output_file);
+    if leftovers.is_empty() {
+        return None;
+    }
+    stage.preserve_on_drop = true;
+    let note = format!(
+        "Kept {} unpublished completed file{} in recovery staging at {}.",
+        leftovers.len(),
+        if leftovers.len() == 1 { "" } else { "s" },
+        stage.directory.display()
+    );
+    crate::logging::warn(&note);
+    send_progress(id, format!("⚠️ {note}"));
+    Some(note)
+}
+
 fn completion_meta_for_paths(
     paths: Vec<PathBuf>,
     failed_paths: Vec<PathBuf>,
@@ -1624,12 +1690,23 @@ fn recover_staged_downloads(exit: &mut YtdlpExit) -> (Vec<PathBuf>, Vec<PathBuf>
             );
         }
     };
-    install_downloaded_file_paths(
+    let (paths, failed, mut errors) = install_downloaded_file_paths(
         staged,
         &exit.download_dir,
         &mut exit.stage,
         exit.effective.write_subtitles,
-    )
+    );
+    // A cancelled run keeps its existing discard semantics; a failed or
+    // pipes-open run must not lose completed streams of an entry that failed
+    // after another entry reached a publishable path (audit H1).
+    if !with_session(exit.id, |session| session.cancelled).unwrap_or(true) {
+        if let Some(note) =
+            retain_recoverable_leftovers(exit.id, &mut exit.stage, Some(&exit.path_output_file))
+        {
+            errors.push(note);
+        }
+    }
+    (paths, failed, errors)
 }
 
 const YTDLP_FAILURE_REASON_MAX_CHARS: usize = 300;
@@ -1837,7 +1914,7 @@ fn finish_failed_exit(mut exit: YtdlpExit) {
         && lower_stderr.contains("not available")
     {
         failure.push_str(
-            ". Compatible could not find a supported combined or split pair; choose Best Video to download a video-only rendition.",
+            ". Compatible could not find a combined or split format ROSI can download. Best Video uses the same transport restrictions, so it cannot bypass an unsupported source transport such as RTMP. Use a source that offers HTTP(S) media.",
         );
     }
     let (paths, failed, mut errors) = recover_staged_downloads(&mut exit);
@@ -1958,7 +2035,7 @@ fn hand_off_to_conversion(mut exit: YtdlpExit, staged_downloads: Vec<PathBuf>) {
 
 fn publish_without_conversion(mut exit: YtdlpExit, staged_downloads: Vec<PathBuf>) {
     let id = exit.id;
-    let (downloaded, failed_paths, errors) = install_downloaded_file_paths(
+    let (downloaded, failed_paths, mut errors) = install_downloaded_file_paths(
         staged_downloads,
         &exit.download_dir,
         &mut exit.stage,
@@ -1966,16 +2043,25 @@ fn publish_without_conversion(mut exit: YtdlpExit, staged_downloads: Vec<PathBuf
     );
     remove_path_file(&exit);
     if !errors.is_empty() || downloaded.is_empty() {
-        let errors = if errors.is_empty() {
+        let mut errors = if errors.is_empty() {
             vec!["No completed downloaded files could be published.".to_string()]
         } else {
             errors
         };
+        // The failed entries may be preserved already. Unreported completed
+        // streams from the same run still need the stage pinned (audit H1).
+        if !cancel_state(id).0 {
+            if let Some(note) =
+                retain_recoverable_leftovers(id, &mut exit.stage, Some(&exit.path_output_file))
+            {
+                errors.push(note);
+            }
+        }
         let error = errors.join("; ");
-        // A cancel that landed while files were installed wins over the
-        // install failure, as it does for every other exit path.
-        let (cancelled, cancel_notify) = cancel_state(id);
         let meta = completion_meta_for_paths(downloaded, failed_paths, Some(error.clone()));
+        // Read the cancel state after any retention work, so a cancel that
+        // lands while leftover files are inspected still wins.
+        let (cancelled, cancel_notify) = cancel_state(id);
         if cancelled {
             complete_cancelled(id, meta, cancel_notify);
             return;
@@ -1998,10 +2084,24 @@ fn publish_without_conversion(mut exit: YtdlpExit, staged_downloads: Vec<PathBuf
     );
     send_progress(id, "ℹ️ Conversion not enabled for this download.");
     emit_phase(id, Phase::Download, 100.0, "Download complete", Some(false));
-    let meta = completion_meta_for_paths(downloaded, Vec::new(), None);
-    let (cancelled, cancel_notify) =
-        with_session(id, |session| (session.cancelled, session.cancel_notify))
-            .unwrap_or((true, false));
+    let (cancelled, cancel_notify, partial) = with_session(id, |session| {
+        (
+            session.cancelled,
+            session.cancel_notify,
+            session.partial_error.is_some(),
+        )
+    })
+    .unwrap_or((true, false, false));
+    // A clean success keeps its deliberate cleanup. Only a partial run, whose
+    // failed entry may have left completed streams, pins the stage.
+    if !cancelled && partial {
+        if let Some(note) =
+            retain_recoverable_leftovers(id, &mut exit.stage, Some(&exit.path_output_file))
+        {
+            errors.push(note);
+        }
+    }
+    let meta = completion_meta_for_paths(downloaded, Vec::new(), joined_errors(&errors));
     if cancelled {
         complete_cancelled(id, meta, cancel_notify);
     } else {
@@ -2073,7 +2173,18 @@ pub async fn download_video(options: FalliblePayload<DownloadRequestInput>) -> I
 }
 
 fn download_video_blocking(options: FalliblePayload<DownloadRequestInput>) -> IpcResult<Started> {
-    let settings = crate::settings::load();
+    let settings = match crate::settings::load_for_network() {
+        Ok(settings) => settings,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Refused a manual download because settings could not be loaded: {error}"
+            ));
+            return ipc::err(
+                ipc::INTERNAL_ERROR,
+                format!("Could not load settings for this download: {error}"),
+            );
+        }
+    };
     let resolved =
         match crate::download_options::resolve_value(&settings, &options.into_value(), None) {
             Ok(resolved) => resolved,

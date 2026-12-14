@@ -1859,14 +1859,31 @@ describe("state and updater repair E2E", () => {
   });
 
   it("renders the Rust defaults when settings.json is corrupt at startup", async () => {
+    await waitForSettingsSaved(
+      "an earlier edit was still saving before the damage fixture",
+    );
     const settingsFile = path.join(DATA_DIR, "settings.json");
     const original = fs.readFileSync(settingsFile);
     try {
       const seeded = JSON.parse(original.toString("utf8"));
-      fs.writeFileSync(
-        settingsFile,
-        '{"theme":"purple","B3_DAMAGED_SETTINGS":',
-      );
+      const damaged = '{"theme":"purple","B3_DAMAGED_SETTINGS":';
+      fs.writeFileSync(settingsFile, damaged);
+      const mediaFlush = await browser.executeAsync((done) => {
+        const settings = window.__ROSI_E2E__.modules.settings;
+        settings
+          .persistSettings({
+            immediate: true,
+            privacyToken: settings.capturePrivacyActionToken(),
+          })
+          .then((saved) =>
+            done({
+              saved,
+              code: settings.settingsStore.lastSettingsSaveErrorCode,
+            }),
+          );
+      });
+      assert.deepEqual(mediaFlush, { saved: false, code: "INTERNAL_ERROR" });
+      assert.equal(fs.readFileSync(settingsFile, "utf8"), damaged);
       // A renderer reload runs startup again: get_settings reads the damaged
       // file from disk and answers with the Rust defaults.
       await reloadRenderer();
@@ -1928,6 +1945,7 @@ describe("state and updater repair E2E", () => {
 
       record("settings-corrupt-defaults", {
         settingsFile: "settings.json",
+        mediaFlush,
         recoveryNotice: recovery.message,
         defaultsSource: "get_default_settings",
         controlsCompared: SIDEBAR_CONTROLS.map((control) => control.id),
@@ -1952,9 +1970,12 @@ describe("state and updater repair E2E", () => {
     };
 
     try {
-      // The renderer keeps its loaded copy. The new preset exists only on disk.
+      // The renderer keeps its loaded copy. Only the file has the new preset and proxy.
       const stored = JSON.parse(original.toString("utf8"));
       stored.downloadPresets = [...(stored.downloadPresets ?? []), addedPreset];
+      stored.upstreamProxy = before.upstreamProxy
+        ? ""
+        : "http://127.0.0.1:8888";
       fs.writeFileSync(settingsFile, JSON.stringify(stored, null, 2));
 
       await browser.execute(() => {
@@ -1966,11 +1987,29 @@ describe("state and updater repair E2E", () => {
           return window.auditPatchOriginalSave(copy);
         };
       });
-      await browser.execute((value) => {
+      const flushes = await browser.executeAsync((value, done) => {
         const toggle = document.getElementById("notificationsToggle");
         toggle.checked = value;
         toggle.dispatchEvent(new Event("change", { bubbles: true }));
+        const settings = window.__ROSI_E2E__.modules.settings;
+        const edit = settings.persistSettings({ immediate: true });
+        const media = settings.persistSettings({
+          immediate: true,
+          privacyToken: settings.capturePrivacyActionToken(),
+        });
+        Promise.all([edit, media]).then(([saved, mayStart]) =>
+          done({
+            saved,
+            mayStart,
+            displayedProxy: document.getElementById("upstreamProxyInput").value,
+          }),
+        );
       }, desiredNotifications);
+      assert.deepEqual(flushes, {
+        saved: true,
+        mayStart: false,
+        displayedProxy: stored.upstreamProxy,
+      });
       await waitForStoredSetting(
         "notifications",
         desiredNotifications,
@@ -1995,6 +2034,7 @@ describe("state and updater repair E2E", () => {
       assert.equal(persisted.notifications, desiredNotifications);
       record("settings-patch-preserves-backend-values", {
         addedPresetId: addedPreset.id,
+        flushes,
         changedKey: "notifications",
         sentKeysPerSave: sentKeys,
         storedNotifications: persisted.notifications,

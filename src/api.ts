@@ -31,7 +31,10 @@ export interface RosiRendererApi {
   selectDownloadLocation: () => Promise<string | null>;
   getSettings: () => Promise<RosiSettings>;
   getDefaultSettings: () => Promise<RosiIpcResult<RosiSettings>>;
-  saveSettings: (settings: Partial<RosiSettings>) => Promise<RosiIpcResult<RosiSettings>>;
+  saveSettings: (
+    settings: Partial<RosiSettings>,
+    forMedia?: boolean
+  ) => Promise<RosiIpcResult<RosiSettings>>;
   resetSettings: () => Promise<void>;
   openExternal: (url: string) => Promise<RosiIpcResult<{ opened: boolean }>>;
   downloadVideo: (
@@ -166,7 +169,8 @@ export const api: RosiRendererApi = {
   selectDownloadLocation: () => call('select_download_location'),
   getSettings: () => call('get_settings'),
   getDefaultSettings: () => call('get_default_settings'),
-  saveSettings: (settings) => call('save_settings', { settings }),
+  saveSettings: (settings, forMedia) =>
+    call('save_settings', forMedia === true ? { settings, forMedia: true } : { settings }),
   resetSettings: () => call('reset_settings'),
   openExternal: (url) => call('open_external', { url }),
   downloadVideo: (options) => call('download_video', { options }),

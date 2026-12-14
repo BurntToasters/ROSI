@@ -137,6 +137,27 @@ const seeds = {
       JSON.stringify(legacyQueue),
     );
   },
+  "queue-startup-unavailable": (dir) => {
+    fs.mkdirSync(path.join(dir, "download-queue.json"));
+    fs.writeFileSync(
+      path.join(dir, "download-queue.backup.json"),
+      JSON.stringify(legacyQueue),
+    );
+  },
+  "queue-startup-unavailable-idle-close": (dir) => {
+    fs.mkdirSync(path.join(dir, "download-queue.json"));
+    fs.writeFileSync(
+      path.join(dir, "download-queue.backup.json"),
+      JSON.stringify(legacyQueue),
+    );
+  },
+  "queue-startup-unavailable-only-backup": (dir) => {
+    fs.rmSync(path.join(dir, "download-queue.json"), {
+      recursive: true,
+      force: true,
+    });
+    fs.mkdirSync(path.join(dir, "download-queue.backup.json"));
+  },
   "queue-idle-close-backup": (dir) =>
     fs.writeFileSync(
       path.join(dir, "download-queue.json"),

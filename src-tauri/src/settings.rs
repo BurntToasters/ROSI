@@ -511,16 +511,59 @@ fn normalized(mut settings: Settings) -> Settings {
     settings
 }
 
+/// What the settings file held. Missing and damaged bytes are distinct from a
+/// real read error, which is unavailable.
+enum SettingsFile {
+    Missing,
+    Damaged,
+    Value(Value),
+}
+
+fn read_settings_file() -> Result<SettingsFile, String> {
+    let path = settings_path();
+    let bytes = match crate::fs_util::read_bounded_bytes(&path, MAX_SETTINGS_FILE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok(SettingsFile::Missing),
+        Err(error) => {
+            return Err(format!(
+                "ROSI could not read your settings file at {}: {error}. Fix the file's permissions or move it, then restart ROSI.",
+                path.display()
+            ))
+        }
+    };
+    // Invalid UTF-8 is damaged bytes: a save keeps a recovery copy before
+    // replacing it, as it does for unparsable JSON.
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return Ok(SettingsFile::Damaged);
+    };
+    match serde_json::from_str::<Value>(&raw) {
+        Ok(value @ Value::Object(_)) => Ok(SettingsFile::Value(value)),
+        Ok(_) | Err(_) => Ok(SettingsFile::Damaged),
+    }
+}
+
 fn load_unlocked() -> Settings {
-    match crate::fs_util::read_json(&settings_path(), MAX_SETTINGS_FILE_BYTES) {
-        Some(value) => normalized(migrate_profile_settings(&value)),
-        None => default_settings(),
+    match read_settings_file() {
+        Ok(SettingsFile::Value(value)) => normalized(migrate_profile_settings(&value)),
+        Ok(SettingsFile::Missing | SettingsFile::Damaged) => default_settings(),
+        // The settings UI keeps its documented defaults and reports the
+        // problem separately; network paths use `load_for_network`.
+        Err(_) => default_settings(),
     }
 }
 
 pub fn load() -> Settings {
     let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     load_unlocked()
+}
+
+/// Settings for a network operation. A missing file keeps the documented
+/// defaults. An unreadable or damaged file fails closed: the saved proxy and
+/// browser choices are unknown, so continuing with defaults could connect
+/// directly instead of through the user's proxy.
+pub fn load_for_network() -> Result<Settings, String> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    snapshot_from(read_settings_file(), true)
 }
 
 fn write_unlocked(settings: &Settings) -> Result<(), String> {
@@ -550,11 +593,38 @@ fn protect_existing_settings() -> Result<(), String> {
     )
 }
 
-/// Merge a validated patch into the persisted settings.
-pub fn save_patch(patch: &Map<String, Value>) -> Result<Settings, String> {
-    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let existing = load_unlocked();
-    let mut merged = match serde_json::to_value(&existing) {
+/// Settings from an already-read file. A media flush fails closed on damaged
+/// or unreadable bytes, so the request cannot read back a defaults file this
+/// save just wrote. An ordinary save keeps the documented recovery path:
+/// damaged files take the defaults and the write guard keeps their bytes.
+fn snapshot_from(file: Result<SettingsFile, String>, for_media: bool) -> Result<Settings, String> {
+    match file {
+        Ok(SettingsFile::Value(value)) => Ok(normalized(migrate_profile_settings(&value))),
+        Ok(SettingsFile::Missing) => Ok(default_settings()),
+        Ok(SettingsFile::Damaged) if !for_media => Ok(default_settings()),
+        Ok(SettingsFile::Damaged) => Err(format!(
+            "ROSI could not read your settings file at {}. The file is damaged, so media requests are paused. Fix or move the file, then restart ROSI.",
+            settings_path().display()
+        )),
+        Err(error) if !for_media => Err(error),
+        Err(error) => Err(format!(
+            "{error} Media requests are paused until the file is readable."
+        )),
+    }
+}
+
+/// The settings an ordinary save validates and merges against. A transient
+/// read failure must propagate: the validator treats a value equal to the
+/// snapshot as unchanged, so validating against defaults and then merging over
+/// the file would drop an edit back to a default.
+fn settings_snapshot() -> Result<Settings, String> {
+    snapshot_from(read_settings_file(), false)
+}
+
+/// Merge a patch into an already-read snapshot and write the result. The
+/// caller holds `SETTINGS_LOCK`.
+fn save_patch_locked(existing: &Settings, patch: &Map<String, Value>) -> Result<Settings, String> {
+    let mut merged = match serde_json::to_value(existing) {
         Ok(Value::Object(map)) => map,
         _ => Map::new(),
     };
@@ -569,6 +639,13 @@ pub fn save_patch(patch: &Map<String, Value>) -> Result<Settings, String> {
     }
     write_unlocked(&complete)?;
     Ok(complete)
+}
+
+/// Merge a validated patch into the persisted settings.
+pub fn save_patch(patch: &Map<String, Value>) -> Result<Settings, String> {
+    let _guard = SETTINGS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let existing = settings_snapshot()?;
+    save_patch_locked(&existing, patch)
 }
 
 pub fn save_all(settings: &Settings) -> Result<(), String> {
@@ -646,48 +723,77 @@ fn settings_file_is_newer() -> bool {
 #[tauri::command]
 pub async fn save_settings(
     settings: FalliblePayload<JsonObject<SettingsPatchInput>>,
+    for_media: Option<bool>,
 ) -> IpcResult<Settings> {
-    crate::queue::run_blocking(move || save_settings_blocking(settings)).await
+    crate::queue::run_blocking(move || save_settings_blocking(settings, for_media == Some(true)))
+        .await
+}
+
+/// What one save attempt produced, so failure notifications run after
+/// `SETTINGS_LOCK` is released.
+enum SaveOutcome {
+    Saved(Settings, Vec<crate::validation::RejectedSetting>),
+    Refused(crate::ipc::IpcError),
+    Failed(String),
 }
 
 fn save_settings_blocking(
     settings: FalliblePayload<JsonObject<SettingsPatchInput>>,
+    for_media: bool,
 ) -> IpcResult<Settings> {
     let _fence = SAVE_FENCE
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    // The renderer sends its whole snapshot. Values equal to the stored ones
-    // are not changes, so they are not validated again (the validator skips
-    // them); a stored FFmpeg path that is missing right now must not be
-    // reported on every save.
-    let stored = match serde_json::to_value(load()) {
-        Ok(Value::Object(stored)) => stored,
-        _ => Map::new(),
+    // One fallible snapshot under the settings lock serves both the
+    // unchanged-value check and the merge. A patch can include the whole
+    // snapshot: values equal to the stored ones are not changes, so they are
+    // not validated again (the validator skips them), and a stored FFmpeg path
+    // that is missing right now is not reported on every save. Defaulting the
+    // snapshot on a read error would count an edit back to a default as
+    // unchanged and then merge into the real file, keeping the old value while
+    // reporting success. A media flush refuses damaged bytes instead of
+    // replacing them with defaults before the request reads them.
+    let outcome = {
+        let _guard = SETTINGS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match snapshot_from(read_settings_file(), for_media) {
+            Err(error) => SaveOutcome::Failed(error),
+            Ok(existing) => {
+                let stored = match serde_json::to_value(&existing) {
+                    Ok(Value::Object(stored)) => stored,
+                    _ => Map::new(),
+                };
+                match crate::validation::validate_settings_patch(settings, &stored) {
+                    Err(error) => SaveOutcome::Refused(error),
+                    Ok(patch) => {
+                        for rejected in &patch.rejected {
+                            crate::logging::warn(&format!(
+                                "Refused setting {}: {}",
+                                rejected.key, rejected.message
+                            ));
+                        }
+                        match save_patch_locked(&existing, &patch.values) {
+                            Ok(saved) => SaveOutcome::Saved(saved, patch.rejected),
+                            Err(error) => SaveOutcome::Failed(error),
+                        }
+                    }
+                }
+            }
+        }
     };
-    let patch = match crate::validation::validate_settings_patch(settings, &stored) {
-        Ok(patch) => patch,
-        Err(error) => return ipc::from_error(error),
-    };
-    for rejected in &patch.rejected {
-        crate::logging::warn(&format!(
-            "Refused setting {}: {}",
-            rejected.key, rejected.message
-        ));
-    }
-    match save_patch(&patch.values) {
-        Ok(saved) if patch.rejected.is_empty() => ipc::ok(saved),
-        Ok(_) => {
+    match outcome {
+        SaveOutcome::Saved(saved, rejected) if rejected.is_empty() => ipc::ok(saved),
+        SaveOutcome::Saved(_, rejected) => {
             // The valid fields were saved. Report the refused ones as a
             // validation error; `details` lists their keys (JSON array) so the
             // renderer can restore just those controls.
-            let message = patch
-                .rejected
+            let message = rejected
                 .iter()
                 .map(|rejected| rejected.message.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            let keys: Vec<&str> = patch
-                .rejected
+            let keys: Vec<&str> = rejected
                 .iter()
                 .map(|rejected| rejected.key.as_str())
                 .collect();
@@ -697,7 +803,8 @@ fn save_settings_blocking(
                 details: serde_json::to_string(&keys).ok(),
             })
         }
-        Err(error) if settings_file_is_newer() => {
+        SaveOutcome::Refused(error) => ipc::from_error(error),
+        SaveOutcome::Failed(error) if settings_file_is_newer() => {
             // The newer file is kept as-is. Tell the user once per launch
             // instead of on every change, and report a distinct code so the
             // close flow can treat the preserved file as durable.
@@ -705,7 +812,7 @@ fn save_settings_blocking(
             crate::fs_util::notify_newer_once("Settings");
             ipc::err(NEWER_VERSION, error)
         }
-        Err(error) => {
+        SaveOutcome::Failed(error) => {
             crate::logging::error(&format!("Failed to save settings: {error}"));
             show_save_error(&error);
             ipc::err(INTERNAL_ERROR, error)

@@ -9,7 +9,12 @@ import {
   receiveManualDownloadStart,
   showManualDownloadRunning,
 } from '../manual-download';
-import { isPlaylistScopeVisible, resolvePlaylistSelection } from '../playlist';
+import {
+  applyPlaylistValidation,
+  capturePlaylistScope,
+  playlistScopeMatches,
+  validatePlaylistSnapshot,
+} from '../playlist';
 import {
   buildRequestOverrides,
   currentRequestRequiresFormatSelection,
@@ -18,7 +23,13 @@ import {
 import { downloadState, hideProgressBar } from '../progress';
 import { addUrlsToQueue, extractQueueLinks, queueController } from '../queue-controller';
 import { refs } from '../refs';
-import { persistSettings, settingsStore } from '../settings-store';
+import {
+  capturePrivacyActionToken,
+  confirmPrivacySettings,
+  isPrivacyActionTokenCurrent,
+  persistSettings,
+  settingsStore,
+} from '../settings-store';
 import { appendConsoleOutput, setButtonLoading, showToast } from '../ui-helpers';
 import { checkForUpdates } from '../updater-ui';
 import {
@@ -78,10 +89,41 @@ export function bindDownloadControls() {
           return;
         }
 
-        // Multiple links go to the queue instead of the single-download path.
+        // The backend reads the privacy settings from disk when a download or
+        // queue add starts. Start that save with the click, before extraction,
+        // so a delayed extraction cannot dispatch with an unconfirmed value.
+        const privacyToken = capturePrivacyActionToken();
+        const privacyConfirmed = confirmPrivacySettings({ privacyToken });
+
+        // Capture URL-owned choices before the first await. Extraction can take
+        // a while, and a newer edit must not change what this click sends or
+        // make a batch path validate a scope it does not use.
+        const submittedUrl = url.trim();
         const inputGeneration = urlActionState.inputGeneration;
         const submittedValue = urlInput?.value ?? url;
+        const urlIsValid = isValidUrl(submittedUrl);
+        const formatSelections = readAdvancedFormatSelections(submittedUrl);
+        const requiresFormatSelection = currentRequestRequiresFormatSelection();
+        const playlistScope = capturePlaylistScope();
+        const playlistResult = validatePlaylistSnapshot(playlistScope);
+        const requestOverrides = buildRequestOverrides({
+          formats: formatSelections,
+          playlist:
+            playlistScope.visible && playlistResult.ok ? playlistResult.selection : undefined,
+        });
+
+        // Multiple links go to the queue instead of the single-download path.
         const extracted = await extractQueueLinks(url);
+
+        // Never dispatch with a privacy setting that was not confirmed, even
+        // when the save was refused while extraction was still running.
+        if (!(await privacyConfirmed) || !isPrivacyActionTokenCurrent(privacyToken)) {
+          failManualDownloadStart(operation);
+          downloadState.isDownloading = false;
+          syncPrimaryActionState();
+          showToast('Could not save download settings. Please try again.', { type: 'error' });
+          return;
+        }
 
         // The visible queue action survives native deduplication and rejection.
         if (typedBatch || (extracted.ok && extracted.data.urls.length > 1)) {
@@ -104,7 +146,7 @@ export function bindDownloadControls() {
             });
             return;
           }
-          const added = await addUrlsToQueue(batch.urls, batch.rejectedCount);
+          const added = await addUrlsToQueue(batch.urls, batch.rejectedCount, privacyToken);
           if (
             added &&
             urlInput &&
@@ -128,8 +170,8 @@ export function bindDownloadControls() {
           return;
         }
 
-        // Validate URL format
-        if (!isValidUrl(url.trim())) {
+        // Validate the URL and controls captured before extraction.
+        if (!urlIsValid) {
           failManualDownloadStart(operation);
           downloadState.isDownloading = false;
           syncPrimaryActionState();
@@ -139,9 +181,8 @@ export function bindDownloadControls() {
           return;
         }
 
-        const formatSelections = readAdvancedFormatSelections(url.trim());
         if (
-          currentRequestRequiresFormatSelection() &&
+          requiresFormatSelection &&
           !formatSelections.videoFormat &&
           !formatSelections.audioFormat
         ) {
@@ -157,19 +198,20 @@ export function bindDownloadControls() {
           return;
         }
 
-        // Capture URL-owned controls before a folder prompt or persistence wait.
-        const scopeVisible = isPlaylistScopeVisible();
-        const playlist = resolvePlaylistSelection();
-        if (scopeVisible && !playlist) {
+        const playlistUnchanged =
+          inputGeneration === urlActionState.inputGeneration && playlistScopeMatches(playlistScope);
+        if (playlistScope.visible && !playlistResult.ok) {
           failManualDownloadStart(operation);
           downloadState.isDownloading = false;
+          // A newer edit owns the controls now, so leave its inline state alone.
+          if (playlistUnchanged) applyPlaylistValidation(playlistResult);
           syncPrimaryActionState();
+          showToast(playlistResult.message, { type: 'warning' });
           return;
         }
-        const requestOverrides = buildRequestOverrides({
-          formats: formatSelections,
-          playlist: scopeVisible ? (playlist ?? undefined) : undefined,
-        });
+        if (playlistScope.visible && playlistUnchanged) {
+          applyPlaylistValidation(playlistResult);
+        }
         let savePath = settingsStore.settings.askDownloadLocation
           ? null
           : settingsStore.settings.downloadFolder?.trim() || null;
@@ -211,7 +253,7 @@ export function bindDownloadControls() {
         // Rust reads settings from disk when the download starts, so flush the
         // 300ms debounce on every path. A folder chosen in "Ask every time" is for
         // this download only and is not saved as the download folder.
-        const saved = await persistSettings({ immediate: true });
+        const saved = await persistSettings({ immediate: true, privacyToken });
         // A queue may have started while the settings were saving.
         if (refuseDuringQueueRun()) {
           failManualDownloadStart(operation);
@@ -238,7 +280,7 @@ export function bindDownloadControls() {
 
         prepareManualDownloadStart(operation);
         const startResult = await api.downloadVideo({
-          url: url.trim(),
+          url: submittedUrl,
           ...(savePath ? { outputPath: savePath } : {}),
           ...requestOverrides,
         });

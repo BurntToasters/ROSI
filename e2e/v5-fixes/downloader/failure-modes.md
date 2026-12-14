@@ -826,3 +826,39 @@ echoes stderr to the console, so both surfaces are redacted. Covered by
    unchanged.
 10. Only http(s) URL tokens in console text are redacted; status emoji,
     progress summaries, file paths, and non-URL words are unchanged.
+
+### N5a: an apostrophe must not split a URL token (written before the change)
+
+Both tokenizers ended a token at `'`, so a valid URL such as
+`ERROR: https://example.org/O'Brien?token=...` was matched only through `O` and
+left `'Brien?token=...` raw. The scanners below now keep apostrophes inside a
+token, stop before an apostrophe that opens the next http(s) scheme, and still
+strip a trailing apostrophe with the existing punctuation. Covered by
+`log-redaction.spec.js`.
+
+1. Path apostrophe: the reported line keeps host and path `O'Brien`, replaces
+   the query, and leaves no `token=` text in either surface.
+2. Credential apostrophe (`https://user:pa'ss@host/...?token=...`): the whole
+   token is matched, so userinfo is dropped rather than printed after the quote.
+3. Query and fragment apostrophes stay inside the token; both parts become
+   markers and no suffix after the quote survives.
+4. Surrounding single quotes stay outside the redacted link:
+   `'https://...'` becomes `'https://...?<redacted>'`. A closing quote with
+   `.,;)]}` keeps its existing position.
+5. Several apostrophe links on one line are each redacted and the text between
+   them survives. An apostrophe immediately before a new http(s) scheme ends
+   the first token, so adjacent quoted links cannot expose the next userinfo.
+6. An unparsable URL containing an apostrophe becomes `<redacted-url>` as a
+   whole; an unbalanced quote cannot leave a raw suffix.
+7. Re-rendering an already marked apostrophe URL is unchanged and does not
+   double `?<redacted>` or `#<redacted>`.
+8. Queue and Activity requests keep the full URL and destination validation is
+   unchanged; only display text is redacted. An apostrophe followed by a letter
+   is absorbed into the token, so a possessive after a host can over-redact to
+   `<redacted-url>`, but no suffix leaks.
+
+E2E: the console probe adds path, credential, query, fragment, quoted,
+punctuated, multiple, malformed, and idempotent apostrophe lines. The spec also
+fails a download whose path is `/o'brien.html` and asserts the log and console
+lose the unique markers while keeping the path and redaction markers. The
+report records whether yt-dlp echoed `o'brien.html` raw or percent-encoded.

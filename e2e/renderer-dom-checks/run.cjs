@@ -191,6 +191,48 @@ guards.push({
       : "failed",
   details: updater.oldReplyFenced,
 });
+// M1: a successful restart flush must not install an identity that a manual
+// check retired while the flush was pending. Native reuses the downloaded
+// candidate id, so a reissued `downloaded` event restores the same id; the
+// ready prompt's identity, not the id alone, must fence the retired action.
+guards.push({
+  name: "updater-restart-revalidates-after-flush",
+  status:
+    updater.restartAfterRetiredCheck.installCallsAdded === 0 &&
+    updater.restartAfterRetiredCheck.buttonLoading === false &&
+    updater.restartAfterReissuedCandidate.reissuedPromptShown === true &&
+    updater.restartAfterReissuedCandidate.installCallsAdded === 0 &&
+    updater.restartAfterReissuedCandidate.modalActiveAfterRelease === false
+      ? "passed"
+      : "failed",
+  details: {
+    retired: updater.restartAfterRetiredCheck,
+    reissued: updater.restartAfterReissuedCandidate,
+  },
+});
+// M1: the busy outcome that settles a download-superseded manual check must
+// not close the download banner or replace it with an error prompt.
+guards.push({
+  name: "updater-download-supersede-keeps-banner",
+  status:
+    updater.downloadSupersede.buttonLoading === false &&
+    updater.downloadSupersede.bannerActive === true &&
+    updater.downloadSupersede.modalActive === false
+      ? "passed"
+      : "failed",
+  details: updater.downloadSupersede,
+});
+// M1: the busy outcome that settles an install-superseded manual check must not
+// open an error prompt or leave the Check button loading.
+guards.push({
+  name: "updater-install-supersede-keeps-install-ui",
+  status:
+    updater.installSupersede.buttonLoading === false &&
+    updater.installSupersede.modalActive === false
+      ? "passed"
+      : "failed",
+  details: updater.installSupersede,
+});
 
 // Changing the URL cancels A's lookup (cancelVideoInfo) and previews B without
 // parking it behind A. A's late reply must not overwrite B's preview.

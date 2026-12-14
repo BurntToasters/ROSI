@@ -10,7 +10,7 @@ import {
 import { isPlaylistScopeVisible, resolvePlaylistSelection } from './playlist';
 import { buildRequestOverrides, readAdvancedFormatSelections } from './presets';
 import { refs } from './refs';
-import { persistSettings, settingsStore } from './settings-store';
+import { capturePrivacyActionToken, persistSettings, settingsStore } from './settings-store';
 import { ToastType, showToast } from './ui-helpers';
 import { redactUrl, redactUrlsInText } from '../modules/format';
 import { api } from '../api';
@@ -81,10 +81,11 @@ export async function resolveQueueDestination(): Promise<{
   }
 }
 
-export async function addUrlsToQueue(urls: string[], rejected = 0) {
+export async function addUrlsToQueue(urls: string[], rejected = 0, privacyToken?: number) {
   // Guard here as well as in the button handler: the folder prompt below is
   // awaited, and without the lock a second click could queue the batch twice.
   if (queueController.queueActionLocks > 0) return false;
+  const token = privacyToken ?? capturePrivacyActionToken();
   const endQueueAction = beginQueueAction();
   const currentUrl =
     (document.getElementById('url') as HTMLInputElement | null)?.value.trim() ?? '';
@@ -111,7 +112,7 @@ export async function addUrlsToQueue(urls: string[], rejected = 0) {
     }
     // Main snapshots from disk. Flush the 300ms settings debounce so convert,
     // GPU, and profile toggles made just before Queue are what get stored.
-    const saved = await persistSettings({ immediate: true });
+    const saved = await persistSettings({ immediate: true, privacyToken: token });
     if (!saved) {
       const message = 'Could not save download settings. Please try again.';
       setQueueStatusMessage(message);

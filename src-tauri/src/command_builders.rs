@@ -172,6 +172,19 @@ fn is_runnable_file(path: &Path) -> bool {
     }
 }
 
+/// Adds the exact Deno executable that detection accepted. yt-dlp otherwise
+/// resolves a bare `deno` from PATH, which can pick an older installation that
+/// precedes the supported one. Flatpak cannot run a host Deno, so its bundled
+/// Node entry remains the only runtime added there.
+fn deno_runtime_args_for(flatpak: bool) -> Vec<String> {
+    if flatpak {
+        return Vec::new();
+    }
+    crate::deno::runtime_path_for_command()
+        .map(|path| vec!["--js-runtimes".into(), format!("deno:{}", path.display())])
+        .unwrap_or_default()
+}
+
 /// Runtime flags shared by every yt-dlp operation. Configuration files and
 /// plugin discovery are disabled so user-controlled downloader settings
 /// cannot replace the attempt-owned proxy or add a network path around it.
@@ -197,10 +210,12 @@ pub fn build_ytdlp_runtime_args() -> Vec<String> {
         "--downloader".into(),
         "dash:native".into(),
     ];
+    let flatpak = crate::platform::flatpak();
     args.extend(js_runtime_args_for(
-        crate::platform::flatpak(),
+        flatpak,
         Path::new(FLATPAK_JS_RUNTIME_PATH),
     ));
+    args.extend(deno_runtime_args_for(flatpak));
     #[cfg(feature = "e2e")]
     {
         if ytdlp_e2e_ca_path().is_some() {

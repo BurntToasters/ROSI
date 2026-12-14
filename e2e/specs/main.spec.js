@@ -2003,7 +2003,7 @@ describe("ROSI main window", () => {
     });
   });
 
-  it("Compatible explains the video-only fallback when no supported format exists", async function () {
+  it("Compatible explains the shared transport restriction when no supported format exists", async function () {
     if (skipWithoutFfmpeg(this, "compatible-no-supported-format")) return;
     const url = `${MEDIA}/unsupported.html?compatible-fallback=1`;
     const startedAt = Date.now();
@@ -2018,10 +2018,12 @@ describe("ROSI main window", () => {
       "unsupported Compatible source did not finish",
     );
     assert.equal(entry.outcome, "failed", JSON.stringify(entry));
-    assert.match(
-      entry.error ?? entry.statusMessage,
-      /choose Best Video to download a video-only rendition/i,
-    );
+    const message = entry.error ?? entry.statusMessage;
+    // Best Video uses the same transport allowlist, so the old "video-only
+    // rendition" advice promised a fallback that cannot work for this source.
+    assert.match(message, /Best Video uses the same transport restrictions/i);
+    assert.match(message, /HTTP\(S\) media/i);
+    assert.doesNotMatch(message, /video-only rendition/i);
     record("compatible-no-supported-format", {
       error: entry.error,
       outcome: entry.outcome,

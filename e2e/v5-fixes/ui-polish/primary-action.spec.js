@@ -284,11 +284,15 @@ async function stubOpenFileLocation(response) {
 async function stubDownloadVideo() {
   await browser.execute(() => {
     window.__primaryDownloadCalls = 0;
+    window.__primaryDownloadRequests = [];
     if (!window.__primaryOriginalDownload) {
       window.__primaryOriginalDownload = window.__ROSI_E2E__.api.downloadVideo;
     }
-    window.__ROSI_E2E__.api.downloadVideo = async () => {
+    window.__ROSI_E2E__.api.downloadVideo = async (request) => {
       window.__primaryDownloadCalls += 1;
+      window.__primaryDownloadRequests.push(
+        JSON.parse(JSON.stringify(request ?? null)),
+      );
       return {
         ok: false,
         error: {
@@ -298,6 +302,85 @@ async function stubDownloadVideo() {
       };
     };
   });
+}
+
+function recordedDownloadRequests() {
+  return browser.execute(() => window.__primaryDownloadRequests ?? []);
+}
+
+async function stubGetFormats(formats) {
+  await browser.execute((entries) => {
+    if (!window.__primaryOriginalGetFormats) {
+      window.__primaryOriginalGetFormats = window.__ROSI_E2E__.api.getFormats;
+    }
+    window.__ROSI_E2E__.api.getFormats = async () => ({
+      ok: true,
+      data: { formats: entries },
+    });
+  }, formats);
+}
+
+// Changes the in-memory option flag only. The scenario restores it before the
+// download persists settings, so no saved settings or later spec see it.
+async function setAdvancedOptionsInMemory(value) {
+  await browser.execute((next) => {
+    const settings = window.__ROSI_E2E__.modules.settings.settingsStore;
+    if (window.__primaryOriginalAdvancedOptions === undefined) {
+      window.__primaryOriginalAdvancedOptions =
+        settings.settings.advancedOptions;
+    }
+    settings.settings.advancedOptions = next;
+    window.__ROSI_E2E__.modules.ui.toggleAdvancedUI(next);
+  }, value);
+}
+
+// Puts the flag back without persisting. Called after the click captured its
+// format, before the held extraction can reach persistSettings.
+async function restoreAdvancedOptionsInMemory() {
+  await browser.execute(() => {
+    if (window.__primaryOriginalAdvancedOptions === undefined) return;
+    window.__ROSI_E2E__.modules.settings.settingsStore.settings.advancedOptions =
+      window.__primaryOriginalAdvancedOptions;
+    window.__ROSI_E2E__.modules.ui.toggleAdvancedUI(
+      window.__primaryOriginalAdvancedOptions,
+    );
+    delete window.__primaryOriginalAdvancedOptions;
+  });
+}
+
+// Sets a range and clicks Download in the same task, so no preview reply can
+// reset the scope between the two user actions.
+async function setPlaylistRangeAndClick(start, end) {
+  await browser.execute(
+    (from, to) => {
+      const scope = document.getElementById("playlistScope");
+      if (!scope) throw new Error("playlist scope is missing");
+      scope.classList.remove("hidden");
+      const radio = document.querySelector(
+        'input[name="playlist-scope"][value="range"]',
+      );
+      if (!radio) throw new Error("playlist range radio is missing");
+      radio.checked = true;
+      radio.dispatchEvent(new Event("change", { bubbles: true }));
+      for (const [id, value] of [
+        ["playlistRangeStart", from],
+        ["playlistRangeEnd", to],
+      ]) {
+        const input = document.getElementById(id);
+        if (!input) throw new Error(`missing ${id}`);
+        input.value = String(value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      document.getElementById("downloadBtn")?.click();
+    },
+    start,
+    end,
+  );
+}
+
+function pendingExtractCount() {
+  return browser.execute(() => window.__primaryPendingExtracts?.length ?? 0);
 }
 
 async function restoreStubs() {
@@ -312,12 +395,25 @@ async function restoreStubs() {
       window.__ROSI_E2E__.api.extractQueueUrls =
         window.__primaryOriginalExtract;
     }
+    if (window.__primaryOriginalGetFormats) {
+      window.__ROSI_E2E__.api.getFormats = window.__primaryOriginalGetFormats;
+    }
+    if (window.__primaryOriginalAdvancedOptions !== undefined) {
+      window.__ROSI_E2E__.modules.settings.settingsStore.settings.advancedOptions =
+        window.__primaryOriginalAdvancedOptions;
+      window.__ROSI_E2E__.modules.ui.toggleAdvancedUI(
+        window.__primaryOriginalAdvancedOptions,
+      );
+    }
     // Drop held replies unresolved: a failed test must not settle them later
     // into a field that a following test already owns.
     window.__primaryPendingExtracts?.splice(0);
     delete window.__primaryOriginalOpen;
     delete window.__primaryOriginalDownload;
     delete window.__primaryOriginalExtract;
+    delete window.__primaryOriginalGetFormats;
+    delete window.__primaryOriginalAdvancedOptions;
+    delete window.__primaryDownloadRequests;
     delete window.__primaryPendingExtracts;
     if (window.__primaryWatch) {
       Object.assign(window.__ROSI_E2E__.api, window.__primaryWatch.original);
@@ -411,6 +507,55 @@ async function dropText(text) {
     });
     card.dispatchEvent(event);
   }, text);
+}
+
+// Drops a uri-list, the format file managers use. Comment lines are part of
+// that format and must not become links.
+async function dropUriList(text) {
+  await browser.execute((value) => {
+    const card = document.querySelector(".download-card");
+    if (!card) throw new Error("download card is missing");
+    const event = new Event("drop", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "dataTransfer", {
+      value: {
+        getData: (type) => (type === "text/uri-list" ? value : ""),
+      },
+    });
+    card.dispatchEvent(event);
+  }, text);
+}
+
+// Dispatches a cancelable paste with a clipboard fixture at the given
+// selection. Returns the default state and the field after the handler ran; a
+// synthetic event has no default insertion, so a handler write is visible.
+async function pasteText(text, initial, start, end) {
+  return browser.execute(
+    (value, preset, selectionStart, selectionEnd) => {
+      const input = document.getElementById("url");
+      if (!input) throw new Error("URL field is missing");
+      input.value = preset;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.focus();
+      input.setSelectionRange(selectionStart, selectionEnd);
+      const event = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(event, "clipboardData", {
+        value: {
+          getData: (type) => (type === "text/plain" ? value : ""),
+        },
+      });
+      input.dispatchEvent(event);
+      return {
+        prevented: event.defaultPrevented,
+        value: input.value,
+        selectionStart: input.selectionStart,
+        selectionEnd: input.selectionEnd,
+      };
+    },
+    text,
+    initial,
+    start,
+    end,
+  );
 }
 
 async function setUrlValueInPage(value) {
@@ -1338,7 +1483,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
     this.timeout(180_000);
     await scenario(
       "primary-action-url-input-races",
-      [27, 28, 29, 30, 31],
+      [27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44],
       async () => {
         const first = `${MEDIA}/clip-one.mp4?primary-action=race-first`;
         const second = `${MEDIA}/clip-two.mp4?primary-action=race-second`;
@@ -1460,8 +1605,501 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "an earlier drop replaced the later drop",
         );
 
+        // H7: pasted fragment variants normalize to one link but the field
+        // keeps both tokens, so the primary action stays a queue add.
+        const normalized = `${MEDIA}/clip-one.mp4?primary-action=race-duplicate`;
+        const duplicateBlock = `${normalized}#one ${normalized}#two`;
+        await api("clearQueue");
         await setUrlValueInPage("");
-        return { races: 6 };
+        await stubClipboardReadText(duplicateBlock);
+        const pasteStart = await pendingExtractCount();
+        await (await browser.$("#pasteUrl")).click();
+        await waitForPendingExtracts(
+          pasteStart + 1,
+          "the duplicate paste never reached extraction",
+        );
+        await resolvePendingExtract(pasteStart, resultFor(normalized));
+        await nextFrames();
+        const pastedField = await inputValue();
+        assert.equal(
+          pastedField,
+          duplicateBlock,
+          "the duplicate paste lost its batch tokens",
+        );
+        await waitFor(
+          () =>
+            document.getElementById("downloadBtn")?.textContent.trim() ===
+            "Add 2 to Queue",
+          "the duplicate paste did not keep the batch action",
+          10_000,
+        );
+        await stubDownloadVideo();
+        const pasteSubmit = await pendingExtractCount();
+        await (await browser.$("#downloadBtn")).click();
+        await waitForPendingExtracts(
+          pasteSubmit + 1,
+          "the duplicate paste submit never reached extraction",
+        );
+        await resolvePendingExtract(pasteSubmit, resultFor(normalized));
+        await browser.waitUntil(
+          async () =>
+            (await api("getQueue")).some((item) => item.url === normalized),
+          {
+            timeout: 20_000,
+            interval: 250,
+            timeoutMsg: "the duplicate paste was not queued",
+          },
+        );
+        await waitFor(
+          () => document.getElementById("url")?.value === "",
+          "the queued duplicate paste stayed in the URL field",
+          10_000,
+        );
+        assert.equal(
+          await stubCallCount(),
+          0,
+          "the duplicate paste started a manual download",
+        );
+        assert.equal(
+          (await api("getQueue")).length,
+          1,
+          "the duplicate paste queued more than one link",
+        );
+
+        // H7: a uri-list drop keeps the same intent, ignores its comment line,
+        // and queues one normalized link.
+        await api("clearQueue");
+        await setUrlValueInPage("");
+        const dropStart = await pendingExtractCount();
+        await dropUriList(
+          `# dropped links\r\n${normalized}#one\r\n${normalized}#two`,
+        );
+        await waitForPendingExtracts(
+          dropStart + 1,
+          "the duplicate drop never reached extraction",
+        );
+        await resolvePendingExtract(dropStart, resultFor(normalized));
+        await nextFrames();
+        const droppedField = await inputValue();
+        assert.equal(
+          droppedField,
+          duplicateBlock,
+          "the duplicate drop lost its batch tokens",
+        );
+        await waitFor(
+          () =>
+            document.getElementById("downloadBtn")?.textContent.trim() ===
+            "Add 2 to Queue",
+          "the duplicate drop did not keep the batch action",
+          10_000,
+        );
+        await stubDownloadVideo();
+        const dropSubmit = await pendingExtractCount();
+        await (await browser.$("#downloadBtn")).click();
+        await waitForPendingExtracts(
+          dropSubmit + 1,
+          "the duplicate drop submit never reached extraction",
+        );
+        await resolvePendingExtract(dropSubmit, resultFor(normalized));
+        await browser.waitUntil(
+          async () =>
+            (await api("getQueue")).some((item) => item.url === normalized),
+          {
+            timeout: 20_000,
+            interval: 250,
+            timeoutMsg: "the duplicate drop was not queued",
+          },
+        );
+        await waitFor(
+          () => document.getElementById("url")?.value === "",
+          "the queued duplicate drop stayed in the URL field",
+          10_000,
+        );
+        assert.equal(
+          await stubCallCount(),
+          0,
+          "the duplicate drop started a manual download",
+        );
+        assert.equal(
+          (await api("getQueue")).length,
+          1,
+          "the duplicate drop queued more than one link",
+        );
+
+        // H7: a rejected token stays in the field so the backend's ignored
+        // count is reported again on submit.
+        const privateLink = "http://192.168.1.10/primary-action-race.mp4";
+        const rejectedBlock = `${normalized}#one ${privateLink} ${normalized}#two`;
+        const rejectedResult = {
+          ok: true,
+          data: {
+            urls: [normalized],
+            rejected: [privateLink],
+            rejectedCount: 1,
+          },
+        };
+        await api("clearQueue");
+        await setUrlValueInPage("");
+        const rejectedStart = await pendingExtractCount();
+        await dropText(rejectedBlock);
+        await waitForPendingExtracts(
+          rejectedStart + 1,
+          "the rejected drop never reached extraction",
+        );
+        await resolvePendingExtract(rejectedStart, rejectedResult);
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          rejectedBlock,
+          "the rejected token was dropped from the batch",
+        );
+        await waitFor(
+          () =>
+            document.getElementById("downloadBtn")?.textContent.trim() ===
+            "Add 3 to Queue",
+          "the rejected drop did not keep its batch count",
+          10_000,
+        );
+        await stubDownloadVideo();
+        const rejectedSubmit = await pendingExtractCount();
+        await (await browser.$("#downloadBtn")).click();
+        await waitForPendingExtracts(
+          rejectedSubmit + 1,
+          "the rejected drop submit never reached extraction",
+        );
+        await resolvePendingExtract(rejectedSubmit, rejectedResult);
+        await browser.waitUntil(
+          async () =>
+            browser.execute(() =>
+              /1 ignored as invalid\./.test(
+                document.getElementById("queueStatusMessage")?.textContent ??
+                  "",
+              ),
+            ),
+          {
+            timeout: 10_000,
+            interval: 150,
+            timeoutMsg: "the submit lost the ignored count",
+          },
+        );
+        const rejectedStatus = await browser.execute(
+          () =>
+            document.getElementById("queueStatusMessage")?.textContent ?? "",
+        );
+        assert.equal(
+          await stubCallCount(),
+          0,
+          "the rejected drop started a manual download",
+        );
+        assert.equal(
+          (await api("getQueue")).length,
+          1,
+          "the rejected drop queued more than the safe link",
+        );
+
+        // H7: a drop with no valid links must not replace the field. It keeps
+        // the existing URL and reports the drop warning instead.
+        const secondPrivate = "http://192.168.1.11/primary-action-race.mp4";
+        await api("clearQueue");
+        await setUrl(typed);
+        await clearToasts();
+        const emptyDropStart = await pendingExtractCount();
+        await dropText(`${privateLink} ${secondPrivate}`);
+        await waitForPendingExtracts(
+          emptyDropStart + 1,
+          "the all-rejected drop never reached extraction",
+        );
+        await resolvePendingExtract(emptyDropStart, {
+          ok: true,
+          data: {
+            urls: [],
+            rejected: [privateLink, secondPrivate],
+            rejectedCount: 2,
+          },
+        });
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          typed,
+          "an all-rejected drop replaced the URL field",
+        );
+        await waitForLastToast(
+          (text) =>
+            text ===
+            "Dropped content did not contain a valid http or https link.",
+          "an all-rejected drop did not show the drop warning",
+        );
+        assert.equal(
+          (await api("getQueue")).length,
+          0,
+          "an all-rejected drop queued a link",
+        );
+
+        // H7: comments stay out and a single link is normalized.
+        await api("clearQueue");
+        await setUrlValueInPage("");
+        await stubClipboardReadText(`# note\n${normalized}#frag`);
+        const singleStart = await pendingExtractCount();
+        await (await browser.$("#pasteUrl")).click();
+        await waitForPendingExtracts(
+          singleStart + 1,
+          "the commented paste never reached extraction",
+        );
+        await resolvePendingExtract(singleStart, resultFor(normalized));
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          normalized,
+          "a commented single paste was not normalized",
+        );
+        assert.equal(
+          (await readDownloadButton()).text,
+          "Download",
+          "a commented single paste stayed a batch",
+        );
+
+        // H7 follow-up: #url is a single-line input, so a native multiline
+        // paste joins the lines into one broken token. The paste handler takes
+        // over only that shape and replaces the current selection.
+        const nativeBatch = `${normalized}#one\n# note\n${normalized}#two`;
+        const preset = "prefix ";
+        const pastedBatch = await pasteText(
+          nativeBatch,
+          preset,
+          preset.length,
+          preset.length,
+        );
+        assert.equal(
+          pastedBatch.prevented,
+          true,
+          "a multiline batch paste was not cancelled",
+        );
+        assert.equal(
+          pastedBatch.value,
+          `${preset}${normalized}#one ${normalized}#two`,
+          "a multiline paste lost its batch tokens or comment filtering",
+        );
+        assert.equal(
+          pastedBatch.selectionStart,
+          pastedBatch.value.length,
+          "the multiline paste left the caret before the batch",
+        );
+        assert.equal(
+          pastedBatch.selectionEnd,
+          pastedBatch.value.length,
+          "the multiline paste left a selection in the field",
+        );
+        await waitFor(
+          () =>
+            document.getElementById("downloadBtn")?.textContent.trim() ===
+            "Add 2 to Queue",
+          "a multiline paste did not keep the batch action",
+          10_000,
+        );
+
+        // A single normal paste stays native: no cancel and no handler write.
+        const singlePaste = await pasteText(
+          typed,
+          typed,
+          typed.length,
+          typed.length,
+        );
+        assert.equal(
+          singlePaste.prevented,
+          false,
+          "a single URL paste was taken over by the batch handler",
+        );
+        assert.equal(
+          singlePaste.value,
+          typed,
+          "a single URL paste wrote the field",
+        );
+
+        // A native paste claims the field like a typed edit, so a held paste
+        // reply that resolves later must not replace the new batch.
+        await setUrlValueInPage("");
+        await stubClipboardReadText(first);
+        const nativeStart = await pendingExtractCount();
+        await (await browser.$("#pasteUrl")).click();
+        await waitForPendingExtracts(
+          nativeStart + 1,
+          "the held paste never reached extraction",
+        );
+        const heldBatch = await pasteText(nativeBatch, "", 0, 0);
+        assert.equal(
+          heldBatch.prevented,
+          true,
+          "the held native paste was not cancelled",
+        );
+        await resolvePendingExtract(nativeStart, resultFor(first));
+        await nextFrames();
+        assert.equal(
+          await inputValue(),
+          `${normalized}#one ${normalized}#two`,
+          "a held paste reply replaced the native paste batch",
+        );
+        await waitFor(
+          () =>
+            document.getElementById("downloadBtn")?.textContent.trim() ===
+            "Add 2 to Queue",
+          "the native paste batch did not survive the held reply",
+          10_000,
+        );
+
+        // H8: A's playlist range and format are captured before extraction,
+        // so typing B during the held reply cannot change A's request.
+        await api("clearQueue");
+        await setUrlValueInPage("");
+        await setAdvancedOptionsInMemory(true);
+        await stubGetFormats([
+          {
+            formatId: "race-video",
+            streamKind: "video",
+            displayLabel: "ID: race-video",
+          },
+        ]);
+        const playlistUrl = `${MEDIA}/clip-one.mp4?primary-action=race-playlist`;
+        await setUrl(playlistUrl);
+        await (await browser.$("#fetchFormatsBtn")).click();
+        await waitFor(
+          () =>
+            !document
+              .getElementById("fetchFormatsBtn")
+              ?.classList.contains("loading") &&
+            [...document.querySelectorAll("#videoFormat option")].some(
+              (option) => option.value === "race-video",
+            ),
+          "the stubbed format lookup did not finish",
+          15_000,
+        );
+        await browser.execute(() => {
+          const select = document.getElementById("videoFormat");
+          select.value = "race-video";
+          select.dispatchEvent(new Event("change", { bubbles: true }));
+        });
+        await stubDownloadVideo();
+        const manualStart = await pendingExtractCount();
+        await setPlaylistRangeAndClick(2, 4);
+        // The click captured its format synchronously; restore the flag now so
+        // the later persistSettings writes the original value, not the probe.
+        await restoreAdvancedOptionsInMemory();
+        await waitForPendingExtracts(
+          manualStart + 1,
+          "the playlist click never reached extraction",
+        );
+        await setUrlValueInPage(typed);
+        await resolvePendingExtract(manualStart, resultFor(playlistUrl));
+        await browser.waitUntil(
+          async () => (await recordedDownloadRequests()).length === 1,
+          {
+            timeout: 15_000,
+            interval: 100,
+            timeoutMsg: "the delayed extraction did not start A",
+          },
+        );
+        const [manualRequest] = await recordedDownloadRequests();
+        assert.equal(
+          manualRequest.url,
+          playlistUrl,
+          "the delayed click sent the newer URL",
+        );
+        assert.deepEqual(
+          manualRequest.playlist,
+          { mode: "range", start: 2, end: 4 },
+          "the delayed click lost A's playlist range",
+        );
+        assert.equal(
+          manualRequest.videoFormat,
+          "race-video",
+          "the delayed click lost A's format selection",
+        );
+        assert.equal(
+          await inputValue(),
+          typed,
+          "the delayed click replaced the newer edit",
+        );
+        const delayedEditKept = (await inputValue()) === typed;
+        await waitForLastToast(
+          (text) => text.includes("Primary action stub refused the request."),
+          "the delayed click never settled",
+        );
+
+        // H8: extraction can reveal a batch after the click. That path must not
+        // validate or toast for an unrelated range, and its late completion
+        // must not clear the newer edit.
+        await api("clearQueue");
+        await setUrlValueInPage("");
+        const batchOne = `${MEDIA}/clip-one.mp4?primary-action=race-batch-a`;
+        const batchTwo = `${MEDIA}/clip-three.mp4?primary-action=race-batch-b`;
+        const batchSource = `${MEDIA}/clip-one.mp4?primary-action=race-batch-source`;
+        await setUrl(batchSource);
+        await clearToasts();
+        await stubDownloadVideo();
+        const batchStart = await pendingExtractCount();
+        await setPlaylistRangeAndClick(5, 2);
+        await waitForPendingExtracts(
+          batchStart + 1,
+          "the batch click never reached extraction",
+        );
+        await setUrlValueInPage(typed);
+        await resolvePendingExtract(batchStart, {
+          ok: true,
+          data: { urls: [batchOne, batchTwo], rejected: [], rejectedCount: 0 },
+        });
+        await browser.waitUntil(
+          async () => {
+            const urls = (await api("getQueue")).map((item) => item.url);
+            return urls.includes(batchOne) && urls.includes(batchTwo);
+          },
+          {
+            timeout: 20_000,
+            interval: 250,
+            timeoutMsg: "the batch with an unrelated range was not queued",
+          },
+        );
+        // Flush the submit's post-add sync and any late toast.
+        await browser.pause(500);
+        assert.equal(
+          await inputValue(),
+          typed,
+          "the late batch add cleared the newer edit",
+        );
+        assert.equal(
+          await stubCallCount(),
+          0,
+          "the revealed batch started a manual download",
+        );
+        const batchPlaylistToast = await browser.execute(() =>
+          [...document.querySelectorAll(".toast-message")].some((node) =>
+            /playlist range/i.test(node.textContent ?? ""),
+          ),
+        );
+        assert.equal(
+          batchPlaylistToast,
+          false,
+          "a batch add validated an unrelated playlist range",
+        );
+
+        await api("clearQueue");
+        await setUrlValueInPage("");
+        return {
+          races: 6,
+          duplicatePaste: pastedField,
+          duplicateDrop: droppedField,
+          ignoredCount: rejectedStatus,
+          nativePaste: {
+            prevented: pastedBatch.prevented,
+            singleFellThrough: singlePaste.prevented === false,
+            batch: pastedBatch.value,
+          },
+          delayedExtraction: {
+            url: manualRequest.url,
+            playlist: manualRequest.playlist,
+            videoFormat: manualRequest.videoFormat,
+            newerEditKept: delayedEditKept,
+          },
+          batchPlaylistToast,
+        };
       },
     );
   });

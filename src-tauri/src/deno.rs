@@ -8,6 +8,7 @@ use serde::Serialize;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
@@ -54,15 +55,25 @@ fn search_paths() -> Vec<PathBuf> {
     ]
 }
 
-fn installed() -> bool {
+fn isolated_probe() -> bool {
+    #[cfg(feature = "e2e")]
+    {
+        std::env::var_os("ROSI_E2E_DENO_PROBE_DIR").is_some()
+    }
+    #[cfg(not(feature = "e2e"))]
+    {
+        false
+    }
+}
+
+/// Probes candidates in yt-dlp's lookup order and returns the first supported
+/// executable. `resolve_runtime` runs this only when no settled result exists
+/// or the retained executable changed.
+fn probe_supported() -> Option<PathBuf> {
     let executable_name = if cfg!(windows) { "deno.exe" } else { "deno" };
     let mut seen = HashSet::new();
     let mut candidates = search_paths();
-    #[cfg(feature = "e2e")]
-    let isolated_probe = std::env::var_os("ROSI_E2E_DENO_PROBE_DIR").is_some();
-    #[cfg(not(feature = "e2e"))]
-    let isolated_probe = false;
-    if !isolated_probe {
+    if !isolated_probe() {
         candidates.extend(
             std::env::split_paths(&crate::process_util::enhanced_path())
                 .map(|directory| directory.join(executable_name)),
@@ -78,20 +89,109 @@ fn installed() -> bool {
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return false;
+            return None;
         }
         let timeout = remaining.min(Duration::from_secs(2));
         let mut command =
-            crate::process_util::command(candidate, &["--version".to_string()], &[], true);
+            crate::process_util::command(&candidate, &["--version".to_string()], &[], true);
         let Ok(output) = crate::process_util::run_with_timeout(&mut command, timeout, 4096, 4096)
         else {
             continue;
         };
         if !output.timed_out && output.code == Some(0) && has_supported_version(&output.stdout) {
-            return true;
+            return Some(candidate);
         }
     }
-    false
+    None
+}
+
+/// Identity used to detect a removed or replaced executable without running it
+/// again. `modified` may be unavailable on some filesystems; length still
+/// distinguishes most rewrites.
+#[derive(PartialEq, Eq)]
+struct ExecutableIdentity {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct RuntimeResolution {
+    path: Option<PathBuf>,
+    identity: Option<ExecutableIdentity>,
+}
+
+impl RuntimeResolution {
+    fn new(path: Option<PathBuf>) -> Self {
+        let identity = path.as_deref().and_then(executable_identity);
+        Self { path, identity }
+    }
+
+    fn still_valid(&self) -> bool {
+        match (&self.path, &self.identity) {
+            (Some(path), Some(identity)) => executable_identity(path).as_ref() == Some(identity),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+fn executable_identity(path: &Path) -> Option<ExecutableIdentity> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return None;
+        }
+    }
+    Some(ExecutableIdentity {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    })
+}
+
+/// Last settled detection. The lock is held across an on-demand probe so
+/// concurrent request workers share one bounded scan.
+static RUNTIME: Mutex<Option<RuntimeResolution>> = Mutex::new(None);
+
+fn resolve_runtime(cache: &mut Option<RuntimeResolution>, force: bool) -> Option<PathBuf> {
+    if let Some(resolution) = cache
+        .as_ref()
+        .filter(|resolution| !force && resolution.still_valid())
+    {
+        return resolution.path.clone();
+    }
+    let resolution = RuntimeResolution::new(probe_supported());
+    let path = resolution.path.clone();
+    *cache = Some(resolution);
+    path
+}
+
+fn refresh_runtime() -> Option<PathBuf> {
+    let Ok(mut cache) = RUNTIME.lock() else {
+        return None;
+    };
+    resolve_runtime(&mut cache, true)
+}
+
+/// The exact executable yt-dlp must use for `deno`. The first request, and a
+/// request after the retained file was removed or replaced, runs the bounded
+/// probe here; every caller is a blocking download or discovery worker, never
+/// the coordinator or session owner. A settled result is reused without a
+/// process.
+pub fn runtime_path_for_command() -> Option<PathBuf> {
+    // The Flatpak sandbox cannot run a host Deno; its bundled Node stays the
+    // only added runtime.
+    if crate::platform::flatpak() {
+        return None;
+    }
+    let Ok(mut cache) = RUNTIME.lock() else {
+        return None;
+    };
+    resolve_runtime(&mut cache, false)
 }
 
 fn numeric_part(part: Option<&str>) -> Option<u64> {
@@ -139,7 +239,7 @@ fn has_supported_version(stdout: &str) -> bool {
 
 #[tauri::command]
 pub async fn check_deno_installed() -> bool {
-    tauri::async_runtime::spawn_blocking(installed)
+    tauri::async_runtime::spawn_blocking(|| refresh_runtime().is_some())
         .await
         .unwrap_or(false)
 }
@@ -293,11 +393,17 @@ fn install(app: tauri::AppHandle) -> InstallResult {
             error: Some("Installation timed out after 10 minutes".to_string()),
             ..InstallResult::default()
         },
-        Ok(output) if output.code == Some(0) => InstallResult {
-            success: Some(true),
-            output: Some(output.stdout),
-            ..InstallResult::default()
-        },
+        Ok(output) if output.code == Some(0) => {
+            // winget links a portable package under WinGet\Links and Homebrew
+            // can replace a symlink target, so discard the pre-install result
+            // and retain the executable the new installation provides.
+            let _ = refresh_runtime();
+            InstallResult {
+                success: Some(true),
+                output: Some(output.stdout),
+                ..InstallResult::default()
+            }
+        }
         Ok(output) => InstallResult {
             success: Some(false),
             error: Some(if output.stderr.is_empty() {

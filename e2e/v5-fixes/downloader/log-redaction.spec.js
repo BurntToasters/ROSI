@@ -27,6 +27,8 @@ const dataDir = requiredEnv("ROSI_E2E_DATA_DIR");
 const logPath = path.join(dataDir, "logs", "rosi.log");
 const marker = `rosi_log_marker_${crypto.randomUUID()}`;
 const fragmentMarker = `rosi_log_fragment_${crypto.randomUUID()}`;
+const apostropheMarker = `rosi_log_apostrophe_${crypto.randomUUID()}`;
+const apostropheFragmentMarker = `rosi_log_apostrophe_fragment_${crypto.randomUUID()}`;
 const report = { suite: "log-redaction", checks: [] };
 const writeReport = () =>
   fs.writeFileSync(
@@ -40,6 +42,13 @@ const record = (name, details) => {
 
 const readLog = () =>
   fs.existsSync(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+const logLines = () => readLog().split("\n");
+const apostropheForm = (line) =>
+  line.includes("o'brien.html")
+    ? "raw-apostrophe"
+    : line.includes("o%27brien.html")
+      ? "percent-encoded"
+      : "other";
 const consoleText = () =>
   browser.execute(() => document.getElementById("output")?.textContent ?? "");
 
@@ -78,7 +87,8 @@ async function waitForFailed(url, count, message) {
 function startFixtureServer() {
   const server = http.createServer((request, response) => {
     const url = new URL(request.url, "http://127.0.0.1");
-    if (url.pathname === "/empty.html") {
+    const pathname = decodeURIComponent(url.pathname);
+    if (pathname === "/empty.html" || pathname === "/o'brien.html") {
       response.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
       response.end(
         "<!doctype html><html><head><title>ROSI Empty Page</title></head><body>no media here</body></html>",
@@ -105,6 +115,7 @@ describe("V5 fix N5: failed-exit log redaction", () => {
   let server;
   let url;
   let canonicalUrl;
+  let apostropheUrl;
 
   before(async () => {
     server = await startFixtureServer();
@@ -112,6 +123,9 @@ describe("V5 fix N5: failed-exit log redaction", () => {
     // Activity normalizes the request URL and drops the fragment before it
     // stores the replayable URL; the download itself still receives `url`.
     canonicalUrl = `${server.baseUrl}/empty.html?${marker}`;
+    // The reported leak shape: a valid apostrophe sits before the query, so a
+    // tokenizer that stops at `'` leaves the token and fragment raw.
+    apostropheUrl = `${server.baseUrl}/o'brien.html?${apostropheMarker}#${apostropheFragmentMarker}`;
     await waitForAppReady();
     // Capture the raw backend progress stream to prove redaction happens at
     // the renderer, not before the request is stored or replayed.
@@ -277,6 +291,17 @@ describe("V5 fix N5: failed-exit log redaction", () => {
             "fragment https://example.com/watch#<redacted>.",
             "both https://example.com/watch?<redacted>#<redacted>",
             "many https://one.example/a?<redacted>, https://two.example/b#<redacted>",
+            "path https://example.org/O'Brien?token=blueberry&next=1",
+            "credentials https://O'Brien:pa'ss@example.org/watch?token=blueberry",
+            "query apostrophe https://example.org/watch?q=O'Brien&token=blueberry",
+            "fragment apostrophe https://example.org/watch#O'Brien-blueberry",
+            "quoted 'https://example.org/O'Brien?token=blueberry' tail",
+            "punctuated https://example.org/O'Brien?<redacted>'.",
+            "malformed apostrophe http://O'Brien:secret@[bad/path?token=blueberry",
+            "quoted malformed 'http://O'Brien:secret@[bad/path?token=blueberry'",
+            "links https://one.example/O'Brien?<redacted>, https://two.example/it's#<redacted>",
+            "adjacent https://one.example/O'Brien'https://two.example/it's?token=blueberry",
+            "quoted marker 'https://example.org/O'Brien?<redacted>#<redacted>'",
           ];
           window.__ROSI_E2E__.modules.ui.appendConsoleOutput(
             output,
@@ -295,6 +320,17 @@ describe("V5 fix N5: failed-exit log redaction", () => {
           "fragment https://example.com/watch#<redacted>.",
           "both https://example.com/watch?<redacted>#<redacted>",
           "many https://one.example/a?<redacted>, https://two.example/b#<redacted>",
+          "path https://example.org/O'Brien?<redacted>",
+          "credentials https://example.org/watch?<redacted>",
+          "query apostrophe https://example.org/watch?<redacted>",
+          "fragment apostrophe https://example.org/watch#<redacted>",
+          "quoted 'https://example.org/O'Brien?<redacted>' tail",
+          "punctuated https://example.org/O'Brien?<redacted>'.",
+          "malformed apostrophe <redacted-url>",
+          "quoted malformed '<redacted-url>'",
+          "links https://one.example/O'Brien?<redacted>, https://two.example/it's#<redacted>",
+          "adjacent https://one.example/O'Brien'https://two.example/it's?<redacted>",
+          "quoted marker 'https://example.org/O'Brien?<redacted>#<redacted>'",
         ]);
         return { idempotenceProbe: probe };
       },
@@ -358,6 +394,154 @@ describe("V5 fix N5: failed-exit log redaction", () => {
         return {
           attempts: afterReplay.length,
           markersInLog: log.includes(marker) || log.includes(fragmentMarker),
+        };
+      },
+    );
+
+    await check(
+      "apostrophes in URLs stay inside the redacted token",
+      async () => {
+        const started = await api("downloadVideo", {
+          url: apostropheUrl,
+          outputPath: downloads,
+          convertEnabled: false,
+          hookBrowser: false,
+          gpuAcceleration: false,
+        });
+        assert.equal(started.ok, true, JSON.stringify(started));
+        assert.equal(started.data?.started, true);
+
+        let entries = [];
+        await browser.waitUntil(
+          async () => {
+            const response = await api("getDownloadActivity");
+            entries = (response?.data?.entries ?? []).filter(
+              (entry) =>
+                entry.url?.includes(apostropheMarker) && entry.completedAt,
+            );
+            return entries.length >= 1;
+          },
+          {
+            timeout: 120_000,
+            interval: 250,
+            timeoutMsg: "the apostrophe download was not recorded",
+          },
+        );
+        assert.equal(entries[0].outcome, "failed", JSON.stringify(entries[0]));
+        // Queue/Activity keep the full replayable link; only display text is
+        // redacted. The fragment is dropped by normalization, as before.
+        assert.ok(
+          entries[0].url.includes(apostropheMarker),
+          "activity lost the stored query",
+        );
+        assert.ok(
+          !entries[0].url.includes(apostropheFragmentMarker),
+          "activity kept the fragment",
+        );
+        assert.ok(
+          entries[0].request?.url?.includes(apostropheMarker),
+          "the stored request lost its replay URL",
+        );
+
+        await browser.waitUntil(
+          () =>
+            logLines().some(
+              (line) =>
+                line.includes("yt-dlp exited with code") &&
+                line.includes("brien.html"),
+            ),
+          {
+            timeout: 30_000,
+            interval: 100,
+            timeoutMsg: "the apostrophe failure was not logged",
+          },
+        );
+        const log = readLog();
+        assert.ok(
+          !log.includes(apostropheMarker),
+          "the log kept the apostrophe query marker",
+        );
+        assert.ok(
+          !log.includes(apostropheFragmentMarker),
+          "the log kept the apostrophe fragment marker",
+        );
+        const exitLine = logLines().find(
+          (line) =>
+            line.includes("yt-dlp exited with code") &&
+            line.includes("brien.html"),
+        );
+        assert.ok(exitLine, "the apostrophe exit log line is missing");
+        assert.ok(
+          exitLine.includes("?<redacted>#<redacted>"),
+          "the exit log line did not mark both query and fragment",
+        );
+        const pathForm = apostropheForm(exitLine);
+        assert.notEqual(
+          pathForm,
+          "other",
+          "the exit log line did not show the apostrophe path",
+        );
+
+        let consoleLine = "";
+        await browser.waitUntil(
+          async () => {
+            const observed = await browser.execute(
+              (tokens) => ({
+                progressHasMarkers: (window.__logRedactionProgress ?? []).some(
+                  (message) =>
+                    message.includes("[yt-dlp stderr]") &&
+                    message.includes("brien.html") &&
+                    tokens.every((token) => message.includes(token)),
+                ),
+                console: document.getElementById("output")?.textContent ?? "",
+              }),
+              [apostropheMarker, apostropheFragmentMarker],
+            );
+            consoleLine =
+              observed.console
+                .split("\n")
+                .find(
+                  (line) =>
+                    line.includes("[yt-dlp stderr]") &&
+                    line.includes("brien.html"),
+                ) ?? "";
+            return observed.progressHasMarkers && consoleLine !== "";
+          },
+          {
+            timeout: 30_000,
+            interval: 100,
+            timeoutMsg: "the console never showed the apostrophe stderr URL",
+          },
+        );
+        assert.ok(
+          !consoleLine.includes(apostropheMarker),
+          "the console kept the apostrophe query marker",
+        );
+        assert.ok(
+          !consoleLine.includes(apostropheFragmentMarker),
+          "the console kept the apostrophe fragment marker",
+        );
+        assert.ok(
+          consoleLine.includes("?<redacted>#<redacted>"),
+          "the console did not mark both query and fragment",
+        );
+        assert.ok(
+          !consoleLine.includes("?<redacted>?<redacted>") &&
+            !consoleLine.includes("#<redacted>#<redacted>"),
+          "the console duplicated an apostrophe marker",
+        );
+        const consoleForm = apostropheForm(consoleLine);
+        assert.notEqual(
+          consoleForm,
+          "other",
+          "the console did not show the apostrophe path",
+        );
+        return {
+          attempts: entries.length,
+          consoleForm,
+          pathForm,
+          storedFragment: false,
+          storedQuery: true,
         };
       },
     );

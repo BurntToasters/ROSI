@@ -438,7 +438,7 @@ fn is_staging_dir_name(name: &str) -> bool {
 }
 
 /// True for `.rosi-path-<session>-<uuid>.txt` metadata files.
-fn is_bookkeeping_name(name: &str) -> bool {
+pub(crate) fn is_bookkeeping_name(name: &str) -> bool {
     name.strip_prefix(".rosi-path-")
         .and_then(|rest| rest.strip_suffix(".txt"))
         .is_some_and(|middle| {
@@ -450,7 +450,7 @@ fn is_bookkeeping_name(name: &str) -> bool {
         })
 }
 
-fn is_rename_probe_name(name: &str) -> bool {
+pub(crate) fn is_rename_probe_name(name: &str) -> bool {
     name.strip_prefix(".rosi-probe-").is_some_and(is_uuid_like)
 }
 

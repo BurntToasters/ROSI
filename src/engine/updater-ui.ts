@@ -185,6 +185,11 @@ function setBannerInert(banner: HTMLElement, isInert: boolean) {
 // the banner shows. The Rust updater is busy for this span.
 let updateDownloadActive = false;
 
+// True from the Restart Now install dispatch until that command returns. A
+// manual check accepted in that window is settled by Rust before its generation
+// is fenced; the install owns the UI, so its busy outcome must not add a prompt.
+let updateInstallActive = false;
+
 /** Whether an update download is running, so checks and restarts must wait or ask. */
 export function isUpdateDownloadActive(): boolean {
   return updateDownloadActive;
@@ -357,8 +362,21 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
     });
   }
 
+  // Each ready prompt has its own identity. Native reuses a downloaded
+  // candidate id for the same pending update (`decide` re-emits `downloaded`
+  // with the pending sequence, updater.rs:533,555), so the id alone cannot tell
+  // a reissued prompt from the retired one whose Restart Now flush is still
+  // pending. Every new prompt supersedes the previous identity, even when the
+  // candidate id is the same.
+  let currentReadyPrompt = 0;
+
   // Built in one place so a failed restart flush can offer the same prompt again.
   function showUpdateReadyPrompt(candidateId: number, version: string) {
+    const promptId = ++currentReadyPrompt;
+    // The candidate fence alone is not enough: a reissued `downloaded` restores
+    // the same id, so the prompt identity is checked with it at every step.
+    const isCurrentPrompt = () =>
+      currentReadyPrompt === promptId && updaterCandidateId === candidateId;
     showModal({
       title: 'Update Ready!',
       key: 'updater-downloaded',
@@ -368,16 +386,29 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           label: 'Restart Now',
           primary: true,
           action: async () => {
-            if (updaterCandidateId !== candidateId) return;
+            if (!isCurrentPrompt()) return;
             try {
               if (await flushSettingsBeforeRestart()) {
-                await call('install_update', { candidateId });
-              } else if (updaterCandidateId === candidateId) {
+                // The flush waits on the settings save. A manual check or a
+                // reissued `downloaded` event can retire this prompt meanwhile;
+                // installing it after that would bind the retired identity
+                // (possibly reused by the newer prompt) to the newer state.
+                if (!isCurrentPrompt()) return;
+                updateInstallActive = true;
+                try {
+                  await call('install_update', { candidateId });
+                } finally {
+                  updateInstallActive = false;
+                }
+              } else if (isCurrentPrompt()) {
                 // Keep Downloading or a failed save closed the prompt. Offer it
-                // again, unless a newer status replaced this candidate meanwhile.
+                // again, unless a newer status replaced this prompt meanwhile.
                 showUpdateReadyPrompt(candidateId, version);
               }
             } catch (error) {
+              // A failure for a prompt that a newer status retired must not
+              // reopen an error over the state that replaced it.
+              if (!isCurrentPrompt()) return;
               hideUpdateBanner();
               showUpdateError(errorMessage(error));
             }
@@ -415,7 +446,12 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
 
       switch (data.status) {
         case 'checking':
-          updaterCandidateId = null;
+          // A check accepted just before a download or install began is
+          // superseded by that action, so it must not forget the candidate the
+          // action owns. The busy outcome below leaves that action's UI alone.
+          if (!updateDownloadActive && !updateInstallActive) {
+            updaterCandidateId = null;
+          }
           retireModal('updater-candidate');
           retireModal('updater-downloaded');
           break;
@@ -504,6 +540,17 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           break;
 
         case 'error':
+          // A manual check accepted just before a download or install began is
+          // settled by Rust before its generation is fenced. That action owns
+          // the UI, so its busy outcome must not close the banner or open an
+          // error prompt for the check it superseded.
+          if (
+            isManualEvent &&
+            data.kind === 'feed' &&
+            (updateDownloadActive || updateInstallActive)
+          ) {
+            break;
+          }
           updaterCandidateId = null;
           retireModal('updater-candidate');
           retireModal('updater-downloaded');

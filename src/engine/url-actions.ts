@@ -1,5 +1,5 @@
 // URL field state, primary action buttons, and activity replay.
-import { applyActiveDownloadProgressPhases, isValidUrl, logError } from './core';
+import { applyActiveDownloadProgressPhases, batchHintUrls, isValidUrl, logError } from './core';
 import { clearAdvancedFormatSelections, invalidateFormatRequest } from './formats';
 import {
   beginManualDownloadOperation,
@@ -16,7 +16,7 @@ import { cancelScheduledPreview, previewController, schedulePreview } from './pr
 import { downloadState, hideProgressBar } from './progress';
 import { queueController } from './queue-controller';
 import { refs } from './refs';
-import { persistSettings, settingsStore } from './settings-store';
+import { capturePrivacyActionToken, persistSettings, settingsStore } from './settings-store';
 import { setButtonLoading, showToast } from './ui-helpers';
 import { api } from '../api';
 
@@ -68,6 +68,7 @@ function replayBlocked(): boolean {
 
 export async function replayActivityDownload(entry: RosiDownloadActivity) {
   if (replayPending || replayBlocked()) return;
+  const privacyToken = capturePrivacyActionToken();
   const request = { ...(entry.request || {}) } as Record<string, unknown>;
   if (typeof request.url !== 'string' || !request.url.trim()) request.url = entry.url;
   replayPending = true;
@@ -94,7 +95,7 @@ export async function replayActivityDownload(entry: RosiDownloadActivity) {
     else delete request.outputPath;
 
     // The backend reads settings from disk when a download starts.
-    if (!(await persistSettings({ immediate: true }))) {
+    if (!(await persistSettings({ immediate: true, privacyToken }))) {
       showToast('Could not save download settings. Please try again.', { type: 'error' });
       return;
     }
@@ -152,22 +153,6 @@ export function setDownloadButtonLabel(label: string) {
   } else {
     refs.downloadBtn.textContent = label;
   }
-}
-
-/**
- * Links to count while typing. Only `isValidUrl` decides here, so the hint may
- * show a link the backend refuses. The add path uses the backend result.
- */
-function batchHintUrls(raw: string): string[] {
-  const seen = new Set<string>();
-  raw.split(/\r?\n/).forEach((line) => {
-    const trimmedLine = line.trim();
-    if (!trimmedLine || trimmedLine.startsWith('#')) return;
-    trimmedLine.split(/\s+/).forEach((token) => {
-      if (isValidUrl(token)) seen.add(token);
-    });
-  });
-  return [...seen];
 }
 
 export function syncPrimaryActionState() {

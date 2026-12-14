@@ -293,10 +293,175 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
       observation.add = await attempt("addToQueue", [itemC]);
       await waitForPersistedUrl(itemC);
       observation.recovery = recoveryCopies("download-queue");
+      // A damaged primary must keep its recovery path, not be mistaken for a
+      // startup I/O failure that pauses every queue change.
+      observation.unavailableNotices = (await nativeNotices()).filter(
+        (notice) => notice.title === "Download Queue Unavailable",
+      ).length;
       observation.invariantPassed =
         observation.loaded.includes(itemA) &&
         observation.recovery.length === 1 &&
-        readBytes(backupPath).equals(backup);
+        readBytes(backupPath).equals(backup) &&
+        observation.unavailableNotices === 0;
+    } else if (mode === "queue-startup-unavailable") {
+      // The primary path is a directory at startup, so the coordinator falls
+      // back to the valid backup but must not replace the unread primary.
+      // run.mjs seeds download-queue.json as a directory and the backup as A.
+      observation.loadedUrls = (await api("getQueue")).map((item) => item.url);
+      observation.primaryStillDirectory = isDirectory(queuePath);
+      const backupBefore = sha256(readBytes(backupPath));
+      observation.addWhileUnavailable = await attempt("addToQueue", [itemB]);
+      observation.notice = await waitForNativeNotice(
+        "Download Queue Unavailable",
+      );
+      observation.backupWhileBlocked = sha256(readBytes(backupPath));
+      observation.primaryAfterRefusal = isDirectory(queuePath);
+      // The path becomes readable again with a newer valid generation. The
+      // retry must adopt that file before any destructive command or append.
+      const restored = {
+        schemaVersion: 1,
+        items: [
+          {
+            id: "restored-primary",
+            url: itemD,
+            status: "pending",
+            addedAt: 1,
+          },
+        ],
+      };
+      fs.rmSync(queuePath, { recursive: true, force: true });
+      fs.writeFileSync(queuePath, JSON.stringify(restored));
+      // A destructive command must not act on the freshly reconciled queue
+      // before the user has seen it. The refusal publishes D for review; the
+      // later add is append-only and may proceed transparently.
+      observation.clearAfterRestore = await attempt("clearQueue");
+      observation.queueAfterClearRefusal = (await api("getQueue")).map(
+        (item) => item.url,
+      );
+      observation.addAfterRestore = await attempt("addToQueue", [itemB]);
+      assert.ok(
+        await waitForPersistedUrl(itemB),
+        "queue never saved B after the primary was restored",
+      );
+      observation.afterUrls = (await api("getQueue")).map((item) => item.url);
+      observation.primaryUrls = queueRows(readBytes(queuePath)).map(
+        (item) => item.url,
+      );
+      // The backup receives the previous generation just after the primary.
+      assert.ok(
+        await waitForCondition(
+          () =>
+            fs.existsSync(backupPath) &&
+            queueRows(readBytes(backupPath)).some((item) => item.url === itemD),
+          "backup never held the restored primary generation",
+        ),
+        "backup never held the restored primary generation",
+      );
+      observation.backupSha256Before = sha256(readBytes(backupPath));
+      observation.primarySha256BeforeClose = sha256(readBytes(queuePath));
+      const notice = observation.notice[0] ?? {};
+      const clearMessage =
+        observation.clearAfterRestore?.value?.error?.message ?? "";
+      observation.invariantPassed =
+        observation.loadedUrls.length === 1 &&
+        observation.loadedUrls[0] === itemA &&
+        observation.primaryStillDirectory === true &&
+        observation.addWhileUnavailable.ok === false &&
+        observation.notice.length === 1 &&
+        notice.kind === "warning" &&
+        observation.backupWhileBlocked === backupBefore &&
+        observation.primaryAfterRefusal === true &&
+        observation.clearAfterRestore.ok === false &&
+        /review the updated queue/i.test(clearMessage) &&
+        observation.queueAfterClearRefusal.includes(itemD) &&
+        !observation.queueAfterClearRefusal.includes(itemA) &&
+        observation.addAfterRestore.ok === true &&
+        observation.afterUrls.includes(itemD) &&
+        observation.afterUrls.includes(itemB) &&
+        !observation.afterUrls.includes(itemA) &&
+        observation.primaryUrls.includes(itemD) &&
+        observation.primaryUrls.includes(itemB) &&
+        !observation.primaryUrls.includes(itemA);
+      observation.closeLogged = await closeMainWindow();
+      observation.invariantPassed =
+        observation.invariantPassed === true && observation.closeLogged;
+    } else if (mode === "queue-startup-unavailable-idle-close") {
+      // Startup sees a directory primary and falls back to backup A. The
+      // primary is restored to valid D, then the window closes with no queue
+      // change. The idle close must leave both files byte-for-byte intact.
+      observation.loadedUrls = (await api("getQueue")).map((item) => item.url);
+      observation.primaryWasDirectory = isDirectory(queuePath);
+      observation.backupSha256Before = sha256(readBytes(backupPath));
+      const restored = {
+        schemaVersion: 1,
+        items: [
+          {
+            id: "restored-primary",
+            url: itemD,
+            status: "pending",
+            addedAt: 1,
+          },
+        ],
+      };
+      fs.rmSync(queuePath, { recursive: true, force: true });
+      fs.writeFileSync(queuePath, JSON.stringify(restored));
+      observation.primarySha256BeforeClose = sha256(readBytes(queuePath));
+      observation.invariantPassed =
+        observation.loadedUrls.length === 1 &&
+        observation.loadedUrls[0] === itemA &&
+        observation.primaryWasDirectory === true;
+      observation.closeLogged = await closeMainWindow();
+      observation.invariantPassed =
+        observation.invariantPassed === true && observation.closeLogged;
+    } else if (mode === "queue-startup-unavailable-only-backup") {
+      // The primary is missing and the only copy (the backup) is a directory
+      // at startup (run.mjs seed). The empty fallback must not replace the
+      // backup, and restoring it must reconcile before an add.
+      observation.loadedCount = (await api("getQueue")).length;
+      observation.addWhileUnavailable = await attempt("addToQueue", [itemB]);
+      observation.notice = await waitForNativeNotice(
+        "Download Queue Unavailable",
+      );
+      observation.backupStillDirectory = isDirectory(backupPath);
+      const restored = {
+        schemaVersion: 1,
+        items: [
+          {
+            id: "restored-backup",
+            url: itemA,
+            status: "pending",
+            addedAt: 1,
+          },
+        ],
+      };
+      fs.rmSync(backupPath, { recursive: true, force: true });
+      fs.writeFileSync(backupPath, JSON.stringify(restored));
+      observation.addAfterRestore = await attempt("addToQueue", [itemB]);
+      assert.ok(
+        await waitForPersistedUrl(itemB),
+        "queue never saved B after the backup was restored",
+      );
+      observation.primaryUrls = queueRows(readBytes(queuePath)).map(
+        (item) => item.url,
+      );
+      observation.backupUrls = queueRows(readBytes(backupPath)).map(
+        (item) => item.url,
+      );
+      observation.backupSha256Before = sha256(readBytes(backupPath));
+      observation.primarySha256BeforeClose = sha256(readBytes(queuePath));
+      observation.invariantPassed =
+        observation.loadedCount === 0 &&
+        observation.addWhileUnavailable.ok === false &&
+        observation.notice.length === 1 &&
+        observation.backupStillDirectory === true &&
+        observation.addAfterRestore.ok === true &&
+        observation.primaryUrls.includes(itemA) &&
+        observation.primaryUrls.includes(itemB) &&
+        observation.backupUrls.length === 1 &&
+        observation.backupUrls[0] === itemA;
+      observation.closeLogged = await closeMainWindow();
+      observation.invariantPassed =
+        observation.invariantPassed === true && observation.closeLogged;
     } else if (mode === "queue-newer-schema") {
       const before = readBytes(queuePath);
       observation.add = await attempt("addToQueue", [itemB]);
@@ -511,14 +676,145 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
         observation.errorLengths.savedLong === 2000;
     } else if (mode === "settings-unreadable") {
       const before = await api("getSettings");
+      observation.startupDefaults = {
+        theme: before.theme,
+        downloadFolder: before.downloadFolder,
+        hookBrowser: before.hookBrowser,
+      };
       const nextTheme = before.theme === "light" ? "dark" : "light";
-      observation.save = await attempt("saveSettings", { theme: nextTheme });
+      // `hookBrowser` is a privacy setting (PRIVACY_SETTING_KEYS in
+      // settings-store.ts). Its false value is also the documented default, so
+      // the refused save covers an edit back to a default, not only a changed
+      // one.
+      observation.save = await attempt("saveSettings", {
+        theme: nextTheme,
+        hookBrowser: false,
+      });
+      observation.saveMessage = observation.save.value?.error?.message ?? "";
       observation.loaded = await api("getSettings");
+      // H6: network-facing request resolution and queue snapshots must fail
+      // closed while the file cannot be read, not use default settings.
+      observation.resolve = await attempt("resolveDownloadOptions", {
+        url: itemA,
+      });
+      observation.add = await attempt("addToQueue", [itemB]);
+      observation.queueUrls = (await api("getQueue")).map((item) => item.url);
+      const resolveMessage = observation.resolve?.value?.error?.message ?? "";
+      const addMessage = observation.add?.value?.error?.message ?? "";
+      observation.settingsErrorMessages = [resolveMessage, addMessage];
+      observation.directoryPreserved = isDirectory(settingsPath);
+      // H6 follow-up: once the file is valid again, the same privacy edit must
+      // disable cookies and keep the values the edit did not mention.
+      const unrelated = {
+        theme: "dark",
+        notifications: false,
+        downloadFolder: path.join(process.env.HOME, "Downloads", "rosi-e2e"),
+      };
+      fs.rmdirSync(settingsPath);
+      fs.writeFileSync(
+        settingsPath,
+        JSON.stringify({ ...unrelated, hookBrowser: true }),
+      );
+      const restored = await api("getSettings");
+      observation.restored = {
+        hookBrowser: restored.hookBrowser,
+        theme: restored.theme,
+        notifications: restored.notifications,
+        downloadFolder: restored.downloadFolder,
+      };
+      observation.retry = await attempt("saveSettings", {
+        hookBrowser: false,
+      });
+      observation.retried = await api("getSettings");
+      const savedFile = JSON.parse(readBytes(settingsPath));
+      observation.retrySettings = {
+        hookBrowser: observation.retried.hookBrowser,
+        theme: observation.retried.theme,
+        notifications: observation.retried.notifications,
+        downloadFolder: observation.retried.downloadFolder,
+      };
+      observation.retryFileSettings = {
+        hookBrowser: savedFile.hookBrowser,
+        theme: savedFile.theme,
+        notifications: savedFile.notifications,
+        downloadFolder: savedFile.downloadFolder,
+      };
+      observation.settingsRecovery = recoveryCopies("settings");
+      // H6 media flush: the GUI saves immediately before a native request. A
+      // damaged file must be refused, not repaired into a valid defaults file
+      // that load_for_network would accept for that request.
+      const damagedSettings = Buffer.from('{"theme": "dark",');
+      fs.writeFileSync(settingsPath, damagedSettings);
+      observation.mediaSave = await attempt("saveSettings", {}, true);
+      observation.mediaSaveMessage =
+        observation.mediaSave.value?.error?.message ?? "";
+      observation.damagedBytesPreserved =
+        readBytes(settingsPath).equals(damagedSettings);
+      observation.mediaRecovery = recoveryCopies("settings");
+      observation.mediaResolve = await attempt("resolveDownloadOptions", {
+        url: itemA,
+      });
+      const mediaResolveMessage =
+        observation.mediaResolve?.value?.error?.message ?? "";
+      // An ordinary save keeps its recovery path: the damaged bytes are copied
+      // aside before the defaults-based patch replaces them.
+      observation.recoveredSave = await attempt("saveSettings", {
+        theme: "light",
+      });
+      observation.damagedRecovery = recoveryCopies("settings");
+      const recoveredBytes =
+        observation.damagedRecovery.length === 1
+          ? readBytes(path.join(dataDir, observation.damagedRecovery[0]))
+          : null;
+      observation.recoveredTheme = (() => {
+        try {
+          return JSON.parse(readBytes(settingsPath).toString("utf8")).theme;
+        } catch {
+          return null;
+        }
+      })();
       observation.invariantPassed =
+        observation.startupDefaults.theme === "system" &&
+        observation.startupDefaults.downloadFolder === "" &&
+        observation.startupDefaults.hookBrowser === false &&
         observation.save.ok === false &&
-        isDirectory(settingsPath) &&
+        /could not read your settings file/i.test(observation.saveMessage) &&
+        observation.directoryPreserved &&
         observation.loaded.theme === before.theme &&
-        observation.loaded.theme !== nextTheme;
+        observation.loaded.theme !== nextTheme &&
+        observation.loaded.hookBrowser === false &&
+        observation.resolve.ok === false &&
+        /could not read your settings file/i.test(resolveMessage) &&
+        observation.add.ok === false &&
+        /could not read your settings file/i.test(addMessage) &&
+        observation.queueUrls.length === 0 &&
+        observation.restored.hookBrowser === true &&
+        observation.restored.theme === unrelated.theme &&
+        observation.restored.notifications === unrelated.notifications &&
+        observation.restored.downloadFolder === unrelated.downloadFolder &&
+        observation.retry.ok === true &&
+        observation.retried.hookBrowser === false &&
+        savedFile.hookBrowser === false &&
+        observation.retried.theme === unrelated.theme &&
+        savedFile.theme === unrelated.theme &&
+        observation.retried.notifications === unrelated.notifications &&
+        savedFile.notifications === unrelated.notifications &&
+        observation.retried.downloadFolder === unrelated.downloadFolder &&
+        savedFile.downloadFolder === unrelated.downloadFolder &&
+        observation.settingsRecovery.length === 0 &&
+        observation.mediaSave.ok === false &&
+        /could not read your settings file/i.test(
+          observation.mediaSaveMessage,
+        ) &&
+        observation.damagedBytesPreserved &&
+        observation.mediaRecovery.length === 0 &&
+        observation.mediaResolve.ok === false &&
+        /could not read your settings file/i.test(mediaResolveMessage) &&
+        observation.recoveredSave.ok === true &&
+        observation.damagedRecovery.length === 1 &&
+        recoveredBytes !== null &&
+        recoveredBytes.equals(damagedSettings) &&
+        observation.recoveredTheme === "light";
     } else {
       throw new Error(`Unknown persistence mode: ${mode}`);
     }

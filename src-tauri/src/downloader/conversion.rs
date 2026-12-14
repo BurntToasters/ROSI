@@ -757,9 +757,20 @@ impl ConversionBatch {
     }
 
     /// Report the batch result. Consumes the batch, so its staging is released
-    /// after the session completes.
-    fn finish(self, cancelled: bool) {
+    /// after the session completes. A failed or partial run keeps completed
+    /// files that no entry published (audit H1), matching the
+    /// direct-publication path; a cancelled or clean batch keeps its existing
+    /// discard behavior.
+    fn finish(mut self, cancelled: bool) {
         let total_entries = self.downloaded.len();
+        let partial_or_failed = !self.failed.is_empty()
+            || with_session(self.id, |session| session.partial_error.is_some()).unwrap_or(false);
+        if !cancelled && partial_or_failed {
+            if let Some(note) = super::retain_recoverable_leftovers(self.id, &mut self.stage, None)
+            {
+                self.failures.push(note);
+            }
+        }
         complete_conversion_batch(
             self.id,
             self.target,

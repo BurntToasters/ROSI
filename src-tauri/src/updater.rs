@@ -446,6 +446,12 @@ impl State {
         if let Some(message) = refusal {
             let origin = self.current_origin();
             if origin == CheckOrigin::Manual {
+                // The settled wait already got its one outcome. A recheck that
+                // is refused after a download or install took the engine must
+                // not add a stale error for the manual check it superseded.
+                if !self.manual_waiting {
+                    return;
+                }
                 self.manual_waiting = false;
             }
             emit_status(UpdaterStatusEvent::Error {
@@ -456,6 +462,22 @@ impl State {
         } else if self.check_origin == Some(CheckOrigin::Manual) {
             self.manual_waiting = false;
         }
+    }
+
+    /// Ends a manual check whose generation a download or install is about to
+    /// invalidate. Neither action starts a replacement check, so the worker is
+    /// fenced and the one manual-origin outcome is emitted here. A download or
+    /// install already owns the rest of the UI.
+    fn settle_manual_check(&mut self) {
+        if !self.manual_waiting {
+            return;
+        }
+        self.manual_waiting = false;
+        emit_status(UpdaterStatusEvent::Error {
+            message: CHECK_BUSY_MESSAGE.into(),
+            kind: UpdaterErrorKind::Feed,
+            origin: Some(CheckOrigin::Manual),
+        });
     }
 
     /// The origin of the check the state thread is currently serving.
@@ -636,6 +658,7 @@ impl State {
         }
         let sequence = pending.sequence;
         let update = pending.update.clone();
+        self.settle_manual_check();
         self.checks += 1;
         self.downloads += 1;
         let generation = self.downloads;
@@ -837,6 +860,7 @@ impl State {
         let sequence = pending.sequence;
         let update = pending.update.clone();
         let already_installed = self.installed == Some(sequence);
+        self.settle_manual_check();
         self.checks += 1;
         self.installing = true;
         #[cfg(feature = "e2e")]
