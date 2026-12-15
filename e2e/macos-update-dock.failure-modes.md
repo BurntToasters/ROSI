@@ -16,6 +16,14 @@ Fix: the outer `ROSI.app` directory stays where it is. Only its `Contents`
 directory is swapped. The backup is a sibling directory that holds the old
 `Contents`, so it still passes the same bundle identity checks.
 
+Later finding (5.1.0-beta.5 to beta.6): LaunchServices logs showed the outer
+bundle inode was unchanged, but Tauri 2.12.7 still used `/usr/bin/open -n -g`
+before the old process exited. That created a second, UUID LaunchServices
+instance and an extra Dock tile, so checking only the outer inode could not
+catch it. Fix: the embedded `src-tauri/src/macos-update-relaunch.sh` waits
+for the old PID to exit via `kill -0` (bounded to about 30 seconds), then
+execs `/usr/bin/open -g "$bundle" --args "$@"` without `-n`.
+
 Written before the change:
 
 | #   | Failure mode                                                                         | Required behavior                                                                                                                                                                                        |
@@ -30,6 +38,12 @@ Written before the change:
 | 8   | `/Applications` is not user-writable, so the AppleScript admin path runs             | The admin script swaps `Contents` the same way, keeps every identity check, quotes every path, and restores the old `Contents` on failure without nesting it inside a partial `Contents`.                |
 | 9   | The staging directory is left behind next to the app                                 | After a successful install the empty staging directory is removed (it was kept on purpose before, because it had become the live app).                                                                   |
 | 10  | LaunchServices keeps the old version's metadata                                      | The installed directory is still touched after the swap, as before.                                                                                                                                      |
+| 11  | Relaunch runs before the old process exits                                           | The relaunch script waits until the old PID is gone (`kill -0` no longer succeeds) before invoking `/usr/bin/open`; no launch is recorded while a live predecessor exists.                               |
+| 12  | Relaunch uses `-n` or `--new`, creating a new LaunchServices instance                 | Exactly one normal `/usr/bin/open -g "$bundle" --args "$@"` invocation happens; neither `-n` nor `--new` is passed.                                                                                       |
+| 13  | The bundle path or arguments break on spaces, quotes, or shell metacharacters        | The exact absolute bundle path and every original app argument (skipping argv0), including empty and shell-sensitive values, reach `open` and the launched fixture unchanged and correctly quoted.     |
+| 14  | Relaunch launches zero times or more than once                                       | After the predecessor exits, the script exits successfully and the fixture records exactly one launch; absent or duplicate launches fail the check.                                                      |
+| 15  | The old process never exits (timeout)                                                | The relaunch script stops waiting at its bounded timeout (about 30 seconds) rather than hanging forever; the E2E check bounds every wait and releases its own dummy predecessor instead of sleeping 30s.   |
+| 16  | The check only proves the outer inode survived, not that restart is normal            | The gate runs the actual embedded relaunch script against a live predecessor and observes one normal launch after release, so an unchanged inode cannot pass while the relaunch still starts a new instance early. |
 
 Proof:
 
@@ -48,7 +62,26 @@ Proof:
   `ROSI_MACOS_DOCK_REPORT=<path>` set, `macos_update_keeps_dock_identity` writes its
   measurements to that file. `npm run test:e2e:macos-update-dock` runs it and
   writes `e2e/artifacts/macos-update-dock-report.json`.
-- Manual (needs a signed build and a real Dock): pin ROSI, update from the
-  previous beta in the app, restart, and confirm that one ROSI icon is in the
-  Dock. Do it once with a user-writable `/Applications/ROSI.app` and once with
-  an admin-owned one.
+- `scripts/e2e-macos-update-dock.mjs` (run by
+  `npm run test:e2e:macos-update-dock` after the updater tests) reads the
+  actual `src-tauri/src/macos-update-relaunch.sh`, runs it as
+  `/bin/sh -x -c <script contents> <fixed $0> <old pid> <bundle> <app args>`
+  with a live dummy predecessor, checks the trace shows it is waiting and no
+  open or launch occurs before release, then releases the predecessor and
+  requires exactly one `exec /usr/bin/open -g` for the exact quoted
+  shell-sensitive bundle path and `--args`, with no `-n`/`--new`. It uses real
+  LaunchServices with a disposable unique `LSUIElement` temp app whose shell
+  executable records NUL-delimited argv, and requires exactly one launch with
+  the exact forwarded arguments including spaces, metacharacters and an empty
+  argument. Waits are bounded and only its own temp app, predecessor and
+  script process are cleaned up, including on failure. Evidence is kept in the
+  `relaunch` field of `e2e/artifacts/macos-update-dock-report.json` alongside
+  the existing report fields; failure also clears `report.ok`. This does not
+  prove a visible pinned Dock tile.
+- Manual (needs a signed build and a real Dock): start from a signed beta
+  build that already contains this relaunch fix, pin ROSI, update in the app
+  to the next signed beta, restart, and confirm that one pinned ROSI tile is
+  present and the app shows the updated version. Do it once with a
+  user-writable `/Applications/ROSI.app` and once with an admin-owned one. An
+  upgrade from a build without this fix (for example beta.5 to beta.6) does
+  not exercise the new relaunch script on the old side and is not this check.

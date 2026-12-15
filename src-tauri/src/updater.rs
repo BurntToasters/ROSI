@@ -1400,7 +1400,14 @@ fn restart_app(app: &AppHandle) -> Result<(), String> {
         claim.release();
         return result;
     }
-    crate::window::restart(app)
+    #[cfg(target_os = "macos")]
+    {
+        crate::window::restart_after_update(app)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        crate::window::restart(app)
+    }
 }
 
 /// `updater-status`: checks for updates and reports the result as events.

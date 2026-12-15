@@ -1113,6 +1113,66 @@ pub fn restart(app: &AppHandle) -> Result<(), String> {
     restart_with(app, || Ok(()))
 }
 
+/// Packaged macOS in-app update restart: wait for this process to exit before
+/// reopening the existing bundle through LaunchServices, without `-n`.
+#[cfg(target_os = "macos")]
+pub fn restart_after_update(app: &AppHandle) -> Result<(), String> {
+    restart_with(app, || {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let env = app.env();
+        let binary = tauri::process::current_binary(&env).map_err(|error| {
+            format!("Could not resolve the running application binary for restart: {error}")
+        })?;
+        let Some(bundle) = macos_bundle_root(&binary) else {
+            // Unpackaged runs keep Tauri's normal restart path.
+            return Ok(());
+        };
+        let spawned = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(include_str!("macos-update-relaunch.sh"))
+            .arg("rosi-update-relaunch")
+            .arg(std::process::id().to_string())
+            .arg(bundle)
+            .args(env.args_os.iter().skip(1))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        if let Err(error) = spawned {
+            return Err(format!(
+                "Could not start the macOS update relaunch helper for {}: {error}",
+                bundle.display()
+            ));
+        }
+        // Request a graceful exit so RunEvent::Exit still runs the watchdog and
+        // final shutdown, then wait off the main thread as AppHandle::restart does.
+        app.exit(0);
+        loop {
+            std::thread::sleep(std::time::Duration::MAX);
+        }
+    })
+}
+
+/// Returns the bundle root for an absolute `*.app/Contents/MacOS/<executable>`
+/// binary path. Any other shape is treated as an unpackaged run.
+#[cfg(target_os = "macos")]
+fn macos_bundle_root(binary: &std::path::Path) -> Option<&std::path::Path> {
+    if !binary.is_absolute() {
+        return None;
+    }
+    let macos = binary.parent()?;
+    let bundle = macos.parent()?.parent()?;
+    if !macos.ends_with("Contents/MacOS") {
+        return None;
+    }
+    bundle
+        .extension()?
+        .eq_ignore_ascii_case(std::ffi::OsStr::new("app"))
+        .then_some(bundle)
+}
+
 #[tauri::command]
 pub async fn restart_app(app: AppHandle) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || restart(&app))
