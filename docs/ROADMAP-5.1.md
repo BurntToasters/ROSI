@@ -17,8 +17,8 @@ roadmap does not add one.
 ## 5.1.0 scope status
 
 This table is the release-scope view. It follows the deferred list in the 5.1.0
-action plan. "In 5.1.0" means the change is in the source tree of this release
-candidate; it does not mean platform proof exists (see
+action plan. "In 5.1.0" means the change is in the 5.1.0 source tree; it does not
+mean platform proof exists (see
 [IMPLEMENTATION-5.1.md](IMPLEMENTATION-5.1.md)). Nothing here is shipped until
 5.1.0 is released.
 

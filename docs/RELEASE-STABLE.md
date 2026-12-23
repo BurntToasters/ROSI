@@ -65,6 +65,13 @@ beta tag's age. Every condition below must hold before the candidate is frozen:
   it, with the observed counts and the date, in the stable promotion record.
   Until that minimum is recorded and met, the gate is not met.
 
+The maintainer can waive this gate for one release. Record the waiver in that
+release's implementation ledger, with the date, the reason, the runtime changes
+since the last published beta, and what is still unproven. A waiver covers the
+soak and the "no change since the beta" comparison only. The full gate on the
+exact candidate, green pull-request CI, and the packaged-artifact QA in step 6
+still apply.
+
 ### Microsoft Store gate
 
 Decision: v5 ships to the Microsoft Store as an MSIX bundle under the existing
@@ -89,12 +96,12 @@ for this product and is replaced.
 ### Candidate freeze and proof
 
 The only stable candidate source branch is `next-X.Y.Z`, where `X.Y.Z` is
-derived from the beta version in the promotion head's `package.json`, promoted
-directly to `main`. Promotion CI requires that exact branch name and requires
-the head to come from the canonical repository; lookalike `next-*` names and
-fork heads are rejected even when they target `main`. The published `beta`
-branch is not an intermediate merge target and does not need to contain
-post-beta test-only fixes.
+derived from the version in the promotion head's `package.json` (`X.Y.Z` or
+`X.Y.Z-beta.N`), promoted directly to `main`. Promotion CI requires that exact
+branch name and requires the head to come from the canonical repository;
+lookalike `next-*` names and fork heads are rejected even when they target
+`main`. The published `beta` branch is not an intermediate merge target and does
+not need to contain post-beta test-only fixes.
 
 CI never creates, moves, or deletes release tags. The tag remains a manual,
 immutable release step: a draft that already has a tag must resolve it to the
@@ -106,8 +113,9 @@ Review every post-beta difference and prove that any accepted difference is
 limited to tests or documentation and cannot enter release binaries. No
 production, packaging, updater, installer, build, or release-toolchain path may
 change without another beta. Any such change requires a fresh beta, repeated
-beta smoke testing, and a full new burn-in period before stable promotion. Then
-run the complete gate, including E2E:
+beta smoke testing, and a full new burn-in period before stable promotion,
+unless the maintainer has recorded a waiver of the soak gate. Then run the
+complete gate, including E2E:
 
 ```sh
 git fetch --tags origin
@@ -145,7 +153,8 @@ each report sets `passed: true` and `fullSuite: true`, and lists no missing
 scenarios or scenario problems. Record any platform without a local run, such as
 Linux x64 or Windows arm64, as not run; hosted smoke builds do not prove a
 native app run. If the production-tree comparison above finds a runtime change,
-stop: that runtime must be beta-tested before stable promotion.
+stop: that runtime must be beta-tested before stable promotion, unless the soak
+gate is waived.
 
 On a Mac, the local E2E gate runs ROSI in background mode by default
 (`ROSI_E2E_BACKGROUND=1`, see `e2e/README.md`). CI runs in the foreground. The
@@ -157,6 +166,11 @@ If the accepted beta still needs to be published, use the normal beta release
 flow first and complete beta smoke testing before the stable version change.
 
 ## 3. Promote the tested source to main
+
+There are two routes. If the `next-X.Y.Z` head already has the stable version
+`X.Y.Z` and its final changelog, one pull request is enough: merge it, require
+the post-merge `main` CI run to pass, and go to step 4. If the head still has a
+beta version, use both pull requests described below.
 
 Merge the exact accepted `next-X.Y.Z` pull-request head into protected `main`
 through the normal GitHub merge flow. Do not merge it through `beta` first and
@@ -281,8 +295,8 @@ and Linux desktop integration (AppImage/Flatpak launchers).
 ### Updater gate
 
 Test the update path from the accepted beta to the stable candidate on each
-platform. Install the accepted beta artifact, then update in-app to the stable
-candidate's signed artifacts:
+platform. If the soak gate was waived, use the last published beta. Install that
+beta's artifact, then update in-app to the stable candidate's signed artifacts:
 
 - **macOS, user-owned app location:** the update replaces the app, and the app
   relaunches as `X.Y.Z`.
@@ -340,9 +354,15 @@ release metadata or assets. Do not create a second same-version stable release.
 ## 10. Recovering an interrupted macOS update
 
 The macOS in-app updater replaces only the `Contents` directory of the installed
-app, so the outer `ROSI.app` directory and its Dock identity stay in place. The
-swap is two renames (`swap_macos_app_contents` in
-`src-tauri/vendor/tauri-plugin-updater/src/updater.rs`):
+app, so the outer `ROSI.app` directory and its Dock identity stay in place. Where
+the disk supports it, `swap_macos_app_contents` in
+`src-tauri/vendor/tauri-plugin-updater/src/updater.rs` exchanges the old and new
+`Contents` in one step, so an interruption cannot leave the app without
+`Contents`.
+
+The recovery below is for the two cases that still use two renames: a disk that
+does not support the exchange, and an update that needs an administrator
+password. Those renames are:
 
 1. `ROSI.app/Contents` moves into a hidden sibling backup directory named
    `.ROSI-app.rosi-update-backup-<hash>`, where `<hash>` is 16 lowercase hex

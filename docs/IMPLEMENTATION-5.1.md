@@ -2,21 +2,56 @@
 
 ## Current state
 
-- Source baseline: `0f7f9c9` ("Codebase: Fix queue, activity, and updater
-  races.") on branch `next-5.1.0`.
-- Version metadata: `5.1.0-beta.4` (package, lockfile, Cargo, Tauri config,
-  AppStream release entry). Beta.4 is a release candidate. This ledger records
-  no built or published beta.4 artifact and no beta.4 release proof.
+- Source baseline: `5ef194a` on branch `next-5.1.0`, plus the stable audit fixes
+  described below.
+- Version metadata: `5.1.0` (package, lockfile, Cargo, Tauri config, AppStream
+  release entry). Beta.7 and beta.8 were scrapped. Beta.6 is the last published
+  beta.
 - Scope: `5.1.0` is a lean stabilization release. The items it defers are in
   [Deferred beyond 5.1.0](#deferred-beyond-510). The roadmap status for each
   item is in [ROADMAP-5.1.md](ROADMAP-5.1.md).
 
 Evidence is tied to the commit that produced it. Anything recorded at an older
-commit says so, and it is not evidence for the baseline or the beta.4 candidate.
-The historical macOS arm64 full gate at
-`9e60f970d2a62d636a019d7b15975c9814364dde` passed 120 expected scenarios before
-the baseline; it is retained as history, not as proof for the candidate. No
-beta.4 full-gate E2E report is recorded for the baseline in this ledger.
+commit says so, and it is not evidence for the 5.1.0 candidate. The historical
+macOS arm64 full gate at `9e60f970d2a62d636a019d7b15975c9814364dde` passed 120
+expected scenarios; it is retained as history. The full-gate result for the
+candidate belongs in the promotion pull request, because recording it here would
+change the commit it proves.
+
+### Stable audit and soak waiver (2026-12-22)
+
+The maintainer waived the soak gate in [RELEASE-STABLE.md](RELEASE-STABLE.md) for
+5.1.0 on 2026-12-22 and promotes `next-5.1.0` to `main` in one pull request. The
+reason is that 5.1.0 had been in beta since 2026-11-08.
+
+Runtime changes since beta.6, none of which a published beta has carried:
+
+- The macOS relaunch helper waits for the old process to exit before it reopens
+  ROSI, and it retries when macOS refuses to open the app.
+- Cargo dependency updates, and `vite` 8.3.8 for the frontend build.
+- Hiding the preview card keeps the selected playlist scope.
+- Changing cookies or the proxy during a format lookup resets the format lists.
+- Selected labels are readable in Windows contrast themes.
+- Two download error messages no longer start with garbled characters.
+
+The audit read the download pipeline, state and lifecycle code, updater and
+release tooling, renderer, and release metadata at `5ef194a`. It found no data
+loss, crash, or security blocker in the app. The network policy code was not
+reviewed again, because it has not changed since beta.3.
+
+Not proven when the candidate was frozen:
+
+- Native E2E on Windows and Linux. Hosted CI compiles, lints, and runs the Rust
+  tests there.
+- The visible Dock result of the relaunch helper in a signed build.
+- A real Windows contrast theme. The label fix was checked in Chromium with
+  forced colors emulated.
+- The five-run stability gate.
+
+Minor issues deferred to 5.1.1: statistics stop updating after their file is
+damaged until Reset Stats is used, a "Download failed" card can stay visible
+after it is out of date, a preset's playlist scope can differ from the visible
+choice, and closing ROSI can wait on a network folder that no longer responds.
 
 ### Beta.4 verification
 
