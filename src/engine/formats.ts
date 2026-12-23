@@ -140,6 +140,8 @@ export function invalidateFormatRequest() {
   api.cancelFormats?.();
   const btn = document.getElementById('fetchFormatsBtn') as HTMLButtonElement | null;
   if (btn) setButtonLoading(btn, false);
+  // The interrupted check left both lists on "Loading...".
+  clearAdvancedFormatSelections();
 }
 
 export async function fetchFormats() {

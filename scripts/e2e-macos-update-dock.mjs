@@ -100,6 +100,23 @@ const appArgs = ["-f=two words", "quote'\"$&;()*", "$HOME;$(echo nope)", ""];
 const relaunch = { ok: false, visiblePinnedTileProven: false };
 let tempRoot, predecessor, scriptChild, scriptRun;
 let trace = "";
+const openCalls = () => trace.match(/^.*\/usr\/bin\/open.*$/gm) ?? [];
+// Runs the relaunch script against a PID that is already gone.
+function relaunchAfterExit(script, bundlePath, cwd) {
+  trace = "";
+  const gone = spawnSync("/usr/bin/true").pid;
+  const shellArgs = ["-x", "-c", script, "rosi-update-relaunch-e2e"];
+  shellArgs.push(String(gone), bundlePath, ...appArgs);
+  return new Promise((resolve) => {
+    scriptChild = execFile(
+      "/bin/sh",
+      shellArgs,
+      { cwd, env: { ...process.env, PS4: "+ " }, timeout: 20000 },
+      (error) => resolve(error),
+    );
+    scriptChild.stderr.on("data", (chunk) => (trace += chunk));
+  });
+}
 try {
   const script = fs.readFileSync(relaunchScriptPath, "utf8");
   assert.ok(script.trim(), "relaunch script is empty");
@@ -146,13 +163,49 @@ try {
   await waitUntil(() => readLaunches(launchDirectory).length > 0, 5000);
   await delay(300);
 
-  const openLines = trace.match(/^.*\/usr\/bin\/open.*$/gm) ?? [];
+  const openLines = openCalls();
   assert.equal(openLines.length, 1, "expected one open invocation");
-  const expectedOpen = `+ exec /usr/bin/open -g ${shellQuote(bundlePath)} --args `;
+  const expectedOpen = `+ /usr/bin/open -g ${shellQuote(bundlePath)} --args `;
   assert.ok(openLines[0].startsWith(expectedOpen), "bad open invocation");
   const launches = readLaunches(launchDirectory);
   assert.equal(launches.length, 1, "expected one fixture launch");
   assert.deepEqual(launches[0], appArgs, "forwarded args changed");
+
+  // Row 17: the first open fails, and the bundle becomes launchable after it.
+  const retryLaunches = path.join(tempRoot, "retry-launches");
+  const retryRoot = path.join(tempRoot, "retry");
+  fs.mkdirSync(retryLaunches);
+  fs.mkdirSync(retryRoot);
+  const retryBundle = createFixture(retryRoot, retryLaunches);
+  const parkedBundle = `${retryBundle}.parked`;
+  fs.renameSync(retryBundle, parkedBundle);
+  const retryRun = relaunchAfterExit(script, retryBundle, tempRoot);
+  const failedOpen = /does not exist/;
+  await waitUntil(() => failedOpen.test(trace), 5000);
+  assert.match(trace, failedOpen, "the first open did not fail");
+  assert.equal(readLaunches(retryLaunches).length, 0, "launched while missing");
+  fs.renameSync(parkedBundle, retryBundle);
+  assert.equal(await retryRun, null, "relaunch did not recover from a failure");
+  await waitUntil(() => readLaunches(retryLaunches).length > 0, 5000);
+  await delay(300);
+  const retryOpens = openCalls();
+  assert.ok(retryOpens.length >= 2, "a failed open was not retried");
+  const retryOpen = `+ /usr/bin/open -g ${shellQuote(retryBundle)} --args `;
+  assert.ok(
+    retryOpens.every((line) => line.startsWith(retryOpen)),
+    "bad open invocation in a retry",
+  );
+  const retried = readLaunches(retryLaunches);
+  assert.equal(retried.length, 1, "expected one launch after a retry");
+  assert.deepEqual(retried[0], appArgs, "retry changed the forwarded args");
+  relaunch.retriedAfterFailedOpen = true;
+
+  // Row 18: no bundle ever appears.
+  const missingBundle = path.join(tempRoot, "Missing.app");
+  const missingRun = await relaunchAfterExit(script, missingBundle, tempRoot);
+  assert.equal(missingRun?.code, 1, "endless failure did not exit with 1");
+  assert.equal(openCalls().length, 10, "expected ten bounded open attempts");
+  relaunch.boundedOpenAttempts = 10;
   relaunch.ok = true;
   relaunch.noEarlyLaunch = true;
   relaunch.noNewInstanceFlag = true;

@@ -1112,8 +1112,8 @@ fn reserve_staging(id: u64, download_dir: &Path) -> Option<(DownloadStage, PathB
         let detail = format!("Could not snapshot initial download staging: {error}");
         fail_session(
             id,
-            format!("âŒ Could not prepare private download staging: {detail}"),
-            "âŒ Failed (Initial Setup Error).",
+            format!("❌ Could not prepare private download staging: {detail}"),
+            "❌ Failed (Initial Setup Error).",
             error_meta(detail),
         );
         return None;

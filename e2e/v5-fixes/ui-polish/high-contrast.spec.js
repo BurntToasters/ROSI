@@ -363,6 +363,16 @@ function propsFor(rules, selector) {
   return { matches, props: merged };
 }
 
+// Selected items that opt out of forced colors, so no backplate covers the label.
+const FORCED_ADJUST_NONE = [
+  ".wizard-theme-preview",
+  '.segmented__item[aria-pressed="true"]',
+  '.segmented__item[aria-selected="true"]',
+  ".wizard-segment input:checked + .segmented__item",
+  ".wizard-segment input:checked + .segmented__item:hover",
+  ".wizard-theme-option input:checked + .wizard-theme-card",
+];
+
 // [selector, { longhand: system color }]. Values compare in lower case.
 const FORCED_TARGETS = [
   [
@@ -425,6 +435,7 @@ const FORCED_TARGETS = [
     {
       "border-top-color": "highlight",
       "background-color": "highlight",
+      "outline-color": "canvastext",
       color: "highlighttext",
     },
   ],
@@ -434,11 +445,27 @@ const FORCED_TARGETS = [
   ],
   [
     '.segmented__item[aria-pressed="true"]',
-    { "background-color": "highlight", color: "highlighttext" },
+    {
+      "background-color": "highlight",
+      "outline-color": "canvastext",
+      color: "highlighttext",
+    },
   ],
   [
     '.segmented__item[aria-selected="true"]',
-    { "background-color": "highlight", color: "highlighttext" },
+    {
+      "background-color": "highlight",
+      "outline-color": "canvastext",
+      color: "highlighttext",
+    },
+  ],
+  [
+    '.segmented__item[aria-selected="true"] .count-badge',
+    {
+      "background-color": "highlight",
+      "border-top-color": "highlighttext",
+      color: "highlighttext",
+    },
   ],
   [
     ".wizard-segment input:checked + .segmented__item",
@@ -665,21 +692,10 @@ describe("ROSI high contrast, forced colors and reduced transparency", () => {
             value: rule.props["forced-color-adjust"],
           })),
         );
-      assert.ok(
-        adjusted.some(
-          (entry) =>
-            entry.selector === ".wizard-theme-preview" &&
-            entry.value === "none",
-        ),
-        "the theme swatches do not opt out of forced colors",
-      );
-      const others = adjusted.filter(
-        (entry) => entry.selector !== ".wizard-theme-preview",
-      );
       assert.deepEqual(
-        others,
-        [],
-        "forced-color-adjust is set on selectors other than the swatches",
+        adjusted.map((entry) => `${entry.selector} ${entry.value}`).sort(),
+        FORCED_ADJUST_NONE.map((selector) => `${selector} none`).sort(),
+        "forced-color-adjust must be none on exactly the swatches and the selected items",
       );
       return { adjusted, forcedSupport };
     });

@@ -14,4 +14,13 @@ while kill -0 "$pid" 2>/dev/null; do
     /bin/sleep 0.1
 done
 
-exec /usr/bin/open -g "$bundle" --args "$@"
+# LaunchServices can refuse the reopen until it has dropped the old instance.
+# Retrying without -n cannot create a second instance.
+attempt=1
+until /usr/bin/open -g "$bundle" --args "$@"; do
+    if [ "$attempt" -ge 10 ]; then
+        exit 1
+    fi
+    attempt=$((attempt + 1))
+    /bin/sleep 0.5
+done

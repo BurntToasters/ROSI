@@ -214,6 +214,9 @@ export function bindUrlInput() {
       previewState.previewAbort?.();
       hideVideoPreview();
       previewController.lastPreviewUrl = null;
+      // The URL did not change, so a later sync must not treat it as new: that
+      // would reset the playlist scope and bring the hidden preview back.
+      previewController.previewTargetUrl = urlInput?.value.trim() || null;
     });
   }
 }

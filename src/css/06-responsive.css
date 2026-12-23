@@ -194,14 +194,25 @@
     border: 2px solid CanvasText;
   }
 
+  /* Chromium paints a Canvas backplate behind forced-color text, which hides
+     HighlightText labels. Opting out removes it, so every color here must be a
+     system color. The opt-out is inherited by the count badge. */
   .segmented__item[aria-pressed='true'],
   .segmented__item[aria-selected='true'],
   .wizard-segment input:checked + .segmented__item,
   .wizard-segment input:checked + .segmented__item:hover {
+    forced-color-adjust: none;
     color: HighlightText;
     background: Highlight;
     border-color: Highlight;
+    outline-color: CanvasText;
     box-shadow: none;
+  }
+
+  .segmented__item[aria-selected='true'] .count-badge {
+    color: HighlightText;
+    background: Highlight;
+    border-color: HighlightText;
   }
 
   .segmented__item[aria-pressed='true']::after,
@@ -227,9 +238,12 @@
   }
 
   .wizard-theme-option input:checked + .wizard-theme-card {
+    forced-color-adjust: none;
     color: HighlightText;
     background: Highlight;
     border-color: Highlight;
+    outline-color: CanvasText;
+    box-shadow: none;
   }
 
   .wizard-theme-option input:checked + .wizard-theme-card .wizard-theme-label {

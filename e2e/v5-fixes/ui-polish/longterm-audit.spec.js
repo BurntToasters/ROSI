@@ -47,6 +47,13 @@ const INFO_B = {
   playlistCount: null,
   webpageUrl: null,
 };
+const PLAYLIST_URL = `${MEDIA}/longterm-audit/list.html`;
+const INFO_PLAYLIST = {
+  ...INFO_A,
+  title: "Longterm audit playlist",
+  isPlaylist: true,
+  playlistCount: 3,
+};
 const PROFILE_BUTTONS = {
   compatible: "profileCompatibleBtn",
   "best-video": "profileBestVideoBtn",
@@ -402,6 +409,49 @@ async function readPreviewCard() {
         document.getElementById("preview-duration")?.textContent?.trim() ?? "",
     });
   });
+}
+
+async function readPlaylistScope() {
+  return readPage(() =>
+    window.__longtermAscii({
+      visible: !document
+        .getElementById("playlistScope")
+        .classList.contains("hidden"),
+      mode:
+        document.querySelector('input[name="playlist-scope"]:checked')?.value ??
+        null,
+    }),
+  );
+}
+
+async function readFormatPicker() {
+  return readPage(() => {
+    const texts = (id) =>
+      [...document.getElementById(id).options].map((option) =>
+        option.textContent.trim(),
+      );
+    return window.__longtermAscii({
+      video: texts("videoFormat"),
+      audio: texts("audioFormat"),
+      loading: document
+        .getElementById("fetchFormatsBtn")
+        .classList.contains("loading"),
+    });
+  });
+}
+
+// Commits the proxy field the way leaving it does.
+async function commitProxy(value) {
+  await browser.execute((next) => {
+    const input = document.getElementById("upstreamProxyInput");
+    input.value = next;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }, value);
+  await waitForBackendSetting(
+    "upstreamProxy",
+    value,
+    "upstreamProxy was not saved",
+  );
 }
 
 async function readActivityRow(id) {
@@ -805,7 +855,7 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
     } catch {
       // Restored below as far as the page allows.
     }
-    for (const name of ["getVideoInfo", "downloadVideo"]) {
+    for (const name of ["getVideoInfo", "downloadVideo", "getFormats"]) {
       await restoreBridge(name);
     }
     await clearToasts();
@@ -1319,6 +1369,140 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
   });
 
   // Shared profile: everything this spec changed is back to its start.
+  it("hiding the preview keeps the playlist choice", async () =>
+    scenario("hidden-preview-keeps-playlist-scope", [47, 48, 49], async () => {
+      await ensureAskEveryTimeOff();
+      await stubBridge("getVideoInfo", { ok: true, data: INFO_PLAYLIST });
+      await stubBridge("downloadVideo", DOWNLOAD_HELD_ERROR);
+      try {
+        await setUrlField(PLAYLIST_URL);
+        await waitForState(
+          readPreviewCard,
+          (card) =>
+            card.visible && !card.loading && card.title === INFO_PLAYLIST.title,
+          "the playlist preview never rendered",
+        );
+        const revealed = await readPlaylistScope();
+        assert.deepEqual(revealed, { visible: true, mode: "current" });
+
+        await clickById("previewClose");
+        await browser.execute(() =>
+          document
+            .querySelector('input[name="playlist-scope"][value="all"]')
+            .click(),
+        );
+        const lookups = await stubCallCount("getVideoInfo");
+        await browser.execute(() =>
+          document.getElementById("url").dispatchEvent(new Event("blur")),
+        );
+        // The auto-preview debounce is far shorter than this window.
+        await browser.pause(1_500);
+        const hidden = await readPreviewCard();
+        assert.equal(hidden.visible, false, "the hidden preview came back");
+        assert.equal(
+          await stubCallCount("getVideoInfo"),
+          lookups,
+          "hiding the preview started another lookup",
+        );
+
+        await clickById("downloadBtn");
+        await browser.waitUntil(
+          async () => (await stubCallCount("downloadVideo")) === 1,
+          { timeout: 10_000, timeoutMsg: "Download sent no request" },
+        );
+        const request = await browser.execute(
+          () => window.__longtermAudit.calls.downloadVideo[0][0],
+        );
+        assert.equal(
+          request.playlist?.mode,
+          "all",
+          `the request lost the playlist choice: ${JSON.stringify(request.playlist ?? null)}`,
+        );
+        await waitForState(
+          readDownloadButton,
+          (button) => !button.loading,
+          "the refused download left the button busy",
+        );
+
+        await stubBridge("getVideoInfo", { ok: true, data: INFO_A });
+        await setUrlField(PREVIEW_A_URL);
+        const next = await waitForState(
+          readPreviewCard,
+          (card) =>
+            card.visible && !card.loading && card.title === INFO_A.title,
+          "a new URL got no preview after the card was hidden",
+        );
+        const nextScope = await readPlaylistScope();
+        assert.deepEqual(nextScope, { visible: false, mode: "current" });
+        return { playlist: request.playlist, hidden, next, nextScope };
+      } finally {
+        await restoreBridge("downloadVideo");
+        await clickById("previewClose");
+        await restoreBridge("getVideoInfo");
+        await clearToasts();
+        await restoreAskEveryTime();
+        await browser.execute((text) => {
+          document.getElementById("url").value = text;
+        }, startUrl);
+      }
+    }));
+
+  it("an interrupted format check resets the format lists", async () =>
+    scenario("interrupted-format-check-resets-lists", [50, 51], async () => {
+      const startProxy = (await api("getSettings")).upstreamProxy ?? "";
+      const lateReply = {
+        ok: true,
+        data: {
+          formats: [
+            {
+              formatId: "late-1",
+              displayLabel: "Late format",
+              streamKind: "audioVideo",
+            },
+          ],
+        },
+      };
+      await stubBridge("getVideoInfo", { ok: true, data: INFO_A });
+      await stubBridge("getFormats", lateReply, { hold: true });
+      try {
+        await setUrlField(VIDEO_URL);
+        await browser.execute(() =>
+          document.getElementById("fetchFormatsBtn").click(),
+        );
+        await browser.waitUntil(
+          async () => (await stubCallCount("getFormats")) === 1,
+          { timeout: 10_000, timeoutMsg: "the format check never started" },
+        );
+        const checking = await readFormatPicker();
+        assert.deepEqual(checking.video, ["Loading..."]);
+        assert.equal(checking.loading, true);
+
+        await commitProxy("http://127.0.0.1:9");
+        const expected = {
+          video: ["Select Video Format"],
+          audio: ["Select Audio Format"],
+          loading: false,
+        };
+        const interrupted = await readFormatPicker();
+        assert.deepEqual(interrupted, expected);
+
+        assert.equal(await releaseHeld("getFormats"), 1);
+        await browser.pause(300);
+        const late = await readFormatPicker();
+        assert.deepEqual(late, expected, "the late reply filled the lists");
+        return { checking, interrupted, late };
+      } finally {
+        await restoreBridge("getFormats");
+        await commitProxy(startProxy);
+        await clickById("previewClose");
+        await restoreBridge("getVideoInfo");
+        await clearToasts();
+        await browser.execute((text) => {
+          document.getElementById("url").value = text;
+        }, startUrl);
+      }
+    }));
+
   it("shared state is put back", async () =>
     scenario("shared-state-restored", [42, 43, 44], async () => {
       // The failed entry must exist before the cleanup, or the check after the

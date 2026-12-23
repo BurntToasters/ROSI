@@ -1537,9 +1537,17 @@ describe("Updater engine failure modes", () => {
         version: event.version,
         isBeta: event.isBeta,
       }));
+    // not-available reports the running app, which is a beta or a stable build.
+    const { version: appVersion } = JSON.parse(
+      fs.readFileSync(
+        new URL("../../../package.json", import.meta.url),
+        "utf8",
+      ),
+    );
+    assert.equal(events.at(-1).version, appVersion, JSON.stringify(events));
     assert.deepEqual(
       events.map((event) => event.isBeta),
-      [true, true, false, true],
+      [true, true, false, appVersion.includes("-")],
       JSON.stringify(events),
     );
     for (const event of events) {

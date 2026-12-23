@@ -50,7 +50,8 @@ What the checks can and cannot show:
 5. **A theme swatch collapses to one color.** The preview swatches show theme
    colors, so they need `forced-color-adjust: none`. Check
    `forced-colors-adjust-scope`: `forced-color-adjust: none` appears on
-   `.wizard-theme-preview` and on no other selector.
+   `.wizard-theme-preview`, on the selected items of row 24, and on no other
+   selector.
 
 ## Forced colors: only system colors
 
@@ -112,8 +113,8 @@ What the checks can and cannot show:
 
 16. **WebKit omits `forced-color-adjust` from CSSOM, causing the scope check to
     skip.** Check `forced-colors-adjust-scope` by parsing the authored source
-    block, recording `CSS.supports` separately, and requiring the sole
-    `forced-color-adjust: none` declaration on `.wizard-theme-preview`.
+    block, recording `CSS.supports` separately, and requiring
+    `forced-color-adjust: none` on exactly the selectors of rows 5 and 24.
 17. **An engine's forced-color query support hides a source color regression.**
     Check `forced-colors-state-rules`, `forced-colors-system-colours-only`, and
     `forced-colors-confined-to-media` from authored declarations; retain live
@@ -130,7 +131,7 @@ What the checks can and cannot show:
     color.** Check `forced-colors-state-rules`: each pressed or selected
     `.segmented__item`, the checked `.wizard-segment` segment and the checked
     `.wizard-theme-card` set `color: HighlightText` beside `background:
-    Highlight`. The checked toggle and checkbox inputs do too, and the icons in
+Highlight`. The checked toggle and checkbox inputs do too, and the icons in
     a selected segment use `HighlightText`, so their `currentColor` strokes
     match the label.
 20. **A single-quoted selector reads as missing.** The stylesheet writes
@@ -150,3 +151,24 @@ What the checks can and cannot show:
     only the authored `06-responsive.css` block (`sourceRules`), never
     `getComputedStyle` or CSSOM. Neither has a `notProven` path, and no
     allowance names them, so a later skip on any platform fails the gate.
+
+## 5.1.0 stable audit: selected labels (beta.3 audit A4)
+
+24. **A selected label is a solid box.** In forced colors Chromium paints a
+    `Canvas` backplate behind text. On a `Highlight` fill with `HighlightText`
+    text, that backplate has the text's own color, so the label of the selected
+    profile, dock tab, filter, wizard segment and theme card cannot be read.
+    Check `forced-colors-adjust-scope`: each selected rule sets
+    `forced-color-adjust: none`, which removes the backplate.
+    `forced-colors-state-rules` still requires its system text and fill colors.
+25. **Opting out brings theme colors back.** `forced-color-adjust: none` is
+    inherited, and the browser no longer replaces author colors. Check
+    `forced-colors-state-rules`: the selected rules set a system
+    `outline-color` for the focus ring, and the count badge in a selected tab
+    sets a system text, fill and border color.
+
+The painted result needs a Chromium engine with forced colors active, which the
+gate cannot turn on. It was checked by hand on 2026-12-22 in Chromium with
+`Emulation.setEmulatedMedia` (`forced-colors: active`, light and dark): before
+the change the selected "Custom" and "Queue" labels were solid boxes; after it
+they were readable. A real Windows contrast theme has not been checked.

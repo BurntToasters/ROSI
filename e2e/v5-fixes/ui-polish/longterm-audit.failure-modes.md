@@ -178,3 +178,24 @@ Test seams used, and what they do not prove:
     signature of the links and their ancestors is identical on two consecutive reads.
     A failing link is reported with its colour, background and opacity. Not a regression
     check on its own.
+
+## Hidden preview card and playlist scope (5.1.0 stable audit)
+
+47. **Hiding the preview forgets the playlist choice.** The Playlist Download Scope box
+    stays visible after Hide Preview, but the next sync treats the unchanged URL as new
+    and resets the scope to "Current video". Check
+    `hidden-preview-keeps-playlist-scope`: hide the card, choose "Entire playlist", click
+    Download, and require the one `downloadVideo` request to carry `mode: "all"`.
+48. **A hidden preview comes back without a request.** Same check: after Hide Preview and
+    a blur of the URL field, the card stays hidden and `getVideoInfo` gains no call.
+49. **Hiding the preview blocks the next URL's preview.** Same check: a different URL
+    typed afterwards requests its own preview and resets the scope to "Current video".
+
+## Format check interrupted by a cookie or proxy change (5.1.0 stable audit)
+
+50. **The format lists stay on "Loading...".** A proxy change cancels the running format
+    check and frees its button, but both lists keep the loading text. Check
+    `interrupted-format-check-resets-lists`: hold `getFormats`, change the proxy field,
+    and require both lists to show their "Select ..." text and the button to be idle.
+51. **The late reply of the cancelled check fills the lists.** Same check: release the held
+    reply and require both lists to keep only their placeholder option.
