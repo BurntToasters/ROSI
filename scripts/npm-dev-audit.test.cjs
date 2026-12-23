@@ -2,7 +2,11 @@
 
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { evaluateAudit, resolveAuditRoot } = require("./npm-dev-audit.cjs");
+const {
+  REVIEW_EXPIRES,
+  evaluateAudit,
+  resolveAuditRoot,
+} = require("./npm-dev-audit.cjs");
 
 function lockFor(...nodes) {
   return {
@@ -120,7 +124,7 @@ test("reviewed exceptions expire without blocking proven-dev-only findings", () 
   const result = evaluateAudit(
     report,
     lockFor("node_modules/serialize-javascript"),
-    new Date("2027-01-01T00:00:00Z"),
+    new Date(`${REVIEW_EXPIRES}T00:00:00Z`),
   );
   assert.deepEqual(result.errors, []);
   assert.equal(result.reviewExpired, true);

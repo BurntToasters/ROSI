@@ -6,7 +6,7 @@ const path = require("node:path");
 const { npmInvocation } = require("./npm-cli.cjs");
 const { spawnSync } = require("node:child_process");
 
-const REVIEW_EXPIRES = "2026-12-31";
+const REVIEW_EXPIRES = "2027-03-01";
 // Only advisories that npm still reports, on the same package, with every
 // affected node dev-only in the lock, are reviewed. GHSA-GGR8-5VV4-36MX
 // (deepmerge-ts) and GHSA-VFJ7-8CJW-P6XM (braces) were dropped on 2026-11-30:
@@ -38,6 +38,16 @@ const REVIEWED_ADVISORIES = new Map([
   ["GHSA-4X64-245J-54H4", "css-what"],
   ["GHSA-2XP8-P559-R942", "css-what"],
   ["GHSA-9J36-46C5-8QFF", "css-what"],
+  // Reviewed 2026-12-22. domutils is fixed only in 4.1.0 and parse5 only in
+  // 8.1.1; cheerio 1.2.0 (latest, via webdriverio) accepts only domutils ^3 and
+  // parse5 ^7. The parse5 used by jsdom is already 8.1.1.
+  ["GHSA-67QX-9G9R-35QR", "domutils"],
+  ["GHSA-42H4-GPJH-8XHF", "domutils"],
+  ["GHSA-QX47-VPJG-465W", "domutils"],
+  ["GHSA-F3VC-4W2G-4762", "domutils"],
+  ["GHSA-5PWF-QWQ7-CWXJ", "domutils"],
+  ["GHSA-PVQX-4GHW-X6GP", "domutils"],
+  ["GHSA-WP8C-JM64-5G84", "parse5"],
 ]);
 const REVIEWED_ADVISORY_RATIONALES = new Map([
   [
@@ -71,6 +81,34 @@ const REVIEWED_ADVISORY_RATIONALES = new Map([
   [
     "GHSA-9J36-46C5-8QFF",
     "css-what stack exhaustion when serializing deeply nested selector ASTs. Same dev-only cheerio path and selector sources; the worst case is a crashed local test worker.",
+  ],
+  [
+    "GHSA-67QX-9G9R-35QR",
+    "domutils getFeed() multiplies media objects for nested feed items. The affected node is dev-only (webdriverio > cheerio). Nothing in this repository parses feeds with it.",
+  ],
+  [
+    "GHSA-42H4-GPJH-8XHF",
+    "domutils removeSubsets() is quadratic on many nodes. Dev-only cheerio path, loaded only by webdriverio getHTML with pierceShadowRoot over WebDriver BiDi, and the markup is this app's own DOM. The worst case is a slow local test worker.",
+  ],
+  [
+    "GHSA-QX47-VPJG-465W",
+    "domutils find() and findAll() are quadratic on deeply nested documents. Same dev-only cheerio path and markup source; the worst case is a slow local test worker.",
+  ],
+  [
+    "GHSA-F3VC-4W2G-4762",
+    "domutils text extraction overflows the stack on deeply nested documents. Same dev-only cheerio path and markup source; the worst case is a crashed local test worker.",
+  ],
+  [
+    "GHSA-5PWF-QWQ7-CWXJ",
+    "domutils findOne(), existsOne() and getElementById() overflow the stack on deeply nested documents. Same dev-only cheerio path and markup source; the worst case is a crashed local test worker.",
+  ],
+  [
+    "GHSA-PVQX-4GHW-X6GP",
+    "domutils compares positions of deeply nested nodes in quadratic time. Same dev-only cheerio path and markup source; the worst case is a slow local test worker.",
+  ],
+  [
+    "GHSA-WP8C-JM64-5G84",
+    "parse5 7.x throws on two consecutive low surrogates. The affected node is dev-only (webdriverio > cheerio) and receives only this app's own DOM; jsdom uses the fixed 8.1.1. The worst case is a crashed local test worker.",
   ],
   [
     "GHSA-VFJ7-8CJW-P6XM",
