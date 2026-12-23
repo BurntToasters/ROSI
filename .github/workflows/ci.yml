@@ -67,9 +67,10 @@ jobs:
           node scripts/check-stable-metadata-pr.mjs
           ${{ github.event.pull_request.base.sha }}
           ${{ github.event.pull_request.head.sha }}
-      # The candidate branch must be exactly next-X.Y.Z, derived from the beta
-      # version at the PR head, and the head must come from this repository. A
-      # fork or a lookalike next-* name cannot authorize promotion to main.
+      # The candidate branch must be exactly next-X.Y.Z, derived from the version
+      # at the PR head (X.Y.Z or X.Y.Z-beta.N), and the head must come from this
+      # repository. A fork or a lookalike next-* name cannot authorize promotion
+      # to main.
       - name: Enforce exact candidate promotion branch
         if: >-
           ${{

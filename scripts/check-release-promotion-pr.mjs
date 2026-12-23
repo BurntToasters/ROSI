@@ -4,8 +4,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const INTENDED_REPOSITORY = "BurntToasters/ROSI";
 const HEAD_SHA = /^[0-9a-f]{40}$/i;
-const BETA_VERSION =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-beta\.(0|[1-9]\d*)$/u;
+const CANDIDATE_VERSION =
+  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-beta\.(?:0|[1-9]\d*))?$/u;
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -19,11 +19,10 @@ function repositoryName(value, label) {
 
 export function expectedPromotionBranch(version) {
   const value = String(version || "").trim();
-  const match = BETA_VERSION.exec(value);
+  const match = CANDIDATE_VERSION.exec(value);
   if (!match) {
     throw new Error(
-      `Promotion head package version ${JSON.stringify(value)} must be a beta version. ` +
-        "Stable promotion uses a release/X.Y.Z metadata pull request.",
+      `Promotion head package version ${JSON.stringify(value)} must be X.Y.Z or X.Y.Z-beta.N.`,
     );
   }
   return `next-${match[1]}.${match[2]}.${match[3]}`;

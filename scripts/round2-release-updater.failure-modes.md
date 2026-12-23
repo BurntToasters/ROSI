@@ -187,11 +187,13 @@ ordering.
 ## Main promotion candidate scope
 
 49. A pull request to `main` uses a head branch that merely starts with `next-`
-    or whose `next-X.Y.Z` suffix differs from the beta version in its
+    or whose `next-X.Y.Z` suffix differs from the version in its
     `package.json`. Reject it; the only allowed branch is derived from that
-    beta version.
-50. The promotion head is already stable, malformed, or missing the beta
-    suffix. Reject it; stable metadata is a separate `release/X.Y.Z` PR.
+    version, which is either `X.Y.Z` or `X.Y.Z-beta.N`.
+50. The promotion head version is malformed, carries another prerelease label,
+    or is a stable version whose `X.Y.Z` differs from the branch name. Reject
+    it. A stable `X.Y.Z` head on exactly `next-X.Y.Z` is accepted, so one pull
+    request can promote a candidate that already carries its stable metadata.
 51. The promotion head comes from a fork, a deleted repository, or any
     repository other than the intended canonical repository. Reject it even
     when the branch name and version look correct.

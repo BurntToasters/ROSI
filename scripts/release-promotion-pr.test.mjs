@@ -21,6 +21,7 @@ const workflow = read(".github", "workflows", "ci.yml");
 const repository = "BurntToasters/ROSI";
 const headSha = "a".repeat(40);
 const betaVersion = "5.1.0-beta.4";
+const stableVersion = "5.1.0";
 const candidateBranch = "next-5.1.0";
 
 function jobBlock(name) {
@@ -44,31 +45,44 @@ function git(cwd, ...args) {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 }
 
-test("main promotion branch is derived exactly from the beta version", () => {
+test("main promotion branch is derived exactly from the candidate version", () => {
   assert.equal(expectedPromotionBranch(betaVersion), candidateBranch);
+  assert.equal(expectedPromotionBranch(stableVersion), candidateBranch);
   assert.equal(expectedPromotionBranch("10.0.0-beta.12"), "next-10.0.0");
+  assert.equal(expectedPromotionBranch("10.0.0"), "next-10.0.0");
   for (const invalid of [
     "",
-    "5.1.0",
+    "5.1",
+    "v5.1.0",
+    "5.1.0.0",
+    "5.1.0-",
+    "5.1.0+build",
+    "05.1.0",
     "5.1-beta.4",
     "5.1.0-rc.4",
     "5.1.0-beta.04",
     "05.1.0-beta.4",
   ]) {
-    assert.throws(() => expectedPromotionBranch(invalid), /beta version/i);
+    assert.throws(
+      () => expectedPromotionBranch(invalid),
+      /must be X\.Y\.Z or X\.Y\.Z-beta\.N/,
+    );
   }
 });
 
-test("exact canonical promotion input passes", () => {
-  assert.doesNotThrow(() =>
-    validateReleasePromotion({
-      headSha,
-      headRef: candidateBranch,
-      headRepository: repository,
-      baseRepository: repository,
-      headVersion: betaVersion,
-    }),
-  );
+test("exact canonical promotion input passes for beta and stable heads", () => {
+  for (const headVersion of [betaVersion, stableVersion]) {
+    assert.deepEqual(
+      validateReleasePromotion({
+        headSha,
+        headRef: candidateBranch,
+        headRepository: repository,
+        baseRepository: repository,
+        headVersion,
+      }),
+      { expectedBranch: candidateBranch },
+    );
+  }
 });
 
 test("promotion rejects a wrong SHA, branch, base, or fork", () => {
@@ -100,8 +114,21 @@ test("promotion rejects a wrong SHA, branch, base, or fork", () => {
     /fork promotions are not accepted/i,
   );
   assert.throws(
-    () => validateReleasePromotion({ ...valid, headVersion: "5.1.0" }),
-    /beta version/i,
+    () => validateReleasePromotion({ ...valid, headVersion: "5.1.1" }),
+    /next-5\.1\.1/,
+  );
+  assert.throws(
+    () => validateReleasePromotion({ ...valid, headVersion: "5.1.0-rc.1" }),
+    /must be X\.Y\.Z or X\.Y\.Z-beta\.N/,
+  );
+  assert.throws(
+    () =>
+      validateReleasePromotion({
+        ...valid,
+        headVersion: stableVersion,
+        headRepository: "fork/ROSI",
+      }),
+    /fork promotions are not accepted/i,
   );
 });
 
