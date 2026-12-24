@@ -5,17 +5,20 @@
 - Source baseline: `90ac237` (5.1.0 and the version bump) on branch
   `next-5.2.0`.
 - Version: `5.2.0-beta.1`, a beta for testing.
-- `npm run test:all` passed on macOS arm64 on 2026-12-24, on the uncommitted
-  tree based on `90ac237`. Full native E2E: 135 expected scenarios, 134 passed,
-  1 skipped (`xdg-download-dir`, Linux only). Report SHA-256
-  `53531928e3bc879a07a6741986d0ecbbda793e2f5001a7b2ffd972ee7f3b79b4`.
-- `npm run test:e2e:core -- --repeat 3` passed 3 of 3 with no flaky scenario.
+- Full native E2E passed on macOS arm64 on 2026-12-24, on commit `a939e54` plus
+  uncommitted edits to this file and three generated schemas: 135 expected
+  scenarios, 134 passed, 1 skipped (`xdg-download-dir`, Linux only). Report
+  SHA-256 `9ee2dbb0f4852c4a5332a5ab4c31962649fae68117a878d58792a1bacba8fd14`.
+  The static checks, frontend tests, script tests, and Rust tests passed on the
+  same source.
+- `npm run test:e2e:core -- --repeat 3` passed 3 of 3 with no flaky scenario, on
+  the tree before `a939e54`.
 - `cargo xwin clippy` for `x86_64-pc-windows-msvc` passed with and without the
   `e2e` feature, with placeholder FFmpeg files. It checks that the Windows code
   compiles and lints. It runs nothing.
 
-This evidence belongs to an uncommitted tree. A release still needs its own gate
-on the commit it ships.
+The report marks the worktree as dirty because of those edits. A release still
+needs its own gate on the commit it ships.
 
 ## Scope
 
@@ -130,11 +133,33 @@ The DNS figures come from a probe run once during implementation on macOS arm64.
 The gain is up to 25 ms per blocking pre-check. It does not lower idle CPU and
 does not make transfers faster.
 
+## Checked by hand on macOS
+
+On 2026-12-24 a throwaway spec clicked Copy Details in the E2E build and read the
+real macOS clipboard back with `pbpaste`. With the queue report delayed by 0,
+1.5, and 8 seconds, the clipboard held the exact report each time. In the same
+page, a plain `writeText` started 1.5 or 8 seconds after its script ran was
+refused with `NotAllowedError`. That is why `copyText` starts its write inside
+the click.
+
 ## Not proven yet
 
 - Native E2E on Windows and Linux.
-- `src-tauri/gen/schemas/linux-schema.json` still lists the removed commands
-  until the next Linux build regenerates it.
-- A real clipboard write by Copy Details on each platform, because specs replace
-  the clipboard.
+- A real clipboard write by Copy Details on Windows and Linux, because specs
+  replace the clipboard.
+- Why one Start Queue click in `renderer-actions-audit.spec.js` started nothing on
+  2026-12-24. The old click worked in 129 of 129 later tries, 36 of them with the
+  exact failed sequence. The run kept nothing that shows the reason.
+  `startQueueFromButton` now reports the button state, status text, toast, and
+  queue rows if it happens again.
 - Hosted CI. It runs on `main` and `beta`, so it skips `next-*` branches.
+
+## Generated schemas
+
+The platform files in `src-tauri/gen/schemas/` are identical, as they were at
+`90ac237`. The Linux and Windows copies come from a macOS build without the `e2e`
+feature. A direct Cargo command with `--features e2e` writes `wdio` entries into
+these tracked files, and a later clean build does not always repair
+`desktop-schema.json`, because Tauri writes it only when the file for the current
+platform changes. Run a build without the feature, then compare the four files.
+`npm run test:e2e` restores them by itself.
