@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
-import { waitForAppReady } from "../../helpers/app-bridge.js";
+import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 
 const resultsDirectory = process.env.ROSI_V5_NETWORK_RESULTS_DIR;
 const observations = [];
@@ -93,5 +93,27 @@ describe("V5 network destination policy", () => {
     assert.ok(outcome.ok, JSON.stringify(outcome));
     assert.equal(urls.length, EXPECTED_URL_ROWS);
     assert.deepEqual(mismatches, []);
+  });
+  it("refuses an IPv6 documentation literal in 3fff::/20 before any connection", async () => {
+    // Wave 2 ip_policy.rs: the 3fff::/20 test used 0xfff0 and let 3fff:0010::1
+    // through as public. The literal must now stop at the URL pre-check with
+    // INVALID_URL, for both a format listing and the queue.
+    const literal = "http://[3fff:0010::1]/video";
+    const formats = await api("getFormats", literal);
+    const queued = await api("addToQueue", [literal]);
+    const refused =
+      formats.ok === false && formats.error?.code === "INVALID_URL";
+    const queueRefused =
+      queued.ok === true &&
+      queued.data?.added === 0 &&
+      queued.data?.skipped === 1;
+    record("ipv6-documentation-literal", {
+      formatsCode: formats.error?.code ?? null,
+      queueAdded: queued.data?.added ?? null,
+      invariantPassed: refused && queueRefused,
+    });
+    assert.equal(formats.ok, false, JSON.stringify(formats).slice(0, 300));
+    assert.equal(formats.error?.code, "INVALID_URL");
+    assert.equal(queued.data?.added, 0, JSON.stringify(queued).slice(0, 300));
   });
 });

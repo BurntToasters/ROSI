@@ -1,16 +1,16 @@
 {
-  "_comment": "Pinned yt-dlp release. Hashes are copied from the GPG-verified upstream SHA2-256SUMS; scripts/fetch-ytdlp.cjs refuses any download that disagrees. Bump with: node scripts/fetch-ytdlp.cjs --update <version>",
-  "version": "2026.10.21",
-  "source": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.10.21",
+  "_comment": "Pinned yt-dlp release. Hashes are copied from the GPG-verified upstream SHA2-256SUMS; scripts/fetch-ytdlp.cjs refuses any download that disagrees. Bump with: npm run ytdlp:update or node scripts/fetch-ytdlp.cjs --update <version>",
+  "version": "2026.12.12",
+  "source": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12",
   "files": {
-    "yt-dlp.exe": "33121d192d706e62f684a06f80918e3f3a8ba52ac3a65213b6951c39c7d9f555",
-    "yt-dlp_arm64.exe": "1380a9f105302764e6a5d383c2f07238ae242f0f4fbf3414aea00e56619a79b3",
-    "yt-dlp_macos": "7a6fe71d7d680f1fb0ac18d4949873d77db2859e90017c0f44bd94b23be4ee40",
-    "yt-dlp_linux": "d8bd33fca9d5b23bd5b9952b3fca36db5c46331933fda9f598a3da14ce2c243f",
-    "yt-dlp_linux_aarch64": "e137c2171b0b8ef648e6136e86aa70c65923e93e434f01c93901d64744b190aa"
+    "yt-dlp.exe": "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6",
+    "yt-dlp_arm64.exe": "3d672ebda85418e572033f6239c9f93f1c93b0db4f85460a84e62333e3e2a229",
+    "yt-dlp_macos": "1f5896e8d8f6a29c97ce1b9831923284cbe852d086a52b9d7286065e5bbed619",
+    "yt-dlp_linux": "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a",
+    "yt-dlp_linux_aarch64": "13bfe554bc33a4c476a57f95484ddc3003a67d57381002ce2193005b84cbb81a"
   },
   "license": {
-    "file": "yt-dlp-2026.10.21-THIRD_PARTY_LICENSES.txt",
-    "sha256": "472aefe951c7db35e1657c1d13fd337140511ed6f2b329205105ad441c5a02b7"
+    "file": "yt-dlp-2026.12.12-THIRD_PARTY_LICENSES.txt",
+    "sha256": "510233b06ab5222b087d3384ac82ee3f369fde9991fb71e08175d88b72383584"
   }
 }

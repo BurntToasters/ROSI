@@ -5,7 +5,9 @@ mod app_menu;
 mod app_state;
 mod command_builders;
 mod constants;
+mod coordinator;
 mod deno;
+mod download_options;
 mod downloader;
 mod ffmpeg_guard;
 mod fs_util;
@@ -16,8 +18,11 @@ mod legacy;
 mod logging;
 mod media_info;
 mod network_security;
+mod notices;
 mod platform;
 mod process_util;
+#[cfg(unix)]
+mod process_watchdog;
 mod progress;
 mod queue;
 mod settings;
@@ -25,6 +30,7 @@ mod sidecars;
 mod staging;
 mod stats;
 mod types;
+mod updater;
 mod validation;
 mod window;
 
@@ -56,17 +62,101 @@ fn report_missing_ytdlp(app: &tauri::AppHandle) -> bool {
     true
 }
 
+#[cfg(target_os = "windows")]
+fn webview2_runtime_present() -> bool {
+    // wry asks the WebView2 loader directly, so this honors Fixed Version
+    // runtimes selected through WEBVIEW2_BROWSER_EXECUTABLE_FOLDER and needs
+    // neither registry access nor a child process.
+    match tauri::webview_version() {
+        Ok(version) if !version.trim().is_empty() => true,
+        Ok(_) => false,
+        Err(error) => {
+            let message = error.to_string();
+            if webview2_missing_runtime_error(&message) {
+                return false;
+            }
+            // Unknown failures must not block startup; window creation reports
+            // any real problem.
+            logging::warn(&format!(
+                "Could not query the WebView2 runtime version; assuming it is available: {message}"
+            ));
+            true
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn webview2_missing_runtime_error(message: &str) -> bool {
+    // GetAvailableCoreWebView2BrowserVersionString reports a missing runtime as
+    // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND); some loader versions report
+    // ERROR_NOT_FOUND. wry's error type is opaque, so match the HRESULT printed
+    // in its message instead of the localized message text.
+    const MISSING_RUNTIME_HRESULTS: [&str; 2] = ["0x80070002", "0x80070490"];
+    let message = message.to_ascii_lowercase();
+    MISSING_RUNTIME_HRESULTS
+        .iter()
+        .any(|hresult| message.contains(hresult))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn webview2_runtime_present() -> bool {
+    true
+}
+
+fn report_missing_webview2(app: &tauri::AppHandle) -> bool {
+    if webview2_runtime_present() {
+        return false;
+    }
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
+    use tauri_plugin_opener::OpenerExt;
+
+    const RUNTIME_URL: &str = "https://developer.microsoft.com/microsoft-edge/webview2/";
+    logging::error("Microsoft Edge WebView2 Evergreen Runtime is not installed.");
+    let handle = app.clone();
+    app.dialog()
+        .message(
+            "ROSI needs the Microsoft Edge WebView2 Runtime to open its window. Install the Evergreen Runtime, then start ROSI again.",
+        )
+        .title("WebView2 Runtime Required")
+        .kind(MessageDialogKind::Error)
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Open download page".to_string(),
+            "Exit".to_string(),
+        ))
+        .show(move |open_download| {
+            if open_download {
+                if let Err(error) = handle.opener().open_url(RUNTIME_URL, None::<&str>) {
+                    logging::error(&format!(
+                        "Could not open the Microsoft WebView2 Runtime download page: {error}"
+                    ));
+                }
+            }
+            handle.exit(1);
+        });
+    true
+}
+
 #[cfg(feature = "e2e")]
 #[tauri::command]
 fn e2e_emit_stale_download_events(
     window: tauri::WebviewWindow,
     current_session_id: u64,
+    stale_queue_snapshot: Option<bool>,
 ) -> Result<(), String> {
     if window.label() != app_state::MAIN_WINDOW {
         return Err("Only the main window may emit E2E download events.".into());
     }
     if !(2..=1_000_000_000).contains(&current_session_id) {
         return Err("The E2E session ID is outside the permitted range.".into());
+    }
+    if stale_queue_snapshot.unwrap_or(false) {
+        // The coordinator starts revisions at 1, so revision 0 is older than
+        // any snapshot the renderer has seen. Applying it would drop every row.
+        app_state::emit(
+            "queue-update",
+            serde_json::json!({ "revision": 0, "items": [] }),
+        );
+        return Ok(());
     }
     let stale_session_id = current_session_id - 1;
     app_state::emit(
@@ -104,20 +194,24 @@ fn e2e_emit_stale_download_events(
 
 #[cfg(feature = "e2e")]
 #[tauri::command]
+fn e2e_updater_install_probe(window: tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != app_state::MAIN_WINDOW {
+        return Err("Only the main window may run the E2E updater install probe.".into());
+    }
+    let claim = window::shutdown()?;
+    // The probe keeps the process alive, so give the marker back for the rest
+    // of the suite instead of leaving a completed shutdown latched.
+    claim.release();
+    Ok(())
+}
+
+#[cfg(feature = "e2e")]
+#[tauri::command]
 fn e2e_network_pipelining_probe(window: tauri::WebviewWindow) -> Result<serde_json::Value, String> {
     if window.label() != app_state::MAIN_WINDOW {
         return Err("Only the main window may run the E2E network probe.".into());
     }
     network_security::e2e_pipelining_probe()
-}
-
-#[cfg(feature = "e2e")]
-#[tauri::command]
-fn e2e_updater_install_probe(window: tauri::WebviewWindow) -> Result<(), String> {
-    if window.label() != app_state::MAIN_WINDOW {
-        return Err("Only the main window may run the E2E updater install probe.".into());
-    }
-    window::shutdown()
 }
 
 macro_rules! generate_app_handler {
@@ -139,7 +233,10 @@ macro_rules! generate_app_handler {
             media_info::cancel_video_info,
             downloader::download_video,
             downloader::cancel_download,
+            download_options::resolve_download_options,
+            download_options::resolve_preset_options,
             queue::add_to_queue,
+            queue::extract_queue_urls,
             queue::remove_from_queue,
             queue::retry_queue_item,
             queue::reorder_queue_item,
@@ -158,8 +255,11 @@ macro_rules! generate_app_handler {
             platform::is_packaged,
             platform::is_flatpak,
             platform::get_app_platform,
-            platform::get_distribution_channel,
-            platform::get_beta_updater_target,
+            updater::check_for_updates,
+            updater::download_update,
+            updater::install_update,
+            updater::cancel_update_download,
+            updater::set_update_channel,
             window::restart_app,
             logging::log_error,
             window::notify_settings_flushed,
@@ -169,9 +269,26 @@ macro_rules! generate_app_handler {
     };
 }
 
+/// Work is stopped; the watchdog still stops any helper group it tracks.
+#[cfg(unix)]
+fn notify_watchdog_clean_exit() {
+    if let Err(error) = process_watchdog::clean_exit() {
+        logging::warn(&format!("Could not notify the process watchdog: {error}"));
+    }
+}
+
+#[cfg(not(unix))]
+fn notify_watchdog_clean_exit() {}
+
 fn main() {
     logging::install_panic_hook();
     if let Some(exit_code) = ffmpeg_guard::dispatch_from_argv() {
+        std::process::exit(exit_code);
+    }
+    // The crash watchdog is a private mode of this binary. Like the media-tool
+    // launcher, it must run before any Tauri setup.
+    #[cfg(unix)]
+    if let Some(exit_code) = process_watchdog::dispatch_from_argv() {
         std::process::exit(exit_code);
     }
 
@@ -185,6 +302,10 @@ fn main() {
 
     #[cfg(feature = "e2e")]
     {
+        #[cfg(target_os = "macos")]
+        if window::e2e_background() {
+            builder = builder.activate_ignoring_other_apps(false);
+        }
         builder = builder
             .plugin(tauri_plugin_wdio::init())
             .plugin(tauri_plugin_wdio_webdriver::init());
@@ -214,7 +335,9 @@ fn main() {
                 tauri_plugin_updater::Builder::new()
                     .on_before_exit(|| {
                         logging::info("Flushing application state before installing the update.");
-                        window::shutdown()
+                        // Join, never add a claim: the install flow owns the
+                        // marker and releases it if the install stays open.
+                        window::join_shutdown()
                     })
                     .build(),
             );
@@ -227,7 +350,10 @@ fn main() {
             e2e_emit_stale_download_events,
             e2e_network_pipelining_probe,
             e2e_updater_install_probe,
+            updater::e2e_configure_updater,
+            updater::e2e_updater_probe,
             window::e2e_cancel_close_request,
+            notices::e2e_native_notices,
         ]);
     #[cfg(not(feature = "e2e"))]
     let invoke_handler: Box<tauri::ipc::InvokeHandler<tauri::Wry>> =
@@ -248,9 +374,22 @@ fn main() {
                 std::env::consts::OS,
                 std::env::consts::ARCH
             ));
+            // The main window is configured with create=false, so this native
+            // recovery dialog runs before WebView2 can be initialized.
+            if report_missing_webview2(app.handle()) {
+                return Ok(());
+            }
             #[cfg(target_os = "linux")]
             if repaired_gdk_backend {
                 logging::info("No X display for the AppImage's forced X11 backend; using Wayland.");
+            }
+            // Stops helper processes if ROSI dies without cleanup. Failure
+            // only loses that crash protection.
+            #[cfg(unix)]
+            if let Err(error) = process_watchdog::start() {
+                logging::warn(&format!(
+                    "Could not start the process watchdog; helpers may outlive a ROSI crash: {error}"
+                ));
             }
             // Before anything reads settings, the queue, or stats.
             legacy::import_on_first_launch(app.handle());
@@ -259,6 +398,11 @@ fn main() {
             }
             queue::init();
             std::thread::spawn(staging::sweep_orphans_on_startup);
+            std::thread::spawn(ffmpeg_guard::sweep_stale_launchers);
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("APPIMAGE").is_some() {
+                std::thread::spawn(staging::sweep_appimage_update_backups);
+            }
             std::thread::spawn(|| {
                 let _ = sidecars::ytdlp_path();
                 sidecars::verify_bundled();
@@ -297,20 +441,23 @@ fn main() {
                 api.prevent_exit();
             }
         }
-        tauri::RunEvent::Exit => {
-            if let Err(error) = window::shutdown() {
-                logging::error(&format!(
-                    "Could not confirm durable state during final shutdown: {error}"
-                ));
-            }
-        }
+        tauri::RunEvent::Exit => match window::join_shutdown() {
+            // After a failed shutdown no marker is sent, so the watchdog stops
+            // anything still running. A completed shutdown (for example the
+            // close flow) is joined here instead of being flushed twice.
+            Ok(()) => notify_watchdog_clean_exit(),
+            Err(error) => logging::error(&format!(
+                "Could not confirm durable state during final shutdown: {error}"
+            )),
+        },
         #[cfg(target_os = "macos")]
         tauri::RunEvent::Reopen {
             has_visible_windows: false,
             ..
         } if app_handle
             .get_webview_window(app_state::MAIN_WINDOW)
-            .is_none() =>
+            .is_none()
+            && !window::APP_QUITTING.load(std::sync::atomic::Ordering::SeqCst) =>
         {
             if let Err(error) = window::show_main_window(app_handle) {
                 logging::warn(&format!("Failed to reopen main window: {error}"));

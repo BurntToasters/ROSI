@@ -9,6 +9,15 @@ import path from "path";
 import { fileURLToPath, pathToFileURL } from "url";
 import { isStableReleaseVersion } from "./release-policy.cjs";
 
+// The first "## Changes in `<tag>:`" heading in the file, which is the newest
+// release. Mirrors the reader in ensure-draft-release.cjs; keep them in step.
+const VERSION_HEADING = /^## Changes in `([^`\r\n]+):`/m;
+
+export function topmostChangelogTag(changelog) {
+  const match = VERSION_HEADING.exec(changelog);
+  return match ? match[1] : null;
+}
+
 export function validateChangelogForVersion(changelog, version) {
   const errors = [];
   if (!version || typeof version !== "string") {
@@ -18,12 +27,17 @@ export function validateChangelogForVersion(changelog, version) {
 
   const tag = `v${version}`;
   // Same exact heading the draft-notes extractor reads (ensure-draft-release).
-  const sectionOk = changelog.includes(`## Changes in \`${tag}:\``);
+  const sectionPresent = changelog.includes(`## Changes in \`${tag}:\``);
+  const topmost = topmostChangelogTag(changelog);
   const urlsOk = changelog.includes(`/download/${tag}/`);
 
-  if (!sectionOk) {
+  if (!sectionPresent) {
     errors.push(
       `changelog-version: CHANGELOG.md missing section for ${tag} (expected "## Changes in \`${tag}:\`")`,
+    );
+  } else if (topmost !== tag) {
+    errors.push(
+      `changelog-version: ${tag} must be the topmost version section in CHANGELOG.md, but the topmost is ${topmost ?? "none"}`,
     );
   }
   if (!urlsOk) {

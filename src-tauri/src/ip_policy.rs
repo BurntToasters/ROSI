@@ -56,7 +56,7 @@ pub fn is_public_ipv6(ip: Ipv6Addr) -> bool {
     if (segments[0] == 0x2001 && (segments[1] & 0xfe00) == 0)
         || (segments[0] == 0x2001 && segments[1] == 0x0db8)
         || segments[0] == 0x2002
-        || (segments[0] == 0x3fff && (segments[1] & 0xfff0) == 0)
+        || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
     {
         return false;
     }

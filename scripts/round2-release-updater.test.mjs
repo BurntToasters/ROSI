@@ -5,16 +5,22 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { copyBundledNotices } from "./copy-bundled-licenses.js";
+import { parseFfmpegNoticeSummary } from "./ffmpeg-notice-summary.js";
 import { validateStableMetadataChange } from "./check-stable-metadata-pr.mjs";
-import { syncChangelogForVersion } from "./sync-version-helpers.js";
+import {
+  macBundleVersionFromSemver,
+  syncChangelogForVersion,
+} from "./sync-version-helpers.js";
 import { run as updateMetainfo } from "./update-metainfo.js";
 import { validateChangelogForVersion } from "./validate-changelog-version.js";
 import {
   assertGpgValidSignature,
   assertDraftReleaseShape,
+  buildDraftAssetSnapshot,
   requiredDraftBetaManifestNames,
   requiredDraftAssetNames,
   requiredDraftChecksumNames,
@@ -29,6 +35,29 @@ const require = createRequire(import.meta.url);
 const beta = "1.2.3-beta.4";
 const stable = "1.2.3";
 const primaryFingerprint = "1234567890ABCDEF1234567890ABCDEF12345678";
+
+test("D5: the FFmpeg viewer summary follows linked and not-linked sections in the packaged notice", () => {
+  const notice = fs.readFileSync(
+    path.join(root, "resources", "ffmpeg", "NOTICE.txt"),
+    "utf8",
+  );
+  const summary = parseFfmpegNoticeSummary(notice);
+  assert.ok(summary.linked.some((component) => component.name === "FFmpeg"));
+  assert.ok(summary.notLinked.some((component) => component === "Enca"));
+  assert.ok(!summary.linked.some((component) => /enca/i.test(component.name)));
+  assert.throws(
+    () => parseFfmpegNoticeSummary("no component inventory"),
+    /Statically linked components|not linked/i,
+  );
+  const flatpakMetadata = fs.readFileSync(
+    path.join(root, "run.rosie.rosi.metainfo.xml"),
+    "utf8",
+  );
+  assert.match(
+    flatpakMetadata,
+    /Flatpak[^<]*browser-cookie extraction[^<]*not supported/i,
+  );
+});
 
 function json(value) {
   return `${JSON.stringify(value, null, 2)}\n`;
@@ -55,7 +84,10 @@ function metadataFiles() {
     "src-tauri/tauri.conf.json": json({
       productName: "ROSI",
       version: beta,
-      bundle: { resources: {} },
+      bundle: {
+        resources: {},
+        macOS: { bundleVersion: macBundleVersionFromSemver(beta) },
+      },
     }),
     "CHANGELOG.md": `# ROSI\n\n## Changes in \`v${beta}:\`\n\n- Beta notes.\n`,
     "run.rosie.rosi.metainfo.xml": `<component>\n  <launchable type="desktop-id">run.rosie.rosi.desktop</launchable>\n  <url type="homepage">https://example.invalid/rosi</url>\n  <releases>\n    <release version="${beta}" date="2026-01-01"/>\n    <release version="1.2.2-beta.1" date="2025-12-01"/>\n    <release version="1.2.2" date="2025-11-01"/>\n  </releases>\n</component>\n`,
@@ -88,6 +120,10 @@ function metadataFiles() {
   head["src-tauri/tauri.conf.json"] = json({
     ...JSON.parse(base["src-tauri/tauri.conf.json"]),
     version: stable,
+    bundle: {
+      resources: {},
+      macOS: { bundleVersion: macBundleVersionFromSemver(stable) },
+    },
   });
   head["CHANGELOG.md"] =
     `# ROSI\n\n## Changes in \`v${stable}:\`\n\n- Stable notes.\n\n${base["CHANGELOG.md"]}`;
@@ -161,6 +197,14 @@ function realStablePromotionFixture() {
         .replaceAll(beta, betaVersion)
         .replaceAll(stable, stableVersion);
     }
+  }
+  for (const [files, version] of [
+    [base, betaVersion],
+    [head, stableVersion],
+  ]) {
+    const conf = JSON.parse(files["src-tauri/tauri.conf.json"]);
+    conf.bundle.macOS.bundleVersion = macBundleVersionFromSemver(version);
+    files["src-tauri/tauri.conf.json"] = json(conf);
   }
 
   const betaCallout =
@@ -447,7 +491,9 @@ test("bundled notices copy version-matched yt-dlp text to frontend assets", () =
     ]) {
       fs.writeFileSync(
         path.join(temp, "resources", "ffmpeg", file),
-        `${file}\n`,
+        file === "NOTICE.txt"
+          ? "Statically linked components\n---------------------------\n  FFmpeg  9.0.2\nBuilt in the builder but not linked into these binaries: XZ Utils, libxml2 and Enca. Build-time tools are not included.\nCopyright and permission notices (verbatim)\n============================================\n"
+          : `${file}\n`,
       );
     }
     const entries = copyBundledNotices(temp);
@@ -568,4 +614,126 @@ test("direct release publication runs shared preflight after draft verification 
   assert.match(source, /release-preflight\.js/u);
   assert.ok(verify >= 0 && verify < preflight);
   assert.ok(preflight >= 0 && preflight < patch);
+});
+
+test("draft asset downloads are time-bounded through the shared fetch helper", () => {
+  const source = fs.readFileSync(
+    path.join(root, "scripts", "verify-release-draft.js"),
+    "utf8",
+  );
+  assert.doesNotMatch(source, /(?<![\w.])fetch\(/u);
+  assert.match(source, /fetchWithTimeout\(\s*url,/u);
+  assert.match(source, /timeoutMs: 10 \* 60 \* 1000/u);
+});
+
+test("draft verification snapshots each asset's id, name, size and updated_at", () => {
+  const snapshot = buildDraftAssetSnapshot(42, [
+    {
+      id: 9,
+      name: "b.txt",
+      size: 2,
+      updated_at: "2026-01-02T00:00:00Z",
+      browser_download_url: "https://example.test/b",
+      label: "",
+    },
+    {
+      id: 3,
+      name: "a.txt",
+      size: 1,
+      updated_at: "2026-01-01T00:00:00Z",
+      uploader: { login: "x" },
+    },
+  ]);
+  assert.deepEqual(snapshot, {
+    releaseId: 42,
+    assets: [
+      { id: 3, name: "a.txt", size: 1, updated_at: "2026-01-01T00:00:00Z" },
+      { id: 9, name: "b.txt", size: 2, updated_at: "2026-01-02T00:00:00Z" },
+    ],
+  });
+  assert.throws(
+    () =>
+      buildDraftAssetSnapshot(42, [
+        { name: "a.txt", size: 1, updated_at: "2026-01-01T00:00:00Z" },
+      ]),
+    /has no id/,
+  );
+});
+
+test("publication refuses a draft whose asset set changed after verification", () => {
+  const publish = createRequire(import.meta.url)("./publish-release.cjs");
+  const snapshot = buildDraftAssetSnapshot(42, [
+    { id: 3, name: "a.txt", size: 1, updated_at: "2026-01-01T00:00:00Z" },
+    { id: 9, name: "b.txt", size: 2, updated_at: "2026-01-02T00:00:00Z" },
+  ]);
+  const same = [
+    { id: 9, name: "b.txt", size: 2, updated_at: "2026-01-02T00:00:00Z", x: 1 },
+    { id: 3, name: "a.txt", size: 1, updated_at: "2026-01-01T00:00:00Z" },
+  ];
+  assert.doesNotThrow(() =>
+    publish.assertDraftAssetsUnchanged({
+      snapshot,
+      releaseId: 42,
+      currentAssets: same,
+    }),
+  );
+  const check = (currentAssets, releaseId = 42) =>
+    publish.assertDraftAssetsUnchanged({
+      snapshot,
+      releaseId,
+      currentAssets,
+    });
+  assert.throws(
+    () =>
+      check([
+        ...same,
+        { id: 11, name: "c.exe", size: 5, updated_at: "2026-01-03T00:00:00Z" },
+      ]),
+    /added: c\.exe/,
+  );
+  assert.throws(() => check([same[0]]), /removed: a\.txt/);
+  assert.throws(
+    () => check([same[0], { ...same[1], size: 99 }]),
+    /changed: a\.txt/,
+  );
+  assert.throws(
+    () => check([same[0], { ...same[1], updated_at: "2026-02-01T00:00:00Z" }]),
+    /changed: a\.txt/,
+  );
+  assert.throws(
+    () => check([same[0], { ...same[1], id: 77 }]),
+    /added: a\.txt|removed: a\.txt/,
+  );
+  assert.throws(() => check(same, 43), /release id 43/);
+});
+
+test("direct publication re-checks the draft asset set after preflight and before PATCH", () => {
+  const source = fs.readFileSync(
+    path.join(root, "scripts", "publish-release.cjs"),
+    "utf8",
+  );
+  const mainBody = source.slice(source.indexOf("async function main()"));
+  const preflight = mainBody.indexOf("runReleasePreflight();");
+  const recheck = mainBody.indexOf("assertDraftAssetsUnchanged(");
+  const patch = mainBody.indexOf('"PATCH"');
+  assert.ok(preflight >= 0 && preflight < recheck, "recheck follows preflight");
+  assert.ok(recheck < patch, "recheck precedes the PATCH");
+});
+
+test("stable metadata checks reject option-like refs and allow large git output", async () => {
+  const script = path.join(root, "scripts", "check-stable-metadata-pr.mjs");
+  const checker = await import("./check-stable-metadata-pr.mjs");
+  assert.ok(checker.GIT_MAX_BUFFER >= 64 * 1024 * 1024);
+  assert.throws(
+    () => checker.assertSafeGitRef("--output=/tmp/x"),
+    /must not start with "-"/,
+  );
+  assert.doesNotThrow(() => checker.assertSafeGitRef("origin/main"));
+  const result = spawnSync(
+    process.execPath,
+    [script, "--output=/tmp/x", "HEAD"],
+    { encoding: "utf8" },
+  );
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /must not start with "-"/);
 });

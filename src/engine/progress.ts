@@ -1,6 +1,25 @@
 // Download progress bar, phase display, and manual download state.
-import { RosiJobProgressEvent, downloadsModule, renderStatusText } from './core';
+import { RosiJobProgressEvent, renderStatusText } from './core';
 import { showToast } from './ui-helpers';
+import { api } from '../api';
+
+export { formatBytes } from '../modules/format';
+
+let hideTimer: ReturnType<typeof setTimeout> | null = null;
+
+function cancelProgressHide() {
+  if (hideTimer !== null) clearTimeout(hideTimer);
+  hideTimer = null;
+}
+
+/** Manual and queue completions share the card and its single hide timer. */
+export function scheduleProgressHide(canHide: () => boolean) {
+  cancelProgressHide();
+  hideTimer = setTimeout(() => {
+    hideTimer = null;
+    if (canHide()) hideProgressBar();
+  }, 2000);
+}
 
 export function setProgressPhase(phase: string) {
   const phases = document.querySelectorAll<HTMLElement>('.progress-phase');
@@ -57,6 +76,7 @@ export function hideProgressComplete() {
 }
 
 export function showProgressBar(status = 'Downloading...') {
+  cancelProgressHide();
   const container = document.getElementById('progress-container');
   const statusEl = document.getElementById('progress-status');
   const percentEl = document.getElementById('progress-percent');
@@ -106,7 +126,8 @@ export function updateProgressBar(
     barWrapper.removeAttribute('aria-valuetext');
   }
   if (statusText && statusEl) renderStatusText(statusEl, statusText);
-  if (detailsText && details) details.textContent = detailsText;
+  // An event without details clears the old speed/ETA text.
+  if (details) details.textContent = detailsText ?? '';
 }
 
 export function setProgressIndeterminate(status = 'Processing...') {
@@ -127,6 +148,12 @@ export function setProgressIndeterminate(status = 'Processing...') {
 }
 
 export function applyJobProgress(event: RosiJobProgressEvent) {
+  cancelProgressHide();
+  // The session's own flags plan the phases, so presets, queue items, and
+  // replays are not planned from the settings currently on screen.
+  if (typeof event.expectMerge === 'boolean' && typeof event.expectConvert === 'boolean') {
+    configureProgressPhases(event.expectMerge, event.expectConvert);
+  }
   if (event.phase && event.phase !== 'idle') {
     setProgressPhase(event.phase);
   }
@@ -138,6 +165,14 @@ export function applyJobProgress(event: RosiJobProgressEvent) {
     ? event.overallPercent
     : (event.phasePercent ?? 0);
   updateProgressBar(displayPercent, event.status, event.details ?? null);
+}
+
+/** A failed run keeps the card on screen until its hide timer, so the card says so. */
+export function showProgressFailed(status = 'Download failed') {
+  const statusEl = document.getElementById('progress-status');
+  const bar = document.getElementById('progress-bar') as HTMLElement | null;
+  if (statusEl) renderStatusText(statusEl, status);
+  if (bar) bar.classList.remove('indeterminate', 'active-glow');
 }
 
 export function hideProgressBar() {
@@ -152,13 +187,6 @@ export function hideProgressBar() {
     barWrapper.setAttribute('aria-valuenow', '0');
   }
   hideProgressComplete();
-}
-
-export function formatBytes(bytes: number) {
-  if (downloadsModule && typeof downloadsModule.formatBytes === 'function') {
-    return downloadsModule.formatBytes(bytes);
-  }
-  return String(bytes);
 }
 
 export function formatRelativeTime(timestamp: number) {
@@ -177,7 +205,7 @@ export function formatRelativeTime(timestamp: number) {
 /** Opening a folder can fail (moved file, unmounted volume); surface that. */
 export async function revealFileLocation(filePath: string) {
   try {
-    const result = await window.api.openFileLocation(filePath);
+    const result = await api.openFileLocation(filePath);
     if (!result || !result.ok) {
       showToast(result?.error?.message || 'Could not open that file location.', {
         type: 'warning',
@@ -190,11 +218,9 @@ export async function revealFileLocation(filePath: string) {
 
 // Shared with the renderer controller, which updates these while it runs.
 export const downloadState: {
-  isDownloading: unknown;
+  isDownloading: boolean;
   downloadAbort: (() => void) | null;
-  lastDownloadedFilePath: string | null;
 } = {
   isDownloading: false,
   downloadAbort: null,
-  lastDownloadedFilePath: null,
 };

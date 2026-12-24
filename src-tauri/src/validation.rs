@@ -4,10 +4,14 @@
 
 use crate::constants::*;
 use crate::ip_policy::{is_public_ipv4, is_public_ipv6};
-use crate::ipc::{IpcError, INVALID_PATH, INVALID_URL, VALIDATION_ERROR};
-use crate::types::{
-    DownloadPreset, DownloadRequestOptions, NotificationRequest, PlaylistSelection,
+use crate::ipc::{
+    FalliblePayload, IpcError, JsonObject, INVALID_PATH, INVALID_URL, VALIDATION_ERROR,
 };
+use crate::types::{
+    DownloadPreset, DownloadRequestOptions, NotificationInput, NotificationRequest,
+    PlaylistSelection, QueueReorderInput, SettingsPatchInput,
+};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
@@ -167,6 +171,94 @@ pub fn normalize_queue_url(value: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+/// Link form for diagnostics: no credentials, and any query or fragment is
+/// replaced by a marker, since it can carry a signed token.
+pub(crate) fn redact_url_for_diagnostics(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw.trim()) else {
+        return redact_unparsed_url(raw);
+    };
+    let has_query = parsed.query().is_some();
+    let has_fragment = parsed.fragment().is_some();
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    parsed.set_query(None);
+    parsed.set_fragment(None);
+    let mut redacted = parsed.to_string();
+    if has_query {
+        redacted.push_str("?<redacted>");
+    }
+    if has_fragment {
+        redacted.push_str("#<redacted>");
+    }
+    redacted
+}
+
+/// A string that does not parse is not partially decoded; its whole token is
+/// replaced so no credentials or signed fragment can survive.
+fn redact_unparsed_url(_raw: &str) -> String {
+    "<redacted-url>".to_string()
+}
+
+fn starts_with_http_scheme(text: &str) -> bool {
+    ["https://", "http://"].iter().any(|scheme| {
+        text.get(..scheme.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+    })
+}
+
+/// A token ends at whitespace, quotes, or angle brackets. An apostrophe is part
+/// of the credential, path, query, or fragment unless it opens the next link.
+fn url_token_stop_index(text: &str) -> Option<usize> {
+    text.char_indices().find_map(|(index, character)| {
+        let stop = character.is_whitespace()
+            || matches!(character, '"' | '<' | '>')
+            || (character == '\''
+                && starts_with_http_scheme(&text[index + character.len_utf8()..]));
+        stop.then_some(index)
+    })
+}
+
+/// End of an http(s) token, including already-redacted marker suffixes so
+/// redacting the same text twice cannot add a second marker.
+fn url_token_end(tail: &str) -> usize {
+    const MARKER: &str = "<redacted>";
+    let mut end = url_token_stop_index(tail).unwrap_or(tail.len());
+    loop {
+        let rest = &tail[end..];
+        let last = tail[..end].chars().next_back();
+        if rest.starts_with(MARKER) && matches!(last, Some('?' | '#')) {
+            end += MARKER.len();
+        } else if rest.starts_with("?<redacted>") || rest.starts_with("#<redacted>") {
+            end += 1 + MARKER.len();
+        } else {
+            break;
+        }
+    }
+    url_token_stop_index(&tail[end..]).map_or(tail.len(), |index| end + index)
+}
+
+/// Redacts each http(s) link in free text; trailing `)`, `]`, `}`, `,`, `.`,
+/// `;`, and a closing `'` stay outside.
+pub(crate) fn redact_urls_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest
+        .char_indices()
+        .find(|(index, _)| starts_with_http_scheme(&rest[*index..]))
+        .map(|(index, _)| index)
+    {
+        out.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let token =
+            tail[..url_token_end(tail)].trim_end_matches([')', ']', '}', ',', '.', ';', '\'']);
+        out.push_str(&redact_url_for_diagnostics(token));
+        // The token is at least "http://", so this always advances.
+        rest = &tail[token.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Paths
 
@@ -246,7 +338,235 @@ fn is_allowed_download_base(resolved: &Path) -> bool {
                     .any(|base| is_path_within(&real, base));
         }
     }
+    // An admin share of this machine (\\localhost\C$\...) is a local path. Its
+    // real location is checked too, so 8.3 short names and junctions under the
+    // share cannot name a system folder.
+    #[cfg(windows)]
+    if let Some(local) = local_admin_share_path(resolved) {
+        let real_local = real_path_of_existing_ancestor(&local).unwrap_or_else(|| local.clone());
+        if [&local, &real_local].into_iter().any(|candidate| {
+            is_within_windows_system_dirs(candidate) && !is_within_real_home(candidate)
+        }) {
+            return false;
+        }
+    }
+    // Resolve short names, junctions and trailing dots through the nearest
+    // existing ancestor, then compare with the real system folders.
+    #[cfg(windows)]
+    if let Some(real) = real_path_of_existing_ancestor(resolved) {
+        if is_within_windows_system_dirs(&real) && !is_within_real_home(&real) {
+            return false;
+        }
+    }
     true
+}
+
+/// Canonical path of the deepest existing ancestor, without the verbatim prefix.
+/// Network locations are not probed: a share cannot hold this machine's system
+/// folders, and probing an offline one blocks settings loads for a long time.
+#[cfg(windows)]
+fn real_path_of_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    if is_network_location(path) {
+        return None;
+    }
+    let mut existing = path;
+    while !existing.exists() {
+        existing = existing.parent()?;
+    }
+    existing.canonicalize().ok().map(strip_verbatim_prefix)
+}
+
+/// UNC paths, and drive letters mapped to a network share. Device paths
+/// (`\\?\C:\`, `\\.\C:\`) are local.
+#[cfg(windows)]
+pub(crate) fn is_network_location(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    // DRIVE_REMOTE from Win32_System_WindowsProgramming, which ROSI does not enable.
+    const DRIVE_REMOTE: u32 = 4;
+    let text = path.to_string_lossy().replace('/', r"\");
+    let local = text
+        .strip_prefix(r"\\?\")
+        .or_else(|| text.strip_prefix(r"\\.\"))
+        .unwrap_or(&text);
+    if local.starts_with(r"\\")
+        || local
+            .get(..4)
+            .is_some_and(|head| head.eq_ignore_ascii_case(r"UNC\"))
+    {
+        return true;
+    }
+    let bytes = local.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let root: Vec<u16> = std::ffi::OsStr::new(&format!(r"{}:\", bytes[0] as char))
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `root` is a NUL-terminated UTF-16 string that outlives the call.
+    unsafe { GetDriveTypeW(root.as_ptr()) == DRIVE_REMOTE }
+}
+
+/// Other platforms have no UNC or remote drive letters to refuse.
+#[cfg(not(windows))]
+pub(crate) fn is_network_location(_path: &Path) -> bool {
+    false
+}
+
+/// `\\localhost\C$\rest` (or any 127.x.x.x address, ::1, or this computer's
+/// name) as `C:\rest`, and `\\localhost\ADMIN$\rest` as `%SystemRoot%\rest`.
+/// The `\\.\UNC\` and `\\?\UNC\` forms are accepted too. Other UNC paths
+/// return None.
+#[cfg(windows)]
+fn local_admin_share_path(path: &Path) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Shell::FOLDERID_Windows;
+    let text = path.to_string_lossy().replace('/', r"\");
+    let unc = [r"\\?\UNC\", r"\\.\UNC\"]
+        .iter()
+        .find_map(|prefix| strip_prefix_ignore_ascii_case(&text, prefix))
+        .or_else(|| text.strip_prefix(r"\\"))?;
+    let mut parts = unc.splitn(3, '\\');
+    let host_text = parts.next()?;
+    let share = parts.next()?;
+    let rest = parts.next().unwrap_or("");
+    // `localhost.` and `COMPUTER.` name the same machine as the bare name.
+    let host = host_text.trim_end_matches('.');
+    let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
+    let is_local_host = host_text == "."
+        || ["localhost", "127.0.0.1", "::1", "[::1]"]
+            .iter()
+            .any(|name| host.eq_ignore_ascii_case(name))
+        || host
+            .parse::<Ipv4Addr>()
+            .is_ok_and(|address| address.is_loopback())
+        || (!computer.is_empty() && host.eq_ignore_ascii_case(computer.trim_end_matches('.')));
+    if !is_local_host {
+        return None;
+    }
+    if share.eq_ignore_ascii_case("ADMIN$") {
+        return Some(known_folder_path(&FOLDERID_Windows)?.join(rest));
+    }
+    let drive = share.strip_suffix('$')?;
+    if drive.len() != 1 || !drive.as_bytes()[0].is_ascii_alphabetic() {
+        return None;
+    }
+    Some(PathBuf::from(format!(r"{drive}:\{rest}")))
+}
+
+/// `strip_prefix` for an ASCII prefix that Windows spells in either case.
+#[cfg(windows)]
+fn strip_prefix_ignore_ascii_case<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = text.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then(|| &text[prefix.len()..])
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let text = path.to_string_lossy();
+    if let Some(rest) = text.strip_prefix("\\\\?\\UNC\\") {
+        PathBuf::from(format!("\\\\{rest}"))
+    } else if let Some(rest) = text.strip_prefix("\\\\?\\") {
+        PathBuf::from(rest)
+    } else {
+        path
+    }
+}
+
+#[cfg(windows)]
+fn is_within_real_home(real: &Path) -> bool {
+    crate::app_state::home_dir()
+        .and_then(|home| home.canonicalize().ok())
+        .map(strip_verbatim_prefix)
+        .is_some_and(|home| is_path_within(real, &home))
+}
+
+#[cfg(windows)]
+fn is_within_windows_system_dirs(path: &Path) -> bool {
+    windows_system_dirs()
+        .iter()
+        .any(|dir| is_path_within(path, dir))
+}
+
+/// The real Windows, Program Files and ProgramData folders: Known Folders
+/// first, then the environment values, each in plain and canonical form.
+#[cfg(windows)]
+fn windows_system_dirs() -> &'static [PathBuf] {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::UI::Shell::{
+        FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Windows,
+    };
+    static DIRS: OnceLock<Vec<PathBuf>> = OnceLock::new();
+    DIRS.get_or_init(|| {
+        let mut dirs: Vec<PathBuf> = [
+            FOLDERID_Windows,
+            FOLDERID_ProgramFiles,
+            FOLDERID_ProgramFilesX86,
+            FOLDERID_ProgramData,
+        ]
+        .iter()
+        .filter_map(known_folder_path)
+        .collect();
+        for name in [
+            "SystemRoot",
+            "ProgramFiles",
+            "ProgramFiles(x86)",
+            "ProgramW6432",
+            "ProgramData",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                if !value.is_empty() {
+                    dirs.push(PathBuf::from(value));
+                }
+            }
+        }
+        let mut all: Vec<PathBuf> = Vec::new();
+        for dir in dirs {
+            let canonical = dir
+                .canonicalize()
+                .map(strip_verbatim_prefix)
+                .unwrap_or_else(|_| dir.clone());
+            for candidate in [dir, canonical] {
+                // A drive root would block everything.
+                if candidate.is_absolute()
+                    && candidate.parent().is_some()
+                    && !all.contains(&candidate)
+                {
+                    all.push(candidate);
+                }
+            }
+        }
+        all
+    })
+}
+
+#[cfg(windows)]
+fn known_folder_path(id: &windows_sys::core::GUID) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
+
+    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
+    // SAFETY: `raw` is a valid out pointer. On success Windows returns a
+    // NUL-terminated string that is copied and then freed with CoTaskMemFree,
+    // which is also required after a failed call.
+    unsafe {
+        let hr = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut raw);
+        let path = if hr >= 0 && !raw.is_null() {
+            let mut len = 0;
+            while *raw.add(len) != 0 {
+                len += 1;
+            }
+            Some(PathBuf::from(std::ffi::OsString::from_wide(
+                std::slice::from_raw_parts(raw, len),
+            )))
+        } else {
+            None
+        };
+        CoTaskMemFree(raw as *const core::ffi::c_void);
+        path
+    }
 }
 
 /// Allowed roots with their own symlinks resolved, for comparing against a
@@ -315,18 +635,9 @@ fn is_allowed_download_base_lexical(resolved: &Path) -> bool {
             }
         }
     }
-    if cfg!(windows) && resolved.is_absolute() {
-        let normalized = format!(
-            "{}\\",
-            resolved.to_string_lossy().replace('/', "\\").to_lowercase()
-        );
-        let blocked = [
-            "\\windows\\",
-            "\\program files\\",
-            "\\program files (x86)\\",
-            "\\programdata\\",
-        ];
-        return !blocked.iter().any(|segment| normalized.contains(segment));
+    #[cfg(windows)]
+    if resolved.is_absolute() {
+        return !is_within_windows_system_dirs(resolved);
     }
     false
 }
@@ -390,6 +701,14 @@ pub fn validate_ffmpeg_path_value(value: Option<&str>) -> Result<Option<String>,
             "ffmpegPath must point to ffmpeg or ffmpeg.exe.",
         ));
     }
+    // Checked before any filesystem call: probing a remote path would make
+    // this machine open an SMB connection and could run a remote executable.
+    #[cfg(windows)]
+    if is_network_location(&resolved) {
+        return Err(validation_error(
+            "ffmpegPath must not point to a network location.",
+        ));
+    }
     if !resolved.exists() {
         return Err(validation_error("ffmpegPath does not exist."));
     }
@@ -411,13 +730,22 @@ pub fn validate_ffmpeg_path_shape(value: &str) -> Option<String> {
         .file_name()
         .map(|name| name.to_string_lossy().to_lowercase())
         .unwrap_or_default();
+    // Loaded settings are refused here, before any probe can reach a share.
+    if is_network_location(&resolved) {
+        return None;
+    }
     (base == "ffmpeg" || base == "ffmpeg.exe").then(|| resolved.to_string_lossy().into_owned())
 }
 
+/// Stored activity and queue data pass a `Value`; the commands pass a string.
 pub fn validate_file_location(value: &Value) -> Result<String, IpcError> {
-    let Some(raw) = value.as_str().filter(|raw| !raw.trim().is_empty()) else {
+    validate_file_path(value.as_str().unwrap_or(""))
+}
+
+pub fn validate_file_path(raw: &str) -> Result<String, IpcError> {
+    if raw.trim().is_empty() {
         return Err(path_error("File path must be a non-empty string."));
-    };
+    }
     let trimmed = raw.trim();
     if trimmed.len() > 4096 {
         return Err(path_error("File path exceeds maximum length."));
@@ -432,10 +760,11 @@ pub fn validate_file_location(value: &Value) -> Result<String, IpcError> {
     Ok(resolved.to_string_lossy().into_owned())
 }
 
-pub fn validate_external_url(value: &Value) -> Result<String, IpcError> {
-    match value.as_str() {
-        Some(url) if is_safe_external_url(url) => Ok(url.trim().to_string()),
-        _ => Err(IpcError::new(INVALID_URL, "Invalid external URL payload.")),
+pub fn validate_external_url(url: &str) -> Result<String, IpcError> {
+    if is_safe_external_url(url) {
+        Ok(url.trim().to_string())
+    } else {
+        Err(IpcError::new(INVALID_URL, "Invalid external URL payload."))
     }
 }
 
@@ -661,10 +990,7 @@ fn validate_preset_list(value: &Value) -> Result<Vec<DownloadPreset>, IpcError> 
     Ok(presets)
 }
 
-pub fn validate_queue_item_id(value: &Value) -> Result<String, IpcError> {
-    let Some(raw) = value.as_str() else {
-        return Err(validation_error("Queue item ID must be a string."));
-    };
+pub fn validate_queue_item_id(raw: &str) -> Result<String, IpcError> {
     let id = raw.trim();
     if id.len() > 128 || !is_safe_identifier(id) {
         return Err(validation_error("Queue item ID is invalid."));
@@ -672,12 +998,24 @@ pub fn validate_queue_item_id(value: &Value) -> Result<String, IpcError> {
     Ok(id.to_string())
 }
 
-pub fn validate_queue_reorder(value: &Value) -> Result<(String, bool), IpcError> {
-    let object = as_object(value, "Queue reorder payload must be an object.")?;
-    let id = validate_queue_item_id(object.get("id").unwrap_or(&Value::Null))?;
-    match object.get("direction").and_then(Value::as_str) {
-        Some("up") => Ok((id, true)),
-        Some("down") => Ok((id, false)),
+/// Returns the queue item ID and `true` for up, `false` for down.
+pub fn validate_queue_reorder(
+    payload: FalliblePayload<JsonObject<QueueReorderInput>>,
+) -> Result<(String, bool), IpcError> {
+    let request = payload
+        .into_typed(VALIDATION_ERROR, "Queue reorder payload must be an object.")?
+        .0;
+    let Some(FalliblePayload::Typed(raw_id)) = request.id else {
+        return Err(validation_error("Queue item ID must be a string."));
+    };
+    let id = validate_queue_item_id(&raw_id)?;
+    let direction = match request.direction {
+        Some(FalliblePayload::Typed(direction)) => direction,
+        _ => String::new(),
+    };
+    match direction.as_str() {
+        "up" => Ok((id, true)),
+        "down" => Ok((id, false)),
         _ => Err(validation_error(
             "Queue reorder direction must be up or down.",
         )),
@@ -718,11 +1056,11 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
             ));
         }
     };
-    let ffmpeg_path = validate_ffmpeg_path_value(
-        optional_string(object, "ffmpegPath")?
-            .map(str::trim)
-            .filter(|value| !value.is_empty()),
-    )?;
+    let raw_ffmpeg_path = optional_string(object, "ffmpegPath")?;
+    let ffmpeg_path = match raw_ffmpeg_path {
+        Some(value) if value.trim().is_empty() => Some(String::new()),
+        value => validate_ffmpeg_path_value(value.map(str::trim))?,
+    };
     let convert_format = optional_string(object, "convertFormat")?
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -849,36 +1187,29 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
     })
 }
 
-const SETTINGS_BOOLEAN_KEYS: &[&str] = &[
-    "showConsoleOutput",
-    "dockCollapsed",
-    "askDownloadLocation",
-    "advancedOptions",
-    "audioOnly",
-    "convertEnabled",
-    "keepOriginalAfterConvert",
-    "firstLaunch",
-    "hookBrowser",
-    "animateBackground",
-    "flatUi",
-    "notifications",
-    "showTaskbarProgress",
-    "denoReminderDismissed",
-    "gpuAcceleration",
-    "bestQuality",
-    "hideSupportModal",
-    "checkUpdatesOnStartup",
-    "writeSubtitles",
-    "embedThumbnail",
-    "embedMetadata",
-    "sponsorblockRemove",
-];
-
-fn enum_patch(value: &Value, list: &[&str], message: &str) -> Result<Value, IpcError> {
-    match value.as_str() {
-        Some(choice) if allowed(list, choice) => Ok(Value::String(choice.to_string())),
+fn enum_choice(
+    field: Result<String, Value>,
+    list: &[&str],
+    message: &str,
+) -> Result<Value, IpcError> {
+    match field {
+        Ok(choice) if allowed(list, &choice) => Ok(Value::String(choice)),
         _ => Err(validation_error(message)),
     }
+}
+
+/// A string setting checked against a closed list: key, typed field, allowed values, refusal message.
+type ChoiceSetting = (
+    &'static str,
+    Option<FalliblePayload<String>>,
+    &'static [&'static str],
+    &'static str,
+);
+
+fn boolean_setting(field: Result<bool, Value>, key: &str) -> Result<Value, IpcError> {
+    field
+        .map(Value::Bool)
+        .map_err(|_| validation_error(format!("{key} must be a boolean.")))
 }
 
 /// A validated settings patch plus the fields that were refused.
@@ -893,170 +1224,316 @@ pub struct RejectedSetting {
     pub message: String,
 }
 
-/// Validate a partial settings update. Unknown keys are ignored. A known key
-/// with an invalid value is refused on its own, so one bad field never blocks
-/// saving the others (or the close flush).
-pub fn validate_settings_patch(value: &Value) -> Result<SettingsPatch, IpcError> {
-    let object = as_object(value, "Settings payload must be an object.")?;
-    let mut patch = SettingsPatch {
-        values: Map::new(),
-        rejected: Vec::new(),
-    };
-    for (key, raw) in object {
-        match validate_setting_value(key, raw) {
-            Ok(Some(validated)) => {
-                patch.values.insert(key.clone(), validated);
+/// Runs the policy for one known key. Returns `None` when the key is absent or
+/// already stored with the same JSON: an unchanged value is not validated
+/// again, so a stored path that is missing right now is not reported on every
+/// save. A wrong JSON type reaches the policy as `Err(raw)`.
+fn check_setting<T: Serialize>(
+    key: &str,
+    field: Option<FalliblePayload<T>>,
+    stored: &Map<String, Value>,
+    policy: impl FnOnce(Result<T, Value>) -> Result<Value, IpcError>,
+) -> Option<Result<Value, IpcError>> {
+    let field = field?;
+    if stored.get(key) == Some(&field.as_json()) {
+        return None;
+    }
+    Some(policy(field.into_result()))
+}
+
+/// Collects the validated values and refusals of one settings patch, so each
+/// settings group below can record its outcomes without sharing a closure.
+struct PatchBuilder<'a> {
+    patch: SettingsPatch,
+    stored: &'a Map<String, Value>,
+}
+
+impl PatchBuilder<'_> {
+    fn record(&mut self, key: &str, outcome: Option<Result<Value, IpcError>>) {
+        match outcome {
+            None => {}
+            Some(Ok(value)) => {
+                self.patch.values.insert(key.to_string(), value);
             }
-            Ok(None) => {}
-            Err(error) => patch.rejected.push(RejectedSetting {
-                key: key.clone(),
+            Some(Err(error)) => self.patch.rejected.push(RejectedSetting {
+                key: key.to_string(),
                 message: error.message,
             }),
         }
     }
-    Ok(patch)
-}
 
-fn validate_setting_value(key: &str, raw: &Value) -> Result<Option<Value>, IpcError> {
-    {
-        let validated = match key {
-            "settingsVersion" => match raw.as_f64() {
-                Some(version)
-                    if version.fract() == 0.0
-                        && version >= 1.0
-                        && version <= f64::from(CURRENT_SETTINGS_VERSION) =>
-                {
-                    Value::from(version as u32)
-                }
-                _ => {
-                    return Err(validation_error(format!(
-                        "settingsVersion must be an integer between 1 and {CURRENT_SETTINGS_VERSION}."
-                    )));
-                }
-            },
-            "downloadPresets" => {
-                serde_json::to_value(validate_preset_list(raw)?).unwrap_or(Value::Array(vec![]))
-            }
-            key if SETTINGS_BOOLEAN_KEYS.contains(&key) => match raw {
-                Value::Bool(flag) => Value::Bool(*flag),
-                _ => return Err(validation_error(format!("{key} must be a boolean."))),
-            },
-            "downloadMode" => enum_patch(
-                raw,
-                ALLOWED_DOWNLOAD_PROFILES,
-                "downloadMode must be compatible, best-video, audio, or custom.",
-            )?,
-            "dockTab" => enum_patch(
-                raw,
-                ALLOWED_DOCK_TABS,
-                "dockTab must be queue, activity, or console.",
-            )?,
-            "theme" => enum_patch(
-                raw,
-                ALLOWED_THEMES,
-                "theme must be one of: system, light, dark, purple.",
-            )?,
-            "gpuType" => enum_patch(
-                raw,
-                ALLOWED_GPU_TYPES,
-                "gpuType must be one of: auto, nvidia, amd, intel.",
-            )?,
-            "audioFormat" => enum_patch(
-                raw,
-                ALLOWED_AUDIO_FORMATS,
-                "audioFormat must be one of: mp3, flac, ogg, wav, m4a, opus.",
-            )?,
-            "convertFormat" => enum_patch(
-                raw,
-                ALLOWED_CONVERT_FORMATS,
-                "convertFormat must be one of: mp4, mov, mp3, m4a.",
-            )?,
-            "updateChannel" => enum_patch(
-                raw,
-                ALLOWED_UPDATE_CHANNELS,
-                "updateChannel must be auto, stable, or beta.",
-            )?,
-            "subtitleLangs" => match raw.as_str() {
-                Some(langs) if langs.len() <= 256 && is_subtitle_langs(langs) => {
-                    Value::String(langs.to_string())
-                }
-                _ => {
-                    return Err(validation_error(
-                        "subtitleLangs must be a comma-separated list of language codes (e.g. en,es).",
-                    ));
-                }
-            },
-            "browserChoice" => {
-                let Some(choice) = raw.as_str() else {
-                    return Err(validation_error("browserChoice must be a string."));
-                };
-                let normalized = choice.trim().to_lowercase();
-                if !allowed(ALLOWED_BROWSERS, &normalized) {
-                    return Err(validation_error("browserChoice is not an allowed browser."));
-                }
-                Value::String(normalized)
-            }
-            "ffmpegPath" => {
-                let Some(path) = raw.as_str() else {
-                    return Err(validation_error("ffmpegPath must be a string."));
-                };
-                if path.len() > 1024 {
-                    return Err(validation_error(
-                        "ffmpegPath exceeds maximum length of 1024.",
-                    ));
-                }
-                let trimmed = path.trim();
-                Value::String(
-                    validate_ffmpeg_path_value((!trimmed.is_empty()).then_some(trimmed))?
-                        .unwrap_or_default(),
-                )
-            }
-            "upstreamProxy" => {
-                let Some(proxy) = raw.as_str() else {
-                    return Err(validation_error("upstreamProxy must be a string."));
-                };
-                // Not trimmed: a value with surrounding whitespace is refused.
-                crate::network_security::parse_upstream_proxy(proxy).map_err(validation_error)?;
-                Value::String(proxy.to_string())
-            }
-            "downloadFolder" => {
-                let Some(folder) = raw.as_str() else {
-                    return Err(validation_error("downloadFolder must be a string."));
-                };
-                if folder.len() > 4096 {
-                    return Err(validation_error(
-                        "downloadFolder exceeds maximum length of 4096.",
-                    ));
-                }
-                Value::String(validate_download_path(folder)?)
-            }
-            _ => return Ok(None),
-        };
-        Ok(Some(validated))
+    fn check<T: Serialize>(
+        &mut self,
+        key: &str,
+        field: Option<FalliblePayload<T>>,
+        policy: impl FnOnce(Result<T, Value>) -> Result<Value, IpcError>,
+    ) {
+        let outcome = check_setting(key, field, self.stored, policy);
+        self.record(key, outcome);
     }
 }
 
-pub fn validate_notification(value: &Value) -> Result<NotificationRequest, IpcError> {
-    let object = as_object(value, "Notification payload must be an object.")?;
-    let fields = ["title", "body", "filePath"].map(|key| optional_string(object, key));
-    let [title, body, file_path] = match fields {
-        [Ok(title), Ok(body), Ok(file_path)] => [title, body, file_path],
-        _ => {
+fn validate_settings_version_field(
+    builder: &mut PatchBuilder<'_>,
+    field: Option<FalliblePayload<f64>>,
+) {
+    builder.check("settingsVersion", field, |field| match field {
+        Ok(version)
+            if version.fract() == 0.0
+                && version >= 1.0
+                && version <= f64::from(CURRENT_SETTINGS_VERSION) =>
+        {
+            Ok(Value::from(version as u32))
+        }
+        _ => Err(validation_error(format!(
+            "settingsVersion must be an integer between 1 and {CURRENT_SETTINGS_VERSION}."
+        ))),
+    });
+}
+
+fn validate_download_presets_field(
+    builder: &mut PatchBuilder<'_>,
+    field: Option<FalliblePayload<Vec<DownloadPreset>>>,
+) {
+    builder.check("downloadPresets", field, |field| {
+        let presets = match field {
+            Ok(list) => {
+                validate_preset_list(&serde_json::to_value(list).unwrap_or(Value::Array(vec![])))
+            }
+            Err(raw) => validate_preset_list(&raw),
+        }?;
+        Ok(serde_json::to_value(presets).unwrap_or(Value::Array(vec![])))
+    });
+}
+
+fn validate_flag_settings(builder: &mut PatchBuilder<'_>, input: &mut SettingsPatchInput) {
+    let flags: [(&str, Option<FalliblePayload<bool>>); 22] = [
+        ("showConsoleOutput", input.show_console_output.take()),
+        ("dockCollapsed", input.dock_collapsed.take()),
+        ("askDownloadLocation", input.ask_download_location.take()),
+        ("advancedOptions", input.advanced_options.take()),
+        ("audioOnly", input.audio_only.take()),
+        ("convertEnabled", input.convert_enabled.take()),
+        (
+            "keepOriginalAfterConvert",
+            input.keep_original_after_convert.take(),
+        ),
+        ("firstLaunch", input.first_launch.take()),
+        ("hookBrowser", input.hook_browser.take()),
+        ("animateBackground", input.animate_background.take()),
+        ("flatUi", input.flat_ui.take()),
+        ("notifications", input.notifications.take()),
+        ("showTaskbarProgress", input.show_taskbar_progress.take()),
+        (
+            "denoReminderDismissed",
+            input.deno_reminder_dismissed.take(),
+        ),
+        ("gpuAcceleration", input.gpu_acceleration.take()),
+        ("bestQuality", input.best_quality.take()),
+        ("hideSupportModal", input.hide_support_modal.take()),
+        (
+            "checkUpdatesOnStartup",
+            input.check_updates_on_startup.take(),
+        ),
+        ("writeSubtitles", input.write_subtitles.take()),
+        ("embedThumbnail", input.embed_thumbnail.take()),
+        ("embedMetadata", input.embed_metadata.take()),
+        ("sponsorblockRemove", input.sponsorblock_remove.take()),
+    ];
+    for (key, field) in flags {
+        builder.check(key, field, |field| boolean_setting(field, key));
+    }
+}
+
+fn validate_choice_settings(builder: &mut PatchBuilder<'_>, input: &mut SettingsPatchInput) {
+    let choices: [ChoiceSetting; 7] = [
+        (
+            "downloadMode",
+            input.download_mode.take(),
+            ALLOWED_DOWNLOAD_PROFILES,
+            "downloadMode must be compatible, best-video, audio, or custom.",
+        ),
+        (
+            "dockTab",
+            input.dock_tab.take(),
+            ALLOWED_DOCK_TABS,
+            "dockTab must be queue, activity, or console.",
+        ),
+        (
+            "theme",
+            input.theme.take(),
+            ALLOWED_THEMES,
+            "theme must be one of: system, light, dark, purple.",
+        ),
+        (
+            "gpuType",
+            input.gpu_type.take(),
+            ALLOWED_GPU_TYPES,
+            "gpuType must be one of: auto, nvidia, amd, intel.",
+        ),
+        (
+            "audioFormat",
+            input.audio_format.take(),
+            ALLOWED_AUDIO_FORMATS,
+            "audioFormat must be one of: mp3, flac, ogg, wav, m4a, opus.",
+        ),
+        (
+            "convertFormat",
+            input.convert_format.take(),
+            ALLOWED_CONVERT_FORMATS,
+            "convertFormat must be one of: mp4, mov, mp3, m4a.",
+        ),
+        (
+            "updateChannel",
+            input.update_channel.take(),
+            ALLOWED_UPDATE_CHANNELS,
+            "updateChannel must be auto, stable, or beta.",
+        ),
+    ];
+    for (key, field, list, message) in choices {
+        builder.check(key, field, |field| enum_choice(field, list, message));
+    }
+}
+
+fn validate_subtitle_langs_field(
+    builder: &mut PatchBuilder<'_>,
+    field: Option<FalliblePayload<String>>,
+) {
+    builder.check("subtitleLangs", field, |field| match field {
+        Ok(langs) if langs.len() <= 256 && is_subtitle_langs(&langs) => Ok(Value::String(langs)),
+        _ => Err(validation_error(
+            "subtitleLangs must be a comma-separated list of language codes (e.g. en,es).",
+        )),
+    });
+}
+
+fn validate_browser_choice_field(
+    builder: &mut PatchBuilder<'_>,
+    field: Option<FalliblePayload<String>>,
+) {
+    builder.check("browserChoice", field, |field| {
+        let choice = field.map_err(|_| validation_error("browserChoice must be a string."))?;
+        let normalized = choice.trim().to_lowercase();
+        if !allowed(ALLOWED_BROWSERS, &normalized) {
+            return Err(validation_error("browserChoice is not an allowed browser."));
+        }
+        Ok(Value::String(normalized))
+    });
+}
+
+fn validate_ffmpeg_path_field(
+    builder: &mut PatchBuilder<'_>,
+    field: Option<FalliblePayload<String>>,
+) {
+    builder.check("ffmpegPath", field, |field| {
+        let path = field.map_err(|_| validation_error("ffmpegPath must be a string."))?;
+        if path.len() > 1024 {
             return Err(validation_error(
-                "Notification title, body, and filePath must be strings when provided.",
+                "ffmpegPath exceeds maximum length of 1024.",
             ));
         }
+        let trimmed = path.trim();
+        Ok(Value::String(
+            validate_ffmpeg_path_value((!trimmed.is_empty()).then_some(trimmed))?
+                .unwrap_or_default(),
+        ))
+    });
+}
+
+fn validate_upstream_proxy_field(
+    builder: &mut PatchBuilder<'_>,
+    field: Option<FalliblePayload<String>>,
+) {
+    builder.check("upstreamProxy", field, |field| {
+        let proxy = field.map_err(|_| validation_error("upstreamProxy must be a string."))?;
+        // Not trimmed: a value with surrounding whitespace is refused.
+        crate::network_security::parse_upstream_proxy(&proxy).map_err(validation_error)?;
+        Ok(Value::String(proxy))
+    });
+}
+
+fn validate_download_folder_field(
+    builder: &mut PatchBuilder<'_>,
+    field: Option<FalliblePayload<String>>,
+) {
+    builder.check("downloadFolder", field, |field| {
+        let folder = field.map_err(|_| validation_error("downloadFolder must be a string."))?;
+        if folder.len() > 4096 {
+            return Err(validation_error(
+                "downloadFolder exceeds maximum length of 4096.",
+            ));
+        }
+        Ok(Value::String(validate_download_path(&folder)?))
+    });
+}
+
+/// Validate a partial settings update. Unknown keys are ignored. A known key
+/// with an invalid value is refused on its own, so one bad field never blocks
+/// saving the others (or the close flush). `stored` is the current settings
+/// JSON, used for the unchanged-value check.
+pub fn validate_settings_patch(
+    payload: FalliblePayload<JsonObject<SettingsPatchInput>>,
+    stored: &Map<String, Value>,
+) -> Result<SettingsPatch, IpcError> {
+    let mut input = payload
+        .into_typed(VALIDATION_ERROR, "Settings payload must be an object.")?
+        .0;
+    let mut builder = PatchBuilder {
+        patch: SettingsPatch {
+            values: Map::new(),
+            rejected: Vec::new(),
+        },
+        stored,
     };
-    if title.is_some_and(|value| value.chars().count() > 256)
-        || body.is_some_and(|value| value.chars().count() > 1024)
-        || file_path.is_some_and(|value| value.len() > 4096)
+
+    validate_settings_version_field(&mut builder, input.settings_version.take());
+    validate_download_presets_field(&mut builder, input.download_presets.take());
+    validate_flag_settings(&mut builder, &mut input);
+    validate_choice_settings(&mut builder, &mut input);
+    validate_subtitle_langs_field(&mut builder, input.subtitle_langs.take());
+    validate_browser_choice_field(&mut builder, input.browser_choice.take());
+    validate_ffmpeg_path_field(&mut builder, input.ffmpeg_path.take());
+    validate_upstream_proxy_field(&mut builder, input.upstream_proxy.take());
+    validate_download_folder_field(&mut builder, input.download_folder.take());
+
+    let mut patch = builder.patch;
+    // Matches the key order of the old map-based walk.
+    patch.rejected.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(patch)
+}
+
+/// `show_notification` options. A non-object is refused as a payload; a wrong
+/// type on any of the three fields refuses the group with one message.
+pub fn validate_notification(
+    payload: FalliblePayload<JsonObject<NotificationInput>>,
+) -> Result<NotificationRequest, IpcError> {
+    const FIELD_TYPES: &str =
+        "Notification title, body, and filePath must be strings when provided.";
+    let input = payload
+        .into_typed(VALIDATION_ERROR, "Notification payload must be an object.")?
+        .0;
+    let text = |field: Option<FalliblePayload<String>>| {
+        field
+            .map(|field| field.into_typed(VALIDATION_ERROR, FIELD_TYPES))
+            .transpose()
+    };
+    let title = text(input.title)?;
+    let body = text(input.body)?;
+    let file_path = text(input.file_path)?;
+    if title
+        .as_ref()
+        .is_some_and(|value| value.chars().count() > 256)
+        || body
+            .as_ref()
+            .is_some_and(|value| value.chars().count() > 1024)
+        || file_path.as_ref().is_some_and(|value| value.len() > 4096)
     {
         return Err(validation_error(
             "Notification field exceeds maximum length.",
         ));
     }
     if let Some(path) = file_path.filter(|path| !path.trim().is_empty()) {
-        validate_file_location(&Value::String(path.to_string()))?;
+        validate_file_path(&path)?;
     }
     Ok(NotificationRequest {
         title: title.map(|value| value.trim().to_string()),

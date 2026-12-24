@@ -2,7 +2,7 @@
 //! stream copy vs re-encode during conversion.
 
 use crate::constants::*;
-use crate::types::{DownloadRequestOptions, GpuType, Settings};
+use crate::types::{DownloadRequestOptions, Settings};
 use std::path::Path;
 
 #[derive(Clone, Debug, Default)]
@@ -12,6 +12,9 @@ pub struct SourceCodecs {
     pub subtitles: Vec<String>,
     pub has_attached_pictures: bool,
     pub duration_seconds: Option<f64>,
+    pub video_stream_count: usize,
+    pub audio_stream_count: usize,
+    pub other_stream_count: usize,
 }
 
 fn codec_after(stderr: &str, marker: &str, exclude_attached_pictures: bool) -> Option<String> {
@@ -36,15 +39,19 @@ fn codec_after(stderr: &str, marker: &str, exclude_attached_pictures: bool) -> O
 }
 
 pub fn parse_codecs(stderr: &str) -> SourceCodecs {
+    let streams = stderr
+        .lines()
+        .filter(|line| line.contains("Stream #"))
+        .collect::<Vec<_>>();
     SourceCodecs {
         video: codec_after(stderr, ": Video: ", true),
         has_attached_pictures: stderr
             .lines()
             .any(|line| line.contains("Stream #") && line.contains("(attached pic)")),
         audio: codec_after(stderr, ": Audio: ", false),
-        subtitles: stderr
-            .lines()
-            .filter(|line| line.contains("Stream #"))
+        subtitles: streams
+            .iter()
+            .copied()
             .filter_map(|line| line.split_once(": Subtitle: ").map(|(_, codec)| codec))
             .filter_map(|codec| {
                 let codec = codec
@@ -55,6 +62,22 @@ pub fn parse_codecs(stderr: &str) -> SourceCodecs {
             })
             .collect(),
         duration_seconds: crate::progress::parse_ffmpeg_duration(stderr),
+        video_stream_count: streams
+            .iter()
+            .filter(|line| line.contains(": Video: ") && !line.contains("(attached pic)"))
+            .count(),
+        audio_stream_count: streams
+            .iter()
+            .filter(|line| line.contains(": Audio: "))
+            .count(),
+        other_stream_count: streams
+            .iter()
+            .filter(|line| {
+                !line.contains(": Video: ")
+                    && !line.contains(": Audio: ")
+                    && !line.contains(": Subtitle: ")
+            })
+            .count(),
     }
 }
 
@@ -96,43 +119,13 @@ pub fn target_subtitle_codec(target_format: &str, source: &SourceCodecs) -> Opti
 /// Conversion currently maps primary media and supported captions, not artwork.
 /// Keep a recoverable original whenever any source content would be omitted.
 pub fn must_preserve_original(target: &str, source: &SourceCodecs, probe_complete: bool) -> bool {
+    let audio_only = matches!(target.to_ascii_lowercase().as_str(), "mp3" | "m4a");
     !probe_complete
         || source.has_attached_pictures
+        || source.audio_stream_count > 1
+        || (!audio_only && source.video_stream_count > 1)
+        || source.other_stream_count > 0
         || (!source.subtitles.is_empty() && target_subtitle_codec(target, source).is_none())
-}
-
-fn resolve_gpu_video_encoder(settings: &Settings) -> &'static str {
-    if cfg!(target_os = "macos") && settings.gpu_type == GpuType::Auto {
-        // Every supported Mac has a VideoToolbox H.264 encoder. A failed
-        // attempt still falls back to libx264.
-        return "h264_videotoolbox";
-    }
-    match settings.gpu_type {
-        GpuType::Nvidia => return "h264_nvenc",
-        GpuType::Amd => return "h264_amf",
-        GpuType::Intel => return "h264_qsv",
-        GpuType::Auto => {}
-    }
-    let detected = crate::gpu::detect();
-    if detected.nvidia {
-        "h264_nvenc"
-    } else if detected.amd {
-        "h264_amf"
-    } else if detected.intel {
-        "h264_qsv"
-    } else {
-        "libx264"
-    }
-}
-
-pub fn resolve_video_encoder(settings: &Settings) -> String {
-    if !settings.gpu_acceleration {
-        return "libx264".to_string();
-    }
-    match resolve_gpu_video_encoder(settings) {
-        "libx264" => "libx264".to_string(),
-        encoder => encoder.to_string(),
-    }
 }
 
 /// Validated browser-cookie arguments shared by downloads and read-only
@@ -168,18 +161,28 @@ fn is_runnable_file(path: &Path) -> bool {
     let Ok(metadata) = std::fs::metadata(path) else {
         return false;
     };
-    if !metadata.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
+        metadata.is_file() && metadata.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        metadata.is_file()
     }
+}
+
+/// Adds the exact Deno executable that detection accepted. yt-dlp otherwise
+/// resolves a bare `deno` from PATH, which can pick an older installation that
+/// precedes the supported one. Flatpak cannot run a host Deno, so its bundled
+/// Node entry remains the only runtime added there.
+fn deno_runtime_args_for(flatpak: bool) -> Vec<String> {
+    if flatpak {
+        return Vec::new();
+    }
+    crate::deno::runtime_path_for_command()
+        .map(|path| vec!["--js-runtimes".into(), format!("deno:{}", path.display())])
+        .unwrap_or_default()
 }
 
 /// Runtime flags shared by every yt-dlp operation. Configuration files and
@@ -207,10 +210,12 @@ pub fn build_ytdlp_runtime_args() -> Vec<String> {
         "--downloader".into(),
         "dash:native".into(),
     ];
+    let flatpak = crate::platform::flatpak();
     args.extend(js_runtime_args_for(
-        crate::platform::flatpak(),
+        flatpak,
         Path::new(FLATPAK_JS_RUNTIME_PATH),
     ));
+    args.extend(deno_runtime_args_for(flatpak));
     #[cfg(feature = "e2e")]
     {
         if ytdlp_e2e_ca_path().is_some() {
@@ -241,8 +246,23 @@ const OUTPUT_TEMPLATE: &str = "%(title).150B [%(id)s].%(ext)s";
 
 const SAFE_FORMAT_PROTOCOLS: &str = "^(https?|m3u8|m3u8_native|http_dash_segments)$";
 
+pub(crate) fn is_safe_format_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol,
+        "http" | "https" | "m3u8" | "m3u8_native" | "http_dash_segments"
+    )
+}
+
 fn protocol_guarded_format(format: &str) -> String {
     format!("{format}[protocol~='{SAFE_FORMAT_PROTOCOLS}']")
+}
+
+fn protocol_guarded_video_only_format(format: &str) -> String {
+    format!("{format}[acodec=?none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
+}
+
+fn protocol_guarded_muxed_format(format: &str) -> String {
+    format!("{format}[vcodec!=none][acodec!=none][protocol~='{SAFE_FORMAT_PROTOCOLS}']")
 }
 
 fn default_video_format(best_quality: bool) -> String {
@@ -251,8 +271,10 @@ fn default_video_format(best_quality: bool) -> String {
             "bestvideo[protocol~='{SAFE_FORMAT_PROTOCOLS}']+bestaudio[protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[protocol~='{SAFE_FORMAT_PROTOCOLS}']"
         )
     } else {
+        // Keep the existing combined MP4/WebM/general order, then merge a
+        // separate supported pair for sources without a combined rendition.
         format!(
-            "best[ext=mp4][protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[ext=webm][protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[protocol~='{SAFE_FORMAT_PROTOCOLS}']"
+            "best[ext=mp4][protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[ext=webm][protocol~='{SAFE_FORMAT_PROTOCOLS}']/best[protocol~='{SAFE_FORMAT_PROTOCOLS}']/bestvideo[protocol~='{SAFE_FORMAT_PROTOCOLS}']+bestaudio[protocol~='{SAFE_FORMAT_PROTOCOLS}']"
         )
     }
 }
@@ -457,9 +479,11 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
             "--progress-delta",
             "1",
             "--progress-template",
-            "download:%(progress)j",
+            // Without `|null` a missing `info.playlist_index` prints a bare `NA`,
+            // which is not JSON; `null` keeps the line parseable outside a playlist.
+            r#"download:{"progress": %(progress)j, "playlist_index": %(info.playlist_index|null)j}"#,
             "--progress-template",
-            "postprocess:%(progress)j",
+            r#"postprocess:{"progress": %(progress)j, "playlist_index": %(info.playlist_index|null)j}"#,
             "-f",
             "",
             "--",
@@ -474,7 +498,9 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
     let mut status = Vec::new();
 
     if let Some(path) = path_output_file {
-        let path = path.to_string_lossy().into_owned();
+        // yt-dlp treats this file argument as an output template, so a literal
+        // `%` (for example in a folder named `100%`) must be escaped.
+        let path = path.to_string_lossy().replace('%', "%%");
         insert_before_url(
             &mut args,
             &["--print-to-file", "after_move:filepath", &path],
@@ -495,12 +521,22 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         .filter(|id| is_format_id(id));
     match (video, audio) {
         (Some(video), Some(audio)) => {
+            // A beta.3 preset or queued request can pair a muxed (audio+video)
+            // format with a separate audio ID. The video-only guard makes that
+            // pair unavailable, so the last alternative accepts only a video
+            // format known to carry both streams and uses it on its own. A
+            // video-only ID never falls back to a silent audio-less download,
+            // and every branch keeps the transport guard.
             args[format_index + 1] = format!(
-                "{}+{}",
-                protocol_guarded_format(video),
-                protocol_guarded_format(audio)
+                "{}+{}/{}",
+                protocol_guarded_video_only_format(video),
+                protocol_guarded_format(audio),
+                protocol_guarded_muxed_format(video)
             );
             status.push(format!("📹 Using formats: video={video}, audio={audio}"));
+            status.push(format!(
+                "📹 If video format {video} already includes audio, it is used on its own."
+            ));
         }
         (Some(video), None) => {
             args[format_index + 1] = protocol_guarded_format(video);
@@ -513,16 +549,19 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         (None, None) => {}
     }
 
-    if audio_only && video.is_none() && audio.is_none() {
-        // Some direct media URLs expose a single combined format instead of
-        // a separate `bestaudio` entry. Prefer the audio-only stream when it
+    if audio_only && video.is_none() {
+        // An explicit audio format ID already set the selector above. Otherwise
+        // some direct media URLs expose a single combined format instead of a
+        // separate `bestaudio` entry: prefer the audio-only stream when it
         // exists, then fall back to the guarded combined stream so FFmpeg can
-        // extract audio from either shape.
-        args[format_index + 1] = format!(
-            "{}/{}",
-            protocol_guarded_format("bestaudio"),
-            protocol_guarded_format("best")
-        );
+        // extract audio from either shape. Extraction runs in both cases.
+        if audio.is_none() {
+            args[format_index + 1] = format!(
+                "{}/{}",
+                protocol_guarded_format("bestaudio"),
+                protocol_guarded_format("best")
+            );
+        }
         let requested = options
             .audio_output_format
             .as_deref()

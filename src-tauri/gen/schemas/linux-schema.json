@@ -369,6 +369,12 @@
           "markdownDescription": "Enables the cancel_queue command without any pre-configured scope."
         },
         {
+          "description": "Enables the cancel_update_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-cancel-update-download",
+          "markdownDescription": "Enables the cancel_update_download command without any pre-configured scope."
+        },
+        {
           "description": "Enables the cancel_video_info command without any pre-configured scope.",
           "type": "string",
           "const": "allow-cancel-video-info",
@@ -379,6 +385,12 @@
           "type": "string",
           "const": "allow-check-deno-installed",
           "markdownDescription": "Enables the check_deno_installed command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the check_for_updates command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-check-for-updates",
+          "markdownDescription": "Enables the check_for_updates command without any pre-configured scope."
         },
         {
           "description": "Enables the clear_download_activity command without any pre-configured scope.",
@@ -405,10 +417,58 @@
           "markdownDescription": "Enables the detect_gpu command without any pre-configured scope."
         },
         {
+          "description": "Enables the download_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-download-update",
+          "markdownDescription": "Enables the download_update command without any pre-configured scope."
+        },
+        {
           "description": "Enables the download_video command without any pre-configured scope.",
           "type": "string",
           "const": "allow-download-video",
           "markdownDescription": "Enables the download_video command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_cancel_close_request command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-cancel-close-request",
+          "markdownDescription": "Enables the e2e_cancel_close_request command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_configure_updater command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-configure-updater",
+          "markdownDescription": "Enables the e2e_configure_updater command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_emit_stale_download_events command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-emit-stale-download-events",
+          "markdownDescription": "Enables the e2e_emit_stale_download_events command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_native_notices command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-native-notices",
+          "markdownDescription": "Enables the e2e_native_notices command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_network_pipelining_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-network-pipelining-probe",
+          "markdownDescription": "Enables the e2e_network_pipelining_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_updater_install_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-updater-install-probe",
+          "markdownDescription": "Enables the e2e_updater_install_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_updater_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-updater-probe",
+          "markdownDescription": "Enables the e2e_updater_probe command without any pre-configured scope."
         },
         {
           "description": "Enables the export_settings command without any pre-configured scope.",
@@ -417,28 +477,22 @@
           "markdownDescription": "Enables the export_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the extract_queue_urls command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-extract-queue-urls",
+          "markdownDescription": "Enables the extract_queue_urls command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_app_platform command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-app-platform",
           "markdownDescription": "Enables the get_app_platform command without any pre-configured scope."
         },
         {
-          "description": "Enables the get_beta_updater_target command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-get-beta-updater-target",
-          "markdownDescription": "Enables the get_beta_updater_target command without any pre-configured scope."
-        },
-        {
           "description": "Enables the get_default_settings command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-default-settings",
           "markdownDescription": "Enables the get_default_settings command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the get_distribution_channel command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-get-distribution-channel",
-          "markdownDescription": "Enables the get_distribution_channel command without any pre-configured scope."
         },
         {
           "description": "Enables the get_download_activity command without any pre-configured scope.",
@@ -487,6 +541,12 @@
           "type": "string",
           "const": "allow-install-deno",
           "markdownDescription": "Enables the install_deno command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the install_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-install-update",
+          "markdownDescription": "Enables the install_update command without any pre-configured scope."
         },
         {
           "description": "Enables the is_flatpak command without any pre-configured scope.",
@@ -555,6 +615,18 @@
           "markdownDescription": "Enables the reset_stats command without any pre-configured scope."
         },
         {
+          "description": "Enables the resolve_download_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-resolve-download-options",
+          "markdownDescription": "Enables the resolve_download_options command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the resolve_preset_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-resolve-preset-options",
+          "markdownDescription": "Enables the resolve_preset_options command without any pre-configured scope."
+        },
+        {
           "description": "Enables the restart_app command without any pre-configured scope.",
           "type": "string",
           "const": "allow-restart-app",
@@ -577,6 +649,12 @@
           "type": "string",
           "const": "allow-select-download-location",
           "markdownDescription": "Enables the select_download_location command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the set_update_channel command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-set-update-channel",
+          "markdownDescription": "Enables the set_update_channel command without any pre-configured scope."
         },
         {
           "description": "Enables the show_notification command without any pre-configured scope.",
@@ -615,6 +693,12 @@
           "markdownDescription": "Denies the cancel_queue command without any pre-configured scope."
         },
         {
+          "description": "Denies the cancel_update_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-cancel-update-download",
+          "markdownDescription": "Denies the cancel_update_download command without any pre-configured scope."
+        },
+        {
           "description": "Denies the cancel_video_info command without any pre-configured scope.",
           "type": "string",
           "const": "deny-cancel-video-info",
@@ -625,6 +709,12 @@
           "type": "string",
           "const": "deny-check-deno-installed",
           "markdownDescription": "Denies the check_deno_installed command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the check_for_updates command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-check-for-updates",
+          "markdownDescription": "Denies the check_for_updates command without any pre-configured scope."
         },
         {
           "description": "Denies the clear_download_activity command without any pre-configured scope.",
@@ -651,10 +741,58 @@
           "markdownDescription": "Denies the detect_gpu command without any pre-configured scope."
         },
         {
+          "description": "Denies the download_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-download-update",
+          "markdownDescription": "Denies the download_update command without any pre-configured scope."
+        },
+        {
           "description": "Denies the download_video command without any pre-configured scope.",
           "type": "string",
           "const": "deny-download-video",
           "markdownDescription": "Denies the download_video command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_cancel_close_request command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-cancel-close-request",
+          "markdownDescription": "Denies the e2e_cancel_close_request command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_configure_updater command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-configure-updater",
+          "markdownDescription": "Denies the e2e_configure_updater command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_emit_stale_download_events command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-emit-stale-download-events",
+          "markdownDescription": "Denies the e2e_emit_stale_download_events command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_native_notices command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-native-notices",
+          "markdownDescription": "Denies the e2e_native_notices command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_network_pipelining_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-network-pipelining-probe",
+          "markdownDescription": "Denies the e2e_network_pipelining_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_updater_install_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-updater-install-probe",
+          "markdownDescription": "Denies the e2e_updater_install_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_updater_probe command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-updater-probe",
+          "markdownDescription": "Denies the e2e_updater_probe command without any pre-configured scope."
         },
         {
           "description": "Denies the export_settings command without any pre-configured scope.",
@@ -663,28 +801,22 @@
           "markdownDescription": "Denies the export_settings command without any pre-configured scope."
         },
         {
+          "description": "Denies the extract_queue_urls command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-extract-queue-urls",
+          "markdownDescription": "Denies the extract_queue_urls command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_app_platform command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-app-platform",
           "markdownDescription": "Denies the get_app_platform command without any pre-configured scope."
         },
         {
-          "description": "Denies the get_beta_updater_target command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-get-beta-updater-target",
-          "markdownDescription": "Denies the get_beta_updater_target command without any pre-configured scope."
-        },
-        {
           "description": "Denies the get_default_settings command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-default-settings",
           "markdownDescription": "Denies the get_default_settings command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the get_distribution_channel command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-get-distribution-channel",
-          "markdownDescription": "Denies the get_distribution_channel command without any pre-configured scope."
         },
         {
           "description": "Denies the get_download_activity command without any pre-configured scope.",
@@ -733,6 +865,12 @@
           "type": "string",
           "const": "deny-install-deno",
           "markdownDescription": "Denies the install_deno command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the install_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-install-update",
+          "markdownDescription": "Denies the install_update command without any pre-configured scope."
         },
         {
           "description": "Denies the is_flatpak command without any pre-configured scope.",
@@ -801,6 +939,18 @@
           "markdownDescription": "Denies the reset_stats command without any pre-configured scope."
         },
         {
+          "description": "Denies the resolve_download_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-resolve-download-options",
+          "markdownDescription": "Denies the resolve_download_options command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the resolve_preset_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-resolve-preset-options",
+          "markdownDescription": "Denies the resolve_preset_options command without any pre-configured scope."
+        },
+        {
           "description": "Denies the restart_app command without any pre-configured scope.",
           "type": "string",
           "const": "deny-restart-app",
@@ -823,6 +973,12 @@
           "type": "string",
           "const": "deny-select-download-location",
           "markdownDescription": "Denies the select_download_location command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the set_update_channel command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-set-update-channel",
+          "markdownDescription": "Denies the set_update_channel command without any pre-configured scope."
         },
         {
           "description": "Denies the show_notification command without any pre-configured scope.",
@@ -871,6 +1027,12 @@
           "type": "string",
           "const": "core:app:allow-default-window-icon",
           "markdownDescription": "Enables the default_window_icon command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the exit command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:allow-exit",
+          "markdownDescription": "Enables the exit command without any pre-configured scope."
         },
         {
           "description": "Enables the fetch_data_store_identifiers command without any pre-configured scope.",
@@ -961,6 +1123,12 @@
           "type": "string",
           "const": "core:app:deny-default-window-icon",
           "markdownDescription": "Denies the default_window_icon command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the exit command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:app:deny-exit",
+          "markdownDescription": "Denies the exit command without any pre-configured scope."
         },
         {
           "description": "Denies the fetch_data_store_identifiers command without any pre-configured scope.",
@@ -2223,6 +2391,12 @@
           "markdownDescription": "Enables the set_fullscreen command without any pre-configured scope."
         },
         {
+          "description": "Enables the set_fullscreen_on_monitor command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:window:allow-set-fullscreen-on-monitor",
+          "markdownDescription": "Enables the set_fullscreen_on_monitor command without any pre-configured scope."
+        },
+        {
           "description": "Enables the set_icon command without any pre-configured scope.",
           "type": "string",
           "const": "core:window:allow-set-icon",
@@ -2691,6 +2865,12 @@
           "markdownDescription": "Denies the set_fullscreen command without any pre-configured scope."
         },
         {
+          "description": "Denies the set_fullscreen_on_monitor command without any pre-configured scope.",
+          "type": "string",
+          "const": "core:window:deny-set-fullscreen-on-monitor",
+          "markdownDescription": "Denies the set_fullscreen_on_monitor command without any pre-configured scope."
+        },
+        {
           "description": "Denies the set_icon command without any pre-configured scope.",
           "type": "string",
           "const": "core:window:deny-set-icon",
@@ -2919,10 +3099,10 @@
           "markdownDescription": "Denies the save command without any pre-configured scope."
         },
         {
-          "description": "This permission set configures which\nnotification features are by default exposed.\n\n#### Granted Permissions\n\nIt allows all notification related features.\n\n\n#### This default permission set includes:\n\n- `allow-is-permission-granted`\n- `allow-request-permission`\n- `allow-notify`\n- `allow-register-action-types`\n- `allow-register-listener`\n- `allow-cancel`\n- `allow-get-pending`\n- `allow-remove-active`\n- `allow-get-active`\n- `allow-check-permissions`\n- `allow-show`\n- `allow-batch`\n- `allow-list-channels`\n- `allow-delete-channel`\n- `allow-create-channel`\n- `allow-permission-state`",
+          "description": "This permission set configures which\nnotification features are by default exposed.\n\n#### Granted Permissions\n\nIt allows all notification related features.\n\n\n#### This default permission set includes:\n\n- `allow-is-permission-granted`\n- `allow-request-permission`\n- `allow-notify`\n- `allow-register-action-types`\n- `allow-register-listener`\n- `allow-remove-listener`\n- `allow-cancel`\n- `allow-get-pending`\n- `allow-remove-active`\n- `allow-get-active`\n- `allow-check-permissions`\n- `allow-show`\n- `allow-batch`\n- `allow-list-channels`\n- `allow-delete-channel`\n- `allow-create-channel`\n- `allow-permission-state`",
           "type": "string",
           "const": "notification:default",
-          "markdownDescription": "This permission set configures which\nnotification features are by default exposed.\n\n#### Granted Permissions\n\nIt allows all notification related features.\n\n\n#### This default permission set includes:\n\n- `allow-is-permission-granted`\n- `allow-request-permission`\n- `allow-notify`\n- `allow-register-action-types`\n- `allow-register-listener`\n- `allow-cancel`\n- `allow-get-pending`\n- `allow-remove-active`\n- `allow-get-active`\n- `allow-check-permissions`\n- `allow-show`\n- `allow-batch`\n- `allow-list-channels`\n- `allow-delete-channel`\n- `allow-create-channel`\n- `allow-permission-state`"
+          "markdownDescription": "This permission set configures which\nnotification features are by default exposed.\n\n#### Granted Permissions\n\nIt allows all notification related features.\n\n\n#### This default permission set includes:\n\n- `allow-is-permission-granted`\n- `allow-request-permission`\n- `allow-notify`\n- `allow-register-action-types`\n- `allow-register-listener`\n- `allow-remove-listener`\n- `allow-cancel`\n- `allow-get-pending`\n- `allow-remove-active`\n- `allow-get-active`\n- `allow-check-permissions`\n- `allow-show`\n- `allow-batch`\n- `allow-list-channels`\n- `allow-delete-channel`\n- `allow-create-channel`\n- `allow-permission-state`"
         },
         {
           "description": "Enables the batch command without any pre-configured scope.",
@@ -3007,6 +3187,12 @@
           "type": "string",
           "const": "notification:allow-remove-active",
           "markdownDescription": "Enables the remove_active command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "notification:allow-remove-listener",
+          "markdownDescription": "Enables the remove_listener command without any pre-configured scope."
         },
         {
           "description": "Enables the request_permission command without any pre-configured scope.",
@@ -3103,6 +3289,12 @@
           "type": "string",
           "const": "notification:deny-remove-active",
           "markdownDescription": "Denies the remove_active command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the remove_listener command without any pre-configured scope.",
+          "type": "string",
+          "const": "notification:deny-remove-listener",
+          "markdownDescription": "Denies the remove_listener command without any pre-configured scope."
         },
         {
           "description": "Denies the request_permission command without any pre-configured scope.",

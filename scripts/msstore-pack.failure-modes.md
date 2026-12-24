@@ -141,3 +141,24 @@ confirmations for a Windows machine with the SDK.
     Rust code changed for this. The flight must confirm it before public release.
 49. The Store build reports the Store channel (in-app updater hidden). The pack
     step does not check the channel; the build step sets it.
+
+## Audit D4: WebView2 startup recovery
+
+50. The Evergreen Runtime registry keys are absent or have an empty/zero
+    version. The native preflight must show a recovery prompt before creating
+    any webview and offer Microsoft's runtime download page.
+51. The runtime exists for either the per-machine or per-user key. Startup must
+    continue to ROSI without showing the recovery prompt.
+52. The NSIS installation path and Store path must both have actionable
+    startup recovery when WebView2 is missing; a failed registry query must
+    not be mistaken for an installed runtime.
+
+## Audit D7: Store build identity
+
+53. A clean or warm Cargo build emits the Store executable. Its compiler
+    artifact record must bind that exact executable SHA-256, target, and
+    `msstore` channel.
+54. A stale executable, stale/missing record, mismatched target/channel/hash,
+    or compiler output without the ROSI executable blocks packing.
+55. A build using a supported custom `CARGO_TARGET_DIR` records and packs the
+    output from that directory, not the default target tree.

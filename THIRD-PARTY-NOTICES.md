@@ -1,37 +1,46 @@
-1. **yt‑dl‑p** <br>
-   License: [Unlicense] <br>
+1. **yt‑dlp** <br>
+   License: [Unlicense] for yt-dlp itself; the bundled standalone binary as a
+   whole is GPL‑3.0‑or‑later (stated by the yt-dlp project) <br>
    Link: https://github.com/yt-dlp/yt-dlp/blob/master/LICENSE <br>
+   Source: https://github.com/yt-dlp/yt-dlp <br>
+   ROSI bundles the official, unmodified yt-dlp standalone binary. It is run as
+   an external process and is not linked into ROSI. The exact list of
+   components inside that binary, with their licenses, is in
+   `yt-dlp/THIRD_PARTY_LICENSES.txt` in the app and in `assets/` in this
+   repository. The entries below are the main ones. <br>
 
-2. **mutagen** <br>
-   License: GPL v2 <br>
-   Link: https://github.com/quodlibet/mutagen/blob/master/COPYING <br>
+2. **mutagen** (inside the yt-dlp binary) <br>
+   License: GPL‑2.0‑or‑later <br>
+   Link: https://github.com/quodlibet/mutagen/blob/main/COPYING <br>
 
-3. **AtomicParsley** <br>
-   License: GPL v2 or later <br>
-   Link: https://github.com/wez/atomicparsley/blob/master/COPYING <br>
+3. **GNU Readline** (inside the Linux yt-dlp binary only) <br>
+   License: GPL‑3.0‑or‑later <br>
+   Link: https://git.savannah.gnu.org/cgit/readline.git <br>
 
-4. **pycryptodome** <br>
+4. **pycryptodome** (inside the yt-dlp binary) <br>
    License: Public domain + BSD‑2‑Clause <br>
    Link: https://github.com/Legrandin/pycryptodome/blob/master/LICENSE.rst <br>
 
-5. **phantomjs** <br>
-   License: BSD‑3‑Clause <br>
-   Link: https://github.com/ariya/phantomjs/blob/master/LICENSE.BSD <br>
+5. **OpenSSL, requests, cryptography** (inside the yt-dlp binary) <br>
+   License: Apache‑2.0 <br>
+   Link: https://www.apache.org/licenses/LICENSE-2.0 <br>
 
-6. **websockets** <br>
+6. **websockets** (inside the yt-dlp binary) <br>
    License: BSD‑3‑Clause <br>
-   Link: https://github.com/aaugustin/websockets/blob/main/LICENSE <br>
+   Link: https://github.com/python-websockets/websockets/blob/main/LICENSE <br>
 
 7. **FFmpeg** <br>
    License: GPL‑2.0‑or‑later <br>
    Link: https://www.gnu.org/licenses/old-licenses/gpl-2.0.html <br>
-   Source: https://github.com/BurntToasters/ffmpeg-static-builds <br>
-   ROSI bundles static GPL builds of FFmpeg 9.0.2 for Windows, Linux, and macOS.
+   FFmpeg source: https://github.com/BurntToasters/ffmpeg-static-builds/releases/tag/ffmpeg-v9.0.2 <br>
+   Build scripts, configuration, and dependency pins: https://github.com/BurntToasters/ffmpeg_osx-builder <br>
+   ROSI bundles GPL builds of FFmpeg 9.0.2 (ffmpeg and ffprobe) for Windows,
+   Linux, and macOS, with their third-party libraries linked in statically.
    FFmpeg is invoked as an external process and is not linked into ROSI. The
-   complete corresponding source code, build scripts, and configuration are
-   available at https://github.com/BurntToasters/ffmpeg-static-builds/releases/tag/ffmpeg-v9.0.2.
-   A written source offer is included with the distributed binaries at
-   `ffmpeg/SOURCE_OFFER.txt`. <br>
+   exact commits, the linked libraries, and their licenses are listed in
+   `ffmpeg/SOURCE_OFFER.txt` and `ffmpeg/NOTICE.txt`, which ship with the app
+   (`resources/ffmpeg/` in this repository). `SOURCE_OFFER.txt` is also a
+   written offer for the complete corresponding source. <br>
 
 8. **Node.js** <br>
    License: MIT for Node.js itself, plus the licenses of its bundled
@@ -1059,6 +1068,45 @@ Windows, WKWebView on macOS, WebKitGTK on Linux); no browser engine is bundled.
 The complete, version-specific license notices for every Rust crate compiled
 into ROSI (including Tauri and its plugins) are generated at build time and shown
 in the app under **Licenses > Rust Crate Dependencies**.
+
+## zstd (libzstd)
+
+License: BSD-3-Clause
+Link: https://github.com/facebook/zstd
+
+The macOS updater statically compiles the libzstd reference implementation
+via the `zstd-sys` crate for per-architecture archive extraction.
+
+BSD License
+
+For Zstandard software
+
+Copyright (c) Meta Platforms, Inc. and affiliates. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+ * Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+ * Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+ * Neither the name Facebook, nor Meta, nor the names of its contributors may
+   be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 

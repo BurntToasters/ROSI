@@ -1,12 +1,16 @@
 // First-run setup wizard.
+import { icon } from '../modules/icons';
+import { RosiSettings, isValidSubtitleLangs, logError } from './core';
 import {
-  RosiSettings,
-  iconsModule,
-  isValidSubtitleLangs,
-  logError,
-  renderFolderSummary,
-} from './core';
-import { DENO_INSTALL_DOCS, isLinuxPlatform } from './deno';
+  DENO_INSTALL_DOCS,
+  isLinuxPlatform,
+  reportDenoInstallFailure,
+  reportDenoInstallResult,
+} from './deno';
+import { UI_MESSAGES } from './messages';
+import type { InstallResult } from '../generated/ipc-types';
+import { newerVersionOwnsSettings, restoreSettingsWithoutRevision } from './settings-store';
+import { openExternalLink } from './ui-helpers';
 import {
   focusFirstElement,
   focusTopOverlayOr,
@@ -17,6 +21,7 @@ import {
   syncModalAccessibility,
 } from './overlays';
 import { applyFlatUi, updateBackgroundAnimation } from './theme';
+import { api } from '../api';
 
 /** Settings the setup wizard asks about; Skip resets exactly these. */
 export const WIZARD_SETTING_KEYS = [
@@ -39,55 +44,26 @@ export const WIZARD_SETTING_KEYS = [
 
 export interface WizardOutcome {
   skipped: boolean;
-  /** The user already saw the Deno step, so no follow-up prompt is needed. */
+  /** A Deno result was shown on its step, or an install still owns feedback. */
   denoReviewed: boolean;
 }
 
-export function launchSetupWizard(
+/** A wizard step reads its own controls into the settings when the wizard finishes. */
+interface WizardStep {
+  gather(): void;
+}
+
+const wizardCheckbox = (id: string) => document.getElementById(id) as HTMLInputElement | null;
+
+const findStepIndex = (steps: NodeListOf<HTMLElement>, name: string) =>
+  Array.from(steps).findIndex((step) => step.dataset.wizardStep === name);
+
+/** Theme step: live preview, like the look and feel cards. */
+function setupThemeStep(
+  overlayEl: HTMLElement,
   settings: RosiSettings,
-  applyThemeFn: (preference: string) => void,
-  persistSettingsFn: (silent?: boolean, immediate?: boolean) => Promise<boolean>,
-  onComplete: (outcome: WizardOutcome) => void,
-  isFlatpak = false
-) {
-  let currentStep = 0;
-
-  const overlay = document.getElementById('setup-wizard');
-  const progressBar = document.getElementById('wizard-progress-bar') as HTMLElement | null;
-  const backBtn = document.getElementById('wizard-back') as HTMLButtonElement | null;
-  const nextBtn = document.getElementById('wizard-next');
-  const dotsContainer = document.getElementById('wizard-dots');
-  const steps = overlay
-    ? overlay.querySelectorAll<HTMLElement>('.wizard-step')
-    : ([] as unknown as NodeListOf<HTMLElement>);
-
-  if (!overlay || !progressBar || !backBtn || !nextBtn || !dotsContainer || steps.length === 0) {
-    settings.firstLaunch = false;
-    void persistSettingsFn(false, true).then((saved) => {
-      if (saved) onComplete({ skipped: true, denoReviewed: false });
-    });
-    return;
-  }
-  const TOTAL_STEPS = steps.length;
-
-  const overlayEl = overlay;
-  const progressBarEl = progressBar;
-  const wizardProgress = overlayEl.querySelector<HTMLElement>('.wizard-progress');
-  wizardProgress?.setAttribute('aria-valuemax', String(TOTAL_STEPS));
-  const skipBtn = document.getElementById('wizard-skip') as HTMLButtonElement | null;
-  const stepAnnounce = document.getElementById('wizard-step-announce');
-  const backBtnEl = backBtn;
-  const nextBtnEl = nextBtn;
-  const dotsContainerEl = dotsContainer;
-
-  // Build dots
-  dotsContainerEl.innerHTML = '';
-  for (let i = 0; i < TOTAL_STEPS; i++) {
-    const dot = document.createElement('span');
-    dot.className = 'wizard-dot' + (i === 0 ? ' active' : '');
-    dotsContainerEl.appendChild(dot);
-  }
-
+  applyThemeFn: (preference: string) => void
+): WizardStep {
   // Live theme preview
   const themeRadios = overlayEl.querySelectorAll<HTMLInputElement>('input[name="wizard-theme"]');
   themeRadios.forEach((radio) => {
@@ -96,9 +72,31 @@ export function launchSetupWizard(
     });
   });
 
-  // Destination step: the folder is optional when asking every time.
+  // Set initial selected theme radio to match current settings
+  const initialTheme = settings.theme || 'system';
+  const matchingRadio = overlayEl.querySelector<HTMLInputElement>(
+    `input[name="wizard-theme"][value="${initialTheme}"]`
+  );
+  if (matchingRadio) matchingRadio.checked = true;
+
+  return {
+    gather() {
+      const selectedTheme = overlayEl.querySelector<HTMLInputElement>(
+        'input[name="wizard-theme"]:checked'
+      );
+      if (selectedTheme) {
+        settings.theme = selectedTheme.value as RosiSettings['theme'];
+        applyThemeFn(settings.theme);
+      }
+    },
+  };
+}
+
+/** Destination step: the folder is optional when asking every time. Also owns the default profile. */
+function setupDestinationStep(overlayEl: HTMLElement, settings: RosiSettings): WizardStep {
   let wizardChosenFolder = settings.downloadFolder?.trim() || '';
   const wizardFolderSummary = document.getElementById('wizard-folder-summary');
+  const wizardFolderError = document.getElementById('wizard-folder-error');
   const wizardChooseFolderBtn = document.getElementById(
     'wizard-choose-folder'
   ) as HTMLButtonElement | null;
@@ -110,26 +108,52 @@ export function launchSetupWizard(
     if (!wizardFolderSummary) return;
     if (wizardAskLocation?.checked) {
       wizardFolderSummary.textContent = 'ROSI will ask before every download';
+      wizardFolderSummary.title = '';
       return;
     }
-    wizardFolderSummary.textContent = wizardChosenFolder || 'Choose a folder or ask each time';
+    wizardFolderSummary.textContent =
+      wizardChosenFolder || 'Choose a folder or ask before each download';
+    wizardFolderSummary.title = wizardChosenFolder;
+  };
+  const clearFolderError = () => {
+    if (wizardFolderError) {
+      wizardFolderError.textContent = '';
+      wizardFolderError.hidden = true;
+    }
+  };
+  const showFolderError = (message: string) => {
+    if (wizardFolderError) {
+      wizardFolderError.textContent = message;
+      wizardFolderError.hidden = false;
+    }
   };
   if (wizardAskLocation) {
     wizardAskLocation.checked = !!settings.askDownloadLocation;
-    wizardAskLocation.addEventListener('change', syncWizardFolderSummary);
+    wizardAskLocation.addEventListener('change', () => {
+      clearFolderError();
+      syncWizardFolderSummary();
+    });
   }
   if (wizardChooseFolderBtn) {
     wizardChooseFolderBtn.addEventListener('click', async () => {
       wizardChooseFolderBtn.disabled = true;
+      wizardChooseFolderBtn.setAttribute('aria-busy', 'true');
+      clearFolderError();
       try {
-        const chosen = await window.api.selectDownloadLocation();
+        const chosen = await api.selectDownloadLocation();
         if (chosen) {
           wizardChosenFolder = chosen;
           if (wizardAskLocation) wizardAskLocation.checked = false;
           syncWizardFolderSummary();
+        } else if (!wizardAskLocation?.checked) {
+          showFolderError(UI_MESSAGES.wizard.folderCancelled);
         }
+      } catch (error) {
+        logError('Wizard folder selection failed', error);
+        showFolderError(UI_MESSAGES.wizard.folderFailed);
       } finally {
         wizardChooseFolderBtn.disabled = false;
+        wizardChooseFolderBtn.removeAttribute('aria-busy');
       }
     });
   }
@@ -143,9 +167,30 @@ export function launchSetupWizard(
   if (initialProfileRadio) initialProfileRadio.checked = true;
   syncWizardFolderSummary();
 
-  const wizardCheckbox = (id: string) => document.getElementById(id) as HTMLInputElement | null;
+  return {
+    gather() {
+      // Destination
+      const askLocation = document.getElementById('wizard-ask-location') as HTMLInputElement | null;
+      if (askLocation) settings.askDownloadLocation = askLocation.checked;
+      if (wizardChosenFolder) settings.downloadFolder = wizardChosenFolder;
 
-  // Look and feel: preview live, like the theme cards.
+      // Default profile
+      const selectedProfile = overlayEl.querySelector<HTMLInputElement>(
+        'input[name="wizard-profile"]:checked'
+      );
+      const profile = selectedProfile?.value;
+      const mode = profile === 'best-video' || profile === 'audio' ? profile : 'compatible';
+      settings.downloadMode = mode;
+      settings.bestQuality = mode === 'best-video';
+      settings.audioOnly = mode === 'audio';
+      settings.advancedOptions = false;
+      if (mode === 'audio') settings.convertEnabled = false;
+    },
+  };
+}
+
+/** Look and feel step: preview live, like the theme cards. */
+function setupLookAndFeelStep(settings: RosiSettings): WizardStep {
   const flatUiInput = wizardCheckbox('wizard-flat-ui');
   const animateBgInput = wizardCheckbox('wizard-animate-bg');
   if (flatUiInput) {
@@ -159,7 +204,36 @@ export function launchSetupWizard(
     );
   }
 
-  // Download extras.
+  return {
+    gather() {
+      if (flatUiInput) settings.flatUi = flatUiInput.checked;
+      if (animateBgInput) settings.animateBackground = animateBgInput.checked;
+    },
+  };
+}
+
+/** Preferences step: start from the saved values, and read them back when the wizard finishes. */
+function setupPreferencesStep(settings: RosiSettings): WizardStep {
+  const notifications = wizardCheckbox('wizard-notifications');
+  const autoUpdates = wizardCheckbox('wizard-auto-updates');
+  if (notifications) notifications.checked = settings.notifications ?? true;
+  if (autoUpdates) {
+    autoUpdates.checked = settings.checkUpdatesOnStartup ?? true;
+    // Store builds update through the Store, so the update check is not offered.
+    if (api.getChannel() === 'msstore') {
+      autoUpdates.closest('.wizard-toggle')?.classList.add('hidden');
+    }
+  }
+  return {
+    gather() {
+      if (notifications) settings.notifications = notifications.checked;
+      if (autoUpdates) settings.checkUpdatesOnStartup = autoUpdates.checked;
+    },
+  };
+}
+
+/** Download extras step: the subtitle languages can block leaving the step. */
+function setupExtrasStep(settings: RosiSettings): WizardStep & { validate(): boolean } {
   const extraInputs: [
     HTMLInputElement | null,
     'embedMetadata' | 'embedThumbnail' | 'sponsorblockRemove' | 'writeSubtitles',
@@ -190,25 +264,42 @@ export function launchSetupWizard(
   subtitleLangsInput?.addEventListener('input', () => setSubtitleLangsError(''));
   syncSubtitleRow();
 
-  /** Block leaving the extras step with languages the backend would reject. */
-  function subtitleLangsValid() {
-    if (!subtitlesInput?.checked || !subtitleLangsInput) return true;
-    if (isValidSubtitleLangs(subtitleLangsInput.value.trim())) return true;
-    setSubtitleLangsError('Enter language codes such as en,es, or use all.');
-    subtitleLangsInput.focus();
-    return false;
-  }
+  return {
+    /** Block leaving the extras step with languages the backend would reject. */
+    validate() {
+      if (!subtitlesInput?.checked || !subtitleLangsInput) return true;
+      if (isValidSubtitleLangs(subtitleLangsInput.value.trim())) return true;
+      setSubtitleLangsError('Enter language codes such as en,es, or use all.');
+      subtitleLangsInput.focus();
+      return false;
+    },
+    gather() {
+      // Download extras
+      extraInputs.forEach(([input, key]) => {
+        if (input) settings[key] = input.checked;
+      });
+      const langs = subtitleLangsInput?.value.trim() ?? '';
+      if (settings.writeSubtitles && isValidSubtitleLangs(langs)) settings.subtitleLangs = langs;
+    },
+  };
+}
 
-  // YouTube helper: check for Deno the first time the step is shown.
-  const stepIndex = (name: string) =>
-    Array.from(steps).findIndex((step) => step.dataset.wizardStep === name);
-  const extrasStepIndex = stepIndex('extras');
-  const denoStepIndex = stepIndex('deno');
+/**
+ * YouTube helper step: check for Deno the first time the step is shown. Any
+ * settled result shown here counts as reviewed, so startup does not ask again.
+ */
+function setupDenoStep(steps: NodeListOf<HTMLElement>, isFlatpak: boolean) {
+  const stepIndex = findStepIndex(steps, 'deno');
   const denoStatus = document.getElementById('wizard-deno-status');
   const denoDescription = document.getElementById('wizard-deno-description');
   const denoAction = document.getElementById('wizard-deno-action') as HTMLButtonElement | null;
   let denoChecked = false;
   let denoReviewed = false;
+  let installPending = false;
+
+  function wizardIsActive() {
+    return document.getElementById('setup-wizard')?.classList.contains('active') === true;
+  }
 
   function setDenoStatus(
     state: 'checking' | 'installed' | 'missing' | 'installing' | 'error',
@@ -225,7 +316,7 @@ export function launchSetupWizard(
     }[state];
     const iconSlot = denoStatus.querySelector<HTMLElement>('.wizard-status-icon');
     const textSlot = denoStatus.querySelector<HTMLElement>('.wizard-status-text');
-    const svg = iconsModule?.icon(iconName, 18) ?? null;
+    const svg = icon(iconName, 18);
     if (iconSlot) iconSlot.replaceChildren(...(svg ? [svg] : []));
     if (textSlot) textSlot.textContent = text;
   }
@@ -239,42 +330,55 @@ export function launchSetupWizard(
   }
 
   function showDenoMissing() {
-    setDenoStatus(
-      'missing',
-      "Deno isn't installed. Some YouTube videos may not download until it is."
-    );
+    // The step showed the user the check's answer, so startup has nothing to add.
+    denoReviewed = true;
+    setDenoStatus('missing', UI_MESSAGES.wizard.denoMissing);
     if (isLinuxPlatform()) {
-      setDenoAction('Open install instructions', () => {
-        void window.api.openExternal(DENO_INSTALL_DOCS);
+      setDenoAction(UI_MESSAGES.wizard.installInstructions, () => {
+        void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
       });
     } else {
-      setDenoAction('Install Deno', () => void installDenoFromWizard());
+      setDenoAction(UI_MESSAGES.wizard.installDeno, () => void installDenoFromWizard());
     }
   }
 
   async function installDenoFromWizard() {
-    setDenoStatus('installing', 'Installing Deno. This may take a moment…');
+    installPending = true;
+    setDenoStatus('installing', UI_MESSAGES.wizard.denoInstalling);
     if (denoAction) denoAction.disabled = true;
+    let result: InstallResult | undefined;
+    let failure: string | null = null;
     try {
-      const result = await window.api.installDeno();
-      if (result && result.cancelled) {
+      result = await api.installDeno();
+    } catch (error) {
+      failure =
+        (error as { error?: string })?.error ||
+        (error instanceof Error ? error.message : 'Unknown error');
+    }
+    installPending = false;
+    if (!wizardIsActive()) {
+      // Finish closed the wizard first, so the main window reports the outcome.
+      if (failure !== null) reportDenoInstallFailure(failure);
+      else reportDenoInstallResult(result);
+      return;
+    }
+    if (failure !== null || result?.success !== true) {
+      if (result?.cancelled) {
         showDenoMissing();
         return;
       }
-      if (result?.success !== true) {
-        throw new Error(result?.error || 'Deno installation did not complete successfully.');
-      }
-      setDenoStatus('installed', 'Deno is installed. Restart ROSI after setup to use it.');
-      setDenoAction(null, null);
-    } catch (error) {
       const message =
-        (error as { error?: string })?.error ||
-        (error instanceof Error ? error.message : 'Unknown error');
-      setDenoStatus('error', `Automatic install failed: ${message}`);
-      setDenoAction('Open install instructions', () => {
-        void window.api.openExternal(DENO_INSTALL_DOCS);
+        failure ?? (result?.error || 'Deno installation did not complete successfully.');
+      denoReviewed = true;
+      setDenoStatus('error', UI_MESSAGES.wizard.denoInstallFailed(message));
+      setDenoAction(UI_MESSAGES.wizard.installInstructions, () => {
+        void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
       });
+      return;
     }
+    denoReviewed = true;
+    setDenoStatus('installed', UI_MESSAGES.wizard.denoInstalledRestart);
+    setDenoAction(null, null);
   }
 
   async function checkDenoForWizard() {
@@ -287,33 +391,94 @@ export function launchSetupWizard(
         denoDescription.textContent =
           'yt-dlp uses a small JavaScript runtime for full YouTube support. This Flatpak build includes its own.';
       }
-      setDenoStatus(
-        'installed',
-        'This Flatpak build includes its own JavaScript runtime. YouTube downloads are fully supported.'
-      );
+      setDenoStatus('installed', UI_MESSAGES.wizard.flatpakRuntime);
+      denoReviewed = true;
       return;
     }
-    setDenoStatus('checking', 'Checking for Deno…');
+    setDenoStatus('checking', UI_MESSAGES.wizard.denoChecking);
     try {
-      if (await window.api.checkDenoInstalled()) {
-        setDenoStatus('installed', 'Deno is installed. YouTube downloads are fully supported.');
+      if (await api.checkDenoInstalled()) {
+        denoReviewed = true;
+        setDenoStatus('installed', UI_MESSAGES.wizard.denoInstalled);
       } else {
         showDenoMissing();
       }
     } catch (error) {
       logError('Wizard Deno check failed', error);
-      setDenoStatus('error', "Couldn't check for Deno.");
-      setDenoAction('Open install instructions', () => {
-        void window.api.openExternal(DENO_INSTALL_DOCS);
+      // The check failed, but its outcome was shown; startup would repeat it.
+      denoReviewed = true;
+      setDenoStatus('error', UI_MESSAGES.wizard.denoCheckFailed);
+      setDenoAction(UI_MESSAGES.wizard.installInstructions, () => {
+        void openExternalLink(DENO_INSTALL_DOCS, 'the Deno instructions');
       });
     }
   }
+
+  return {
+    stepIndex,
+    /** Called each time the Deno step becomes the current step. */
+    onShown() {
+      void checkDenoForWizard();
+    },
+    wasReviewed: () => denoReviewed || installPending,
+  };
+}
+
+export function launchSetupWizard(
+  settings: RosiSettings,
+  applyThemeFn: (preference: string) => void,
+  persistSettingsFn: (silent?: boolean, immediate?: boolean) => Promise<boolean>,
+  onComplete: (outcome: WizardOutcome) => void,
+  isFlatpak = false
+) {
+  let currentStep = 0;
+
+  const overlay = document.getElementById('setup-wizard');
+  const progressBar = document.getElementById('wizard-progress-bar') as HTMLElement | null;
+  const backBtn = document.getElementById('wizard-back') as HTMLButtonElement | null;
+  const nextBtn = document.getElementById('wizard-next');
+  const steps = overlay
+    ? overlay.querySelectorAll<HTMLElement>('.wizard-step')
+    : ([] as unknown as NodeListOf<HTMLElement>);
+
+  if (!overlay || !progressBar || !backBtn || !nextBtn || steps.length === 0) {
+    settings.firstLaunch = false;
+    void persistSettingsFn(false, true).then((saved) => {
+      if (saved) onComplete({ skipped: true, denoReviewed: false });
+    });
+    return;
+  }
+  const TOTAL_STEPS = steps.length;
+
+  const overlayEl = overlay;
+  const progressBarEl = progressBar;
+  const wizardProgress = overlayEl.querySelector<HTMLElement>('.wizard-progress');
+  wizardProgress?.setAttribute('aria-valuemax', String(TOTAL_STEPS));
+  const skipBtn = document.getElementById('wizard-skip') as HTMLButtonElement | null;
+  const stepAnnounce = document.getElementById('wizard-step-announce');
+  const backBtnEl = backBtn;
+  const nextBtnEl = nextBtn;
+  const wizardError = document.getElementById('wizard-error');
+
+  const themeStep = setupThemeStep(overlayEl, settings, applyThemeFn);
+  const destinationStep = setupDestinationStep(overlayEl, settings);
+  const lookAndFeelStep = setupLookAndFeelStep(settings);
+  const extrasStep = setupExtrasStep(settings);
+  const preferencesStep = setupPreferencesStep(settings);
+  const extrasStepIndex = findStepIndex(steps, 'extras');
+  const denoStep = setupDenoStep(steps, isFlatpak);
 
   function updateUI() {
     // Steps
     steps.forEach((step, i) => {
       step.classList.toggle('active', i === currentStep);
     });
+    // Name the dialog after the visible step's heading, not the first step's.
+    const activeHeading = steps[currentStep]?.querySelector<HTMLElement>('h2');
+    if (activeHeading) {
+      if (!activeHeading.id) activeHeading.id = `wizard-step-heading-${currentStep}`;
+      overlayEl.setAttribute('aria-labelledby', activeHeading.id);
+    }
 
     progressBarEl.style.width = ((currentStep + 1) / TOTAL_STEPS) * 100 + '%';
     if (wizardProgress) {
@@ -322,11 +487,6 @@ export function launchSetupWizard(
     if (stepAnnounce) {
       stepAnnounce.textContent = `Step ${currentStep + 1} of ${TOTAL_STEPS}`;
     }
-
-    const dots = dotsContainerEl.querySelectorAll('.wizard-dot');
-    dots.forEach((dot, i) => {
-      dot.classList.toggle('active', i === currentStep);
-    });
 
     if (currentStep === 0) {
       backBtnEl.setAttribute('hidden', '');
@@ -339,10 +499,7 @@ export function launchSetupWizard(
     }
 
     if (skipBtn) skipBtn.hidden = currentStep === TOTAL_STEPS - 1;
-    if (currentStep === denoStepIndex) {
-      denoReviewed = true;
-      void checkDenoForWizard();
-    }
+    if (currentStep === denoStep.stepIndex) denoStep.onShown();
 
     // Next button text
     if (currentStep === 0) {
@@ -355,102 +512,55 @@ export function launchSetupWizard(
   }
 
   function gatherSettings() {
-    // Theme
-    const selectedTheme = overlayEl.querySelector<HTMLInputElement>(
-      'input[name="wizard-theme"]:checked'
-    );
-    if (selectedTheme) {
-      settings.theme = selectedTheme.value as RosiSettings['theme'];
-      applyThemeFn(settings.theme);
-    }
-
-    // Destination
-    const askLocation = document.getElementById('wizard-ask-location') as HTMLInputElement | null;
-    if (askLocation) settings.askDownloadLocation = askLocation.checked;
-    if (wizardChosenFolder) settings.downloadFolder = wizardChosenFolder;
-
-    // Default profile
-    const selectedProfile = overlayEl.querySelector<HTMLInputElement>(
-      'input[name="wizard-profile"]:checked'
-    );
-    const profile = selectedProfile?.value;
-    const mode = profile === 'best-video' || profile === 'audio' ? profile : 'compatible';
-    settings.downloadMode = mode;
-    settings.bestQuality = mode === 'best-video';
-    settings.audioOnly = mode === 'audio';
-    settings.advancedOptions = false;
-    if (mode === 'audio') settings.convertEnabled = false;
-
-    // Download prefs
-    const notifications = document.getElementById(
-      'wizard-notifications'
-    ) as HTMLInputElement | null;
-    const autoUpdates = document.getElementById('wizard-auto-updates') as HTMLInputElement | null;
-
-    if (notifications) settings.notifications = notifications.checked;
-    if (autoUpdates) settings.checkUpdatesOnStartup = autoUpdates.checked;
-
-    // Look and feel
-    if (flatUiInput) settings.flatUi = flatUiInput.checked;
-    if (animateBgInput) settings.animateBackground = animateBgInput.checked;
-
-    // Download extras
-    extraInputs.forEach(([input, key]) => {
-      if (input) settings[key] = input.checked;
-    });
-    const langs = subtitleLangsInput?.value.trim() ?? '';
-    if (settings.writeSubtitles && isValidSubtitleLangs(langs)) settings.subtitleLangs = langs;
+    themeStep.gather();
+    destinationStep.gather();
+    preferencesStep.gather();
+    lookAndFeelStep.gather();
+    extrasStep.gather();
   }
 
   /** Skip: put every wizard-managed setting back to its default. */
   async function applyWizardDefaults() {
     let defaults: Partial<RosiSettings> | null = null;
     try {
-      const result = await window.api.getDefaultSettings();
+      const result = await api.getDefaultSettings();
       if (result && result.ok) defaults = result.data as Partial<RosiSettings>;
     } catch (error) {
       logError('Could not load default settings for setup skip', error);
     }
-    if (defaults) {
-      const target = settings as unknown as Record<string, unknown>;
-      const source = defaults as unknown as Record<string, unknown>;
-      WIZARD_SETTING_KEYS.forEach((key) => {
-        if (key in source) target[key] = source[key];
-      });
-    }
+    if (!defaults) return false;
+    const target = settings as unknown as Record<string, unknown>;
+    const source = defaults as unknown as Record<string, unknown>;
+    WIZARD_SETTING_KEYS.forEach((key) => {
+      if (key in source) target[key] = source[key];
+    });
     applyThemeFn(settings.theme || 'system');
     applyFlatUi(!!settings.flatUi);
     updateBackgroundAnimation(settings.animateBackground ?? true);
-  }
-
-  async function finalizeWizard(skipped: boolean): Promise<boolean> {
-    if (!skipped) gatherSettings();
-    settings.firstLaunch = false;
-    const saved = await persistSettingsFn(false, true);
-    if (!saved) return false;
-
-    const themeSelect = document.getElementById('themeSelect') as HTMLSelectElement | null;
-    if (themeSelect) themeSelect.value = settings.theme || 'system';
-    const notificationsToggle = document.getElementById(
-      'notificationsToggle'
-    ) as HTMLInputElement | null;
-    if (notificationsToggle) notificationsToggle.checked = settings.notifications;
-    const checkUpdatesToggle = document.getElementById(
-      'checkUpdatesOnStartupToggle'
-    ) as HTMLInputElement | null;
-    if (checkUpdatesToggle) checkUpdatesToggle.checked = settings.checkUpdatesOnStartup;
-    const askLocationToggle = document.getElementById(
-      'askDownloadLocationToggle'
-    ) as HTMLInputElement | null;
-    if (askLocationToggle) askLocationToggle.checked = settings.askDownloadLocation;
-    const folderSummary = document.getElementById('downloadFolderSummary');
-    if (folderSummary) renderFolderSummary(folderSummary, settings.downloadFolder);
-
     return true;
   }
 
+  async function finalizeWizard(skipped: boolean): Promise<boolean> {
+    // A failed save must not leave these values in memory, or the close flush saves them.
+    const before = { ...settings } as RosiSettings;
+    try {
+      if (!skipped) gatherSettings();
+      settings.firstLaunch = false;
+      // A newer ROSI owns the file, so the wizard finishes with the in-memory values.
+      const saved = (await persistSettingsFn(false, true)) || newerVersionOwnsSettings();
+      if (!saved) restoreSettingsWithoutRevision(before);
+      return saved;
+    } catch (error) {
+      logError('Setup wizard could not save settings', error);
+      restoreSettingsWithoutRevision(before);
+      return false;
+    }
+  }
+
   nextBtn.addEventListener('click', () => {
-    if (currentStep === extrasStepIndex && !subtitleLangsValid()) return;
+    // A skip or finish in progress owns the settings; Next waits for it.
+    if (wizardSkipping || wizardSaving) return;
+    if (currentStep === extrasStepIndex && !extrasStep.validate()) return;
     if (currentStep < TOTAL_STEPS - 1) {
       currentStep++;
       updateUI();
@@ -460,18 +570,12 @@ export function launchSetupWizard(
   });
 
   backBtnEl.addEventListener('click', () => {
+    if (wizardSkipping || wizardSaving) return;
     if (currentStep > 0) {
       currentStep--;
       updateUI();
     }
   });
-
-  // Set initial selected theme radio to match current settings
-  const initialTheme = settings.theme || 'system';
-  const matchingRadio = overlayEl.querySelector<HTMLInputElement>(
-    `input[name="wizard-theme"][value="${initialTheme}"]`
-  );
-  if (matchingRadio) matchingRadio.checked = true;
 
   let wizardPreviousFocus: Element | null = null;
   let wizardTrapHandler: ((e: KeyboardEvent) => void) | null = null;
@@ -481,30 +585,78 @@ export function launchSetupWizard(
   let wizardClosed = false;
   let wizardSaving = false;
 
+  /** Locks Next, Back, and Skip while a skip or finish owns the settings. */
+  function setWizardBusy(busy: boolean) {
+    (nextBtn as HTMLButtonElement).disabled = busy;
+    backBtnEl.disabled = busy || currentStep === 0;
+    if (skipBtn) skipBtn.disabled = busy;
+  }
+
+  /** Puts the in-memory settings and their side effects back to a pre-Skip snapshot. */
+  function restoreSettingsSnapshot(snapshot: RosiSettings) {
+    restoreSettingsWithoutRevision(snapshot);
+    applyThemeFn(settings.theme || 'system');
+    applyFlatUi(!!settings.flatUi);
+    updateBackgroundAnimation(settings.animateBackground ?? true);
+  }
+
   async function skipWizard() {
-    if (wizardSkipping || wizardClosed) return;
+    if (wizardSkipping || wizardSaving || wizardClosed) return;
     wizardSkipping = true;
-    if (skipBtn) skipBtn.disabled = true;
-    await applyWizardDefaults();
-    await closeWizard(true);
+    setWizardBusy(true);
+    const before = { ...settings } as RosiSettings;
+    const defaultsLoaded = await applyWizardDefaults();
+    if (!defaultsLoaded) {
+      wizardSkipping = false;
+      setWizardBusy(false);
+      if (wizardError) {
+        wizardError.textContent = UI_MESSAGES.wizard.defaultsFailed;
+        wizardError.hidden = false;
+      }
+      return;
+    }
+    try {
+      await closeWizard(true);
+    } catch (error) {
+      logError('Setup skip failed to save settings', error);
+      wizardSaving = false;
+      wizardSkipping = false;
+      setWizardBusy(false);
+      if (wizardError) {
+        wizardError.textContent = UI_MESSAGES.wizard.saveFailed;
+        wizardError.hidden = false;
+      }
+    }
+    if (!wizardClosed) restoreSettingsSnapshot(before);
   }
   skipBtn?.addEventListener('click', () => void skipWizard());
 
   async function closeWizard(skipped = false) {
     if (wizardClosed || wizardSaving) return;
+    // Finish must not run over the defaults that a skip is saving.
+    if (wizardSkipping && !skipped) return;
     wizardSaving = true;
-    const nextButton = nextBtn as HTMLButtonElement;
-    nextButton.disabled = true;
-    backBtnEl.disabled = true;
-    if (skipBtn) skipBtn.disabled = true;
-    const saved = await finalizeWizard(skipped);
+    setWizardBusy(true);
+    // Any failure here, thrown or not, must release wizardSaving and the busy controls.
+    let saved = false;
+    try {
+      saved = await finalizeWizard(skipped);
+    } catch (error) {
+      logError('Setup wizard close failed', error);
+    }
     if (!saved) {
       wizardSaving = false;
       wizardSkipping = false;
-      nextButton.disabled = false;
-      backBtnEl.disabled = false;
-      if (skipBtn) skipBtn.disabled = false;
+      setWizardBusy(false);
+      if (wizardError) {
+        wizardError.textContent = UI_MESSAGES.wizard.saveFailed;
+        wizardError.hidden = false;
+      }
       return;
+    }
+    if (wizardError) {
+      wizardError.textContent = '';
+      wizardError.hidden = true;
     }
     wizardClosed = true;
     if (wizardTrapHandler) {
@@ -521,7 +673,7 @@ export function launchSetupWizard(
     setMainContentInert(false);
     focusTopOverlayOr(wizardPreviousFocus);
     wizardPreviousFocus = null;
-    onComplete({ skipped, denoReviewed: !skipped && denoReviewed });
+    onComplete({ skipped, denoReviewed: !skipped && denoStep.wasReviewed() });
   }
 
   wizardPreviousFocus = document.activeElement;
@@ -534,11 +686,11 @@ export function launchSetupWizard(
       e.preventDefault();
       e.stopPropagation();
       showModal({
-        title: 'Skip setup?',
+        title: 'Skip Setup?',
         message: 'Skip setup and start with the default settings?',
         buttons: [
-          { label: 'Keep setting up', primary: true },
-          { label: 'Skip setup', action: () => void skipWizard() },
+          { label: 'Keep Setting Up', primary: true },
+          { label: 'Skip Setup', action: () => void skipWizard() },
         ],
       });
       return;

@@ -20,7 +20,7 @@
       <li>Saved download presets and playlist ranges</li>
       <li>Bundled FFmpeg for conversion to MP4, MOV, MP3, and M4A</li>
       <li>GPU-accelerated encoding (NVIDIA, AMD, Intel)</li>
-      <li>Browser cookie integration</li>
+      <li>Flatpak builds: browser-cookie extraction is not supported</li>
       <li>Themed interface with light, dark, and purple themes</li>
     </ul>
   </description>
@@ -41,6 +41,7 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="5.1.0" date="2026-12-23"/>
     <release version="5.0.2" date="2026-10-24"/>
     <release version="5.0.1" date="2026-10-22"/>
     <release version="5.0.0" date="2026-10-21"/>

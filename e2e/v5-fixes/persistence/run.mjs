@@ -1,31 +1,36 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
   e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
+import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
+import { spawnSyncTree } from "../../../scripts/e2e/process-tree.js";
 
+// The gate sets ROSI_E2E_ARTIFACT_DIR and ROSI_E2E_BINARY; standalone runs use
+// the defaults.
+const ownedRoot = path.resolve(
+  REPO_ROOT,
+  process.env.ROSI_E2E_ARTIFACT_DIR ??
+    path.join("e2e", "artifacts", "v5-fixes-persistence"),
+);
 const artifactRoot = path.resolve(
   REPO_ROOT,
   process.env.ROSI_PERSISTENCE_ARTIFACT_ROOT ||
-    `e2e/artifacts/v5-fixes-persistence/${new Date().toISOString().replaceAll(":", "-")}-${process.pid}`,
-);
-const ownedRoot = path.join(
-  REPO_ROOT,
-  "e2e",
-  "artifacts",
-  "v5-fixes-persistence",
+    path.join(
+      ownedRoot,
+      `${new Date().toISOString().replaceAll(":", "-")}-${process.pid}`,
+    ),
 );
 if (!artifactRoot.startsWith(`${ownedRoot}${path.sep}`)) {
   throw new Error(
-    "Persistence artifacts must use a new child directory under e2e/artifacts/v5-fixes-persistence.",
+    "Persistence artifacts must use a new child directory under the v5-fixes persistence artifact directory.",
   );
 }
-const binary = e2eBinaryPath();
+const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
 const stamp = e2eStampPath();
 if (
   !fs.existsSync(stamp) ||
@@ -35,24 +40,12 @@ if (
     "Build a fresh E2E binary with npm run test:e2e before running these probes.",
   );
 }
+const binarySha256 = crypto
+  .createHash("sha256")
+  .update(fs.readFileSync(binary))
+  .digest("hex");
+const startedAt = new Date().toISOString();
 fs.mkdirSync(artifactRoot, { recursive: true });
-
-// Windows keeps app handles open briefly after exit, so a profile removal can
-// hit EPERM. The profile is a temp directory; a leftover is logged, not fatal.
-const removeTemporaryDirectory = (directory) => {
-  try {
-    fs.rmSync(directory, {
-      recursive: true,
-      force: true,
-      maxRetries: 10,
-      retryDelay: 200,
-    });
-  } catch (error) {
-    console.warn(
-      `Could not remove temporary profile ${directory}: ${error.message}`,
-    );
-  }
-};
 
 const sha256 = (file) => {
   if (!fs.existsSync(file) || fs.statSync(file).isDirectory()) return null;
@@ -70,6 +63,9 @@ const hashProfile = (dataDir) =>
   );
 
 const itemA = "https://persistence.invalid/a.mp4";
+const itemD = "https://persistence.invalid/d.mp4";
+const itemE = "https://persistence.invalid/e.mp4";
+const dupUrl = "https://persistence.invalid/dup.mp4";
 const legacyQueue = [
   { id: "legacy-a", url: itemA, status: "pending", addedAt: 1 },
 ];
@@ -94,6 +90,8 @@ const seeds = {
   "activity-damaged": (dir) =>
     fs.writeFileSync(path.join(dir, "download-activity.json"), "[{"),
   "activity-unreadable": (dir) =>
+    fs.mkdirSync(path.join(dir, "download-activity.json")),
+  "activity-initial-read-unavailable": (dir) =>
     fs.mkdirSync(path.join(dir, "download-activity.json")),
   "activity-newer-schema": (dir) =>
     fs.writeFileSync(
@@ -139,11 +137,121 @@ const seeds = {
       JSON.stringify(legacyQueue),
     );
   },
+  "queue-startup-unavailable": (dir) => {
+    fs.mkdirSync(path.join(dir, "download-queue.json"));
+    fs.writeFileSync(
+      path.join(dir, "download-queue.backup.json"),
+      JSON.stringify(legacyQueue),
+    );
+  },
+  "queue-startup-unavailable-idle-close": (dir) => {
+    fs.mkdirSync(path.join(dir, "download-queue.json"));
+    fs.writeFileSync(
+      path.join(dir, "download-queue.backup.json"),
+      JSON.stringify(legacyQueue),
+    );
+  },
+  "queue-startup-unavailable-only-backup": (dir) => {
+    fs.rmSync(path.join(dir, "download-queue.json"), {
+      recursive: true,
+      force: true,
+    });
+    fs.mkdirSync(path.join(dir, "download-queue.backup.json"));
+  },
+  "queue-idle-close-backup": (dir) =>
+    fs.writeFileSync(
+      path.join(dir, "download-queue.json"),
+      JSON.stringify(legacyQueue),
+    ),
+  "queue-retry-duplicate": (dir, profile) =>
+    fs.writeFileSync(
+      path.join(dir, "download-queue.json"),
+      JSON.stringify([
+        {
+          id: "dup-cancelled",
+          url: dupUrl,
+          status: "cancelled",
+          addedAt: 1,
+          startedAt: 2,
+          completedAt: 3,
+          request: {
+            url: dupUrl,
+            outputPath: path.join(profile.downloads, "dup-first"),
+          },
+          error: "Cancelled before the download finished.",
+        },
+        {
+          id: "dup-pending",
+          url: dupUrl,
+          status: "pending",
+          addedAt: 4,
+          request: {
+            url: dupUrl,
+            outputPath: path.join(profile.downloads, "dup-second"),
+          },
+        },
+      ]),
+    ),
+  "queue-cancelled-error": (dir, profile) =>
+    fs.writeFileSync(
+      path.join(dir, "download-queue.json"),
+      JSON.stringify([
+        {
+          id: "cancelled-short",
+          url: itemD,
+          status: "cancelled",
+          addedAt: 1,
+          startedAt: 2,
+          completedAt: 3,
+          error: `Download cancelled. Staging retained for recovery at ${path.join(profile.downloads, "recovery-staging")}.`,
+        },
+        {
+          id: "cancelled-long",
+          url: itemE,
+          status: "cancelled",
+          addedAt: 4,
+          startedAt: 5,
+          completedAt: 6,
+          error: "z".repeat(2500),
+        },
+      ]),
+    ),
   "queue-newer-schema": (dir) =>
     fs.writeFileSync(
       path.join(dir, "download-queue.json"),
       JSON.stringify({ schemaVersion: 2, items: legacyQueue }),
     ),
+  "queue-newer-schema-backup": (dir) => {
+    fs.writeFileSync(
+      path.join(dir, "download-queue.json"),
+      JSON.stringify(legacyQueue),
+    );
+    // A v2 shape this build cannot read as a list. Both the changed save and
+    // the unchanged close flush must leave these bytes alone.
+    fs.writeFileSync(
+      path.join(dir, "download-queue.backup.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        queue: [
+          { id: "newer-backup", url: itemD, status: "pending", addedAt: 1 },
+        ],
+      }),
+    );
+  },
+  "queue-newer-schema-backup-damaged-primary": (dir) => {
+    fs.writeFileSync(path.join(dir, "download-queue.json"), '[{"id":');
+    // The reader accepts the v2 list best-effort, so this also proves the
+    // fallback still loads while the newer bytes stay untouched.
+    fs.writeFileSync(
+      path.join(dir, "download-queue.backup.json"),
+      JSON.stringify({
+        schemaVersion: 2,
+        items: [
+          { id: "newer-backup", url: itemD, status: "pending", addedAt: 1 },
+        ],
+      }),
+    );
+  },
   "settings-unreadable": (dir) => {
     fs.rmSync(path.join(dir, "settings.json"));
     fs.mkdirSync(path.join(dir, "settings.json"));
@@ -157,7 +265,7 @@ for (const mode of Object.keys(seeds)) {
   const profile = createE2eProfile();
   seeds[mode](profile.dataDir, profile);
   const before = hashProfile(profile.dataDir);
-  const result = spawnSync(
+  const result = spawnSyncTree(
     process.execPath,
     [
       path.join(REPO_ROOT, "node_modules/@wdio/cli/bin/wdio.js"),
@@ -191,13 +299,33 @@ for (const mode of Object.keys(seeds)) {
         invariantPassed: false,
         error: result.error?.message || "No observation produced",
       };
+  const after = hashProfile(profile.dataDir);
+  // The idle close must leave the backup as it was before the window closed.
+  if (observation.backupSha256Before !== undefined) {
+    observation.backupSha256After = sha256(
+      path.join(profile.dataDir, "download-queue.backup.json"),
+    );
+    observation.invariantPassed =
+      observation.invariantPassed === true &&
+      observation.backupSha256After === observation.backupSha256Before;
+  }
+  // The close flush must also leave the current primary byte-for-byte intact.
+  if (observation.primarySha256BeforeClose !== undefined) {
+    observation.primarySha256AfterClose = sha256(
+      path.join(profile.dataDir, "download-queue.json"),
+    );
+    observation.invariantPassed =
+      observation.invariantPassed === true &&
+      observation.primarySha256AfterClose ===
+        observation.primarySha256BeforeClose;
+  }
   observations.push({
     ...observation,
     runnerExitCode: result.status,
     dataBefore: before,
-    dataAfter: hashProfile(profile.dataDir),
+    dataAfter: after,
   });
-  removeTemporaryDirectory(profile.profileDir);
+  cleanupProfile(profile.profileDir);
   console.log(
     JSON.stringify({
       mode,
@@ -207,12 +335,29 @@ for (const mode of Object.keys(seeds)) {
   );
 }
 
-const report = {
+const unsigned = {
+  commit: gitCommit(),
+  version: JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"),
+  ).version,
+  platform: process.platform,
+  arch: process.arch,
+  binarySha256,
+  startedAt,
   finishedAt: new Date().toISOString(),
   allPassed: observations.every(
     (entry) => entry.invariantPassed === true && entry.runnerExitCode === 0,
   ),
   observations,
+};
+// The self-hash is embedded like the other runners' reports; the sidecar hashes
+// the final file.
+const report = {
+  ...unsigned,
+  reportSha256: crypto
+    .createHash("sha256")
+    .update(JSON.stringify(unsigned, null, 2))
+    .digest("hex"),
 };
 const reportText = `${JSON.stringify(report, null, 2)}\n`;
 fs.writeFileSync(path.join(artifactRoot, "report.json"), reportText);

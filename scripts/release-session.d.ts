@@ -33,6 +33,7 @@ export interface QualityGateProof extends ReleaseIdentity {
     | { status: "skipped" };
   gateStartedAt: number;
   completedAt: number;
+  localCargoConfigSha256?: string | null;
 }
 
 export const DEFAULT_MAX_AGE_MS: number;
@@ -42,6 +43,10 @@ export const RELEASE_SESSION_RELATIVE_PATH: string;
 export function currentReleaseIdentity(root?: string): ReleaseIdentity;
 export function porcelainPaths(statusText: string): string[];
 export function isIgnorableReleaseDirtyPath(filePath: string): boolean;
+export function localCargoConfigProblem(
+  report: { localCargoConfigSha256?: string | null },
+  root: string,
+): string | null;
 export function createReleaseSession(root?: string): ReleaseSession;
 export function clearQualityGateProof(root?: string): void;
 export function recordSuccessfulQualityGate(
@@ -56,6 +61,11 @@ export function validateQualityGate(
   expected: ReleaseIdentity,
   options?: { now?: number; maxAgeMs?: number },
 ): QualityGateProof;
+export function verifyQualityGateEvidence(
+  qualityGate: QualityGateProof,
+  root: string,
+  identity?: ReleaseIdentity,
+): void;
 export function verifyQualityGate(
   root?: string,
   options?: { now?: number; maxAgeMs?: number },

@@ -1,6 +1,11 @@
 # Renderer refactor: failure modes (written before the change)
 
-## Map of src/rosiEngine.ts (6045 lines)
+## Map of the pre-refactor src/rosiEngine.ts (6045 lines when written)
+
+Measured 2026-11-14 on the uncommitted tree: `src/rosiEngine.ts` is 430 lines.
+Much of the code below has since moved out of the file (for example into
+`src/engine/*`). The line ranges describe the file before the refactor and are
+not current.
 
 Module-level `let`s: 37 total. Most logic lives in `initializeRenderer()` (lines ~2645-6030) as closures.
 
@@ -30,7 +35,7 @@ Hosting: the new code lives in `src/modules/downloads.ts`, not a new file. Reaso
 
 1. Double event binding: filter buttons (`.activity-filter` click) or `onDownloadActivityUpdate` could be registered twice if init runs twice. Mitigation: `initActivityPanel` has exactly one caller (the engine's startup, at the old `renderActivity()` position). No guard is added, so this rule depends on that single call site.
 2. Init order: `renderActivity()` ran before filter wiring and before `activityReplayHandler` was set. The replay handler is now passed in at init. With no entries at init time, no replay button can render earlier, so the visible result is identical. Verified by reading the code path (`toActivityRows` returns legacy rows with no `request`).
-3. Init order versus `window.api`: `window.api` is defined by tauri-bridge.ts, which main.ts imports first. The module reads `window.api` only inside functions called after init, so a late bind is fine. The module must not touch `window.api` at load time.
+3. Init order versus the API: the API object is defined by `src/api.ts`, which main.ts imports first. The module reads `api` only inside functions called after init, so a late bind is fine. The module must not call `api` at load time.
 4. Module-level state duplicated: `activityEntries` must exist once. The engine must not keep a second copy. `activityLoaded` gates the unseen-marker logic and must still skip the first load.
 5. DOM ids not found at import time: `#download-history`, `#history-list`, `#history-count` are looked up inside `renderActivity` at call time, not at load time. Missing nodes must still return early.
 6. Lost closures and `this`: `activityReplayHandler` previously captured `replayActivityDownload` (a closure in initializeRenderer). It now goes in through an `onReplay` option. `showToast` and `renderStatusText` are passed in as deps so the module does not reach back into the engine.

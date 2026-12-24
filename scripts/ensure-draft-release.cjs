@@ -106,6 +106,18 @@ function readChangelogReleaseBody(
       "CHANGELOG.md has no " + heading + " section for this version.",
     );
   }
+  // The release notes must be the newest entry. Mirrors topmostChangelogTag in
+  // validate-changelog-version.js; keep the two in step.
+  const topmost = /^## Changes in `([^`\r\n]+):`/m.exec(body);
+  if (!topmost || topmost[1] !== "v" + version) {
+    throw new Error(
+      "CHANGELOG.md " +
+        heading +
+        " must be the topmost version section, but the topmost is " +
+        (topmost ? "`" + topmost[1] + ":`" : "missing") +
+        ". Move this version's section to the top of CHANGELOG.md.",
+    );
+  }
   const next = body.indexOf("\n## Changes in `", start + heading.length);
   const section = body.slice(start, next === -1 ? body.length : next).trim();
   if (!section.slice(heading.length).trim()) {

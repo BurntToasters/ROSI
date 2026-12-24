@@ -1,9 +1,24 @@
-diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/appimage_archive.rs b/src/appimage_archive.rs
---- a/src/appimage_archive.rs
-+++ b/src/appimage_archive.rs
-@@ -0,0 +1,391 @@
-+// The AppImage helpers are compiled for macOS only because the shared module
-+// list includes it; their callers are Linux and BSD only. Keep dead_code quiet there.
+diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2006-07-23 18:21:28.000000000 -0700
++++ b/Cargo.toml	2026-11-20 20:39:53.000000000 -0800
+@@ -187,6 +187,10 @@
+ [target.'cfg(target_os = "macos")'.dependencies.tar]
+ version = "0.4"
+ 
++[target.'cfg(target_os = "macos")'.dependencies.zstd]
++version = "0.13.3"
++default-features = false
++
+ [target.'cfg(target_os = "windows")'.dependencies.windows-sys]
+ version = "0.61.0"
+ features = [
+diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/appimage_archive.rs b/src/appimage_archive.rs
+--- a/src/appimage_archive.rs	1969-12-31 16:00:00.000000000 -0800
++++ b/src/appimage_archive.rs	2026-10-28 13:12:25.000000000 -0700
+@@ -0,0 +1,398 @@
++// Bounded tar.gz helpers. `extract_appimage_from_archive` is called by the Linux and BSD
++// AppImage install path. On macOS, `BoundedArchiveReader` bounds app extraction, and the
++// AppImage-only functions have no caller, so dead_code is allowed there.
 +#![cfg_attr(target_os = "macos", allow(dead_code))]
 +
 +use super::{appimage_install, Error, Result};
@@ -82,19 +97,12 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +    // `tar::Archive` accepts EOF without an end marker. Drain the complete gzip
 +    // stream, then require both tar zero blocks and validate CRC/trailer errors,
 +    // hidden trailing entries, and decompression caps.
-+    decompressed.begin_trailer_check();
-+    io::copy(&mut decompressed, &mut io::sink()).map_err(|_| Error::InvalidUpdaterFormat)?;
-+    if !decompressed.reached_eof
-+        || decompressed.consecutive_zero_blocks < 2
-+        || decompressed.trailing_nonzero
-+    {
-+        return Err(Error::InvalidUpdaterFormat);
-+    }
++    decompressed.drain_and_check_trailer()?;
 +
 +    appimage.ok_or(Error::BinaryNotFoundInArchive)
 +}
 +
-+struct BoundedArchiveReader<R> {
++pub(crate) struct BoundedArchiveReader<R> {
 +    inner: R,
 +    max_bytes: u64,
 +    bytes_read: u64,
@@ -107,7 +115,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +}
 +
 +impl<R> BoundedArchiveReader<R> {
-+    fn new(inner: R, max_bytes: u64) -> Self {
++    pub(crate) fn new(inner: R, max_bytes: u64) -> Self {
 +        Self {
 +            inner,
 +            max_bytes,
@@ -126,6 +134,19 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +    }
 +}
 +
++impl<R: Read> BoundedArchiveReader<R> {
++    /// Call after `tar::Archive` stops reading. Drains the rest of the stream,
++    /// then requires both tar end blocks and no nonzero trailing data.
++    pub(crate) fn drain_and_check_trailer(&mut self) -> Result<()> {
++        self.begin_trailer_check();
++        io::copy(self, &mut io::sink()).map_err(|_| Error::InvalidUpdaterFormat)?;
++        if !self.reached_eof || self.consecutive_zero_blocks < 2 || self.trailing_nonzero {
++            return Err(Error::InvalidUpdaterFormat);
++        }
++        Ok(())
++    }
++}
++
 +impl<R: Read> Read for BoundedArchiveReader<R> {
 +    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
 +        if buffer.is_empty() {
@@ -140,7 +161,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +                }
 +                _ => Err(io::Error::new(
 +                    io::ErrorKind::InvalidData,
-+                    "AppImage archive exceeds the decompressed size limit",
++                    "updater archive exceeds the decompressed size limit",
 +                )),
 +            };
 +        }
@@ -393,10 +414,10 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +        assert!(extract_with_limits(&too_many_entries, 1 << 20, 2 << 20, 2).is_err());
 +    }
 +}
-diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/appimage_install.rs b/src/appimage_install.rs
---- a/src/appimage_install.rs
-+++ b/src/appimage_install.rs
-@@ -0,0 +1,1115 @@
+diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/appimage_install.rs b/src/appimage_install.rs
+--- a/src/appimage_install.rs	1969-12-31 16:00:00.000000000 -0800
++++ b/src/appimage_install.rs	2026-12-04 23:51:49.000000000 -0800
+@@ -0,0 +1,1110 @@
 +// The AppImage helpers are compiled for macOS only because the shared module
 +// list includes it; their callers are Linux and BSD only. Keep dead_code quiet there.
 +#![cfg_attr(target_os = "macos", allow(dead_code))]
@@ -404,7 +425,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +use std::{
 +    fs::{self, Metadata, OpenOptions},
 +    io::{self, Write},
-+    os::unix::fs::{MetadataExt, PermissionsExt},
++    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
 +    path::{Path, PathBuf},
 +    sync::atomic::{AtomicU64, Ordering},
 +};
@@ -960,14 +981,10 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +            ".tauri-appimage-update-{}-{sequence}",
 +            std::process::id()
 +        ));
-+        match fs::create_dir(&path) {
-+            Ok(()) => {
-+                if let Err(error) = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)) {
-+                    let _ = fs::remove_dir(&path);
-+                    return Err(error);
-+                }
-+                return Ok(path);
-+            }
++        // Created with mode 0o700 in the mkdir call itself, so the directory is
++        // never visible with a wider mode (no chmod after create).
++        match fs::DirBuilder::new().mode(0o700).create(&path) {
++            Ok(()) => return Ok(path),
 +            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
 +            Err(error) => return Err(error),
 +        }
@@ -978,8 +995,69 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +    ))
 +}
 +
-+/// Stage and validate the payload before moving the current executable. The
-+/// returned path names the retained previous AppImage on successful replacement.
++/// Writes `bytes` to a new file beside `extract_path`, so the final rename stays
++/// on one filesystem. The file is synced, given `mode` and validated first.
++fn write_stage_beside(extract_path: &Path, bytes: &[u8], mode: u32) -> io::Result<PathBuf> {
++    let parent = extract_path.parent().ok_or_else(|| {
++        io::Error::new(
++            io::ErrorKind::InvalidInput,
++            "AppImage path has no parent directory",
++        )
++    })?;
++    for _ in 0..128 {
++        let sequence = WORK_DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed);
++        let path = parent.join(format!(
++            ".tauri-appimage-stage-{}-{sequence}",
++            std::process::id()
++        ));
++        let written = (|| -> io::Result<()> {
++            let mut staged = OpenOptions::new()
++                .write(true)
++                .create_new(true)
++                .mode(mode)
++                .open(&path)?;
++            staged.write_all(bytes)?;
++            staged.sync_all()?;
++            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
++            validate_appimage_file(&path)?;
++            Ok(())
++        })();
++        match written {
++            Ok(()) => return Ok(path),
++            // Another process owns this name; try the next sequence number.
++            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
++            Err(error) => {
++                let _ = fs::remove_file(&path);
++                return Err(error);
++            }
++        }
++    }
++    Err(io::Error::new(
++        io::ErrorKind::AlreadyExists,
++        "could not allocate an AppImage stage path",
++    ))
++}
++
++/// Keeps the current image at `backup_path` for recovery: a hard link when the
++/// filesystem allows it, otherwise a synced copy.
++fn retain_recovery_copy(extract_path: &Path, backup_path: &Path, mode: u32) -> io::Result<()> {
++    if fs::hard_link(extract_path, backup_path).is_ok() {
++        return Ok(());
++    }
++    let mut source = fs::File::open(extract_path)?;
++    let mut copy = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .mode(mode)
++        .open(backup_path)?;
++    io::copy(&mut source, &mut copy)?;
++    copy.sync_all()?;
++    fs::set_permissions(backup_path, fs::Permissions::from_mode(mode))
++}
++
++/// Stage and validate the payload before touching the current executable. The
++/// stage is written beside the live image, so the replacement is one rename.
++/// The returned path names the retained previous AppImage on successful replacement.
 +pub(crate) fn install_appimage_at(
 +    extract_path: &Path,
 +    bytes: &[u8],
@@ -992,8 +1070,11 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +        return Err(invalid_appimage("current AppImage is not executable"));
 +    }
 +
++    let staged_path = write_stage_beside(extract_path, bytes, live_mode)?;
 +    let mut last_error = None;
 +    for root in temporary_roots {
++        // The recovery copy lives in a private work directory under the first
++        // root that accepts one; a hard link or a copy fills it.
 +        let work_directory = match create_private_work_directory(root) {
 +            Ok(path) => path,
 +            Err(error) => {
@@ -1001,69 +1082,34 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +                continue;
 +            }
 +        };
-+        let work_metadata = match fs::metadata(&work_directory) {
-+            Ok(metadata) => metadata,
-+            Err(error) => {
-+                let _ = fs::remove_dir_all(&work_directory);
-+                last_error = Some(error);
-+                continue;
-+            }
-+        };
-+        if work_metadata.dev() != live_metadata.dev() {
-+            let _ = fs::remove_dir_all(&work_directory);
-+            last_error = Some(io::Error::new(
-+                io::ErrorKind::InvalidInput,
-+                "temporary AppImage directory is not on the install filesystem",
-+            ));
-+            continue;
-+        }
-+
-+        let staged_path = work_directory.join("next_app.AppImage");
-+        let staged_result = (|| -> io::Result<()> {
-+            let mut staged = OpenOptions::new()
-+                .write(true)
-+                .create_new(true)
-+                .open(&staged_path)?;
-+            staged.write_all(bytes)?;
-+            staged.sync_all()?;
-+            fs::set_permissions(&staged_path, fs::Permissions::from_mode(live_mode))?;
-+            validate_appimage_file(&staged_path)?;
-+            Ok(())
-+        })();
-+        if let Err(error) = staged_result {
-+            let _ = fs::remove_dir_all(&work_directory);
-+            last_error = Some(error);
-+            continue;
-+        }
-+
-+        match replace_appimage_with_backup(
++        let replaced = replace_appimage_with_backup(
 +            extract_path,
 +            &staged_path,
 +            &work_directory,
 +            |from, to| fs::rename(from, to),
-+        ) {
-+            Ok(backup_path) => return Ok(backup_path),
-+            Err(error) => {
-+                let retained_backup = work_directory.join("current_app.AppImage");
-+                if !retained_backup.exists() {
-+                    let _ = fs::remove_dir_all(&work_directory);
-+                }
-+                return Err(error);
++        );
++        if replaced.is_err() {
++            let _ = fs::remove_file(&staged_path);
++            if !work_directory.join("current_app.AppImage").exists() {
++                let _ = fs::remove_dir_all(&work_directory);
 +            }
 +        }
++        return replaced;
 +    }
 +
++    let _ = fs::remove_file(&staged_path);
 +    Err(last_error.unwrap_or_else(|| {
 +        io::Error::new(
 +            io::ErrorKind::InvalidInput,
-+            "no temporary AppImage directory is on the install filesystem",
++            "no temporary AppImage directory could hold the recovery copy",
 +        )
 +    }))
 +}
 +
-+/// Move the already-validated old image to a recoverable path, then atomically
-+/// rename the already-validated stage into place. `rename` is injectable for
-+/// deterministic rollback-failure verification.
++/// Keeps the already-validated old image as a recovery copy, then replaces the
++/// live path with the already-validated stage in one rename. The live path is
++/// never removed first, so the image there is always a complete AppImage.
++/// `rename` is injectable for deterministic failure verification.
 +pub(crate) fn replace_appimage_with_backup(
 +    extract_path: &Path,
 +    staged_path: &Path,
@@ -1072,13 +1118,13 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +) -> io::Result<PathBuf> {
 +    let live_metadata = validate_appimage_file(extract_path)?;
 +    let staged_metadata = validate_appimage_file(staged_path)?;
-+    let work_metadata = fs::metadata(work_directory)?;
-+    if live_metadata.dev() != staged_metadata.dev() || live_metadata.dev() != work_metadata.dev() {
++    if live_metadata.dev() != staged_metadata.dev() {
 +        return Err(io::Error::new(
 +            io::ErrorKind::InvalidInput,
-+            "AppImage stage and recovery copy must share the install filesystem",
++            "AppImage stage must share the install filesystem",
 +        ));
 +    }
++    let live_mode = live_metadata.permissions().mode() & 0o777;
 +
 +    let backup_path = work_directory.join("current_app.AppImage");
 +    if backup_path.exists() {
@@ -1087,22 +1133,12 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +            "private AppImage recovery path already exists",
 +        ));
 +    }
-+    rename(extract_path, &backup_path)?;
++    retain_recovery_copy(extract_path, &backup_path, live_mode)?;
 +
 +    if let Err(swap_error) = rename(staged_path, extract_path) {
-+        if fs::symlink_metadata(extract_path).is_ok() {
-+            return Err(io::Error::other(format!(
-+                "AppImage replacement failed ({swap_error}); live path is occupied and the previous image backup is retained at {}",
-+                backup_path.display()
-+            )));
-+        }
-+        return match rename(&backup_path, extract_path) {
-+            Ok(()) => Err(swap_error),
-+            Err(restore_error) => Err(io::Error::other(format!(
-+                "AppImage replacement failed ({swap_error}); restoring the previous image failed ({restore_error}); backup retained at {}",
-+                backup_path.display()
-+            ))),
-+        };
++        // The live path was not touched, so the old image is still in place.
++        let _ = fs::remove_file(&backup_path);
++        return Err(swap_error);
 +    }
 +
 +    match validate_appimage_file(extract_path) {
@@ -1117,24 +1153,35 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +                Ok(_) => invalid_appimage("installed AppImage changed during replacement"),
 +                Err(error) => error,
 +            };
-+            let live_after = fs::symlink_metadata(extract_path).ok();
-+            if live_after.as_ref().is_some_and(|metadata| {
++            let live_after = fs::symlink_metadata(extract_path);
++            let ours = live_after.as_ref().is_ok_and(|metadata| {
 +                metadata.dev() == staged_metadata.dev() && metadata.ino() == staged_metadata.ino()
-+            }) {
-+                if let Err(remove_error) = fs::remove_file(extract_path) {
-+                    return Err(io::Error::other(format!(
-+                        "installed AppImage validation failed ({primary_error}); removing it failed ({remove_error}); backup retained at {}",
-+                        backup_path.display()
-+                    )));
-+                }
-+            } else if live_after.is_some() {
++            });
++            let absent = live_after
++                .as_ref()
++                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
++            if !ours && !absent {
 +                return Err(io::Error::other(format!(
 +                    "installed AppImage validation failed ({primary_error}); live path changed and backup retained at {}",
 +                    backup_path.display()
 +                )));
 +            }
-+            match rename(&backup_path, extract_path) {
-+                Ok(()) => Err(primary_error),
++            // Put the recovery copy back with one rename as well, so the path is
++            // never left empty.
++            let restored = fs::read(&backup_path)
++                .and_then(|previous| write_stage_beside(extract_path, &previous, live_mode))
++                .and_then(|restore_path| match rename(&restore_path, extract_path) {
++                    Ok(()) => Ok(()),
++                    Err(error) => {
++                        let _ = fs::remove_file(&restore_path);
++                        Err(error)
++                    }
++                });
++            match restored {
++                Ok(()) => {
++                    let _ = fs::remove_file(&backup_path);
++                    Err(primary_error)
++                }
 +                Err(restore_error) => Err(io::Error::other(format!(
 +                    "installed AppImage validation failed ({primary_error}); restoring the previous image failed ({restore_error}); backup retained at {}",
 +                    backup_path.display()
@@ -1443,7 +1490,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +    }
 +
 +    #[test]
-+    fn swap_failure_restores_live_image_and_failed_restore_keeps_reported_backup() {
++    fn swap_failure_keeps_live_image_and_drops_recovery_copy() {
 +        let directory = temporary_directory("rollback");
 +        let live = directory.join("ROSI.AppImage");
 +        let stage = directory.join("next.AppImage");
@@ -1454,49 +1501,18 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +        fs::write(&stage, &new).unwrap();
 +        fs::set_permissions(&stage, fs::Permissions::from_mode(0o755)).unwrap();
 +
-+        let backup_directory = directory.join("work-restore");
++        let backup_directory = directory.join("work-swap");
 +        fs::create_dir(&backup_directory).unwrap();
-+        let mut renames = 0;
 +        let error = super::replace_appimage_with_backup(
 +            &live,
 +            &stage,
 +            &backup_directory,
-+            |from: &Path, to: &Path| {
-+                renames += 1;
-+                if renames == 2 {
-+                    return Err(std::io::Error::other("forced staged rename failure"));
-+                }
-+                fs::rename(from, to)
-+            },
++            |_: &Path, _: &Path| Err(std::io::Error::other("forced swap failure")),
 +        )
 +        .unwrap_err();
-+        assert!(error.to_string().contains("forced staged rename failure"));
++        assert!(error.to_string().contains("forced swap failure"));
 +        assert_eq!(fs::read(&live).unwrap(), old);
-+
-+        let backup_directory = directory.join("work-retain");
-+        fs::create_dir(&backup_directory).unwrap();
-+        let mut renames = 0;
-+        let error = super::replace_appimage_with_backup(
-+            &live,
-+            &stage,
-+            &backup_directory,
-+            |from: &Path, to: &Path| {
-+                renames += 1;
-+                if renames == 2 || renames == 3 {
-+                    return Err(std::io::Error::other("forced swap and restore failure"));
-+                }
-+                fs::rename(from, to)
-+            },
-+        )
-+        .unwrap_err();
-+        assert!(error.to_string().contains("backup retained at "));
-+        let backup = error
-+            .to_string()
-+            .split("backup retained at ")
-+            .nth(1)
-+            .expect("retained backup path is part of the failure")
-+            .to_owned();
-+        assert_eq!(fs::read(backup).unwrap(), old);
++        assert!(!backup_directory.join("current_app.AppImage").exists());
 +        fs::remove_dir_all(directory).unwrap();
 +    }
 +}
@@ -1512,9 +1528,9 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/app
 +        super::tests::appimage(2, super::tests::host_machine(), suffix)
 +    }
 +}
-diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/commands.rs b/src/commands.rs
---- a/src/commands.rs
-+++ b/src/commands.rs
+diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/commands.rs b/src/commands.rs
+--- a/src/commands.rs	2006-07-23 18:21:28.000000000 -0700
++++ b/src/commands.rs	2026-10-17 20:04:36.000000000 -0700
 @@ -46,6 +46,7 @@
      timeout: Option<u64>,
      proxy: Option<String>,
@@ -1531,9 +1547,9 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/com
  
      let updater = builder.build()?;
      let update = updater.check().await?;
-diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/error.rs b/src/error.rs
---- a/src/error.rs
-+++ b/src/error.rs
+diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/error.rs b/src/error.rs
+--- a/src/error.rs	2006-07-23 18:21:28.000000000 -0700
++++ b/src/error.rs	2026-10-17 20:04:37.000000000 -0700
 @@ -89,6 +89,9 @@
      /// The package manager could not install the downloaded Linux package.
      #[error("Failed to install package")]
@@ -1544,10 +1560,10 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/err
      /// The downloaded update is not in a format the updater can install on the current platform.
      #[error("invalid updater binary format")]
      InvalidUpdaterFormat,
-diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/install_safety.rs b/src/install_safety.rs
---- a/src/install_safety.rs
-+++ b/src/install_safety.rs
-@@ -0,0 +1,936 @@
+diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/install_safety.rs b/src/install_safety.rs
+--- a/src/install_safety.rs	1969-12-31 16:00:00.000000000 -0800
++++ b/src/install_safety.rs	2026-12-04 23:50:39.000000000 -0800
+@@ -0,0 +1,1152 @@
 +// Copyright 2019-2023 Tauri Programme within The Commons Conservancy
 +// SPDX-License-Identifier: Apache-2.0
 +// SPDX-License-Identifier: MIT
@@ -1564,11 +1580,13 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/ins
 +///
 +/// Paths and identity are handler arguments, quoted before reaching the
 +/// shell. Every candidate must have the expected bundle identifier,
-+/// executable, and Resources directory. A backup is removed only after its
-+/// identity has been verified and a complete replacement is live.
++/// executable, and Resources directory. Only `Contents` moves: the outer
++/// `.app` directory keeps its file id, which the Dock item points at. `$BAK`
++/// holds the old `Contents` and is removed only after its identity has been
++/// verified and a complete replacement is live.
 +pub const MACOS_PRIVILEGED_INSTALL_SCRIPT: &str = r#"
 +on installUpdate(srcPath, newPath, backupPath, bundleIdentifier, executableName)
-+  do shell script "NEW=" & quoted form of newPath & "; SRC=" & quoted form of srcPath & "; BAK=" & quoted form of backupPath & "; BID=" & quoted form of bundleIdentifier & "; EXE=" & quoted form of executableName & "; set -e; valid_bundle() { B=\"$1\"; /bin/test ! -L \"$B\" && /bin/test -d \"$B\" && /bin/test ! -L \"$B/Contents\" && /bin/test -d \"$B/Contents\" && /bin/test ! -L \"$B/Contents/Info.plist\" && /bin/test -f \"$B/Contents/Info.plist\" && /bin/test ! -L \"$B/Contents/Resources\" && /bin/test -d \"$B/Contents/Resources\" && /bin/test ! -L \"$B/Contents/MacOS\" && /bin/test -d \"$B/Contents/MacOS\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$BID\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/$EXE\" && /bin/test -f \"$B/Contents/MacOS/$EXE\" && /bin/test -s \"$B/Contents/MacOS/$EXE\" && /bin/test -x \"$B/Contents/MacOS/$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -f \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -s \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -x \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffprobe\"; }; /bin/test -d \"$NEW/Contents\" || exit 1; valid_bundle \"$NEW\" || exit 1; if ! valid_bundle \"$SRC\"; then if valid_bundle \"$BAK\"; then if /bin/test -e \"$SRC\"; then /bin/rm -rf \"$SRC\"; fi; /bin/mv -f \"$BAK\" \"$SRC\" || exit 1; /bin/test -d \"$SRC/Contents\" || exit 1; else exit 1; fi; fi; if /bin/test -e \"$BAK\" && ! valid_bundle \"$BAK\"; then exit 1; fi; if /bin/test -e \"$BAK\"; then /bin/rm -rf \"$BAK\"; fi; /bin/mv -f \"$SRC\" \"$BAK\" || exit 1; valid_bundle \"$BAK\" || { /bin/mv -f \"$BAK\" \"$SRC\"; exit 1; }; if /bin/mv -f \"$NEW\" \"$SRC\" && valid_bundle \"$SRC\"; then if ! /bin/rm -rf \"$BAK\"; then :; fi; exit 0; fi; if /bin/test -e \"$SRC\"; then /bin/rm -rf \"$SRC\"; fi; /bin/mv -f \"$BAK\" \"$SRC\"; exit 1" with administrator privileges
++  do shell script "NEW=" & quoted form of newPath & "; SRC=" & quoted form of srcPath & "; BAK=" & quoted form of backupPath & "; BID=" & quoted form of bundleIdentifier & "; EXE=" & quoted form of executableName & "; set -e; valid_bundle() { B=\"$1\"; /bin/test ! -L \"$B\" && /bin/test -d \"$B\" && /bin/test ! -L \"$B/Contents\" && /bin/test -d \"$B/Contents\" && /bin/test ! -L \"$B/Contents/Info.plist\" && /bin/test -f \"$B/Contents/Info.plist\" && /bin/test ! -L \"$B/Contents/Resources\" && /bin/test -d \"$B/Contents/Resources\" && /bin/test ! -L \"$B/Contents/MacOS\" && /bin/test -d \"$B/Contents/MacOS\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$BID\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/$EXE\" && /bin/test -f \"$B/Contents/MacOS/$EXE\" && /bin/test -s \"$B/Contents/MacOS/$EXE\" && /bin/test -x \"$B/Contents/MacOS/$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -f \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -s \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -x \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffprobe\"; }; /bin/test -d \"$NEW/Contents\" || exit 1; valid_bundle \"$NEW\" || exit 1; if ! valid_bundle \"$SRC\"; then if valid_bundle \"$BAK\"; then if /bin/test -L \"$SRC\" || { /bin/test -e \"$SRC\" && /bin/test ! -d \"$SRC\"; }; then /bin/rm -f \"$SRC\" || exit 1; fi; /bin/mkdir -p \"$SRC\" || exit 1; if /bin/test -e \"$SRC/Contents\" || /bin/test -L \"$SRC/Contents\"; then /bin/rm -rf \"$SRC/Contents\" || exit 1; fi; /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\" || exit 1; valid_bundle \"$SRC\" || exit 1; /bin/rm -rf \"$BAK\" || exit 1; else exit 1; fi; fi; /bin/test -d \"$SRC/Contents\" || exit 1; if /bin/test -e \"$BAK\" && ! valid_bundle \"$BAK\"; then /bin/rmdir \"$BAK\" 2>/dev/null || exit 1; fi; if /bin/test -e \"$BAK\"; then /bin/rm -rf \"$BAK\"; fi; /bin/mkdir \"$BAK\" || exit 1; /bin/mv -f \"$SRC/Contents\" \"$BAK/Contents\" || { /bin/rmdir \"$BAK\"; exit 1; }; valid_bundle \"$BAK\" || { /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\"; /bin/rmdir \"$BAK\"; exit 1; }; if /bin/mv -f \"$NEW/Contents\" \"$SRC/Contents\" && valid_bundle \"$SRC\"; then if ! /bin/rm -rf \"$BAK\"; then :; fi; exit 0; fi; if /bin/test -e \"$SRC/Contents\" || /bin/test -L \"$SRC/Contents\"; then /bin/rm -rf \"$SRC/Contents\"; fi; /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\" && /bin/rmdir \"$BAK\"; exit 1" with administrator privileges
 +end installUpdate
 +"#;
 +
@@ -1711,6 +1729,178 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/ins
 +    {
 +        true
 +    }
++}
++
++#[cfg(target_os = "macos")]
++fn is_rosetta_translated() -> bool {
++    let mut ret: libc::c_int = 0;
++    let mut size: libc::size_t = std::mem::size_of_val(&ret);
++    let name = c"sysctl.proc_translated";
++    let res = unsafe {
++        libc::sysctlbyname(
++            name.as_ptr(),
++            &mut ret as *mut _ as *mut libc::c_void,
++            &mut size,
++            std::ptr::null_mut(),
++            0,
++        )
++    };
++    res == 0 && ret == 1
++}
++
++#[cfg(not(target_os = "macos"))]
++fn is_rosetta_translated() -> bool {
++    false
++}
++
++/// Z02.4: verifies that a Mach-O executable supports the host architecture
++/// before swapping into place.
++pub fn macos_bundle_executable_supports_host_arch(path: &Path) -> bool {
++    macos_executable_supports_runtime_host(path, std::env::consts::ARCH, is_rosetta_translated())
++}
++
++pub fn macos_executable_supports_runtime_host(
++    path: &Path,
++    compile_arch: &str,
++    rosetta_translated: bool,
++) -> bool {
++    let Ok(mut file) = std::fs::File::open(path) else {
++        return false;
++    };
++    use std::io::Read;
++    let mut header = [0u8; 4096];
++    let Ok(n) = file.read(&mut header) else {
++        return false;
++    };
++    macho_bytes_support_runtime_host(&header[..n], compile_arch, rosetta_translated)
++}
++
++pub fn macos_bundle_supports_runtime_host(
++    bundle_path: &Path,
++    compile_arch: &str,
++    rosetta_translated: bool,
++) -> bool {
++    let Some(identity) = macos_app_bundle_identity(bundle_path) else {
++        return false;
++    };
++    let macos_dir = bundle_path.join("Contents/MacOS");
++    let executable = macos_dir.join(&identity.executable);
++    if !macos_executable_supports_runtime_host(&executable, compile_arch, rosetta_translated) {
++        return false;
++    }
++    ["rosi-yt-dlp", "rosi-ffmpeg", "rosi-ffprobe"]
++        .iter()
++        .all(|sidecar| {
++            macos_executable_supports_runtime_host(
++                &macos_dir.join(sidecar),
++                compile_arch,
++                rosetta_translated,
++            )
++        })
++}
++
++pub fn macho_bytes_support_host_arch(bytes: &[u8]) -> bool {
++    macho_bytes_support_runtime_host(bytes, std::env::consts::ARCH, is_rosetta_translated())
++}
++
++pub fn macho_bytes_support_runtime_host(
++    bytes: &[u8],
++    compile_arch: &str,
++    rosetta_translated: bool,
++) -> bool {
++    match compile_arch {
++        "aarch64" => macho_bytes_support_arch(bytes, "aarch64"),
++        "x86_64" if rosetta_translated => {
++            macho_bytes_support_arch(bytes, "aarch64") || macho_bytes_support_arch(bytes, "x86_64")
++        }
++        "x86_64" => macho_bytes_support_arch(bytes, "x86_64"),
++        _ => false,
++    }
++}
++
++pub fn macho_bytes_support_arch(bytes: &[u8], target_arch: &str) -> bool {
++    const MH_MAGIC_64: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
++    const MH_CIGAM_64: [u8; 4] = [0xfe, 0xed, 0xfa, 0xcf];
++    const FAT_MAGIC: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
++    const FAT_CIGAM: [u8; 4] = [0xbe, 0xba, 0xfe, 0xca];
++    const FAT_MAGIC_64: [u8; 4] = [0xca, 0xfe, 0xba, 0xbf];
++    const FAT_CIGAM_64: [u8; 4] = [0xbf, 0xba, 0xfe, 0xca];
++
++    const CPU_TYPE_X86_64: u32 = 0x01000007;
++    const CPU_TYPE_ARM64: u32 = 0x0100000c;
++
++    let expected_cputype = match target_arch {
++        "aarch64" | "arm64" => CPU_TYPE_ARM64,
++        "x86_64" | "amd64" => CPU_TYPE_X86_64,
++        _ => return false,
++    };
++
++    if bytes.len() < 8 {
++        return false;
++    }
++
++    if bytes.starts_with(&MH_MAGIC_64) {
++        let cputype = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
++        return cputype == expected_cputype;
++    }
++    if bytes.starts_with(&MH_CIGAM_64) {
++        let cputype = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
++        return cputype == expected_cputype;
++    }
++    if bytes.starts_with(&FAT_MAGIC) || bytes.starts_with(&FAT_CIGAM) {
++        let is_be = bytes.starts_with(&FAT_MAGIC);
++        let nfat = if is_be {
++            u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
++        } else {
++            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
++        };
++        let count = (nfat as usize).min(64);
++        for i in 0..count {
++            let Some(offset) = i.checked_mul(20).and_then(|o| o.checked_add(8)) else {
++                return false;
++            };
++            let Some(slice) = bytes.get(offset..offset + 4) else {
++                return false;
++            };
++            let cputype = if is_be {
++                u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
++            } else {
++                u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
++            };
++            if cputype == expected_cputype {
++                return true;
++            }
++        }
++        return false;
++    }
++    if bytes.starts_with(&FAT_MAGIC_64) || bytes.starts_with(&FAT_CIGAM_64) {
++        let is_be = bytes.starts_with(&FAT_MAGIC_64);
++        let nfat = if is_be {
++            u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
++        } else {
++            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
++        };
++        let count = (nfat as usize).min(64);
++        for i in 0..count {
++            let Some(offset) = i.checked_mul(32).and_then(|o| o.checked_add(8)) else {
++                return false;
++            };
++            let Some(slice) = bytes.get(offset..offset + 4) else {
++                return false;
++            };
++            let cputype = if is_be {
++                u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
++            } else {
++                u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
++            };
++            if cputype == expected_cputype {
++                return true;
++            }
++        }
++        return false;
++    }
++
++    false
 +}
 +
 +/// Session variables pkexec, zenity, and polkit agents need after `env_clear`.
@@ -2041,6 +2231,11 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/ins
 +                    .prefix(".rosi-update-staging-")
 +                    .tempdir_in(parent)?;
 +                copy_dir_all(src, staging.path())?;
++                // The tempdir is created 0700. Give the staged root the source
++                // root's mode before it becomes `dst`, or the installed bundle
++                // root keeps 0700. Set after the copy, so a read-only source
++                // mode cannot block the copy itself.
++                std::fs::set_permissions(staging.path(), std::fs::metadata(src)?.permissions())?;
 +                std::fs::rename(staging.path(), dst)?;
 +                let _ = std::fs::remove_dir_all(src);
 +                Ok(())
@@ -2049,6 +2244,33 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/ins
 +            }
 +        }
 +        Err(err) => Err(err),
++    }
++}
++
++/// Swaps two existing paths in one `renamex_np(RENAME_SWAP)` call, so no
++/// reader sees either side missing. Returns `Ok(false)` without changing
++/// anything when the swap is unavailable for these paths (ENOTSUP, EINVAL or
++/// EXDEV), so the caller can use the two-step move instead.
++#[cfg(target_os = "macos")]
++pub fn swap_dirs_atomically(first: &Path, second: &Path) -> std::io::Result<bool> {
++    use std::ffi::CString;
++    use std::os::unix::ffi::OsStrExt;
++
++    let from = CString::new(first.as_os_str().as_bytes()).map_err(|_| {
++        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
++    })?;
++    let to = CString::new(second.as_os_str().as_bytes()).map_err(|_| {
++        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
++    })?;
++    // SAFETY: both pointers come from live NUL-terminated CStrings for the call.
++    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
++    if status == 0 {
++        return Ok(true);
++    }
++    let error = std::io::Error::last_os_error();
++    match error.raw_os_error() {
++        Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::EXDEV) => Ok(false),
++        _ => Err(error),
 +    }
 +}
 +
@@ -2142,26 +2364,36 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/ins
 +        assert!(
 +            MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("/bin/test -s \\\"$B/Contents/MacOS/$EXE\\\"")
 +        );
-+        assert!(MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("/bin/mv -f \\\"$BAK\\\" \\\"$SRC\\\""));
++        assert!(MACOS_PRIVILEGED_INSTALL_SCRIPT
++            .contains("/bin/mv -f \\\"$BAK/Contents\\\" \\\"$SRC/Contents\\\""));
 +        assert!(
-+            MACOS_PRIVILEGED_INSTALL_SCRIPT
-+                .contains("/bin/rm -rf \\\"$SRC\\\"; fi; /bin/mv -f \\\"$BAK\\\" \\\"$SRC\\\""),
-+            "failed swap must remove the incomplete new tree before restoring the backup"
++            MACOS_PRIVILEGED_INSTALL_SCRIPT.contains(concat!(
++                "/bin/rm -rf \\\"$SRC/Contents\\\"; fi; ",
++                "/bin/mv -f \\\"$BAK/Contents\\\" \\\"$SRC/Contents\\\""
++            )),
++            "failed swap must remove the incomplete new Contents before restoring the backup"
++        );
++        assert!(
++            !MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("/bin/mv -f \\\"$SRC\\\" \\\"$BAK\\\"")
++                && !MACOS_PRIVILEGED_INSTALL_SCRIPT
++                    .contains("/bin/mv -f \\\"$NEW\\\" \\\"$SRC\\\""),
++            "the outer app directory must never move; the Dock item points at it"
 +        );
 +        let swap_at = MACOS_PRIVILEGED_INSTALL_SCRIPT
-+            .find("/bin/mv -f \\\"$SRC\\\" \\\"$BAK\\\"")
-+            .expect("live bundle must be renamed to the sibling backup first");
++            .find("/bin/mv -f \\\"$SRC/Contents\\\" \\\"$BAK/Contents\\\"")
++            .expect("live Contents must be moved to the sibling backup first");
 +        let stale_backup_rm = MACOS_PRIVILEGED_INSTALL_SCRIPT
 +            .find(concat!(
 +                "if /bin/test -e \\\"$BAK\\\"; then /bin/rm -rf \\\"$BAK\\\"; fi; ",
-+                "/bin/mv -f \\\"$SRC\\\" \\\"$BAK\\\""
++                "/bin/mkdir \\\"$BAK\\\" || exit 1; ",
++                "/bin/mv -f \\\"$SRC/Contents\\\" \\\"$BAK/Contents\\\""
 +            ))
 +            .expect(
 +                "stale backup may be removed only after live Contents exists and immediately before the swap",
 +            );
 +        assert!(
 +            stale_backup_rm < swap_at,
-+            "must not delete the sibling backup before the live bundle is moved"
++            "must not delete the sibling backup before the live Contents is moved"
 +        );
 +        assert!(
 +            !MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("rm -rf \" & quoted form of srcPath"),
@@ -2484,9 +2716,9 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/ins
 +        assert!(resolve_trusted_system_helper("definitely-not-a-zinnia-helper").is_err());
 +    }
 +}
-diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/lib.rs b/src/lib.rs
---- a/src/lib.rs
-+++ b/src/lib.rs
+diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2006-07-23 18:21:28.000000000 -0700
++++ b/src/lib.rs	2026-10-17 20:04:37.000000000 -0700
 @@ -31,6 +31,7 @@
  mod commands;
  mod config;
@@ -2586,9 +2818,9 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/lib
                  });
                  Ok(())
              })
-diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/updater.rs b/src/updater.rs
---- a/src/updater.rs
-+++ b/src/updater.rs
+diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json -x PATCHES.md -x ROSI.patch a/src/updater.rs b/src/updater.rs
+--- a/src/updater.rs	2006-07-23 18:21:28.000000000 -0700
++++ b/src/updater.rs	2026-12-04 23:56:20.000000000 -0800
 @@ -22,7 +22,7 @@
  };
  use semver::Version;
@@ -2598,7 +2830,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
  use std::ffi::OsStr;
  use tauri::{
      AppHandle, Resource, Runtime,
-@@ -39,6 +39,31 @@
+@@ -39,6 +39,35 @@
      error::{Error, Result},
  };
  
@@ -2613,15 +2845,19 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +#[path = "appimage_install.rs"]
 +mod appimage_install;
 +
-+#[cfg(all(
-+    feature = "zip",
-+    any(
-+        target_os = "linux",
-+        target_os = "dragonfly",
-+        target_os = "freebsd",
-+        target_os = "netbsd",
-+        target_os = "openbsd",
-+        target_os = "macos"
++// macOS app extraction uses `BoundedArchiveReader` from this module. Its flate2
++// and tar dependencies are unconditional on macOS, so macOS does not need `zip`.
++#[cfg(any(
++    target_os = "macos",
++    all(
++        feature = "zip",
++        any(
++            target_os = "linux",
++            target_os = "dragonfly",
++            target_os = "freebsd",
++            target_os = "netbsd",
++            target_os = "openbsd"
++        )
 +    )
 +))]
 +#[path = "appimage_archive.rs"]
@@ -2630,7 +2866,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
  const UPDATER_USER_AGENT: &str = concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"),);
  
  /// The kind of bundle the running application was installed from.
-@@ -143,9 +168,10 @@
+@@ -143,9 +172,11 @@
      }
  }
  
@@ -2640,11 +2876,12 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +/// Function executed right before the updater is launched. Returning an error aborts the installation,
 +/// keeping the downloaded update retryable. See [`UpdaterBuilder::on_before_exit`].
 +pub type OnBeforeExit = Arc<dyn Fn() -> std::result::Result<(), String> + Send + Sync + 'static>;
++#[cfg(windows)]
 +type OnWindowsInstallerLaunched = Arc<dyn Fn() + Send + Sync + 'static>;
  /// Function that customizes the `reqwest` client builder used for the updater requests.
  /// See [`UpdaterBuilder::configure_client`].
  pub type OnBeforeRequest = Arc<dyn Fn(ClientBuilder) -> ClientBuilder + Send + Sync + 'static>;
-@@ -154,6 +180,75 @@
+@@ -154,6 +185,75 @@
  /// It receives the current application version and the remote release,
  /// and returns `true` when the release should be treated as an update.
  pub type VersionComparator = Arc<dyn Fn(Version, RemoteRelease) -> bool + Send + Sync>;
@@ -2720,7 +2957,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
  #[cfg(target_os = "macos")]
  type MainThreadClosure = Box<dyn FnOnce() + Send + Sync + 'static>;
  #[cfg(target_os = "macos")]
-@@ -170,13 +265,16 @@
+@@ -170,13 +270,16 @@
      /// App name, used for creating named tempfiles
      #[cfg(windows)]
      app_name: String,
@@ -2738,7 +2975,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      restart_after_install: bool,
  }
  
-@@ -218,11 +316,13 @@
+@@ -218,11 +321,13 @@
                  run_on_main_thread,
                  #[cfg(windows)]
                  app_name: app.package_info().name.clone(),
@@ -2753,7 +2990,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
                  restart_after_install: true,
              },
              current_version: app.package_info().version.clone(),
-@@ -400,22 +500,34 @@
+@@ -400,22 +505,34 @@
          self
      }
  
@@ -2794,7 +3031,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
          }
          self
      }
-@@ -453,6 +565,10 @@
+@@ -453,6 +570,10 @@
          let arch = updater_arch().ok_or(Error::UnsupportedArch)?;
  
          let executable_path = self.executable_path.clone().unwrap_or(current_exe()?);
@@ -2805,7 +3042,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
  
          // Get the extract_path from the provided executable_path
          let extract_path = if cfg!(target_os = "linux") {
-@@ -462,6 +578,7 @@
+@@ -462,6 +583,7 @@
          };
  
          Ok(Updater {
@@ -2813,7 +3050,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
              current_version: self.current_version,
              version_comparator: self.version_comparator,
              timeout: self.timeout,
-@@ -495,6 +612,7 @@
+@@ -495,6 +617,7 @@
  ///
  /// Get one from [`crate::UpdaterExt::updater`] or by calling [`UpdaterBuilder::build`].
  pub struct Updater {
@@ -2821,7 +3058,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      current_version: Version,
      version_comparator: Option<VersionComparator>,
      timeout: Option<Duration>,
-@@ -537,6 +655,27 @@
+@@ -537,6 +660,27 @@
              headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
          }
  
@@ -2849,7 +3086,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
          let target = self.current_target()?;
  
          let mut remote_release: Option<RemoteRelease> = None;
-@@ -726,6 +865,7 @@
+@@ -726,6 +870,7 @@
              current_version: self.current_version.to_string(),
              target: target.to_owned(),
              extract_path: self.extract_path.clone(),
@@ -2857,7 +3094,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
              version: release.version.to_string(),
              date: release.pub_date,
              download_url: download_url.clone(),
-@@ -807,6 +947,8 @@
+@@ -807,6 +952,8 @@
      /// Extract path
      #[allow(unused)]
      extract_path: PathBuf,
@@ -2866,7 +3103,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      context: UpdaterContext,
  }
  
-@@ -877,14 +1019,20 @@
+@@ -877,14 +1024,20 @@
              .get("Content-Length")
              .and_then(|value| value.to_str().ok())
              .and_then(|value| value.parse().ok());
@@ -2888,7 +3125,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
          }
          on_download_finish();
  
-@@ -921,7 +1069,7 @@
+@@ -921,7 +1074,7 @@
      pub fn install(&self, bytes: impl AsRef<[u8]>) -> Result<()> {
          let bytes = bytes.as_ref();
          self.verify(bytes)?;
@@ -2897,7 +3134,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      /// Downloads and installs the updater package
-@@ -935,9 +1083,8 @@
+@@ -935,9 +1088,8 @@
          on_chunk: C,
          on_download_finish: D,
      ) -> Result<()> {
@@ -2908,7 +3145,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      /// Updates are not supported on mobile, where apps are updated through the app stores.
-@@ -1014,10 +1161,6 @@
+@@ -1014,10 +1166,6 @@
  
          let updater_type = self.extract(bytes)?;
  
@@ -2919,7 +3156,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
  
          let file = match &updater_type {
              WindowsUpdaterType::Nsis { path, .. } => path.as_os_str().to_os_string(),
-@@ -1033,7 +1176,7 @@
+@@ -1033,7 +1181,7 @@
          let file = encode_wide(file);
          let parameters = encode_wide(parameters);
  
@@ -2928,7 +3165,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
              ShellExecuteW(
                  std::ptr::null_mut(),
                  w!("open"),
-@@ -1042,12 +1185,16 @@
+@@ -1042,17 +1190,22 @@
                  std::ptr::null(),
                  SW_SHOW,
              )
@@ -2951,7 +3188,14 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      fn updater_parameters(&self, updater_type: &WindowsUpdaterType) -> OsString {
-@@ -1219,111 +1366,34 @@
+         let install_mode = self.context.config.install_mode();
+-        let current_args = &self.context.current_exe_args[1..];
++        // ROSI: `.get(1..)` instead of `[1..]`, so empty args cannot panic.
++        let current_args = self.context.current_exe_args.get(1..).unwrap_or_default();
+ 
+         match updater_type {
+             WindowsUpdaterType::Nsis { .. } => {
+@@ -1219,111 +1372,34 @@
      }
  
      fn install_appimage(&self, bytes: &[u8]) -> Result<()> {
@@ -3041,7 +3285,8 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -                    std::fs::rename(tmp_app_image, &self.extract_path)?;
 -                    return Err(Error::BinaryNotFoundInArchive);
 -                }
--
++        let payload = bytes.to_vec();
+ 
 -                log::debug!("rewriting AppImage");
 -                return match std::fs::write(&self.extract_path, bytes)
 -                    .and_then(|_| std::fs::set_permissions(&self.extract_path, permissions))
@@ -3058,8 +3303,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -
 -        Err(Error::TempDirNotOnSameMountPoint)
 -    }
-+        let payload = bytes.to_vec();
- 
+-
 -    /// Directories to try, in order, for the temporary files of an install: the system temporary
 -    /// directory, the user cache directory and the directory holding the app.
 -    fn tmp_dir_locations(&self) -> Vec<Box<dyn FnOnce() -> Option<PathBuf> + '_>> {
@@ -3068,9 +3312,9 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -            Box::new(dirs::cache_dir),
 -            Box::new(|| self.extract_path.parent().map(Path::to_path_buf)),
 -        ]
-+        // Keep the recovery copy beside the installed image when possible so
-+        // it survives ordinary `/tmp` cleanup and remains on the install
-+        // filesystem for an atomic replacement.
++        // The new image is staged beside the installed one, so the replacement
++        // is one rename. The recovery copy goes beside it too when possible, so
++        // it survives ordinary `/tmp` cleanup; a hard link or a copy serves.
 +        let mut temporary_roots = Vec::new();
 +        if let Some(parent) = self.extract_path.parent() {
 +            temporary_roots.push(parent.to_path_buf());
@@ -3089,7 +3333,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      fn install_deb(&self, bytes: &[u8]) -> Result<()> {
-@@ -1333,7 +1403,7 @@
+@@ -1333,7 +1409,7 @@
              return Err(Error::InvalidUpdaterFormat);
          }
  
@@ -3098,7 +3342,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      fn install_rpm(&self, bytes: &[u8]) -> Result<()> {
-@@ -1341,29 +1411,43 @@
+@@ -1341,29 +1417,43 @@
          if !infer::archive::is_rpm(bytes) {
              return Err(Error::InvalidUpdaterFormat);
          }
@@ -3156,7 +3400,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
                  }
                  // If write fails, continue to next temp location
              }
-@@ -1377,68 +1461,78 @@
+@@ -1377,68 +1467,78 @@
          &self,
          pkg_path: &Path,
          install_cmd: &str,
@@ -3285,7 +3529,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
          }
  
          Err(Error::AuthenticationFailed)
-@@ -1446,34 +1540,105 @@
+@@ -1446,34 +1546,105 @@
  
      fn install_with_sudo(
          &self,
@@ -3402,7 +3646,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
  /// MacOS
  #[cfg(target_os = "macos")]
  impl Update {
-@@ -1484,143 +1649,192 @@
+@@ -1484,146 +1655,187 @@
      /// │          └── ...
      /// └── ...
      fn install_inner(&self, bytes: &[u8]) -> Result<()> {
@@ -3416,8 +3660,8 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +    fn install_inner_locked(&self, bytes: &[u8]) -> Result<()> {
 +        use crate::install_safety::{
 +            is_cross_device, macos_app_bundle_complete, macos_app_bundle_identity,
-+            macos_update_backup_path, move_dir_replacing, MacosBundleIdentity,
-+            MACOS_PRIVILEGED_INSTALL_SCRIPT,
++            macos_update_backup_path, move_dir_replacing, swap_dirs_atomically,
++            MacosBundleIdentity, MACOS_PRIVILEGED_INSTALL_SCRIPT,
 +        };
  
 -        // The app is moved with renames, which only work within one file system, so the
@@ -3537,6 +3781,9 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -                ) {
 -                    log::error!("failed to install the update: {err}");
 -                    return Err(Error::PreviousAppNotRestored(kept));
+-                }
+-                std::fs::remove_dir_all(tmp_extract_dir.path()).ok();
+-                return Err(err.into());
 +
 +        extract_macos_app_archive(bytes, tmp_extract_dir.path())?;
 +        let staged_identity = macos_app_bundle_identity(tmp_extract_dir.path());
@@ -3547,6 +3794,28 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +                std::io::ErrorKind::InvalidData,
 +                "staged updater bundle is incomplete or has a different app identity",
 +            )));
++        }
++
++        let staged_executable = tmp_extract_dir
++            .path()
++            .join("Contents/MacOS")
++            .join(&expected_identity.executable);
++        if !crate::install_safety::macos_bundle_executable_supports_host_arch(&staged_executable) {
++            return Err(Error::Io(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "staged updater executable does not support the host architecture",
++            )));
++        }
++        for sidecar in ["rosi-yt-dlp", "rosi-ffmpeg", "rosi-ffprobe"] {
++            let sidecar_path = tmp_extract_dir.path().join("Contents/MacOS").join(sidecar);
++            if !crate::install_safety::macos_bundle_executable_supports_host_arch(&sidecar_path) {
++                return Err(Error::Io(std::io::Error::new(
++                    std::io::ErrorKind::InvalidData,
++                    format!(
++                        "staged updater sidecar {sidecar} does not support the host architecture"
++                    ),
++                )));
+             }
 +        }
 +
 +        // Recovery can mutate a protected install tree. Delay it until the
@@ -3565,47 +3834,14 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +                "validated app recovery requires a privileged bundle transition",
 +            ))
 +        } else {
-+            (|| -> std::io::Result<()> {
-+                std::fs::rename(&self.extract_path, &backup_path)?;
-+                match move_dir_replacing(tmp_extract_dir.path(), &self.extract_path) {
-+                    Ok(()) => {
-+                        if !macos_bundle_matches(&self.extract_path, &expected_identity) {
-+                            restore_macos_live_bundle(
-+                                &self.extract_path,
-+                                &backup_path,
-+                                &expected_identity,
-+                            )?;
-+                            return Err(std::io::Error::new(
-+                                std::io::ErrorKind::InvalidData,
-+                                "installed app bundle failed identity validation",
-+                            ));
-+                        }
-+                        // The backup was validated before the swap and remains a
-+                        // complete recovery point until the new live bundle passes
-+                        // the same identity check.
-+                        if let Err(error) =
-+                            remove_validated_macos_backup(&backup_path, &expected_identity)
-+                        {
-+                            // The new live bundle is already complete. Keep
-+                            // installation successful and leave the validated
-+                            // rollback entry for the next recovery pass.
-+                            log::warn!("could not remove validated updater backup: {error}");
-+                        }
-+                        Ok(())
-+                    }
-+                    Err(err) => {
-+                        restore_macos_live_bundle(
-+                            &self.extract_path,
-+                            &backup_path,
-+                            &expected_identity,
-+                        )?;
-+                        Err(err)
-+                    }
-                 }
--                std::fs::remove_dir_all(tmp_extract_dir.path()).ok();
--                return Err(err.into());
--            }
-+            })()
++            swap_macos_app_contents(
++                tmp_extract_dir.path(),
++                &self.extract_path,
++                &backup_path,
++                &expected_identity,
++                swap_dirs_atomically,
++                move_dir_replacing,
++            )
          };
  
 -        if need_authorization {
@@ -3621,10 +3857,10 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -                    &backup
 -                ))
 -            );
++        // Only `Contents` moved out of the staging directory, so dropping
++        // `tmp_extract_dir` removes what is left of it.
 +        match unprivileged {
-+            Ok(()) => {
-+                let _ = tmp_extract_dir.keep();
-+            }
++            Ok(()) => {}
 +            Err(err)
 +                if err.kind() == std::io::ErrorKind::PermissionDenied || is_cross_device(&err) =>
 +            {
@@ -3706,22 +3942,26 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +                        std::io::ErrorKind::PermissionDenied,
 +                        "Failed to install a complete app bundle with the expected identity",
 +                    )));
++                }
++                if let Err(error) = remove_macos_bundle_entry(&backup_path) {
++                    log::warn!("could not remove validated updater backup: {error}");
                  }
 -                std::fs::remove_dir_all(tmp_extract_dir.path()).ok();
 -                return Err(Error::Io(std::io::Error::new(
 -                    std::io::ErrorKind::PermissionDenied,
 -                    "Failed to move the new app into place",
 -                )));
-+                if let Err(error) = remove_macos_bundle_entry(&backup_path) {
-+                    log::warn!("could not remove validated updater backup: {error}");
-+                }
-+                let _ = tmp_extract_dir.keep();
              }
 +            Err(err) => return Err(err.into()),
          }
  
-         let _ = std::process::Command::new("touch")
-@@ -1631,115 +1845,262 @@
+-        let _ = std::process::Command::new("touch")
++        // ROSI: absolute path, so a PATH lookup cannot pick another `touch`.
++        let _ = std::process::Command::new("/usr/bin/touch")
+             .arg(&self.extract_path)
+             .status();
+ 
+@@ -1631,115 +1843,418 @@
      }
  }
  
@@ -3783,7 +4023,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +            std::io::ErrorKind::InvalidData,
 +            "refusing to retire an incomplete or identity-mismatched updater backup",
 +        ));
-+    }
+     }
 +    let parent = backup.parent().ok_or_else(|| {
 +        std::io::Error::new(
 +            std::io::ErrorKind::InvalidInput,
@@ -3842,7 +4082,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +            return Ok(());
 +        }
 +        return Err(error);
-     }
++    }
 +
      Ok(())
  }
@@ -3852,7 +4092,16 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -/// Automation can call `renamex_np` (`2` is `RENAME_SWAP`), and ships with every macOS.
 -/// It prints `swapped` or `failed`, so the caller can tell a swap that did not happen
 -/// from an `osascript` failure that leaves unknown whether it did.
--#[cfg(target_os = "macos")]
++/// Swap the installed app's `Contents` for the staged one. The outer `.app`
++/// directory stays in place: a Dock item is a file bookmark, which follows the
++/// directory's file id, so moving the outer directory to the backup made the
++/// Dock keep a second, stale icon after restart. `backup` holds the old
++/// `Contents`, so it passes the same identity checks as a whole bundle.
++/// Failure modes: e2e/macos-update-dock.failure-modes.md.
++/// `swap_contents` exchanges both `Contents` in one step, so a crash never leaves
++/// the app without `Contents`. When it reports the step unavailable, the two-step
++/// move runs instead (U1-1 to U1-3 in e2e/v5-fixes/updater-engine/failure-modes.md).
+ #[cfg(target_os = "macos")]
 -const SWAP_BUNDLE_JXA: &str = r#"function run(argv) {
 -  ObjC.import("stdio");
 -  return $.renamex_np(argv[0], argv[1], 2) === 0 ? "swapped" : "failed";
@@ -3862,6 +4111,82 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -/// where the file system cannot swap, the same moves as [`replace_bundle`], deleting the
 -/// previous app only once the new one is in place. The moves only run once the swap is
 -/// known not to have happened, since after a swap they would put the previous app back.
++fn swap_macos_app_contents(
++    staged: &Path,
++    live: &Path,
++    backup: &Path,
++    expected: &crate::install_safety::MacosBundleIdentity,
++    swap_contents: impl Fn(&Path, &Path) -> std::io::Result<bool>,
++    move_contents: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
++) -> std::io::Result<()> {
++    // Recovery has already removed any earlier backup; create_dir refuses to
++    // overwrite one that appeared since.
++    std::fs::create_dir(backup)?;
++    let staged_contents = staged.join("Contents");
++    let live_contents = live.join("Contents");
++    let backup_contents = backup.join("Contents");
++    let swapped = match swap_contents(&staged_contents, &live_contents) {
++        Ok(swapped) => swapped,
++        Err(error) => {
++            let _ = std::fs::remove_dir(backup);
++            return Err(error);
++        }
++    };
++    let installed = if swapped {
++        // The live path holds the new Contents and the old ones sit at the staged
++        // path, so only the old Contents move to the backup.
++        match std::fs::rename(&staged_contents, &backup_contents) {
++            Ok(()) => Ok(()),
++            Err(error) => {
++                if let Err(undo) = swap_contents(&staged_contents, &live_contents) {
++                    log::warn!("could not undo the app Contents swap: {undo}");
++                }
++                let _ = std::fs::remove_dir(backup);
++                return Err(error);
++            }
++        }
++    } else {
++        if let Err(error) = std::fs::rename(&live_contents, &backup_contents) {
++            let _ = std::fs::remove_dir(backup);
++            return Err(error);
++        }
++        move_contents(&staged_contents, &live_contents)
++    };
++    let installed = installed.and_then(|()| {
++        if macos_bundle_matches(live, expected) {
++            Ok(())
++        } else {
++            Err(std::io::Error::new(
++                std::io::ErrorKind::InvalidData,
++                "installed app bundle failed identity validation",
++            ))
++        }
++    });
++    if let Err(error) = installed {
++        if let Err(restore_error) = restore_macos_live_bundle(live, backup, expected) {
++            return Err(std::io::Error::new(
++                restore_error.kind(),
++                format!(
++                    "{error}; could not restore the app Contents: {restore_error}; the backup is kept at {}",
++                    backup.display()
++                ),
++            ));
++        }
++        return Err(error);
++    }
++    // The backup was validated before the swap and stays a complete recovery
++    // point until the new live bundle has passed the same identity check.
++    if let Err(error) = remove_validated_macos_backup(backup, expected) {
++        // The new live bundle is complete. Keep the install successful and
++        // leave the validated backup for the next recovery pass.
++        log::warn!("could not remove validated updater backup: {error}");
++    }
++    Ok(())
++}
++
++/// Move the backup's `Contents` back into the installed directory, keeping
++/// the installed directory (and its Dock identity) when it is a real one.
++/// Also restores a whole-bundle backup left by an older updater.
  #[cfg(target_os = "macos")]
 -fn privileged_install_command(target: &Path, staged: &Path, backup: &Path) -> String {
 -    let swap = sh_quote(Path::new(SWAP_BUNDLE_JXA));
@@ -3882,43 +4207,110 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +            "refusing to restore an incomplete or identity-mismatched updater backup",
 +        ));
 +    }
-+    remove_macos_bundle_entry(live)?;
-+    std::fs::rename(backup, live)?;
++    match std::fs::symlink_metadata(live) {
++        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
++            remove_macos_bundle_entry(&live.join("Contents"))?;
++        }
++        Ok(_) => {
++            remove_macos_bundle_entry(live)?;
++            std::fs::create_dir(live)?;
++        }
++        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(live)?,
++        Err(error) => return Err(error),
++    }
++    std::fs::rename(backup.join("Contents"), live.join("Contents"))?;
 +    if !macos_bundle_matches(live, expected) {
 +        return Err(std::io::Error::new(
 +            std::io::ErrorKind::InvalidData,
 +            "restored updater backup failed identity validation",
 +        ));
 +    }
++    // What is left of the backup has no `Contents`, so it is no longer a
++    // recovery point. Recovery removes an empty one if this fails.
++    if let Err(error) = remove_macos_bundle_entry(backup) {
++        log::warn!("could not remove the emptied updater backup: {error}");
++    }
 +    Ok(())
  }
  
 -/// Quotes `path` as a single `sh` word, whatever characters it holds.
++/// An empty real directory at the backup path is what an update leaves when
++/// it stops between creating the backup and moving `Contents` into it.
  #[cfg(target_os = "macos")]
 -fn sh_quote(path: &Path) -> String {
 -    format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"))
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-+enum MacosRecoveryDisposition {
-+    ReadyForUnprivilegedSwap,
-+    RequiresPrivilegedSwap,
++fn macos_backup_is_empty_dir(backup: &Path) -> bool {
++    std::fs::symlink_metadata(backup)
++        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
++        && std::fs::read_dir(backup).is_ok_and(|mut entries| entries.next().is_none())
  }
  
 -/// Quotes `s` as an AppleScript string literal.
  #[cfg(target_os = "macos")]
 -fn applescript_string(s: &str) -> String {
 -    format!("\"{}\"", s.replace('\\', r"\\").replace('"', "\\\""))
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum MacosRecoveryDisposition {
++    ReadyForUnprivilegedSwap,
++    RequiresPrivilegedSwap,
+ }
+ 
+-/// After a failed install, returns where the previous app is if it never made it back to
+-/// `target`. `backup` is then the only copy left, and usually sits in the system temp dir,
+-/// which macOS empties on its own, so it is moved next to `target`, or to `fallback_dir`
+-/// (the home folder) when that is not writable, as `<name> (previous version).app`. If
+-/// neither works, `backup_dir` is kept rather than deleted on drop as it otherwise is.
+-#[cfg(any(target_os = "macos", test))]
+-fn keep_backup_if_not_restored(
+-    target: &Path,
+-    backup_dir: tempfile::TempDir,
++#[cfg(target_os = "macos")]
 +fn recover_macos_live_bundle(
 +    live: &Path,
-+    backup: &Path,
+     backup: &Path,
+-    fallback_dir: Option<&Path>,
+-) -> Option<PathBuf> {
+-    if std::fs::symlink_metadata(target).is_ok() || std::fs::symlink_metadata(backup).is_err() {
+-        return None;
+-    }
+-
+-    let mut name = target.file_stem().unwrap_or_default().to_os_string();
+-    name.push(" (previous version)");
+-    if let Some(extension) = target.extension() {
+-        name.push(".");
+-        name.push(extension);
+-    }
+-    let kept = [target.parent(), fallback_dir]
+-        .into_iter()
+-        .flatten()
+-        .map(|dir| dir.join(&name))
+-        // `rename` replaces an empty directory, so never move onto anything already there
+-        .filter(|kept| std::fs::symlink_metadata(kept).is_err())
+-        .find(|kept| std::fs::rename(backup, kept).is_ok());
+-
+-    match kept {
+-        Some(kept) => Some(kept),
+-        None => {
+-            let _ = backup_dir.keep();
+-            Some(backup.to_path_buf())
 +    expected: &crate::install_safety::MacosBundleIdentity,
 +) -> Result<MacosRecoveryDisposition> {
 +    let live_complete = macos_bundle_matches(live, expected);
 +    let backup_complete = macos_bundle_matches(backup, expected);
-+    let backup_exists = match std::fs::symlink_metadata(backup) {
++    let mut backup_exists = match std::fs::symlink_metadata(backup) {
 +        Ok(_) => true,
 +        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
 +        Err(error) => return Err(error.into()),
 +    };
++    if backup_exists && !backup_complete && macos_backup_is_empty_dir(backup) {
++        match std::fs::remove_dir(backup) {
++            Ok(()) => backup_exists = false,
++            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && live_complete => {
++                return Ok(MacosRecoveryDisposition::RequiresPrivilegedSwap);
++            }
++            Err(error) => return Err(error.into()),
+         }
+     }
 +    if live_complete {
 +        if backup_exists {
 +            if !backup_complete {
@@ -3950,54 +4342,54 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +        std::io::ErrorKind::InvalidData,
 +        "installed app is incomplete and no complete matching recovery backup exists",
 +    )))
- }
- 
--/// After a failed install, returns where the previous app is if it never made it back to
--/// `target`. `backup` is then the only copy left, and usually sits in the system temp dir,
--/// which macOS empties on its own, so it is moved next to `target`, or to `fallback_dir`
--/// (the home folder) when that is not writable, as `<name> (previous version).app`. If
--/// neither works, `backup_dir` is kept rather than deleted on drop as it otherwise is.
--#[cfg(any(target_os = "macos", test))]
--fn keep_backup_if_not_restored(
--    target: &Path,
--    backup_dir: tempfile::TempDir,
--    backup: &Path,
--    fallback_dir: Option<&Path>,
--) -> Option<PathBuf> {
--    if std::fs::symlink_metadata(target).is_ok() || std::fs::symlink_metadata(backup).is_err() {
--        return None;
--    }
--
--    let mut name = target.file_stem().unwrap_or_default().to_os_string();
--    name.push(" (previous version)");
--    if let Some(extension) = target.extension() {
--        name.push(".");
--        name.push(extension);
--    }
--    let kept = [target.parent(), fallback_dir]
--        .into_iter()
--        .flatten()
--        .map(|dir| dir.join(&name))
--        // `rename` replaces an empty directory, so never move onto anything already there
--        .filter(|kept| std::fs::symlink_metadata(kept).is_err())
--        .find(|kept| std::fs::rename(backup, kept).is_ok());
--
--    match kept {
--        Some(kept) => Some(kept),
--        None => {
--            let _ = backup_dir.keep();
--            Some(backup.to_path_buf())
++}
++
 +#[cfg(target_os = "macos")]
 +fn extract_macos_app_archive(bytes: &[u8], dest_root: &Path) -> Result<()> {
++    extract_macos_app_archive_with_limit(bytes, dest_root, MACOS_MAX_DECOMPRESSED_BYTES)
++}
++
++/// Upper bound for an extracted `.app` (a universal ROSI bundle is ~300 MB).
++#[cfg(target_os = "macos")]
++const MACOS_MAX_DECOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
++/// Per-arch `.app.tar.zst` archives are packed with `zstd --long=27`. Refuse
++/// frames that ask for a larger window instead of allocating it.
++#[cfg(target_os = "macos")]
++const MACOS_ZSTD_WINDOW_LOG_MAX: u32 = 27;
++
++/// `.app.tar.gz` (Tauri) or `.app.tar.zst` (ROSI per-arch), chosen by magic bytes.
++#[cfg(target_os = "macos")]
++fn macos_archive_decoder<'a>(bytes: &'a [u8]) -> Result<Box<dyn std::io::Read + 'a>> {
++    const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
++    const ZSTD_MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
++    let reader = std::io::Cursor::new(bytes);
++    if bytes.starts_with(&ZSTD_MAGIC) {
++        let mut decoder = zstd::stream::read::Decoder::new(reader)?;
++        decoder.window_log_max(MACOS_ZSTD_WINDOW_LOG_MAX)?;
++        return Ok(Box::new(decoder));
++    }
++    if bytes.starts_with(&GZIP_MAGIC) {
++        return Ok(Box::new(flate2::read::GzDecoder::new(reader)));
++    }
++    Err(Error::InvalidUpdaterFormat)
++}
++
++#[cfg(target_os = "macos")]
++fn extract_macos_app_archive_with_limit(
++    bytes: &[u8],
++    dest_root: &Path,
++    max_decompressed_bytes: u64,
++) -> Result<()> {
++    use self::appimage_archive::BoundedArchiveReader;
 +    use crate::install_safety::{
 +        confined_symlink_target, confined_tar_member_relative, create_confined_parent_dirs,
 +        path_is_inside,
 +    };
-+    use flate2::read::GzDecoder;
 +    use tar::EntryType;
 +
-+    let decoder = GzDecoder::new(Cursor::new(bytes));
-+    let mut archive = tar::Archive::new(decoder);
++    let mut decompressed =
++        BoundedArchiveReader::new(macos_archive_decoder(bytes)?, max_decompressed_bytes);
++    let mut archive = tar::Archive::new(&mut decompressed);
 +    for entry in archive.entries()? {
 +        let mut entry = entry?;
 +        let entry_path = entry.path()?.into_owned();
@@ -4058,7 +4450,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +                Err(err) => return Err(err.into()),
 +            }
 +            continue;
-         }
++        }
 +        if kind.is_file() || matches!(kind, EntryType::GNUSparse) {
 +            create_confined_parent_dirs(dest_root, &dest)?;
 +            entry.unpack(&dest)?;
@@ -4068,12 +4460,14 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +            std::io::ErrorKind::InvalidData,
 +            format!("unsupported updater archive member type {kind:?}"),
 +        )));
-     }
-+    Ok(())
++    }
++    // A truncated stream can end on a member boundary, which `tar::Archive`
++    // accepts. Require the full stream, both end blocks and nothing after them.
++    decompressed.drain_and_check_trailer()
  }
  
  /// Gets the base target string used by the updater. If bundle type is available it
-@@ -1985,48 +2346,6 @@
+@@ -1985,48 +2500,6 @@
          .collect()
  }
  
@@ -4122,7 +4516,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
  #[cfg(windows)]
  trait PathExt {
      fn wrap_in_quotes(&self) -> Self;
-@@ -2116,13 +2435,13 @@
+@@ -2116,13 +2589,13 @@
  
      // A throwaway key pair generated with `tauri signer generate`, and the signature of the
      // payload `test` made with `tauri signer sign --app-version 2.0.0`.
@@ -4139,7 +4533,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
          base64::engine::general_purpose::STANDARD.encode(value)
      }
  
-@@ -2344,15 +2663,22 @@
+@@ -2344,15 +2817,22 @@
          assert!(restored.context.config.require_signed_version);
      }
  
@@ -4165,7 +4559,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
          let update = builder()
              .executable_path(&appimage)
              .build()
-@@ -2363,12 +2689,9 @@
+@@ -2363,12 +2843,9 @@
          (dir, appimage, update)
      }
  
@@ -4179,7 +4573,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      #[cfg(all(target_os = "linux", feature = "zip"))]
-@@ -2389,11 +2712,12 @@
+@@ -2389,11 +2866,12 @@
      #[cfg(target_os = "linux")]
      fn appimage_install_rejects_a_payload_that_is_not_an_appimage() {
          let (_dir, appimage, update) = appimage_update();
@@ -4194,7 +4588,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      #[test]
-@@ -2402,7 +2726,6 @@
+@@ -2402,7 +2880,6 @@
          use std::os::unix::fs::PermissionsExt;
  
          let (_dir, appimage, update) = appimage_update();
@@ -4202,7 +4596,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
          update.install_appimage(&new_appimage()).unwrap();
          assert_eq!(std::fs::read(&appimage).unwrap(), new_appimage());
          assert_eq!(
-@@ -2429,7 +2752,7 @@
+@@ -2429,7 +2906,7 @@
              update.install_appimage(&compressed_appimage("readme.txt", b"hello")),
              Err(Error::BinaryNotFoundInArchive)
          ));
@@ -4211,7 +4605,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      #[test]
-@@ -2441,7 +2764,7 @@
+@@ -2441,7 +2918,7 @@
              update.install_appimage(b"\x1f\x8b\x08\x00 compressed AppImage"),
              Err(Error::InvalidUpdaterFormat)
          ));
@@ -4220,7 +4614,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  }
  
-@@ -2501,277 +2824,119 @@
+@@ -2501,277 +2978,119 @@
          assert!(verify_signed_version(comment, "2024-01-02", true).is_err());
      }
  
@@ -4371,7 +4765,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -            .tempdir()
 -            .unwrap()
 -    }
- 
+-
 -    #[cfg(target_os = "macos")]
 -    fn assert_privileged_install_command_moved(dir: &std::path::Path) {
 -        let target = dir.join("Bob's \"App\".app");
@@ -4411,7 +4805,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -        assert!(status.success());
 -        assert_privileged_install_command_moved(dir.path());
 -    }
--
+ 
 -    /// The command the install runs, wrapped the way it is handed to AppleScript, only without
 -    /// `with administrator privileges` so it runs without a prompt.
 -    #[test]
@@ -4508,7 +4902,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
          );
 -        assert!(!backup_dir_path.exists());
 -    }
- 
+-
 -    #[test]
 -    fn moves_the_backup_to_the_fallback_dir_when_it_cannot_go_next_to_the_app() {
 -        let dir = tempfile::tempdir().unwrap();
@@ -4522,7 +4916,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 -
 -        let kept =
 -            super::keep_backup_if_not_restored(&target, backup_dir, &backup, Some(fallback.path()));
--
+ 
 -        let expected = fallback.path().join("App (previous version).app");
 -        assert_eq!(kept.as_deref(), Some(expected.as_path()));
 -        assert_eq!(
@@ -4592,7 +4986,7 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
      }
  
      #[test]
-@@ -2876,4 +3041,45 @@
+@@ -2876,4 +3195,605 @@
              assert_eq!(escape_nsis_current_exe_arg(OsStr::new(orig)), escaped);
          }
      }
@@ -4636,5 +5030,565 @@ diff -ruN -x target -x Cargo.lock -x .cargo-ok -x .cargo_vcs_info.json a/src/upd
 +            !MACOS_PRIVILEGED_INSTALL_SCRIPT.contains(malicious),
 +            "malicious path must stay outside the constant script body"
 +        );
++    }
++}
++
++// e2e/updater-zst.failure-modes.md, Z01.
++#[cfg(all(test, target_os = "macos"))]
++mod macos_archive_tests {
++    use super::{extract_macos_app_archive, extract_macos_app_archive_with_limit};
++    use crate::error::Error;
++    use std::io::Write;
++    use tar::{EntryType, Header};
++
++    const EXECUTABLE: &str = "ROSI.app/Contents/MacOS/ROSI";
++
++    fn app_tar(payload: &[u8]) -> Vec<u8> {
++        let mut builder = tar::Builder::new(Vec::new());
++        for dir in [
++            "ROSI.app/",
++            "ROSI.app/Contents/",
++            "ROSI.app/Contents/MacOS/",
++        ] {
++            let mut header = Header::new_gnu();
++            header.set_entry_type(EntryType::Directory);
++            header.set_mode(0o755);
++            header.set_size(0);
++            header.set_cksum();
++            builder.append_data(&mut header, dir, &[][..]).unwrap();
++        }
++        let mut header = Header::new_gnu();
++        header.set_entry_type(EntryType::Regular);
++        header.set_mode(0o755);
++        header.set_size(payload.len() as u64);
++        header.set_cksum();
++        builder
++            .append_data(&mut header, EXECUTABLE, payload)
++            .unwrap();
++        builder.into_inner().unwrap()
++    }
++
++    fn gzip(raw: &[u8]) -> Vec<u8> {
++        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
++        encoder.write_all(raw).unwrap();
++        encoder.finish().unwrap()
++    }
++
++    fn zstd_with_window_log(raw: &[u8], window_log: u32) -> Vec<u8> {
++        let mut encoder = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
++        encoder.long_distance_matching(true).unwrap();
++        encoder.window_log(window_log).unwrap();
++        encoder.write_all(raw).unwrap();
++        encoder.finish().unwrap()
++    }
++
++    fn zstd(raw: &[u8]) -> Vec<u8> {
++        zstd_with_window_log(raw, 27)
++    }
++
++    fn extracted_executable(archive: &[u8]) -> crate::Result<Vec<u8>> {
++        let dir = tempfile::tempdir().unwrap();
++        extract_macos_app_archive(archive, dir.path())?;
++        Ok(std::fs::read(dir.path().join("Contents/MacOS/ROSI")).unwrap())
++    }
++
++    #[test]
++    fn gzip_and_zstd_archives_extract_the_same_bundle() {
++        let payload = b"\xcf\xfa\xed\xfe rosi executable".repeat(64);
++        let raw = app_tar(&payload);
++        assert_eq!(extracted_executable(&gzip(&raw)).unwrap(), payload);
++        assert_eq!(extracted_executable(&zstd(&raw)).unwrap(), payload);
++    }
++
++    #[test]
++    fn rejects_a_truncated_zstd_archive() {
++        let archive = zstd(&app_tar(&[7_u8; 64 * 1024]));
++        let truncated = &archive[..archive.len() / 2];
++        assert!(extracted_executable(truncated).is_err());
++    }
++
++    #[test]
++    fn rejects_a_zstd_window_larger_than_the_cap() {
++        // The frame header asks for a 256 MiB window; the content stays small.
++        let archive = zstd_with_window_log(&app_tar(b"payload"), 28);
++        assert!(extracted_executable(&archive).is_err());
++    }
++
++    #[test]
++    fn stops_a_decompression_bomb_at_the_cap() {
++        let archive = zstd(&app_tar(&vec![0_u8; 4 * 1024 * 1024]));
++        assert!(archive.len() < 64 * 1024, "fixture must compress well");
++        let dir = tempfile::tempdir().unwrap();
++        assert!(extract_macos_app_archive_with_limit(&archive, dir.path(), 1024 * 1024).is_err());
++    }
++
++    #[test]
++    fn rejects_trailing_data_after_the_zstd_frame() {
++        let mut archive = zstd(&app_tar(b"payload"));
++        archive.extend_from_slice(b"not a zstd frame");
++        assert!(extracted_executable(&archive).is_err());
++    }
++
++    #[test]
++    fn rejects_a_tar_stream_without_end_blocks() {
++        let mut raw = app_tar(b"payload");
++        raw.truncate(raw.len() - 1024);
++        assert!(extracted_executable(&zstd(&raw)).is_err());
++        assert!(extracted_executable(&gzip(&raw)).is_err());
++    }
++
++    #[test]
++    fn rejects_unknown_archive_magic() {
++        let raw = app_tar(b"payload");
++        assert!(matches!(
++            extracted_executable(&raw),
++            Err(Error::InvalidUpdaterFormat)
++        ));
++    }
++
++    #[test]
++    fn keeps_member_confinement_for_zstd_archives() {
++        let mut raw = Vec::new();
++        let mut header = Header::new_gnu();
++        header.set_entry_type(EntryType::Regular);
++        header.set_mode(0o644);
++        header.set_size(1);
++        // `set_path` refuses `..`; write the name bytes directly.
++        header.as_gnu_mut().unwrap().name[..17].copy_from_slice(b"ROSI.app/../../x\0");
++        header.set_cksum();
++        raw.extend_from_slice(header.as_bytes());
++        raw.extend_from_slice(&[b'x'; 512]);
++        raw.extend_from_slice(&[0_u8; 1024]);
++        assert!(extracted_executable(&zstd(&raw)).is_err());
++    }
++
++    /// Run by scripts/e2e-updater-zst.mjs against real release archives.
++    #[test]
++    #[ignore = "needs ROSI_UPDATER_ZST_E2E_ARCHIVES"]
++    fn extracts_real_release_archives() {
++        let paths = std::env::var("ROSI_UPDATER_ZST_E2E_ARCHIVES")
++            .expect("ROSI_UPDATER_ZST_E2E_ARCHIVES lists archives separated by ':'");
++        for path in paths.split(':').filter(|p| !p.is_empty()) {
++            let bytes = std::fs::read(path).unwrap();
++            let dir = tempfile::tempdir().unwrap();
++            let started = std::time::Instant::now();
++            extract_macos_app_archive(&bytes, dir.path())
++                .unwrap_or_else(|err| panic!("{path}: {err}"));
++            assert!(
++                crate::install_safety::macos_app_bundle_complete(dir.path()),
++                "{path}: extracted bundle is incomplete"
++            );
++            let aarch64_ok = crate::install_safety::macos_bundle_supports_runtime_host(
++                dir.path(),
++                "aarch64",
++                false,
++            );
++            let x86_64_ok = crate::install_safety::macos_bundle_supports_runtime_host(
++                dir.path(),
++                "x86_64",
++                false,
++            );
++            let rosetta_ok = crate::install_safety::macos_bundle_supports_runtime_host(
++                dir.path(),
++                "x86_64",
++                true,
++            );
++            println!(
++                "ROSI_UPDATER_ZST_E2E {path} extract_ms={} aarch64={aarch64_ok} x86_64={x86_64_ok} rosetta={rosetta_ok}",
++                started.elapsed().as_millis()
++            );
++        }
++    }
++}
++
++/// Failure modes: e2e/macos-update-dock.failure-modes.md (rows by number).
++#[cfg(all(test, target_os = "macos"))]
++mod macos_dock_identity_tests {
++    use super::*;
++    use crate::install_safety::{MacosBundleIdentity, MACOS_PRIVILEGED_INSTALL_SCRIPT};
++    use std::os::unix::fs::{MetadataExt, PermissionsExt};
++    use std::sync::Arc;
++
++    const EXECUTABLES: [&str; 4] = ["rosi", "rosi-yt-dlp", "rosi-ffmpeg", "rosi-ffprobe"];
++
++    fn identity() -> MacosBundleIdentity {
++        MacosBundleIdentity {
++            bundle_identifier: "run.rosie.rosi".into(),
++            executable: "rosi".into(),
++        }
++    }
++
++    /// A bundle the identity, completeness and host-architecture checks
++    /// accept: each executable is the Mach-O header of this test binary.
++    fn write_bundle(bundle: &Path, version: &str) {
++        let header = {
++            use std::io::Read;
++            let mut bytes = vec![0u8; 4096];
++            let mut file = std::fs::File::open(std::env::current_exe().unwrap()).unwrap();
++            let read = file.read(&mut bytes).unwrap();
++            bytes.truncate(read);
++            bytes
++        };
++        let contents = bundle.join("Contents");
++        std::fs::create_dir_all(contents.join("Resources")).unwrap();
++        std::fs::create_dir_all(contents.join("MacOS")).unwrap();
++        std::fs::write(
++            contents.join("Info.plist"),
++            "<plist><dict><key>CFBundleIdentifier</key><string>run.rosie.rosi</string><key>CFBundleExecutable</key><string>rosi</string></dict></plist>",
++        )
++        .unwrap();
++        std::fs::write(contents.join("Resources/version"), version).unwrap();
++        for name in EXECUTABLES {
++            let path = contents.join("MacOS").join(name);
++            std::fs::write(&path, &header).unwrap();
++            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
++        }
++    }
++
++    fn version(bundle: &Path) -> String {
++        std::fs::read_to_string(bundle.join("Contents/Resources/version")).unwrap()
++    }
++
++    fn inode(path: &Path) -> u64 {
++        std::fs::metadata(path).unwrap().ino()
++    }
++
++    fn update_archive(version: &str) -> Vec<u8> {
++        let stage = tempfile::tempdir().unwrap();
++        write_bundle(&stage.path().join("ROSI.app"), version);
++        let mut builder = tar::Builder::new(Vec::new());
++        builder
++            .append_dir_all("ROSI.app", stage.path().join("ROSI.app"))
++            .unwrap();
++        let raw = builder.into_inner().unwrap();
++        let mut encoder =
++            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
++        std::io::Write::write_all(&mut encoder, &raw).unwrap();
++        encoder.finish().unwrap()
++    }
++
++    fn update_for(installed: &Path) -> Update {
++        Update {
++            body: None,
++            current_version: "1.0.0".to_string(),
++            version: "2.0.0".to_string(),
++            date: None,
++            target: "test".to_string(),
++            download_url: url::Url::parse("https://example.invalid/update").unwrap(),
++            signature: String::new(),
++            raw_json: serde_json::Value::Null,
++            timeout: None,
++            proxy: None,
++            no_proxy: false,
++            headers: Default::default(),
++            extract_path: installed.to_path_buf(),
++            executable_name: Some("rosi".to_string()),
++            context: UpdaterContext {
++                run_on_main_thread: Arc::new(Box::new(|_| Ok(()))),
++                config: Config::default(),
++                bundle_identifier: "run.rosie.rosi".to_string(),
++                on_before_exit: None,
++                configure_client: None,
++            },
++        }
++    }
++
++    fn jxa(source: &str, args: &[&str]) -> String {
++        let output = std::process::Command::new("/usr/bin/osascript")
++            .args(["-l", "JavaScript", "-e", source])
++            .args(args)
++            .output()
++            .unwrap();
++        assert!(
++            output.status.success(),
++            "osascript failed: {}",
++            String::from_utf8_lossy(&output.stderr)
++        );
++        String::from_utf8(output.stdout).unwrap().trim().to_string()
++    }
++
++    /// A file reference URL names the directory by file id, the identity a
++    /// running app's Dock tile follows when its bundle is renamed. A path
++    /// bookmark is not used: it resolves by path while the path exists.
++    fn file_reference(path: &Path) -> String {
++        jxa(
++            "ObjC.import('Foundation'); function run(argv) { const url = $.NSURL.fileURLWithPath(argv[0]).fileReferenceURL; if (url.isNil()) throw new Error('no file reference'); return ObjC.unwrap(url.absoluteString); }",
++            &[path.to_str().unwrap()],
++        )
++    }
++
++    /// The path the file id names now, or empty when the file is gone.
++    fn resolve(reference: &str) -> PathBuf {
++        PathBuf::from(jxa(
++            "ObjC.import('Foundation'); function run(argv) { const url = $.NSURL.URLWithString(argv[0]).filePathURL; return url.isNil() ? '' : ObjC.unwrap(url.path); }",
++            &[reference],
++        ))
++    }
++
++    fn canonical(path: &Path) -> PathBuf {
++        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
++    }
++
++    fn installed_fixture() -> (tempfile::TempDir, PathBuf, PathBuf) {
++        let root = tempfile::tempdir().unwrap();
++        let app = root.path().join("ROSI.app");
++        write_bundle(&app, "old");
++        let backup = crate::install_safety::macos_update_backup_path(&app).unwrap();
++        (root, app, backup)
++    }
++
++    fn leftovers(root: &Path) -> Vec<String> {
++        let mut names: Vec<String> = std::fs::read_dir(root)
++            .unwrap()
++            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
++            .filter(|name| name != "ROSI.app")
++            .collect();
++        names.sort();
++        names
++    }
++
++    // Rows 1, 9, 10, plus a control proving the probe sees the old bug.
++    #[test]
++    fn macos_update_keeps_dock_identity() {
++        // Control: after the old whole-bundle rename the file id is the backup.
++        let (_control_root, control_app, control_backup) = installed_fixture();
++        let control_mark = file_reference(&control_app);
++        std::fs::rename(&control_app, &control_backup).unwrap();
++        write_bundle(&control_app, "new");
++        let control_resolved = resolve(&control_mark);
++        assert_eq!(
++            canonical(&control_resolved),
++            canonical(&control_backup),
++            "probe must detect the identity following a renamed bundle"
++        );
++
++        let (root, app, backup) = installed_fixture();
++        let mark = file_reference(&app);
++        let inode_before = inode(&app);
++        let touched_before = std::fs::metadata(&app).unwrap().modified().unwrap();
++        std::thread::sleep(Duration::from_millis(20));
++
++        update_for(&app).install_inner(&update_archive("new")).unwrap();
++
++        let resolved = resolve(&mark);
++        let inode_after = inode(&app);
++        let touched_after = std::fs::metadata(&app).unwrap().modified().unwrap();
++        let left = leftovers(root.path());
++        assert_eq!(version(&app), "new");
++        assert_eq!(inode_after, inode_before, "outer app directory must keep its file id");
++        assert_eq!(canonical(&resolved), canonical(&app), "file id must still name the installed app");
++        assert!(!backup.exists(), "backup must be removed after success");
++        assert!(left.is_empty(), "staging or backup left next to the app: {left:?}");
++        assert!(touched_after > touched_before, "installed app must be touched for LaunchServices");
++
++        if let Ok(report) = std::env::var("ROSI_MACOS_DOCK_REPORT") {
++            let json = serde_json::json!({
++                "ok": true,
++                "generatedAt": std::time::SystemTime::now()
++                    .duration_since(std::time::UNIX_EPOCH)
++                    .unwrap()
++                    .as_secs(),
++                "control": {
++                    "oldWholeBundleRenameFileIdResolvedTo": "backup",
++                },
++                "contentsSwap": {
++                    "outerInodeBefore": inode_before,
++                    "outerInodeAfter": inode_after,
++                    "fileIdResolvesToInstalledApp": true,
++                    "installedVersion": version(&app),
++                    "leftoversNextToApp": left,
++                },
++            });
++            std::fs::write(report, format!("{}\n", serde_json::to_string_pretty(&json).unwrap()))
++                .unwrap();
++        }
++    }
++
++    // Row 2.
++    #[test]
++    fn macos_bad_staged_bundle_leaves_install_untouched() {
++        let (root, app, _) = installed_fixture();
++        let inode_before = inode(&app);
++        let mut builder = tar::Builder::new(Vec::new());
++        let mut header = tar::Header::new_gnu();
++        header.set_entry_type(tar::EntryType::Directory);
++        header.set_mode(0o755);
++        header.set_size(0);
++        header.set_cksum();
++        builder.append_data(&mut header, "ROSI.app/", &[][..]).unwrap();
++        let mut encoder =
++            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
++        std::io::Write::write_all(&mut encoder, &builder.into_inner().unwrap()).unwrap();
++        assert!(update_for(&app).install_inner(&encoder.finish().unwrap()).is_err());
++        assert_eq!(version(&app), "old");
++        assert_eq!(inode(&app), inode_before);
++        assert!(leftovers(root.path()).is_empty());
++    }
++
++    // Row 3.
++    #[test]
++    fn macos_failed_contents_move_restores_old_contents() {
++        let (root, app, backup) = installed_fixture();
++        let stage = tempfile::tempdir().unwrap();
++        write_bundle(stage.path(), "new");
++        let inode_before = inode(&app);
++        let error = swap_macos_app_contents(
++            stage.path(),
++            &app,
++            &backup,
++            &identity(),
++            |_, _| Ok(false),
++            |_, dest| {
++                std::fs::create_dir(dest)?;
++                std::fs::write(dest.join("partial"), "incomplete")?;
++                Err(std::io::Error::other("injected copy failure"))
++            },
++        )
++        .unwrap_err();
++        assert!(
++            error.to_string().contains("injected copy failure"),
++            "{error}"
++        );
++        assert_eq!(version(&app), "old");
++        assert!(!app.join("Contents/partial").exists());
++        assert!(!app.join("Contents/Contents").exists());
++        assert_eq!(inode(&app), inode_before);
++        assert!(!backup.exists());
++        assert!(leftovers(root.path()).is_empty());
++    }
++
++    // Row 4.
++    #[test]
++    fn macos_failed_rollback_keeps_backup() {
++        let (_root, app, backup) = installed_fixture();
++        let stage = tempfile::tempdir().unwrap();
++        write_bundle(stage.path(), "new");
++        let app_for_lock = app.clone();
++        let error = swap_macos_app_contents(
++            stage.path(),
++            &app,
++            &backup,
++            &identity(),
++            |_, _| Ok(false),
++            move |_, _| {
++                std::fs::set_permissions(&app_for_lock, std::fs::Permissions::from_mode(0o555))?;
++                Err(std::io::Error::other("injected move failure"))
++            },
++        )
++        .unwrap_err();
++        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
++        let message = error.to_string();
++        assert!(message.contains("injected move failure") && message.contains("backup is kept"), "{message}");
++        assert_eq!(version(&backup), "old");
++        assert!(macos_bundle_matches(&backup, &identity()));
++    }
++
++    // Row 5.
++    #[test]
++    fn macos_update_retires_a_valid_earlier_backup() {
++        let (root, app, backup) = installed_fixture();
++        write_bundle(&backup, "older");
++        update_for(&app).install_inner(&update_archive("new")).unwrap();
++        assert_eq!(version(&app), "new");
++        assert!(leftovers(root.path()).is_empty());
++    }
++
++    // Row 6, including a whole-bundle backup from the 5.0.x updater.
++    #[test]
++    fn macos_recovery_moves_backup_contents_into_installed_directory() {
++        let (root, app, backup) = installed_fixture();
++        let inode_before = inode(&app);
++        std::fs::rename(app.join("Contents"), {
++            std::fs::create_dir(&backup).unwrap();
++            backup.join("Contents")
++        })
++        .unwrap();
++        let disposition = recover_macos_live_bundle(&app, &backup, &identity()).unwrap();
++        assert_eq!(disposition, MacosRecoveryDisposition::ReadyForUnprivilegedSwap);
++        assert_eq!(version(&app), "old");
++        assert_eq!(inode(&app), inode_before);
++        assert!(leftovers(root.path()).is_empty());
++    }
++
++    // Row 7.
++    #[test]
++    fn macos_recovery_replaces_a_file_or_symlink_at_the_installed_path() {
++        for kind in ["file", "symlink", "missing"] {
++            let (root, app, backup) = installed_fixture();
++            std::fs::rename(&app, &backup).unwrap();
++            match kind {
++                "file" => std::fs::write(&app, "not an app").unwrap(),
++                "symlink" => std::os::unix::fs::symlink(&backup, &app).unwrap(),
++                _ => {}
++            }
++            recover_macos_live_bundle(&app, &backup, &identity()).unwrap();
++            let metadata = std::fs::symlink_metadata(&app).unwrap();
++            assert!(metadata.is_dir() && !metadata.file_type().is_symlink(), "{kind}");
++            assert_eq!(version(&app), "old", "{kind}");
++            assert!(leftovers(root.path()).is_empty(), "{kind}");
++        }
++    }
++
++    // Interrupted between creating the backup and moving Contents into it.
++    #[test]
++    fn macos_recovery_removes_an_empty_backup_shell() {
++        let (root, app, backup) = installed_fixture();
++        std::fs::create_dir(&backup).unwrap();
++        update_for(&app).install_inner(&update_archive("new")).unwrap();
++        assert_eq!(version(&app), "new");
++        assert!(leftovers(root.path()).is_empty());
++    }
++
++    fn run_admin_script(script: &str, app: &Path, stage: &Path, backup: &Path) -> bool {
++        let body = script.replace(" with administrator privileges", "")
++            + "\non run argv\nreturn installUpdate(item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv, item 5 of argv)\nend run\n";
++        let file = tempfile::NamedTempFile::new().unwrap();
++        std::fs::write(file.path(), body).unwrap();
++        std::process::Command::new("/usr/bin/osascript")
++            .arg(file.path())
++            .args([app, stage, backup])
++            .args(["run.rosie.rosi", "rosi"])
++            .status()
++            .unwrap()
++            .success()
++    }
++
++    // Row 8: the real admin script, run as the current user.
++    #[test]
++    fn macos_admin_script_swaps_contents_and_rolls_back() {
++        let (root, app, backup) = installed_fixture();
++        let mark = file_reference(&app);
++        let inode_before = inode(&app);
++
++        let stage = tempfile::tempdir().unwrap();
++        write_bundle(stage.path(), "new");
++        assert!(run_admin_script(MACOS_PRIVILEGED_INSTALL_SCRIPT, &app, stage.path(), &backup));
++        assert_eq!(version(&app), "new");
++        assert_eq!(inode(&app), inode_before);
++        assert!(!backup.exists());
++        assert_eq!(canonical(&resolve(&mark)), canonical(&app));
++
++        let failing = MACOS_PRIVILEGED_INSTALL_SCRIPT.replace(
++            "/bin/mv -f \\\"$NEW/Contents\\\" \\\"$SRC/Contents\\\"",
++            "/usr/bin/false",
++        );
++        assert_ne!(failing, MACOS_PRIVILEGED_INSTALL_SCRIPT, "fault injection must match");
++        let stage = tempfile::tempdir().unwrap();
++        write_bundle(stage.path(), "newer");
++        assert!(!run_admin_script(&failing, &app, stage.path(), &backup));
++        assert_eq!(version(&app), "new", "rollback must restore the live Contents");
++        assert!(!app.join("Contents/Contents").exists());
++        assert_eq!(inode(&app), inode_before);
++        assert!(leftovers(root.path()).is_empty());
++
++        // Recovery inside the script: installed Contents missing, backup complete.
++        std::fs::create_dir(&backup).unwrap();
++        std::fs::rename(app.join("Contents"), backup.join("Contents")).unwrap();
++        let stage = tempfile::tempdir().unwrap();
++        write_bundle(stage.path(), "newest");
++        assert!(run_admin_script(MACOS_PRIVILEGED_INSTALL_SCRIPT, &app, stage.path(), &backup));
++        assert_eq!(version(&app), "newest");
++        assert_eq!(inode(&app), inode_before);
++        assert!(leftovers(root.path()).is_empty());
 +    }
  }

@@ -55,7 +55,9 @@ describe("V5 fix: no-replace install fallback on exFAT", () => {
       await browser.waitUntil(
         async () => {
           const activity = await api("getDownloadActivity");
-          return activity.data.some((item) => item.outcome === "success");
+          return activity.data.entries.some(
+            (item) => item.outcome === "success",
+          );
         },
         {
           timeout: 120_000,

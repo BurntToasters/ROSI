@@ -1,51 +1,57 @@
 //! Single active download session: yt-dlp download, optional FFmpeg
 //! conversion, cancellation, structured progress, and completion reporting.
 //!
-//! Lock discipline: the `ACTIVE` session lock is never held while emitting
-//! events, touching windows, or invoking completion callbacks (the queue's
-//! callback takes the queue lock). `EVENT_PUBLISH` serializes lifecycle event
-//! publication with replacing the active session so older terminal events
-//! cannot arrive after a newer session becomes current.
+//! The one `Session` lives on the session owner thread
+//! (`downloader/session_owner.rs`). Every read or change of it is a task the
+//! owner runs in arrival order, so a replaced session's events are dropped.
 //!
-//! Lock order, outermost first. A path may skip links but never reverses one:
+//! Waits, by caller:
+//! - Caller -> owner: a task and its reply. The owner waits on nothing else.
+//!   Its tasks emit events and make non-blocking submits to the coordinator.
+//! - Caller -> coordinator: `await_finalized`, from caller threads only.
+//! - Process waits, termination, and stats writes run on the caller, after the
+//!   owner returns a plan or a completion.
 //!
-//! - Session chain: `STARTUP` -> `EVENT_PUBLISH` -> `ACTIVE` -> `FINALIZING`.
-//! - Queue chain: `START_GUARD` (queue.rs) is taken before `STARTUP`, `ACTIVE`
-//!   and `QUEUE`. `QUEUE` is not held across `start_download` or
-//!   `cancel_active_session`; `start_queue` is the one place that calls into
-//!   the session lock while holding it (`QUEUE` -> `ACTIVE`, via `can_start`).
-//! - `QUEUE_PUBLICATION` -> `QUEUE` (queue.rs `broadcast`). `PERSIST_SIGNAL` is a leaf.
-//! - Completion callbacks run after `EVENT_PUBLISH` and `ACTIVE` are released,
-//!   with the session still listed in `FINALIZING`. The queue callback then
-//!   takes `QUEUE`, then `QUEUE_PUBLICATION`.
-//! - Condvars release their lock while waiting: `SESSION_CHANGED` with `ACTIVE`,
-//!   `FINALIZATION_CHANGED` with `FINALIZING`, `RUNNER_CHANGED` with `QUEUE`.
+//! `install` makes a session current. `cancel_session` returns the session's
+//! children to terminate. `finish_locked` takes the session out, so only the
+//! first finish gets its completion. `COUNTER` stays an atomic id source, since
+//! ids are minted before install. `can_start` and `is_busy` read an atomic hint
+//! that install decides on.
 
-use crate::command_builders::{
-    build_ffmpeg_args, build_ytdlp_args, resolve_video_encoder, YtdlpArgsInput,
-};
+use crate::command_builders::{build_ytdlp_args, YtdlpArgsInput};
 use crate::constants::*;
-use crate::ipc::{self, IpcResult, NOT_AVAILABLE};
+use crate::ipc::{self, DownloadRequestInput, FalliblePayload, IpcResult, NOT_AVAILABLE};
 use crate::progress::{self, Metrics, Reporter};
 use crate::staging::{
-    file_identity, install_no_replace, reserve_download_stage, reserve_path_output_file,
-    sync_staged_file, DownloadStage, FileIdentity,
+    format_stream_stem, is_bookkeeping_name, is_rename_probe_name, is_ytdlp_intermediate,
+    reserve_download_stage, reserve_path_output_file, DownloadStage,
 };
 use crate::types::{
-    DownloadCompletion, DownloadProfile, DownloadRequestOptions, GpuType, JobProgressEvent,
-    Outcome, Owner, Phase, QueueProgress, Settings,
+    DownloadCompletion, DownloadRequestOptions, JobProgressEvent, Outcome, Owner, Phase,
+    QueueProgress, Settings,
 };
-use crate::validation::{is_path_within, is_safe_http_url, resolve_path};
-use serde_json::{Map, Value};
+use crate::validation::{
+    is_path_within, is_safe_http_url, redact_url_for_diagnostics, redact_urls_in_text, resolve_path,
+};
 use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
-pub type CompletionCallback = Box<dyn FnOnce(DownloadCompletion) + Send + 'static>;
+mod conversion;
+mod publication;
+mod session_owner;
 
-const CANCELLED_STATUS: &str = "⏹️ Cancelled.";
+use conversion::run_conversion;
+use publication::{install_download_output, publish_caption_sidecars};
+use session_owner::Installed;
+
+pub use session_owner::{can_start, is_busy};
+
+pub(crate) const CANCELLED_STATUS: &str = "⏹️ Cancelled.";
 const CANCELLED_PROGRESS: &str = "⏹️ Download/Conversion cancelled by user.";
 const MAX_DIAGNOSTIC_LINE: usize = 32 * 1024;
 const PIPE_READER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
@@ -57,15 +63,17 @@ struct Session {
     request: DownloadRequestOptions,
     owner: Owner,
     cancelled: bool,
-    network_cancellation: Arc<AtomicBool>,
+    /// Signalled by `cancel_session`; the proxy observes it through a receiver.
+    network_cancellation: watch::Sender<bool>,
     cancel_notify: bool,
     ytdlp: Option<Arc<crate::process_util::ManagedChild>>,
     ytdlp_exit_pending: bool,
     conversion_pending: bool,
     ffmpeg: Option<Arc<crate::process_util::ManagedChild>>,
-    on_complete: Option<CompletionCallback>,
     ytdlp_postprocess: bool,
     ytdlp_download_finished: bool,
+    /// Playlist entry the progress flags above belong to.
+    ytdlp_playlist_index: Option<f64>,
     conversion_format: Option<String>,
     completed_paths: Vec<PathBuf>,
     failed_paths: Vec<PathBuf>,
@@ -75,103 +83,41 @@ struct Session {
     reporter: Reporter,
 }
 
-static ACTIVE: Mutex<Option<Session>> = Mutex::new(None);
-/// Mirrors whether ACTIVE holds a session, so the main thread can ask without
-/// waiting on the session lock.
-static ACTIVE_PRESENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-static SESSION_CHANGED: Condvar = Condvar::new();
-static FINALIZING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
-static FINALIZATION_CHANGED: Condvar = Condvar::new();
-
-struct CompletionFinalizer(u64);
-
-impl CompletionFinalizer {
-    fn begin(id: u64) -> Self {
-        FINALIZING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(id);
-        Self(id)
-    }
-}
-
-impl Drop for CompletionFinalizer {
-    fn drop(&mut self) {
-        FINALIZING
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|id| *id != self.0);
-        FINALIZATION_CHANGED.notify_all();
-        SESSION_CHANGED.notify_all();
-    }
-}
-
-fn finalizing_ids() -> Vec<u64> {
-    FINALIZING
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .copied()
-        .collect()
-}
-
-fn wait_for_finalizations(ids: &[u64]) {
-    let mut pending = FINALIZING.lock().unwrap_or_else(|p| p.into_inner());
-    while ids.iter().any(|id| pending.contains(id)) {
-        pending = FINALIZATION_CHANGED
-            .wait(pending)
-            .unwrap_or_else(|p| p.into_inner());
-    }
-}
-
-static STARTUP: Mutex<()> = Mutex::new(());
-static EVENT_PUBLISH: Mutex<()> = Mutex::new(());
+/// Session ids. Minted before a session is installed, so a caller needs no
+/// round trip for one. Not owner state.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn lock() -> MutexGuard<'static, Option<Session>> {
-    ACTIVE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn wait_for_session_completion(id: u64) {
-    let mut active = lock();
-    while active.as_ref().is_some_and(|session| session.id == id) {
-        active = SESSION_CHANGED
-            .wait(active)
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-    }
-    drop(active);
-    wait_for_finalizations(&[id]);
-}
-
-fn with_session<R>(id: u64, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
-    let mut guard = lock();
-    match guard.as_mut() {
+/// Run `f` on the current session if it has id `id`. `None` when that session
+/// is gone or was replaced. `f` runs on the session owner, in arrival order.
+fn with_session<R: Send + 'static>(
+    id: u64,
+    f: impl FnOnce(&mut Session) -> R + Send + 'static,
+) -> Option<R> {
+    session_owner::run(move |slot| match slot.as_mut() {
         Some(session) if session.id == id => Some(f(session)),
         _ => None,
-    }
+    })
+    .flatten()
 }
 
 fn is_active(id: u64) -> bool {
     with_session(id, |_| ()).is_some()
 }
 
-pub fn is_busy() -> bool {
-    ACTIVE_PRESENT.load(Ordering::SeqCst)
-}
-
-pub fn can_start(owner: Owner) -> bool {
-    lock().as_ref().is_none_or(|session| session.owner == owner)
+/// The active session's id when another owner holds the slot. Callers wait on
+/// it with `coordinator::await_finalized` instead of polling.
+pub fn blocking_session(owner: Owner) -> Option<u64> {
+    session_owner::run(move |slot| {
+        slot.as_ref()
+            .filter(|session| session.owner != owner)
+            .map(|session| session.id)
+    })
+    .flatten()
 }
 
 fn send_progress(id: u64, message: impl Into<String>) {
-    let _publish = EVENT_PUBLISH
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if is_active(id) {
-        crate::app_state::emit("progress", message.into());
-    }
+    let message = message.into();
+    with_session(id, move |_| crate::app_state::emit("progress", message));
 }
 
 fn apply_taskbar(event: &JobProgressEvent) {
@@ -201,23 +147,19 @@ fn apply_taskbar(event: &JobProgressEvent) {
     let _ = window.set_progress_bar(state);
 }
 
-fn emit_job_progress(id: u64, event: JobProgressEvent) {
-    let _publish = EVENT_PUBLISH
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let show_taskbar = with_session(id, |session| {
-        session
-            .reporter
-            .should_emit(&event)
-            .then_some(session.reporter.show_taskbar)
-    })
-    .flatten();
-    if let Some(show_taskbar) = show_taskbar {
+/// Emit one job-progress event for the session. Runs on the owner.
+fn emit_job_progress_locked(session: &mut Session, mut event: JobProgressEvent) {
+    session.reporter.hold_indeterminate(&mut event);
+    if session.reporter.should_emit(&event) {
         crate::app_state::emit("job-progress", event.clone());
-        if show_taskbar {
+        if session.reporter.show_taskbar {
             apply_taskbar(&event);
         }
     }
+}
+
+fn emit_job_progress(id: u64, event: JobProgressEvent) {
+    with_session(id, move |session| emit_job_progress_locked(session, event));
 }
 
 fn build_for(
@@ -244,12 +186,13 @@ fn build_for(
 }
 
 fn emit_phase(id: u64, phase: Phase, percent: f64, status: &str, indeterminate: Option<bool>) {
-    let event = with_session(id, |session| {
+    let status = status.to_string();
+    let event = with_session(id, move |session| {
         build_for(
             session,
             phase,
             percent,
-            status,
+            &status,
             None,
             indeterminate,
             Metrics::default(),
@@ -263,120 +206,142 @@ fn emit_phase(id: u64, phase: Phase, percent: f64, status: &str, indeterminate: 
 /// Update phase state from one yt-dlp line. Returns whether the line was
 /// progress output that should not also be echoed to the console.
 fn handle_progress_line(id: u64, line: &str) -> bool {
-    let result = with_session(id, |session| {
-        if let Some(json) = progress::try_parse_json(line) {
-            if let Some(postprocessor) = json.postprocessor.as_deref() {
-                // Post-processing reports no byte counts; it occupies the
-                // merge span of the progress plan.
-                session.ytdlp_download_finished = true;
-                session.ytdlp_postprocess = true;
-                let label = progress::postprocess_label(postprocessor);
-                return (
-                    Some(build_for(
-                        session,
-                        Phase::Merge,
-                        f64::NAN,
-                        label,
-                        None,
-                        Some(true),
-                        Metrics::default(),
-                    )),
-                    true,
-                );
-            }
-            let finished = json.status.as_deref() == Some("finished");
-            let mut phase = if session.ytdlp_postprocess {
-                Phase::Merge
-            } else {
-                Phase::Download
-            };
-            if !session.ytdlp_postprocess && finished {
-                session.ytdlp_download_finished = true;
-                phase = Phase::Download;
-            } else if session.ytdlp_download_finished && !session.ytdlp_postprocess {
-                session.ytdlp_postprocess = true;
-                phase = Phase::Merge;
-            }
-            let percent = if finished && phase == Phase::Download {
-                100.0
-            } else {
-                progress::json_to_phase_percent(&json)
-            };
-            let (status, details) = progress::format_summary(&json, percent);
-            // A second format (bestvideo+bestaudio) downloads inside the merge
-            // span so overall progress keeps moving forward.
-            let label = if phase == Phase::Merge {
-                "Downloading...".to_string()
-            } else {
-                status
-            };
-            let metrics = Metrics {
-                downloaded_bytes: json.downloaded_bytes,
-                total_bytes: json.total_bytes.or(json.total_bytes_estimate),
-                speed_bytes_per_second: json.speed,
-                eta_seconds: json.eta,
-            };
-            return (
-                Some(build_for(
-                    session,
-                    phase,
-                    percent,
-                    &label,
-                    Some(details),
-                    Some(!percent.is_finite()),
-                    metrics,
-                )),
-                true,
-            );
+    let owned = line.to_string();
+    // One owner task updates the phase state and emits the event, so a
+    // progress line costs a single round trip.
+    let result = with_session(id, move |session| {
+        let (event, handled) = progress_event_locked(session, &owned);
+        if let Some(event) = event {
+            emit_job_progress_locked(session, event);
         }
-        if let Some(legacy) = progress::parse_legacy(line) {
-            let details = match (&legacy.speed, &legacy.eta) {
-                (Some(speed), Some(eta)) => format!("{} • {speed} • ETA: {eta}", legacy.total_size),
-                _ if !legacy.total_size.is_empty() => format!("Size: {}", legacy.total_size),
-                _ => String::new(),
-            };
-            return (
-                Some(build_for(
-                    session,
-                    Phase::Download,
-                    legacy.percent,
-                    "Downloading...",
-                    Some(details),
-                    None,
-                    Metrics::default(),
-                )),
-                true,
-            );
+        handled
+    });
+    result.unwrap_or(true)
+}
+
+/// Update the session's phase flags from one yt-dlp line and build the event
+/// it should emit. Returns whether the line was progress output. Runs on the
+/// owner.
+fn progress_event_locked(session: &mut Session, line: &str) -> (Option<JobProgressEvent>, bool) {
+    if let Some(json) = progress::try_parse_json(line) {
+        // A new playlist entry starts its own download; clear the flags the
+        // previous entry left set, so it is not reported as merging.
+        if let Some(index) = json.playlist_index {
+            if session
+                .ytdlp_playlist_index
+                .is_some_and(|previous| previous != index)
+            {
+                session.ytdlp_download_finished = false;
+                session.ytdlp_postprocess = false;
+            }
+            session.ytdlp_playlist_index = Some(index);
         }
-        if line.contains("Merging formats") || line.contains("[Merger]") {
+        if let Some(postprocessor) = json.postprocessor.as_deref() {
+            // Post-processing reports no byte counts; it occupies the
+            // merge span of the progress plan.
+            session.ytdlp_download_finished = true;
             session.ytdlp_postprocess = true;
+            let label = progress::postprocess_label(postprocessor);
             return (
                 Some(build_for(
                     session,
                     Phase::Merge,
                     f64::NAN,
-                    "Merging video and audio...",
+                    label,
                     None,
                     Some(true),
                     Metrics::default(),
                 )),
-                false,
+                true,
             );
         }
-        (None, false)
-    });
-    let Some((event, handled)) = result else {
-        return true;
-    };
-    if let Some(event) = event {
-        emit_job_progress(id, event);
+        let finished = json.status.as_deref() == Some("finished");
+        let mut phase = if session.ytdlp_postprocess {
+            Phase::Merge
+        } else {
+            Phase::Download
+        };
+        if !session.ytdlp_postprocess && finished {
+            session.ytdlp_download_finished = true;
+            phase = Phase::Download;
+        } else if session.ytdlp_download_finished && !session.ytdlp_postprocess {
+            session.ytdlp_postprocess = true;
+            phase = Phase::Merge;
+        }
+        let percent = if finished && phase == Phase::Download {
+            100.0
+        } else {
+            progress::json_to_phase_percent(&json)
+        };
+        let (status, details) = progress::format_summary(&json);
+        // A second format (bestvideo+bestaudio) downloads inside the merge
+        // span so overall progress keeps moving forward.
+        let label = if phase == Phase::Merge {
+            "Downloading...".to_string()
+        } else {
+            status
+        };
+        let metrics = Metrics {
+            downloaded_bytes: json.downloaded_bytes,
+            total_bytes: json.total_bytes.or(json.total_bytes_estimate),
+            speed_bytes_per_second: json.speed,
+            eta_seconds: json.eta,
+        };
+        return (
+            Some(build_for(
+                session,
+                phase,
+                percent,
+                &label,
+                Some(details),
+                Some(!percent.is_finite()),
+                metrics,
+            )),
+            true,
+        );
     }
-    handled
+    if let Some(legacy) = progress::parse_legacy(line) {
+        let details = match (&legacy.speed, &legacy.eta) {
+            (Some(speed), Some(eta)) => format!("{} • {speed} • ETA: {eta}", legacy.total_size),
+            _ if !legacy.total_size.is_empty() => format!("Size: {}", legacy.total_size),
+            _ => String::new(),
+        };
+        return (
+            Some(build_for(
+                session,
+                Phase::Download,
+                legacy.percent,
+                "Downloading...",
+                Some(details),
+                None,
+                Metrics::default(),
+            )),
+            true,
+        );
+    }
+    if line.contains("Merging formats") || line.contains("[Merger]") {
+        session.ytdlp_postprocess = true;
+        return (
+            Some(build_for(
+                session,
+                Phase::Merge,
+                f64::NAN,
+                "Merging video and audio...",
+                None,
+                Some(true),
+                Metrics::default(),
+            )),
+            false,
+        );
+    }
+    (None, false)
 }
 
+/// The caller (`watch_ytdlp`'s reader) has already checked that the session is
+/// still current, so this only trims and routes the line.
 fn handle_ytdlp_line(id: u64, line: &str, is_stderr: bool) {
     let trimmed = line.trim();
-    if trimmed.is_empty() || !is_active(id) {
+    if trimmed.is_empty() {
         return;
     }
     if trimmed.starts_with('{') {
@@ -410,9 +375,32 @@ struct CompletionMeta {
     suppress_legacy_complete: bool,
 }
 
-fn partial_completion_meta(session: &Session) -> CompletionMeta {
-    let completed = session.completed_paths.clone();
-    let failed = session.failed_paths.clone();
+/// A session's partial results, copied on the owner. Sizes are read later on
+/// the caller by `partial_completion_meta`, so no disk work runs on the owner.
+struct PartialResults {
+    completed: Vec<PathBuf>,
+    failed: Vec<PathBuf>,
+    conversion_format: Option<String>,
+    conversion_failures: Vec<String>,
+}
+
+fn partial_results(session: &Session) -> PartialResults {
+    PartialResults {
+        completed: session.completed_paths.clone(),
+        failed: session.failed_paths.clone(),
+        conversion_format: session.conversion_format.clone(),
+        conversion_failures: session.conversion_failures.clone(),
+    }
+}
+
+/// Runs on the caller. Stats the completed files outside the owner.
+fn partial_completion_meta(partial: PartialResults) -> CompletionMeta {
+    let PartialResults {
+        completed,
+        failed,
+        conversion_format,
+        conversion_failures,
+    } = partial;
     let final_path = completed.last().cloned();
     let bytes = completed
         .iter()
@@ -422,13 +410,12 @@ fn partial_completion_meta(session: &Session) -> CompletionMeta {
         format: final_path
             .as_deref()
             .and_then(output_format_from_path)
-            .or_else(|| session.conversion_format.clone()),
+            .or(conversion_format),
         bytes: (!completed.is_empty()).then_some(bytes),
         file_path: final_path,
         output_paths: (!completed.is_empty()).then_some(completed),
         failed_paths: (!failed.is_empty()).then_some(failed),
-        error: (!session.conversion_failures.is_empty())
-            .then(|| session.conversion_failures.join("; ")),
+        error: (!conversion_failures.is_empty()).then(|| conversion_failures.join("; ")),
         ..CompletionMeta::default()
     }
 }
@@ -439,25 +426,20 @@ fn output_format_from_path(path: &Path) -> Option<String> {
         .filter(|extension| !extension.is_empty())
 }
 
-fn complete_session(id: u64, status_message: &str, outcome: Outcome, meta: CompletionMeta) {
-    let publish = EVENT_PUBLISH
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let session = {
-        let mut guard = lock();
-        match guard.as_ref() {
-            Some(session) if session.id == id => {
-                let finalizer = CompletionFinalizer::begin(id);
-                let taken = guard.take().map(|session| (session, finalizer));
-                ACTIVE_PRESENT.store(false, Ordering::SeqCst);
-                taken
-            }
-            _ => None,
-        }
-    };
-    let Some((mut session, _finalizer)) = session else {
-        return;
-    };
+/// Take the session out of the slot and publish its completion events. Runs on
+/// the owner, so these events precede any later session's events. `None` when
+/// the session is no longer current, so its completion was already taken.
+fn finish_locked(
+    slot: &mut Option<Session>,
+    id: u64,
+    status_message: &str,
+    outcome: Outcome,
+    meta: CompletionMeta,
+) -> Option<DownloadCompletion> {
+    if slot.as_ref().is_none_or(|session| session.id != id) {
+        return None;
+    }
+    let mut session = slot.take()?;
     let mut outcome = outcome;
     let mut meta = meta;
     let partial_status;
@@ -474,9 +456,8 @@ fn complete_session(id: u64, status_message: &str, outcome: Outcome, meta: Compl
         }
     }
     let final_path = meta.file_path.map(resolve_path);
-    let size_bytes = meta
-        .bytes
-        .or_else(|| final_path.as_deref().and_then(crate::fs_util::file_size));
+    // `complete_session` fills in `bytes` on the caller before this runs.
+    let size_bytes = meta.bytes;
     let completion = DownloadCompletion {
         id: session.completion_id.clone(),
         session_id: Some(session.id),
@@ -528,242 +509,165 @@ fn complete_session(id: u64, status_message: &str, outcome: Outcome, meta: Compl
         crate::app_state::emit("complete", status_message.to_string());
     }
     crate::app_state::emit("download-complete", completion.clone());
-    let mut idle = progress::idle_event(session.reporter.queue.as_ref());
+    let mut idle = progress::idle_event(session.reporter.plan, session.reporter.queue.as_ref());
     idle.session_id = Some(session.id);
     crate::app_state::emit("job-progress", idle.clone());
     if session.reporter.show_taskbar {
         apply_taskbar(&idle);
     }
-    drop(publish);
-    match outcome {
-        Outcome::Success => crate::stats::record(outcome, meta.format.as_deref(), size_bytes),
-        _ => crate::stats::record(outcome, None, None),
-    }
-    if let Some(callback) = session.on_complete.take() {
-        callback(completion);
-    }
-    SESSION_CHANGED.notify_all();
+    Some(completion)
 }
 
-/// Cancel the active session. `notify` controls whether the user-facing
-/// cancellation message and legacy `complete` event are sent for queue runs.
-/// Manual sessions always announce their cancellation.
+/// Finalize a session and route its terminal result. Only the first call for a
+/// session gets its completion, so the coordinator sees each session once.
+fn complete_session(id: u64, status_message: &str, outcome: Outcome, mut meta: CompletionMeta) {
+    // Disk work stays on the caller: the size of the final file is read here
+    // when no partial sizes were already summed.
+    if meta.bytes.is_none() {
+        meta.bytes = meta
+            .file_path
+            .as_deref()
+            .map(resolve_path)
+            .as_deref()
+            .and_then(crate::fs_util::file_size);
+    }
+    let status_message = status_message.to_string();
+    let finished =
+        session_owner::run(move |slot| finish_locked(slot, id, &status_message, outcome, meta))
+            .flatten();
+    let Some(completion) = finished else {
+        return;
+    };
+    match completion.outcome {
+        Outcome::Success => crate::stats::record(
+            Outcome::Success,
+            completion.format.as_deref(),
+            completion.size_bytes,
+        ),
+        other => crate::stats::record(other, None, None),
+    }
+    if completion.owner == Owner::Manual {
+        // Written on the caller, after the owner returned the completion, so
+        // shutdown's activity flush covers it. Disk work stays off the owner.
+        crate::activity::record(&completion);
+    }
+    crate::coordinator::terminal(id, completion);
+}
+
+/// What a cancel leaves to its caller: the children to terminate, and whether
+/// to wait for the reader thread or finish the session now.
+struct CancelPlan {
+    id: u64,
+    wait: bool,
+    children: Vec<Arc<crate::process_util::ManagedChild>>,
+    partial: PartialResults,
+    show: bool,
+}
+
+/// Cancel the session held by any owner. Only the app stop path uses this:
+/// stop must end whatever is running. `notify` controls whether the
+/// user-facing cancellation message and legacy `complete` event are sent for
+/// queue runs. Manual sessions always announce their cancellation.
 pub fn cancel_active_session(notify: bool) {
-    cancel_session(notify, true, false);
+    cancel_session(None, None, notify, true, false);
+}
+
+/// Cancel only the session that `owner` holds. A session held by the other
+/// owner is left running. Never waits on the other owner's session.
+pub fn cancel_owned_session(owner: Owner, notify: bool) {
+    cancel_session(None, Some(owner), notify, true, false);
+}
+
+/// Cancel one session by id, but only if `owner` still holds it. A session
+/// that already finished, or a newer one that took the slot, is left alone.
+/// This is how a queue cancel targets the run it was taken for.
+pub fn cancel_owned_session_by_id(id: u64, owner: Owner, notify: bool) {
+    cancel_session(Some(id), Some(owner), notify, true, false);
 }
 
 /// Shutdown and stop path: never announces the cancellation, and kills yt-dlp
 /// before ffmpeg.
 pub fn kill_all_processes() {
-    cancel_session(false, false, true);
+    cancel_session(None, None, false, false, true);
 }
 
-/// Shared cancel body. `notify` and `notify_manual` decide whether the cancel
-/// is announced (`show`). `ytdlp_first` sets the child termination order:
-/// ffmpeg then yt-dlp for cancels, yt-dlp then ffmpeg for shutdown.
-fn cancel_session(notify: bool, notify_manual: bool, ytdlp_first: bool) {
-    let (id, children, partial, wait_for_ytdlp, show) = {
-        let mut guard = lock();
-        let Some(session) = guard.as_mut() else {
-            // Snapshot under ACTIVE so completion cannot clear the slot before
-            // registering its pending callback. Do not wait on future sessions.
-            let pending = finalizing_ids();
-            drop(guard);
-            wait_for_finalizations(&pending);
+/// Shared cancel body. `target` names one session, or the current one when
+/// `None`. `owner`, when set, restricts the cancel to sessions that owner
+/// holds. `notify` and `notify_manual` decide whether the cancel is announced.
+/// `ytdlp_first` sets the child termination order. Termination and waits run
+/// here, on the caller, never on the owner.
+fn cancel_session(
+    target: Option<u64>,
+    owner: Option<Owner>,
+    notify: bool,
+    notify_manual: bool,
+    ytdlp_first: bool,
+) {
+    let plan = session_owner::run(move |slot| {
+        cancel_locked(slot, target, owner, notify, notify_manual, ytdlp_first)
+    })
+    .flatten();
+    let Some(plan) = plan else {
+        // An owner-filtered cancel waits for nothing: the session it did not
+        // match belongs to the other owner, or already left the slot and is
+        // routed by its own finish. Waiting on "every registered session"
+        // here would let a manual download block a queue cancel.
+        if owner.is_some() {
             return;
-        };
-        session.cancelled = true;
-        session.network_cancellation.store(true, Ordering::Release);
-        let show = notify || (notify_manual && session.owner == Owner::Manual);
-        session.cancel_notify = show;
-        let wait_for_ytdlp =
-            session.ytdlp_exit_pending || session.conversion_pending || session.ytdlp.is_some();
-        if wait_for_ytdlp {
-            session.ytdlp_exit_pending = true;
         }
-        let children = if ytdlp_first {
-            [session.ytdlp.take(), session.ffmpeg.take()]
-        } else {
-            [session.ffmpeg.take(), session.ytdlp.take()]
-        };
-        (
-            session.id,
-            children,
-            partial_completion_meta(session),
-            wait_for_ytdlp,
-            show,
-        )
+        // Nothing current matched. A named session that was already replaced
+        // or finished is still awaited, so its terminal result is routed first.
+        crate::coordinator::await_finalized(target);
+        return;
     };
-    for child in children.into_iter().flatten() {
+    for child in plan.children {
         crate::process_util::terminate_tree(&child);
     }
-    if wait_for_ytdlp {
-        wait_for_session_completion(id);
+    if plan.wait {
+        // The reader thread finalizes the session once yt-dlp has exited.
+        crate::coordinator::await_finalized(Some(plan.id));
         return;
     }
-    complete_session(
-        id,
-        CANCELLED_STATUS,
-        Outcome::Cancelled,
-        CompletionMeta {
-            progress_message: show.then(|| CANCELLED_PROGRESS.to_string()),
-            suppress_legacy_complete: !show,
-            ..partial
-        },
-    );
+    let meta = with_cancel_notice(partial_completion_meta(plan.partial), plan.show);
+    complete_session(plan.id, CANCELLED_STATUS, Outcome::Cancelled, meta);
 }
 
-fn to_map(value: &impl serde::Serialize) -> Map<String, Value> {
-    match serde_json::to_value(value) {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
+/// Owner side of a cancel: mark the session and hand its children to the caller.
+fn cancel_locked(
+    slot: &mut Option<Session>,
+    target: Option<u64>,
+    owner: Option<Owner>,
+    notify: bool,
+    notify_manual: bool,
+    ytdlp_first: bool,
+) -> Option<CancelPlan> {
+    let session = slot.as_mut().filter(|session| {
+        target.is_none_or(|id| session.id == id)
+            && owner.is_none_or(|wanted| session.owner == wanted)
+    })?;
+    session.cancelled = true;
+    session.network_cancellation.send_replace(true);
+    let show = notify || (notify_manual && session.owner == Owner::Manual);
+    session.cancel_notify |= show;
+    // `ytdlp_exit_pending` also covers a spawn that is reserved but not yet
+    // registered: the spawning caller then finalizes the session itself.
+    let wait = session.ytdlp_exit_pending || session.conversion_pending || session.ytdlp.is_some();
+    if wait {
+        session.ytdlp_exit_pending = true;
     }
-}
-
-fn resolve_preset_options(
-    settings: &Settings,
-    options: DownloadRequestOptions,
-) -> DownloadRequestOptions {
-    let Some(preset) = options.preset_id.as_deref().and_then(|id| {
-        settings
-            .download_presets
-            .iter()
-            .find(|preset| preset.id == id)
-    }) else {
-        return options;
+    let (first, second) = if ytdlp_first {
+        (session.ytdlp.take(), session.ffmpeg.take())
+    } else {
+        (session.ffmpeg.take(), session.ytdlp.take())
     };
-    let mut merged = crate::settings::preset_to_request_options(preset);
-    for (key, value) in to_map(&options) {
-        merged.insert(key, value);
-    }
-    if options.preset_name.is_none() {
-        merged.insert("presetName".into(), Value::String(preset.name.clone()));
-    }
-    serde_json::from_value(Value::Object(merged)).unwrap_or(options)
-}
-
-fn apply_request_to_settings(settings: &Settings, options: &DownloadRequestOptions) -> Settings {
-    let mut effective = settings.clone();
-    // IPC validation admits only known names, so an unknown value cannot reach here.
-    if let Some(profile) = options.profile.as_deref().and_then(DownloadProfile::parse) {
-        effective.download_mode = profile;
-    }
-    effective.advanced_options = effective.download_mode == DownloadProfile::Custom;
-    effective.audio_only = effective.download_mode == DownloadProfile::Audio;
-    effective.best_quality = effective.download_mode == DownloadProfile::BestVideo;
-    if let Some(value) = options.advanced_options {
-        effective.advanced_options = value;
-    }
-    if let Some(value) = options.audio_only {
-        effective.audio_only = value;
-    }
-    if let Some(value) = options.best_quality {
-        effective.best_quality = value;
-    }
-    if let Some(value) = &options.audio_output_format {
-        effective.audio_format = value.clone();
-    }
-    if let Some(value) = options.convert_enabled {
-        effective.convert_enabled = value;
-    }
-    if let Some(format) = &options.convert_format {
-        if !format.trim().is_empty() {
-            effective.convert_format = format.clone();
-            if options.convert_enabled.is_none() {
-                effective.convert_enabled = true;
-            }
-        } else if options.convert_enabled.is_none() {
-            effective.convert_enabled = false;
-        }
-    }
-    if let Some(value) = options.keep_original {
-        effective.keep_original_after_convert = value;
-    }
-    if let Some(value) = options.hook_browser {
-        effective.hook_browser = value;
-    }
-    if let Some(value) = options
-        .browser_choice
-        .as_ref()
-        .filter(|value| !value.is_empty())
-    {
-        effective.browser_choice = value.clone();
-    }
-    if let Some(value) = options.gpu_acceleration {
-        effective.gpu_acceleration = value;
-    }
-    if let Some(value) = options.gpu_type.as_deref().and_then(GpuType::parse) {
-        effective.gpu_type = value;
-    }
-    if let Some(value) = options.write_subtitles {
-        effective.write_subtitles = value;
-    }
-    if let Some(value) = options
-        .subtitle_langs
-        .as_ref()
-        .filter(|value| !value.is_empty())
-    {
-        effective.subtitle_langs = value.clone();
-    }
-    if let Some(value) = options.embed_thumbnail {
-        effective.embed_thumbnail = value;
-    }
-    if let Some(value) = options.embed_metadata {
-        effective.embed_metadata = value;
-    }
-    if let Some(value) = options.sponsorblock_remove {
-        effective.sponsorblock_remove = value;
-    }
-    if let Some(value) = &options.ffmpeg_path {
-        effective.ffmpeg_path = value.clone();
-    }
-    effective
-}
-
-fn resolved_snapshot(
-    options: &DownloadRequestOptions,
-    effective: &Settings,
-) -> DownloadRequestOptions {
-    DownloadRequestOptions {
-        url: options.url.trim().to_string(),
-        output_path: options.output_path.clone(),
-        ffmpeg_path: options
-            .ffmpeg_path
-            .clone()
-            .filter(|path| !path.is_empty())
-            .or_else(|| Some(effective.ffmpeg_path.clone()).filter(|path| !path.is_empty())),
-        convert_enabled: Some(effective.convert_enabled),
-        convert_format: Some(effective.convert_format.clone()),
-        keep_original: Some(effective.keep_original_after_convert),
-        video_format: options.video_format.clone(),
-        audio_format: options.audio_format.clone(),
-        playlist: Some(
-            options
-                .playlist
-                .clone()
-                .unwrap_or(crate::types::PlaylistSelection {
-                    mode: "current".into(),
-                    start: None,
-                    end: None,
-                }),
-        ),
-        profile: Some(effective.download_mode.as_str().to_string()),
-        preset_id: options.preset_id.clone(),
-        preset_name: options.preset_name.clone(),
-        best_quality: Some(effective.best_quality),
-        advanced_options: Some(effective.advanced_options),
-        audio_only: Some(effective.audio_only),
-        audio_output_format: Some(effective.audio_format.clone()),
-        hook_browser: Some(effective.hook_browser),
-        browser_choice: Some(effective.browser_choice.clone()),
-        gpu_acceleration: Some(effective.gpu_acceleration),
-        gpu_type: Some(effective.gpu_type.as_str().to_string()),
-        write_subtitles: Some(effective.write_subtitles),
-        subtitle_langs: Some(effective.subtitle_langs.clone()),
-        embed_thumbnail: Some(effective.embed_thumbnail),
-        embed_metadata: Some(effective.embed_metadata),
-        sponsorblock_remove: Some(effective.sponsorblock_remove),
-    }
+    let children = [first, second].into_iter().flatten().collect();
+    Some(CancelPlan {
+        id: session.id,
+        wait,
+        children,
+        partial: partial_results(session),
+        show,
+    })
 }
 
 /// Stream lines (split on `\n` and `\r`) from a child pipe.
@@ -864,10 +768,13 @@ fn wait_for_readers(readers: [std::sync::mpsc::Receiver<()>; 2]) -> bool {
     })
 }
 
-fn append_bounded(buffer: &Mutex<String>, line: &str, limit: usize, keep_tail: bool) {
+/// Append one line within `limit` bytes. Returns whether older text was dropped
+/// to make room, which leaves a partial first line in the buffer.
+fn append_bounded(buffer: &Mutex<String>, line: &str, limit: usize, keep_tail: bool) -> bool {
     let Ok(mut text) = buffer.lock() else {
-        return;
+        return false;
     };
+    let mut cut_text = false;
     let marker = "[truncated]";
     let max_line = limit.saturating_sub(1);
     let bounded_line = if line.len() > max_line {
@@ -887,7 +794,7 @@ fn append_bounded(buffer: &Mutex<String>, line: &str, limit: usize, keep_tail: b
     let addition_len = bounded_line.len().saturating_add(1);
     if text.len() + addition_len > limit {
         if !keep_tail {
-            return;
+            return false;
         }
         let mut cut = text
             .len()
@@ -897,128 +804,252 @@ fn append_bounded(buffer: &Mutex<String>, line: &str, limit: usize, keep_tail: b
             cut += 1;
         }
         text.drain(..cut);
+        cut_text = true;
     }
     text.push_str(&bounded_line);
     text.push('\n');
+    cut_text
 }
 
-/// Returned when another owner holds the session slot. The unused completion
-/// callback is handed back so the caller can retry later.
+/// Returned when another owner holds the session slot. The caller keeps its
+/// completion sender and can retry later.
 pub struct OwnerConflict {
     pub message: String,
-    pub on_complete: CompletionCallback,
+    /// The session holding the slot, for the caller to await.
+    pub session_id: u64,
 }
 
 /// Start a download. Validation failures are reported through the normal
 /// completion path; `Err` only means another owner holds the session slot.
+///
+/// `after_install` runs on the caller once the session is current, with its
+/// id. It returns `Some(notify)` when a cancel that landed before the session
+/// was visible must apply to it. The session is then cancelled before any
+/// validation, directory work, or process spawn.
 pub fn start_download(
-    options: DownloadRequestOptions,
+    options: crate::download_options::ResolvedDownloadOptions,
     owner: Owner,
     queue_progress: Option<QueueProgress>,
-    on_complete: CompletionCallback,
+    completion: Sender<DownloadCompletion>,
+    after_install: impl FnOnce(u64) -> Option<bool>,
 ) -> Result<u64, OwnerConflict> {
-    let settings = crate::settings::load();
-    let request = resolve_preset_options(&settings, options);
-    let effective = apply_request_to_settings(&settings, &request);
-    let snapshot = resolved_snapshot(&request, &effective);
+    let request = options.request;
+    let effective = options.effective_settings;
+    let compatible_default = request
+        .profile
+        .as_deref()
+        .unwrap_or(effective.download_mode.as_str())
+        == "compatible"
+        && request.video_format.is_none()
+        && request.audio_format.is_none()
+        && !request.audio_only.unwrap_or(effective.audio_only);
+    let snapshot = request.clone();
     let plan = progress::resolve_plan(&effective);
-    let startup = STARTUP
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let existing_owner = lock().as_ref().map(|session| session.owner);
-    match existing_owner {
-        Some(current) if current != owner => {
-            return Err(OwnerConflict {
-                message: "Download session already active with a different owner.".to_string(),
-                on_complete,
-            })
-        }
-        Some(_) => cancel_active_session(false),
-        None => {}
-    }
     let id = COUNTER.fetch_add(1, Ordering::SeqCst) + 1;
-    let network_cancellation = Arc::new(AtomicBool::new(false));
-    let session = Session {
+    let (session, network_cancel_receiver) =
+        new_session(id, snapshot, owner, plan, queue_progress, &effective);
+    install_session(id, session, completion)?;
+    if let Some(notify) = after_install(id) {
+        cancel_session(Some(id), Some(owner), notify, true, false);
+        return Ok(id);
+    }
+
+    let requested_ffmpeg = request
+        .ffmpeg_path
+        .clone()
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| effective.ffmpeg_path.clone());
+    let ffmpeg_command = crate::sidecars::effective_ffmpeg(Some(&requested_ffmpeg));
+    let ytdlp = crate::sidecars::ytdlp_path();
+    let url = request.url.clone();
+
+    if !validate_request(id, &request, &ytdlp) {
+        return Ok(id);
+    }
+    let Some(download_dir) = prepare_download_dir(id, &request) else {
+        return Ok(id);
+    };
+    let Some((download_stage, path_output_file)) = reserve_staging(id, &download_dir) else {
+        return Ok(id);
+    };
+    let Some(ffmpeg_guard) =
+        create_ffmpeg_guard(id, &request, &requested_ffmpeg, &path_output_file)
+    else {
+        return Ok(id);
+    };
+    let ffmpeg_location = ffmpeg_guard.location().to_string_lossy().into_owned();
+    let Some(network_guard) =
+        start_network_guard(id, network_cancel_receiver, &effective, &path_output_file)
+    else {
+        return Ok(id);
+    };
+    let proxy_url = network_guard.proxy_url().to_string();
+    let (args, status_messages) = build_command_args(
+        &request,
+        &effective,
+        &download_stage.directory,
+        &ffmpeg_location,
+        &path_output_file,
+        &proxy_url,
+    );
+    announce_command(id, &url, status_messages, &args);
+
+    // Reserve the spawn in the owner's task. A cancel that lands before this
+    // stops the start here. One that lands after waits for the spawn, and
+    // `spawn_and_register` finalizes the session if it was cancelled meanwhile.
+    if !reserve_spawn(id) {
+        let _ = std::fs::remove_file(&path_output_file);
+        return Ok(id);
+    }
+
+    let Some(child) = spawn_and_register(id, &ytdlp, &args, &path_output_file) else {
+        return Ok(id);
+    };
+    watch_ytdlp(
+        child,
+        ExitWatch {
+            id,
+            compatible_default,
+            proxy_url,
+            path_output_file,
+            stage: download_stage,
+            download_dir,
+            effective,
+            ffmpeg_command,
+            network_guard,
+            ffmpeg_guard,
+        },
+    );
+    Ok(id)
+}
+
+fn new_session(
+    id: u64,
+    request: DownloadRequestOptions,
+    owner: Owner,
+    plan: progress::Plan,
+    queue_progress: Option<QueueProgress>,
+    effective: &Settings,
+) -> (Box<Session>, watch::Receiver<bool>) {
+    let (network_cancellation, network_cancel_receiver) = watch::channel(false);
+    let session = Box::new(Session {
         id,
         completion_id: crate::fs_util::uuid_v4(),
         started_at: crate::app_state::now_ms(),
-        request: snapshot,
+        request,
         owner,
         cancelled: false,
-        network_cancellation: Arc::clone(&network_cancellation),
+        network_cancellation,
         cancel_notify: false,
         ytdlp: None,
         ytdlp_exit_pending: false,
         conversion_pending: false,
         ffmpeg: None,
-        on_complete: Some(on_complete),
         ytdlp_postprocess: false,
         ytdlp_download_finished: false,
+        ytdlp_playlist_index: None,
         conversion_format: None,
         completed_paths: Vec::new(),
         failed_paths: Vec::new(),
         conversion_failures: Vec::new(),
         partial_error: None,
         reporter: Reporter::new(plan, queue_progress, effective.show_taskbar_progress),
-    };
-    {
-        let _publish = EVENT_PUBLISH
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        *lock() = Some(session);
-        ACTIVE_PRESENT.store(true, Ordering::SeqCst);
+    });
+    (session, network_cancel_receiver)
+}
+
+/// Make the session current. A session of the same owner that holds the slot
+/// is cancelled and awaited first.
+fn install_session(
+    id: u64,
+    mut session: Box<Session>,
+    completion: Sender<DownloadCompletion>,
+) -> Result<(), OwnerConflict> {
+    let mut completion = completion;
+    loop {
+        match session_owner::install(session, completion) {
+            None => {
+                return Err(OwnerConflict {
+                    message: "Download session is unavailable.".to_string(),
+                    session_id: id,
+                })
+            }
+            Some(Installed::Accepted) => return Ok(()),
+            Some(Installed::Conflict { session_id }) => {
+                return Err(OwnerConflict {
+                    message: "Download session already active with a different owner.".to_string(),
+                    session_id,
+                })
+            }
+            Some(Installed::Occupied {
+                session_id,
+                session: waiting,
+                completion: returned,
+            }) => {
+                // Same owner: cancel the session that holds the slot, wait for
+                // its finalization, then install this one.
+                cancel_session(Some(session_id), None, false, true, false);
+                crate::coordinator::await_finalized(Some(session_id));
+                session = waiting;
+                session.started_at = crate::app_state::now_ms();
+                completion = returned;
+            }
+        }
     }
-    let mut startup = Some(startup);
+}
 
-    let requested_ffmpeg = request
-        .ffmpeg_path
-        .clone()
-        .filter(|path| !path.is_empty())
-        .unwrap_or_else(|| settings.ffmpeg_path.clone());
-    let ffmpeg_command = crate::sidecars::effective_ffmpeg(Some(&requested_ffmpeg));
-    let ytdlp = crate::sidecars::ytdlp_path();
-    let url = request.url.clone();
+/// Fail the session after one progress line. The caller returns afterwards.
+fn fail_session(id: u64, progress: impl Into<String>, status: &str, meta: CompletionMeta) {
+    send_progress(id, progress);
+    complete_session(id, status, Outcome::Failed, meta);
+}
 
-    if !is_safe_http_url(&url) {
-        send_progress(id, "⚠️ Invalid or missing URL.");
-        drop(startup.take());
-        complete_session(
+fn error_meta(error: String) -> CompletionMeta {
+    CompletionMeta {
+        error: Some(error),
+        ..CompletionMeta::default()
+    }
+}
+
+/// URL, folder and yt-dlp checks. `false` once the session has been failed.
+fn validate_request(id: u64, request: &DownloadRequestOptions, ytdlp: &Path) -> bool {
+    if !is_safe_http_url(&request.url) {
+        fail_session(
             id,
+            "⚠️ Invalid or missing URL.",
             "❌ Failed (Invalid URL).",
-            Outcome::Failed,
             CompletionMeta::default(),
         );
-        return Ok(id);
+        return false;
     }
     if request.output_path.trim().is_empty() {
-        send_progress(id, "⚠️ Invalid or missing download folder.");
-        drop(startup.take());
-        complete_session(
+        fail_session(
             id,
+            "⚠️ Invalid or missing download folder.",
             "❌ Failed (Invalid Folder).",
-            Outcome::Failed,
             CompletionMeta::default(),
         );
-        return Ok(id);
+        return false;
     }
     if !ytdlp.exists() {
-        send_progress(
+        fail_session(
             id,
             format!("❌ Error: yt-dlp binary not found at {}", ytdlp.display()),
-        );
-        drop(startup.take());
-        complete_session(
-            id,
             "❌ Failed (Missing Dependency).",
-            Outcome::Failed,
             CompletionMeta::default(),
         );
-        return Ok(id);
+        return false;
     }
+    true
+}
 
+/// Resolve and create the download folder. `None` once the session has been
+/// failed.
+fn prepare_download_dir(id: u64, request: &DownloadRequestOptions) -> Option<PathBuf> {
     let download_dir = resolve_path(&request.output_path);
-    with_session(id, |session| {
-        session.request.output_path = download_dir.to_string_lossy().into_owned();
+    let download_path = download_dir.to_string_lossy().into_owned();
+    with_session(id, move |session| {
+        session.request.output_path = download_path;
     });
     if !download_dir.exists() {
         send_progress(
@@ -1026,144 +1057,163 @@ pub fn start_download(
             format!("📂 Creating directory: {}", download_dir.display()),
         );
         if let Err(error) = std::fs::create_dir_all(&download_dir) {
-            send_progress(id, format!("❌ Error before starting download: {error}"));
-            drop(startup.take());
-            complete_session(
+            fail_session(
                 id,
+                format!("❌ Error before starting download: {error}"),
                 "❌ Failed (Initial Setup Error).",
-                Outcome::Failed,
                 CompletionMeta::default(),
             );
-            return Ok(id);
+            return None;
         }
     } else if !download_dir.is_dir() {
-        send_progress(
+        fail_session(
             id,
             format!(
                 "❌ Download path is not a directory: {}",
                 download_dir.display()
             ),
-        );
-        drop(startup.take());
-        complete_session(
-            id,
             "❌ Failed (Invalid Folder).",
-            Outcome::Failed,
             CompletionMeta::default(),
         );
-        return Ok(id);
+        return None;
     }
+    Some(download_dir)
+}
 
-    let download_stage = match reserve_download_stage(&download_dir) {
+/// Reserve the private staging directory and the path-output file. `None`
+/// once the session has been failed.
+fn reserve_staging(id: u64, download_dir: &Path) -> Option<(DownloadStage, PathBuf)> {
+    let mut download_stage = match reserve_download_stage(download_dir) {
         Ok(stage) => stage,
         Err(error) => {
-            send_progress(
+            fail_session(
                 id,
                 format!("❌ Could not reserve private download staging: {error}"),
-            );
-            drop(startup.take());
-            complete_session(
-                id,
                 "❌ Failed (Initial Setup Error).",
-                Outcome::Failed,
-                CompletionMeta {
-                    error: Some(error),
-                    ..CompletionMeta::default()
-                },
+                error_meta(error),
             );
-            return Ok(id);
+            return None;
         }
     };
     let path_output_file = match reserve_path_output_file(&download_stage.directory, id) {
         Ok(path) => path,
         Err(error) => {
-            send_progress(
+            fail_session(
                 id,
                 format!("❌ Could not reserve download metadata: {error}"),
-            );
-            drop(startup.take());
-            complete_session(
-                id,
                 "❌ Failed (Initial Setup Error).",
-                Outcome::Failed,
-                CompletionMeta {
-                    error: Some(error),
-                    ..CompletionMeta::default()
-                },
+                error_meta(error),
             );
-            return Ok(id);
+            return None;
         }
     };
+    if let Err(error) = download_stage.snapshot_owned_contents() {
+        let _ = std::fs::remove_file(&path_output_file);
+        let detail = format!("Could not snapshot initial download staging: {error}");
+        fail_session(
+            id,
+            format!("❌ Could not prepare private download staging: {detail}"),
+            "❌ Failed (Initial Setup Error).",
+            error_meta(detail),
+        );
+        return None;
+    }
+    Some((download_stage, path_output_file))
+}
+
+/// Set up the protected media tools. `None` once the session has been failed.
+fn create_ffmpeg_guard(
+    id: u64,
+    request: &DownloadRequestOptions,
+    requested_ffmpeg: &str,
+    path_output_file: &Path,
+) -> Option<crate::ffmpeg_guard::FfmpegToolGuard> {
     #[cfg(feature = "e2e")]
     let media_tool_setup = if request.url.contains("repair-ffprobe-only=1") {
-        crate::ffmpeg_guard::FfmpegToolGuard::create_ffprobe_only(Some(&requested_ffmpeg))
+        crate::ffmpeg_guard::FfmpegToolGuard::create_ffprobe_only(Some(requested_ffmpeg))
     } else {
-        crate::ffmpeg_guard::FfmpegToolGuard::create(Some(&requested_ffmpeg))
+        crate::ffmpeg_guard::FfmpegToolGuard::create(Some(requested_ffmpeg))
     };
     #[cfg(not(feature = "e2e"))]
-    let media_tool_setup = crate::ffmpeg_guard::FfmpegToolGuard::create(Some(&requested_ffmpeg));
-    let ffmpeg_guard = match media_tool_setup {
-        Ok(guard) => guard,
-        Err(error) => {
-            let _ = std::fs::remove_file(&path_output_file);
-            send_progress(id, format!("❌ Secure media-tool setup failed: {error}"));
-            drop(startup.take());
-            complete_session(
-                id,
-                "❌ Download failed (secure media-tool setup error).",
-                Outcome::Failed,
-                CompletionMeta {
-                    error: Some(error),
-                    ..CompletionMeta::default()
-                },
-            );
-            return Ok(id);
-        }
+    let media_tool_setup = {
+        let _ = request;
+        crate::ffmpeg_guard::FfmpegToolGuard::create(Some(requested_ffmpeg))
     };
-    let ffmpeg_location = ffmpeg_guard.location().to_string_lossy().into_owned();
-    let network_guard = match crate::network_security::NetworkSecurityGuard::start_with_cancellation(
-        Arc::clone(&network_cancellation),
+    match media_tool_setup {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            let _ = std::fs::remove_file(path_output_file);
+            fail_session(
+                id,
+                format!("❌ Secure media-tool setup failed: {error}"),
+                "❌ Download failed (secure media-tool setup error).",
+                error_meta(error),
+            );
+            None
+        }
+    }
+}
+
+/// Start the vetted proxy. `None` when it failed to start, or the session was
+/// cancelled meanwhile (which is already routed by its own finish).
+fn start_network_guard(
+    id: u64,
+    network_cancel_receiver: watch::Receiver<bool>,
+    effective: &Settings,
+    path_output_file: &Path,
+) -> Option<crate::network_security::NetworkSecurityGuard> {
+    match crate::network_security::NetworkSecurityGuard::start_with_cancel_signal(
+        network_cancel_receiver,
         &effective.upstream_proxy,
     ) {
-        Ok(guard) => guard,
+        Ok(guard) => Some(guard),
         Err(error) => {
-            let _ = std::fs::remove_file(&path_output_file);
+            let _ = std::fs::remove_file(path_output_file);
             if !active_not_cancelled(id) {
-                drop(startup.take());
-                return Ok(id);
+                return None;
             }
-            send_progress(id, format!("❌ Secure network setup failed: {error}"));
-            drop(startup.take());
-            complete_session(
+            fail_session(
                 id,
+                format!("❌ Secure network setup failed: {error}"),
                 "❌ Download failed (secure network setup error).",
-                Outcome::Failed,
-                CompletionMeta {
-                    error: Some(error),
-                    ..CompletionMeta::default()
-                },
+                error_meta(error),
             );
-            return Ok(id);
+            None
         }
-    };
+    }
+}
+
+/// The yt-dlp arguments, with the proxy placed before any `--` separator.
+fn build_command_args(
+    request: &DownloadRequestOptions,
+    effective: &Settings,
+    stage_dir: &Path,
+    ffmpeg_location: &str,
+    path_output_file: &Path,
+    proxy_url: &str,
+) -> (Vec<String>, Vec<String>) {
     let (args, status_messages) = build_ytdlp_args(YtdlpArgsInput {
-        download_dir: &download_stage.directory,
-        url: &url,
-        settings: &effective,
-        options: &request,
-        ffmpeg_location: Some(&ffmpeg_location),
-        path_output_file: Some(&path_output_file),
+        download_dir: stage_dir,
+        url: &request.url,
+        settings: effective,
+        options: request,
+        ffmpeg_location: Some(ffmpeg_location),
+        path_output_file: Some(path_output_file),
     });
     let mut args = args;
-    let proxy_url = network_guard.proxy_url().to_string();
     let proxy_index = args
         .iter()
         .position(|argument| argument == "--")
         .unwrap_or(args.len());
     args.splice(
         proxy_index..proxy_index,
-        ["--proxy".to_string(), proxy_url.clone()],
+        ["--proxy".to_string(), proxy_url.to_string()],
     );
+    (args, status_messages)
+}
+
+/// Report the start and the command line, hiding proxy and tool locations.
+fn announce_command(id: u64, url: &str, status_messages: Vec<String>, args: &[String]) {
     for message in status_messages {
         send_progress(id, message);
     }
@@ -1174,54 +1224,92 @@ pub fn start_download(
         "Starting download...",
         Some(true),
     );
-    send_progress(id, format!("🚀 Starting download: {url}"));
+    send_progress(
+        id,
+        format!("🚀 Starting download: {}", redact_url_for_diagnostics(url)),
+    );
     let display_args = args
         .iter()
         .enumerate()
         .map(|(index, argument)| {
             if index > 0 && args[index - 1] == "--proxy" {
-                "<ephemeral proxy credentials>"
+                "<ephemeral proxy credentials>".to_string()
             } else if index > 0 && args[index - 1] == "--ffmpeg-location" {
-                "<protected local media tools>"
+                "<protected local media tools>".to_string()
+            } else if argument.starts_with("http://") || argument.starts_with("https://") {
+                redact_url_for_diagnostics(argument)
             } else {
-                argument
+                argument.clone()
             }
         })
         .collect::<Vec<_>>()
         .join(" ");
     send_progress(id, format!("   Command: yt-dlp {display_args}"));
+}
 
-    if !active_not_cancelled(id) {
-        let _ = std::fs::remove_file(&path_output_file);
-        return Ok(id);
+/// Reserve the right to spawn yt-dlp for this session, in one owner task.
+/// `false` when the session was already cancelled or is gone; the caller must
+/// then start nothing. A reservation makes a later cancel wait for the spawn
+/// (see `cancel_locked`), so `spawn_and_register` is the one that finalizes a
+/// session cancelled during the spawn.
+fn reserve_spawn(id: u64) -> bool {
+    with_session(id, |session| {
+        if session.cancelled {
+            false
+        } else {
+            session.ytdlp_exit_pending = true;
+            true
+        }
+    })
+    .unwrap_or(false)
+}
+
+/// Finalize a session whose spawn did not produce a registered child. A cancel
+/// that landed during the spawn is reported as cancelled, and so is a session
+/// that is already gone (the completion is then a no-op).
+fn finish_unstarted_spawn(id: u64, progress: String, status: &str) {
+    let (cancelled, notify) = cancel_state(id);
+    if cancelled {
+        complete_cancelled(id, CompletionMeta::default(), notify);
+        return;
     }
+    send_progress(id, progress);
+    complete_session(id, status, Outcome::Failed, CompletionMeta::default());
+}
 
+/// Spawn yt-dlp and register the child with the session. `None` when the spawn
+/// failed or the session was cancelled meanwhile. In both cases the session is
+/// finalized here, so no cancel waits on a session that nobody completes.
+fn spawn_and_register(
+    id: u64,
+    ytdlp: &Path,
+    args: &[String],
+    path_output_file: &Path,
+) -> Option<Arc<crate::process_util::ManagedChild>> {
     let certificate = crate::command_builders::ytdlp_e2e_ca_path();
     let mut extra_env = vec![("PYTHONUNBUFFERED", "1")];
     if let Some(certificate) = certificate.as_deref() {
         extra_env.push(("SSL_CERT_FILE", certificate));
     }
-    let mut command = crate::process_util::command(&ytdlp, &args, &extra_env, true);
+    let mut command = crate::process_util::command(ytdlp, args, &extra_env, true);
     let child = match crate::process_util::spawn(&mut command) {
         Ok(child) => child,
         Err(error) => {
-            let _ = std::fs::remove_file(&path_output_file);
-            send_progress(id, format!("❌ Failed to start download process: {error}"));
-            drop(startup.take());
-            complete_session(
+            let _ = std::fs::remove_file(path_output_file);
+            finish_unstarted_spawn(
                 id,
+                format!("❌ Failed to start download process: {error}"),
                 "❌ Download failed (process spawn error).",
-                Outcome::Failed,
-                CompletionMeta::default(),
             );
-            return Ok(id);
+            return None;
         }
     };
-    let registered = with_session(id, |session| {
+    let owned_child = Arc::clone(&child);
+    let registered = with_session(id, move |session| {
         if session.cancelled {
             false
         } else {
-            session.ytdlp = Some(Arc::clone(&child));
+            session.ytdlp = Some(owned_child);
             session.ytdlp_exit_pending = true;
             true
         }
@@ -1229,23 +1317,60 @@ pub fn start_download(
     .unwrap_or(false);
     if !registered {
         crate::process_util::terminate_tree(&child);
-        let _ = std::fs::remove_file(&path_output_file);
-        drop(startup.take());
-        return Ok(id);
+        let _ = std::fs::remove_file(path_output_file);
+        finish_unstarted_spawn(
+            id,
+            "⏹️ Download cancelled before yt-dlp started.".to_string(),
+            "❌ Download failed (not started).",
+        );
+        return None;
     }
-    drop(startup.take());
+    Some(child)
+}
 
+/// What the exit watcher thread owns until yt-dlp ends.
+struct ExitWatch {
+    id: u64,
+    compatible_default: bool,
+    proxy_url: String,
+    path_output_file: PathBuf,
+    stage: DownloadStage,
+    download_dir: PathBuf,
+    effective: Settings,
+    ffmpeg_command: PathBuf,
+    network_guard: crate::network_security::NetworkSecurityGuard,
+    ffmpeg_guard: crate::ffmpeg_guard::FfmpegToolGuard,
+}
+
+/// Start the output readers and the thread that waits for yt-dlp to exit.
+fn watch_ytdlp(child: Arc<crate::process_util::ManagedChild>, watch: ExitWatch) {
+    let ExitWatch {
+        id,
+        compatible_default,
+        proxy_url,
+        path_output_file,
+        stage,
+        download_dir,
+        effective,
+        ffmpeg_command,
+        network_guard,
+        ffmpeg_guard,
+    } = watch;
     let stdout_buffer = Arc::new(Mutex::new(String::new()));
+    let stdout_cut = Arc::new(AtomicBool::new(false));
     let stderr_buffer = Arc::new(Mutex::new(String::new()));
     let stdout_reader = {
         let buffer = Arc::clone(&stdout_buffer);
+        let cut = Arc::clone(&stdout_cut);
         let proxy_url = proxy_url.clone();
         read_lines(child.take_stdout(), move |line| {
             if line.is_empty() || !is_active(id) {
                 return;
             }
             let sanitized = line.replace(&proxy_url, "<ephemeral proxy credentials>");
-            append_bounded(&buffer, &sanitized, MAX_OUTPUT_BUFFER, true);
+            if append_bounded(&buffer, &sanitized, MAX_OUTPUT_BUFFER, true) {
+                cut.store(true, Ordering::SeqCst);
+            }
             handle_ytdlp_line(id, &sanitized, false);
         })
     };
@@ -1280,12 +1405,14 @@ pub fn start_download(
             .unwrap_or_default();
         on_ytdlp_exit(YtdlpExit {
             id,
+            compatible_default,
             code,
             stdout,
+            stdout_cut: stdout_cut.load(Ordering::SeqCst),
             stderr,
             diagnostics_complete,
             path_output_file,
-            stage: download_stage,
+            stage,
             download_dir,
             effective,
             ffmpeg_command,
@@ -1293,13 +1420,15 @@ pub fn start_download(
         drop(network_guard);
         drop(ffmpeg_guard);
     });
-    Ok(id)
 }
 
 struct YtdlpExit {
     id: u64,
+    compatible_default: bool,
     code: Option<i32>,
     stdout: String,
+    /// Whether the start of `stdout` was dropped, so its first line may be partial.
+    stdout_cut: bool,
     stderr: String,
     diagnostics_complete: bool,
     path_output_file: PathBuf,
@@ -1307,6 +1436,13 @@ struct YtdlpExit {
     download_dir: PathBuf,
     effective: Settings,
     ffmpeg_command: PathBuf,
+}
+
+/// Lines of yt-dlp stdout that never name a downloaded file: log tags such as
+/// `WARNING:`, progress JSON, and bracketed extractor messages.
+fn is_unrelated_stdout_line(line: &str) -> bool {
+    const TAGS: &[&str] = &["WARNING:", "ERROR:", "DEBUG:", "INFO:", "[", "{"];
+    line.is_empty() || TAGS.iter().any(|tag| line.starts_with(tag))
 }
 
 fn downloaded_file_paths(exit: &YtdlpExit) -> Result<Vec<PathBuf>, String> {
@@ -1320,11 +1456,17 @@ fn downloaded_file_paths(exit: &YtdlpExit) -> Result<Vec<PathBuf>, String> {
                 .collect::<Vec<_>>()
         })
         .filter(|paths| !paths.is_empty());
+    // The path-output file is authoritative: a path outside the stage aborts.
+    // The stdout fallback is best effort. Its unrelated lines (warnings, JSON,
+    // bracketed tags) are skipped, and so is any line that does not name a file
+    // inside the stage, so one stray line cannot fail the whole scan.
+    let from_stdout = recorded.is_none();
     let raw_paths = recorded.unwrap_or_else(|| {
         exit.stdout
             .lines()
+            .skip(usize::from(exit.stdout_cut))
             .map(str::trim)
-            .filter(|line| !line.is_empty() && !line.starts_with('[') && !line.starts_with('{'))
+            .filter(|line| !is_unrelated_stdout_line(line))
             .map(str::to_string)
             .collect()
     });
@@ -1333,6 +1475,9 @@ fn downloaded_file_paths(exit: &YtdlpExit) -> Result<Vec<PathBuf>, String> {
     for raw in raw_paths {
         let resolved = resolve_path(&raw);
         if !is_path_within(&resolved, &exit.stage.directory) {
+            if from_stdout {
+                continue;
+            }
             return Err(format!(
                 "Downloaded file path \"{}\" is outside the expected directory \"{}\".",
                 resolved.display(),
@@ -1359,269 +1504,6 @@ fn downloaded_file_paths(exit: &YtdlpExit) -> Result<Vec<PathBuf>, String> {
         return Err("Could not find a valid filepath in yt-dlp's output.".to_string());
     }
     Ok(paths)
-}
-
-fn install_download_output(temp: &Path, download_dir: &Path) -> Result<PathBuf, String> {
-    let file_name = temp
-        .file_name()
-        .ok_or_else(|| "Downloaded output has no file name.".to_string())?;
-    install_download_output_named(temp, download_dir, &file_name.to_string_lossy())
-}
-
-fn install_download_output_named(
-    temp: &Path,
-    download_dir: &Path,
-    preferred_name: &str,
-) -> Result<PathBuf, String> {
-    let preferred = Path::new(preferred_name)
-        .file_name()
-        .filter(|name| !name.is_empty())
-        .ok_or_else(|| "Downloaded output has an invalid destination name.".to_string())?;
-    let preferred = preferred.to_string_lossy();
-    let preferred_path = Path::new(preferred.as_ref());
-    let extension = preferred_path
-        .extension()
-        .map(|value| value.to_string_lossy().into_owned())
-        .filter(|value| !value.is_empty());
-    let stem = preferred_path
-        .file_stem()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| preferred.to_string());
-    sync_staged_file(temp)
-        .map_err(|error| format!("Could not sync downloaded file {}: {error}", temp.display()))?;
-    for suffix in 0..10_000u32 {
-        let name = if suffix == 0 {
-            preferred.to_string()
-        } else if let Some(extension) = extension.as_deref() {
-            format!("{stem} ({suffix}).{extension}")
-        } else {
-            format!("{stem} ({suffix})")
-        };
-        let destination = download_dir.join(name);
-        match install_no_replace(temp, &destination) {
-            Ok(()) => {
-                crate::fs_util::sync_directory(download_dir).map_err(|error| {
-                    format!(
-                        "Could not sync download directory {} after installing {}: {error}",
-                        download_dir.display(),
-                        destination.display()
-                    )
-                })?;
-                return Ok(destination);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                    "Could not atomically install downloaded output {} without replacing it: {error}",
-                    destination.display()
-                ));
-            }
-        }
-    }
-    Err("Could not find an unused name for a downloaded output.".to_string())
-}
-
-const CAPTION_EXTENSIONS: &[&str] = &[
-    "ass", "json3", "lrc", "srt", "ssa", "srv1", "srv2", "srv3", "ttml", "vtt",
-];
-
-fn caption_sidecar_paths(
-    input: &Path,
-    stage: &DownloadStage,
-) -> Result<Vec<(PathBuf, FileIdentity)>, String> {
-    let parent = input
-        .parent()
-        .ok_or_else(|| format!("Caption source has no parent: {}", input.display()))?;
-    let stem = input
-        .file_stem()
-        .ok_or_else(|| format!("Caption source has no filename: {}", input.display()))?;
-    let prefix = format!("{}.", stem.to_string_lossy());
-    let owned_entries = stage.owned_entries.as_ref().ok_or_else(|| {
-        format!(
-            "Could not enumerate captions without an ownership snapshot for {}",
-            parent.display()
-        )
-    })?;
-    let mut paths = Vec::new();
-    for (relative, expected_identity) in owned_entries {
-        let path = stage.directory.join(relative);
-        if path.parent() != Some(parent) {
-            continue;
-        }
-        let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
-            continue;
-        };
-        let extension = path
-            .extension()
-            .map(|extension| extension.to_string_lossy().to_ascii_lowercase());
-        if !name.starts_with(&prefix)
-            || !extension
-                .as_deref()
-                .is_some_and(|extension| CAPTION_EXTENSIONS.contains(&extension))
-        {
-            continue;
-        }
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            format!(
-                "Could not inspect staged caption {}: {error}",
-                path.display()
-            )
-        })?;
-        if !metadata.file_type().is_file() {
-            return Err(format!(
-                "Staged caption is not a regular file: {}",
-                path.display()
-            ));
-        }
-        if file_identity(&path) != Some(*expected_identity) {
-            return Err(format!(
-                "Staged caption changed after ownership was recorded: {}",
-                path.display()
-            ));
-        }
-        paths.push((path, *expected_identity));
-    }
-    paths.sort_by(|left, right| left.0.cmp(&right.0));
-    Ok(paths)
-}
-
-fn publish_owned_caption_sidecar(
-    sidecar: &Path,
-    expected_identity: FileIdentity,
-    download_dir: &Path,
-    preferred_name: &str,
-    stage: &mut DownloadStage,
-) -> Result<PathBuf, String> {
-    if file_identity(sidecar) != Some(expected_identity) {
-        stage.preserve_on_drop = true;
-        return Err(format!(
-            "Staged caption changed before publication: {}",
-            sidecar.display()
-        ));
-    }
-    let mut quarantined = None;
-    for _ in 0..32 {
-        let quarantine = sidecar
-            .parent()
-            .ok_or_else(|| format!("Staged caption has no parent: {}", sidecar.display()))?
-            .join(format!(
-                ".rosi-caption-publish-{}",
-                crate::fs_util::uuid_v4()
-            ));
-        match install_no_replace(sidecar, &quarantine) {
-            Ok(()) => {
-                crate::staging::hide_on_windows(&quarantine);
-                quarantined = Some(quarantine);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                stage.preserve_on_drop = true;
-                return Err(format!(
-                    "Could not quarantine staged caption {} for identity verification: {error}",
-                    sidecar.display()
-                ));
-            }
-        }
-    }
-    let Some(quarantine) = quarantined else {
-        stage.preserve_on_drop = true;
-        return Err(format!(
-            "Could not reserve a caption identity-check path for {}.",
-            sidecar.display()
-        ));
-    };
-    if file_identity(&quarantine) != Some(expected_identity) {
-        stage.preserve_on_drop = true;
-        let restore = install_no_replace(&quarantine, sidecar);
-        return Err(match restore {
-            Ok(()) => format!(
-                "A replacement caption was restored to staging and was not published: {}",
-                sidecar.display()
-            ),
-            Err(error) => format!(
-                "A replacement caption was not published and remains in recovery staging at {}: {error}",
-                quarantine.display()
-            ),
-        });
-    }
-
-    match install_download_output_named(&quarantine, download_dir, preferred_name) {
-        Ok(published) if file_identity(&published) == Some(expected_identity) => Ok(published),
-        Ok(published) => {
-            stage.preserve_on_drop = true;
-            Err(format!(
-                "Caption identity changed during publication; inspect the staged recovery at {} (destination {}).",
-                sidecar.display(),
-                published.display()
-            ))
-        }
-        Err(error) => {
-            stage.preserve_on_drop = true;
-            if quarantine.exists() {
-                let _ = install_no_replace(&quarantine, sidecar);
-            }
-            Err(format!(
-                "Could not preserve requested caption sidecar {}: {error}",
-                sidecar.display()
-            ))
-        }
-    }
-}
-
-fn publish_caption_sidecars(
-    input: &Path,
-    output_media: &Path,
-    download_dir: &Path,
-    stage: &mut DownloadStage,
-) -> Result<Vec<PathBuf>, String> {
-    let input_stem = input
-        .file_stem()
-        .ok_or_else(|| format!("Caption source has no filename: {}", input.display()))?
-        .to_string_lossy();
-    let output_stem = output_media
-        .file_stem()
-        .ok_or_else(|| {
-            format!(
-                "Caption destination has no filename: {}",
-                output_media.display()
-            )
-        })?
-        .to_string_lossy();
-    let sidecars = match caption_sidecar_paths(input, stage) {
-        Ok(sidecars) => sidecars,
-        Err(error) => {
-            stage.preserve_on_drop = true;
-            return Err(error);
-        }
-    };
-    let mut published = Vec::new();
-    for (sidecar, expected_identity) in sidecars {
-        let Some(name) = sidecar.file_name().map(|name| name.to_string_lossy()) else {
-            continue;
-        };
-        let Some(suffix) = name.strip_prefix(&format!("{input_stem}")) else {
-            continue;
-        };
-        let preferred = format!("{output_stem}{suffix}");
-        match publish_owned_caption_sidecar(
-            &sidecar,
-            expected_identity,
-            download_dir,
-            &preferred,
-            stage,
-        ) {
-            Ok(path) => published.push(path),
-            Err(error) => {
-                stage.preserve_on_drop = true;
-                return Err(format!(
-                    "Could not preserve requested caption sidecar {}: {error}",
-                    sidecar.display()
-                ));
-            }
-        }
-    }
-    Ok(published)
 }
 
 fn install_downloaded_file_paths(
@@ -1655,6 +1537,72 @@ fn install_downloaded_file_paths(
     (paths, failed_paths, errors)
 }
 
+/// Staged entries that the startup recovery sweep would return to the user: a
+/// non-empty regular file that is not a yt-dlp intermediate or a ROSI
+/// bookkeeping/probe name. An entry that cannot be inspected is kept: a
+/// transient stat failure must not let `DownloadStage::drop` delete it.
+fn recoverable_stage_entries(
+    stage: &DownloadStage,
+    path_output_file: Option<&Path>,
+) -> Vec<PathBuf> {
+    let Some(entries) = stage.owned_entries.as_ref() else {
+        return Vec::new();
+    };
+    let mut recoverable = entries
+        .keys()
+        .map(|relative| stage.directory.join(relative))
+        .filter(|path| {
+            if path_output_file.is_some_and(|output| output == path) {
+                return false;
+            }
+            let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+                return false;
+            };
+            if is_bookkeeping_name(&name) {
+                return false;
+            }
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) => {
+                    metadata.file_type().is_file()
+                        && metadata.len() > 0
+                        && !is_ytdlp_intermediate(&name)
+                        && !(is_rename_probe_name(&name) && metadata.len() <= 1)
+                }
+                // The observed entry is gone, not awaiting recovery.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        })
+        .collect::<Vec<_>>();
+    recoverable.sort();
+    recoverable
+}
+
+/// Keep a stage that still holds completed media or sidecars after the files
+/// yt-dlp reported were published. `DownloadStage::drop` otherwise verifies and
+/// removes the whole stage, which would discard a failed entry's completed
+/// format streams (audit H1). Returns the recovery note for the completion.
+fn retain_recoverable_leftovers(
+    id: u64,
+    stage: &mut DownloadStage,
+    path_output_file: Option<&Path>,
+) -> Option<String> {
+    let leftovers = recoverable_stage_entries(stage, path_output_file);
+    if leftovers.is_empty() {
+        return None;
+    }
+    stage.preserve_on_drop = true;
+    let note = format!(
+        "Kept {} unpublished completed file{} in recovery staging at {}.",
+        leftovers.len(),
+        if leftovers.len() == 1 { "" } else { "s" },
+        stage.directory.display()
+    );
+    crate::logging::warn(&note);
+    send_progress(id, format!("⚠️ {note}"));
+    Some(note)
+}
+
 fn completion_meta_for_paths(
     paths: Vec<PathBuf>,
     failed_paths: Vec<PathBuf>,
@@ -1680,25 +1628,53 @@ fn completion_meta_for_paths(
     }
 }
 
+/// Thumbnail and subtitle files yt-dlp writes beside the media so it can embed
+/// them (`--embed-thumbnail`, `--embed-subs`). A cancelled session that left no
+/// media leaves these with nothing to embed into.
+fn is_embed_sidecar(name: &str) -> bool {
+    const EXTENSIONS: &[&str] = &[
+        "jpg", "jpeg", "png", "webp", "vtt", "srt", "ass", "ssa", "ttml", "srv1", "srv2", "srv3",
+        "json3", "lrc",
+    ];
+    name.rsplit_once('.').is_some_and(|(stem, extension)| {
+        !stem.is_empty()
+            && EXTENSIONS
+                .iter()
+                .any(|known| extension.eq_ignore_ascii_case(known))
+    })
+}
+
 fn recover_staged_downloads(exit: &mut YtdlpExit) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<String>) {
     let staged = match downloaded_file_paths(exit) {
         Ok(paths) => paths,
         Err(error) => {
             // Early failures have no media. Explicit cancellation may discard
-            // unfinished owned parts only after helper diagnostics drain.
+            // unfinished owned parts after helper diagnostics drain. A failed
+            // exit discards only yt-dlp intermediates: completed format streams
+            // and embed sidecars are user data (audit M1), and any other
+            // non-intermediate file also keeps the whole stage for recovery.
             // The destructor still verifies identity and contents on removal.
-            let discard_cancelled_parts = exit.diagnostics_complete
-                && with_session(exit.id, |session| session.cancelled).unwrap_or(false);
+            let cancelled = with_session(exit.id, |session| session.cancelled).unwrap_or(false);
+            let discard_cancelled_parts = exit.diagnostics_complete && cancelled;
+            let discard_failed_intermediates =
+                exit.diagnostics_complete && !cancelled && exit.code != Some(0);
             if exit.stage.owned_entries.as_ref().is_some_and(|entries| {
                 entries.keys().all(|relative| {
                     let path = exit.stage.directory.join(relative);
-                    path == exit.path_output_file
-                        || (discard_cancelled_parts
-                            && path.extension().is_some_and(|extension| {
-                                extension.to_string_lossy().eq_ignore_ascii_case("part")
-                            })
-                            && std::fs::symlink_metadata(&path)
-                                .is_ok_and(|metadata| metadata.file_type().is_file()))
+                    if path == exit.path_output_file {
+                        return true;
+                    }
+                    let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
+                        return false;
+                    };
+                    let is_file = std::fs::symlink_metadata(&path)
+                        .is_ok_and(|metadata| metadata.file_type().is_file());
+                    is_file
+                        && ((discard_cancelled_parts
+                            && (is_ytdlp_intermediate(&name)
+                                || format_stream_stem(&name).is_some()
+                                || is_embed_sidecar(&name)))
+                            || (discard_failed_intermediates && is_ytdlp_intermediate(&name)))
                 })
             }) {
                 return (Vec::new(), Vec::new(), Vec::new());
@@ -1714,12 +1690,92 @@ fn recover_staged_downloads(exit: &mut YtdlpExit) -> (Vec<PathBuf>, Vec<PathBuf>
             );
         }
     };
-    install_downloaded_file_paths(
+    let (paths, failed, mut errors) = install_downloaded_file_paths(
         staged,
         &exit.download_dir,
         &mut exit.stage,
         exit.effective.write_subtitles,
-    )
+    );
+    // A cancelled run keeps its existing discard semantics; a failed or
+    // pipes-open run must not lose completed streams of an entry that failed
+    // after another entry reached a publishable path (audit H1).
+    if !with_session(exit.id, |session| session.cancelled).unwrap_or(true) {
+        if let Some(note) =
+            retain_recoverable_leftovers(exit.id, &mut exit.stage, Some(&exit.path_output_file))
+        {
+            errors.push(note);
+        }
+    }
+    (paths, failed, errors)
+}
+
+const YTDLP_FAILURE_REASON_MAX_CHARS: usize = 300;
+
+/// The last yt-dlp `ERROR:` line in stderr, without the prefix, capped for
+/// display. Returns `None` when no such line has text after the prefix.
+fn ytdlp_failure_reason(stderr: &str) -> Option<String> {
+    let line = stderr
+        .lines()
+        .rev()
+        .map(str::trim_start)
+        .find(|line| line.starts_with("ERROR:"))?;
+    let reason = line.strip_prefix("ERROR:")?.trim();
+    if reason.is_empty() {
+        return None;
+    }
+    if reason.chars().count() <= YTDLP_FAILURE_REASON_MAX_CHARS {
+        return Some(reason.to_string());
+    }
+    let mut capped: String = reason
+        .chars()
+        .take(YTDLP_FAILURE_REASON_MAX_CHARS - 1)
+        .collect();
+    capped.push('…');
+    Some(capped)
+}
+
+/// How a yt-dlp run ended, decided before any outcome handler runs.
+enum ExitOutcome {
+    /// The session was cancelled while yt-dlp ran.
+    Cancelled,
+    /// The helper output pipes stayed open after the process ended.
+    PipesOpen,
+    /// A non-zero or missing exit code.
+    Failed,
+    /// Exit code zero, or a playlist run that still produced files.
+    Downloaded,
+}
+
+fn remove_path_file(exit: &YtdlpExit) {
+    let _ = std::fs::remove_file(&exit.path_output_file);
+}
+
+fn joined_errors(errors: &[String]) -> Option<String> {
+    (!errors.is_empty()).then(|| errors.join("; "))
+}
+
+/// Add the cancellation notice, or silence it, to a completion's meta.
+fn with_cancel_notice(mut meta: CompletionMeta, cancel_notify: bool) -> CompletionMeta {
+    meta.progress_message = cancel_notify.then(|| CANCELLED_PROGRESS.to_string());
+    meta.suppress_legacy_complete = !cancel_notify;
+    meta
+}
+
+fn complete_cancelled(id: u64, meta: CompletionMeta, cancel_notify: bool) {
+    complete_session(
+        id,
+        CANCELLED_STATUS,
+        Outcome::Cancelled,
+        with_cancel_notice(meta, cancel_notify),
+    );
+}
+
+/// `(cancelled, cancel_notify)` read in one owner task. Read before a failure
+/// is reported, so a cancel that landed after the exit was classified still
+/// reports as cancelled. A missing session reads as cancelled, which makes the
+/// completion a no-op.
+fn cancel_state(id: u64) -> (bool, bool) {
+    with_session(id, |session| (session.cancelled, session.cancel_notify)).unwrap_or((true, false))
 }
 
 fn on_ytdlp_exit(mut exit: YtdlpExit) {
@@ -1734,52 +1790,41 @@ fn on_ytdlp_exit(mut exit: YtdlpExit) {
         session.ytdlp = None;
         (session.cancelled, session.cancel_notify)
     }) else {
-        let _ = std::fs::remove_file(&exit.path_output_file);
-        SESSION_CHANGED.notify_all();
+        // The session was replaced or finished. Keep the staged downloads for
+        // recovery rather than deleting them with the stage.
+        exit.stage.preserve_on_drop = true;
+        remove_path_file(&exit);
         return;
     };
-    let path_output_file = exit.path_output_file.clone();
-    let cleanup = || {
-        let _ = std::fs::remove_file(&path_output_file);
-    };
+    match classify_exit(&mut exit, cancelled) {
+        ExitOutcome::Cancelled => finish_cancelled_exit(exit, cancel_notify),
+        ExitOutcome::PipesOpen => finish_pipes_open_exit(exit),
+        ExitOutcome::Failed => finish_failed_exit(exit),
+        ExitOutcome::Downloaded => finish_downloaded_exit(exit),
+    }
+}
+
+fn classify_exit(exit: &mut YtdlpExit, cancelled: bool) -> ExitOutcome {
     if cancelled {
-        let (paths, failed, errors) = recover_staged_downloads(&mut exit);
-        cleanup();
-        complete_session(
-            id,
-            CANCELLED_STATUS,
-            Outcome::Cancelled,
-            CompletionMeta {
-                progress_message: cancel_notify.then(|| CANCELLED_PROGRESS.into()),
-                suppress_legacy_complete: !cancel_notify,
-                ..completion_meta_for_paths(
-                    paths,
-                    failed,
-                    (!errors.is_empty()).then(|| errors.join("; ")),
-                )
-            },
-        );
-        return;
+        return ExitOutcome::Cancelled;
     }
     if !exit.diagnostics_complete {
-        let (paths, mut failed, mut errors) = recover_staged_downloads(&mut exit);
-        cleanup();
-        let message = "yt-dlp output pipes remained open after the process ended.";
-        errors.push(message.to_string());
-        failed.extend(paths.iter().filter(|path| !path.exists()).cloned());
-        send_progress(id, format!("❌ Download failed: {message}"));
-        complete_session(
-            id,
-            "❌ Download failed (helper output did not close).",
-            Outcome::Failed,
-            completion_meta_for_paths(paths, failed, Some(errors.join("; "))),
-        );
-        return;
+        return ExitOutcome::PipesOpen;
     }
-    // A playlist run exits non-zero when any entry fails, even after the other
-    // entries downloaded. Keep going for the files it produced (including
-    // conversion) and report the run as partially failed at the end.
-    if exit.code != Some(0) && exit.code.is_some() && !cancelled {
+    accept_partial_playlist(exit);
+    if exit.code != Some(0) {
+        ExitOutcome::Failed
+    } else {
+        ExitOutcome::Downloaded
+    }
+}
+
+/// A playlist run exits non-zero when any entry fails, even after the other
+/// entries downloaded. Keep going for the files it produced (including
+/// conversion) and report the run as partially failed at the end.
+fn accept_partial_playlist(exit: &mut YtdlpExit) {
+    let id = exit.id;
+    if exit.code != Some(0) && exit.code.is_some() {
         let playlist_run = with_session(id, |session| {
             session
                 .request
@@ -1788,7 +1833,7 @@ fn on_ytdlp_exit(mut exit: YtdlpExit) {
                 .is_some_and(|playlist| playlist.mode != "current")
         })
         .unwrap_or(false);
-        if playlist_run && downloaded_file_paths(&exit).is_ok() {
+        if playlist_run && downloaded_file_paths(exit).is_ok() {
             let code = exit.code.unwrap_or_default();
             let failed_entries = exit
                 .stderr
@@ -1804,46 +1849,106 @@ fn on_ytdlp_exit(mut exit: YtdlpExit) {
                 id,
                 format!("⚠️ {message} Continuing with the downloaded entries."),
             );
-            with_session(id, |session| session.partial_error = Some(message));
+            with_session(id, move |session| session.partial_error = Some(message));
             exit.code = Some(0);
         }
     }
-    if exit.code != Some(0) {
-        let code = exit
-            .code
-            .map_or("null".to_string(), |code| code.to_string());
-        let tail: Vec<&str> = exit
-            .stderr
-            .lines()
-            .filter(|line| !line.trim().is_empty())
-            .collect();
-        let tail = tail[tail.len().saturating_sub(12)..].join(" | ");
-        crate::logging::warn(&format!("yt-dlp exited with code {code}: {tail}"));
-        let (paths, failed, mut errors) = recover_staged_downloads(&mut exit);
-        errors.insert(0, format!("yt-dlp process exited with code {code}"));
-        cleanup();
-        send_progress(
+}
+
+fn finish_cancelled_exit(mut exit: YtdlpExit, cancel_notify: bool) {
+    let (paths, failed, errors) = recover_staged_downloads(&mut exit);
+    remove_path_file(&exit);
+    complete_cancelled(
+        exit.id,
+        completion_meta_for_paths(paths, failed, joined_errors(&errors)),
+        cancel_notify,
+    );
+}
+
+fn finish_pipes_open_exit(mut exit: YtdlpExit) {
+    let id = exit.id;
+    let (paths, mut failed, mut errors) = recover_staged_downloads(&mut exit);
+    remove_path_file(&exit);
+    let (cancelled, cancel_notify) = cancel_state(id);
+    if cancelled {
+        complete_cancelled(
             id,
-            format!("❌ Download failed: yt-dlp process exited with code {code}"),
-        );
-        if exit.stderr.contains("different Team IDs")
-            || exit.stderr.contains("[PYI-")
-            || exit.stderr.contains("Failed to load Python shared library")
-        {
-            send_progress(
-                id,
-                "   macOS blocked the bundled yt-dlp runtime (code signing). Install yt-dlp via Homebrew as a workaround, or use a rebuilt ROSI release with signed helpers.",
-            );
-        }
-        send_progress(id, "   Check console and stderr output above for details.");
-        complete_session(
-            id,
-            "❌ Download failed.",
-            Outcome::Failed,
-            completion_meta_for_paths(paths, failed, Some(errors.join("; "))),
+            completion_meta_for_paths(paths, failed, joined_errors(&errors)),
+            cancel_notify,
         );
         return;
     }
+    let message = "yt-dlp output pipes remained open after the process ended.";
+    errors.push(message.to_string());
+    failed.extend(paths.iter().filter(|path| !path.exists()).cloned());
+    fail_session(
+        id,
+        format!("❌ Download failed: {message}"),
+        "❌ Download failed (helper output did not close).",
+        completion_meta_for_paths(paths, failed, Some(errors.join("; "))),
+    );
+}
+
+fn finish_failed_exit(mut exit: YtdlpExit) {
+    let id = exit.id;
+    let code = exit
+        .code
+        .map_or("null".to_string(), |code| code.to_string());
+    let tail: Vec<&str> = exit
+        .stderr
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let tail = tail[tail.len().saturating_sub(12)..].join(" | ");
+    crate::logging::warn(&format!(
+        "yt-dlp exited with code {code}: {}",
+        redact_urls_in_text(&tail)
+    ));
+    let mut failure = match ytdlp_failure_reason(&exit.stderr) {
+        Some(reason) => format!("{reason} (yt-dlp exited with code {code})"),
+        None => format!("yt-dlp process exited with code {code}"),
+    };
+    let lower_stderr = exit.stderr.to_ascii_lowercase();
+    if exit.compatible_default
+        && lower_stderr.contains("requested format")
+        && lower_stderr.contains("not available")
+    {
+        failure.push_str(
+            ". Compatible could not find a combined or split format ROSI can download. Best Video uses the same transport restrictions, so it cannot bypass an unsupported source transport such as RTMP. Use a source that offers HTTP(S) media.",
+        );
+    }
+    let (paths, failed, mut errors) = recover_staged_downloads(&mut exit);
+    remove_path_file(&exit);
+    let (cancelled, cancel_notify) = cancel_state(id);
+    if cancelled {
+        complete_cancelled(
+            id,
+            completion_meta_for_paths(paths, failed, joined_errors(&errors)),
+            cancel_notify,
+        );
+        return;
+    }
+    errors.insert(0, failure.clone());
+    send_progress(id, format!("❌ Download failed: {failure}"));
+    if exit.stderr.contains("different Team IDs")
+        || exit.stderr.contains("[PYI-")
+        || exit.stderr.contains("Failed to load Python shared library")
+    {
+        send_progress(
+            id,
+            "   macOS blocked the bundled yt-dlp runtime (code signing). Install yt-dlp via Homebrew as a workaround, or use a rebuilt ROSI release with signed helpers.",
+        );
+    }
+    fail_session(
+        id,
+        "   Check console and stderr output above for details.",
+        "❌ Download failed.",
+        completion_meta_for_paths(paths, failed, Some(errors.join("; "))),
+    );
+}
+
+fn finish_downloaded_exit(mut exit: YtdlpExit) {
+    let id = exit.id;
     let staged_downloads = match downloaded_file_paths(&exit) {
         Ok(paths) => paths,
         Err(error) => {
@@ -1852,7 +1957,12 @@ fn on_ytdlp_exit(mut exit: YtdlpExit) {
                 "{error} Staging retained for recovery at {}.",
                 exit.stage.directory.display()
             );
-            cleanup();
+            remove_path_file(&exit);
+            let (cancelled, cancel_notify) = cancel_state(id);
+            if cancelled {
+                complete_cancelled(id, error_meta(error), cancel_notify);
+                return;
+            }
             send_progress(
                 id,
                 "❌ Error determining downloaded file path after download.",
@@ -1862,85 +1972,105 @@ fn on_ytdlp_exit(mut exit: YtdlpExit) {
                 id,
                 "❌ Failed (File Path Error).",
                 Outcome::Failed,
-                CompletionMeta {
-                    error: Some(error),
-                    ..CompletionMeta::default()
-                },
+                error_meta(error),
             );
             return;
         }
     };
     if exit.effective.convert_enabled {
-        cleanup();
-        send_progress(
-            id,
-            format!(
-                "✅ Download finished. Identified {} file{}.",
-                staged_downloads.len(),
-                if staged_downloads.len() == 1 { "" } else { "s" }
-            ),
-        );
-        let handed_off = with_session(id, |session| {
-            if session.cancelled {
-                false
-            } else {
-                session.ytdlp_exit_pending = false;
-                session.conversion_pending = true;
-                true
-            }
-        })
-        .unwrap_or(false);
-        if !handed_off {
-            let (paths, failed, errors) = recover_staged_downloads(&mut exit);
-            complete_session(
-                id,
-                CANCELLED_STATUS,
-                Outcome::Cancelled,
-                CompletionMeta {
-                    progress_message: cancel_notify.then(|| CANCELLED_PROGRESS.into()),
-                    suppress_legacy_complete: !cancel_notify,
-                    ..completion_meta_for_paths(
-                        paths,
-                        failed,
-                        (!errors.is_empty()).then(|| errors.join("; ")),
-                    )
-                },
-            );
-            return;
+        hand_off_to_conversion(exit, staged_downloads);
+    } else {
+        publish_without_conversion(exit, staged_downloads);
+    }
+}
+
+fn hand_off_to_conversion(mut exit: YtdlpExit, staged_downloads: Vec<PathBuf>) {
+    let id = exit.id;
+    remove_path_file(&exit);
+    send_progress(
+        id,
+        format!(
+            "✅ Download finished. Identified {} file{}.",
+            staged_downloads.len(),
+            if staged_downloads.len() == 1 { "" } else { "s" }
+        ),
+    );
+    // Read the cancel notice in the same owner task as the hand-off decision,
+    // so a cancel that landed after the exit was seen is honored.
+    let (handed_off, cancel_notify) = with_session(id, |session| {
+        let cancel_notify = session.cancel_notify;
+        if session.cancelled {
+            (false, cancel_notify)
+        } else {
+            session.ytdlp_exit_pending = false;
+            session.conversion_pending = true;
+            (true, cancel_notify)
         }
-        run_conversion(
-            id,
+    })
+    .unwrap_or((false, false));
+    if !handed_off {
+        // The path file was deleted above, so install the paths already read.
+        let (paths, failed, errors) = install_downloaded_file_paths(
             staged_downloads,
-            exit.stage,
-            exit.download_dir,
-            exit.effective,
-            exit.ffmpeg_command,
+            &exit.download_dir,
+            &mut exit.stage,
+            exit.effective.write_subtitles,
+        );
+        complete_cancelled(
+            id,
+            completion_meta_for_paths(paths, failed, joined_errors(&errors)),
+            cancel_notify,
         );
         return;
     }
-    let (downloaded, failed_paths, errors) = install_downloaded_file_paths(
+    run_conversion(
+        id,
+        staged_downloads,
+        exit.stage,
+        exit.download_dir,
+        exit.effective,
+        exit.ffmpeg_command,
+    );
+}
+
+fn publish_without_conversion(mut exit: YtdlpExit, staged_downloads: Vec<PathBuf>) {
+    let id = exit.id;
+    let (downloaded, failed_paths, mut errors) = install_downloaded_file_paths(
         staged_downloads,
         &exit.download_dir,
         &mut exit.stage,
         exit.effective.write_subtitles,
     );
-    cleanup();
+    remove_path_file(&exit);
     if !errors.is_empty() || downloaded.is_empty() {
-        let errors = if errors.is_empty() {
+        let mut errors = if errors.is_empty() {
             vec!["No completed downloaded files could be published.".to_string()]
         } else {
             errors
         };
+        // The failed entries may be preserved already. Unreported completed
+        // streams from the same run still need the stage pinned (audit H1).
+        if !cancel_state(id).0 {
+            if let Some(note) =
+                retain_recoverable_leftovers(id, &mut exit.stage, Some(&exit.path_output_file))
+            {
+                errors.push(note);
+            }
+        }
         let error = errors.join("; ");
-        send_progress(
+        let meta = completion_meta_for_paths(downloaded, failed_paths, Some(error.clone()));
+        // Read the cancel state after any retention work, so a cancel that
+        // lands while leftover files are inspected still wins.
+        let (cancelled, cancel_notify) = cancel_state(id);
+        if cancelled {
+            complete_cancelled(id, meta, cancel_notify);
+            return;
+        }
+        fail_session(
             id,
             format!("❌ Could not safely install downloaded files: {error}"),
-        );
-        complete_session(
-            id,
             "❌ Failed (File Installation Error).",
-            Outcome::Failed,
-            completion_meta_for_paths(downloaded, failed_paths, Some(error)),
+            meta,
         );
         return;
     }
@@ -1953,39 +2083,27 @@ fn on_ytdlp_exit(mut exit: YtdlpExit) {
         ),
     );
     send_progress(id, "ℹ️ Conversion not enabled for this download.");
-    let expect_convert =
-        with_session(id, |session| session.reporter.plan.expect_convert).unwrap_or(false);
-    let phase = if expect_convert {
-        Phase::Convert
-    } else {
-        Phase::Download
-    };
-    emit_phase(id, phase, 100.0, "Download complete", Some(false));
-    let Some(final_path) = downloaded.last().cloned() else {
-        complete_session(
-            id,
-            "❌ Failed (No installed file).",
-            Outcome::Failed,
-            completion_meta_for_paths(downloaded, failed_paths, None),
-        );
-        return;
-    };
-    let format = final_path
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_lowercase())
-        .filter(|ext| !ext.is_empty());
-    let mut meta = completion_meta_for_paths(downloaded, Vec::new(), None);
-    if meta.format.is_none() {
-        meta.format = format;
-        meta.file_path = Some(final_path);
+    emit_phase(id, Phase::Download, 100.0, "Download complete", Some(false));
+    let (cancelled, cancel_notify, partial) = with_session(id, |session| {
+        (
+            session.cancelled,
+            session.cancel_notify,
+            session.partial_error.is_some(),
+        )
+    })
+    .unwrap_or((true, false, false));
+    // A clean success keeps its deliberate cleanup. Only a partial run, whose
+    // failed entry may have left completed streams, pins the stage.
+    if !cancelled && partial {
+        if let Some(note) =
+            retain_recoverable_leftovers(id, &mut exit.stage, Some(&exit.path_output_file))
+        {
+            errors.push(note);
+        }
     }
-    let (cancelled, cancel_notify) =
-        with_session(id, |session| (session.cancelled, session.cancel_notify))
-            .unwrap_or((true, false));
+    let meta = completion_meta_for_paths(downloaded, Vec::new(), joined_errors(&errors));
     if cancelled {
-        meta.progress_message = cancel_notify.then(|| CANCELLED_PROGRESS.into());
-        meta.suppress_legacy_complete = !cancel_notify;
-        complete_session(id, CANCELLED_STATUS, Outcome::Cancelled, meta);
+        complete_cancelled(id, meta, cancel_notify);
     } else {
         complete_session(
             id,
@@ -2009,15 +2127,24 @@ pub fn sanitize_filename(input: &str) -> String {
     if cleaned.chars().all(|c| c == '.') {
         cleaned.clear();
     }
-    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_lowercase();
+    // Trim before the reserved-name test: Windows ignores trailing spaces and
+    // dots, so `con ` and `CON .txt` name the console device too.
+    let trimmed = cleaned.trim_end_matches(['.', ' ']);
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches(' ')
+        .to_ascii_lowercase();
     let reserved = matches!(stem.as_str(), "con" | "prn" | "aux" | "nul")
         || ((stem.starts_with("com") || stem.starts_with("lpt"))
             && stem.len() == 4
             && stem.as_bytes()[3].is_ascii_digit());
-    if reserved {
-        cleaned.clear();
-    }
-    let trimmed = cleaned.trim_end_matches(['.', ' ']).to_string();
+    let trimmed = if reserved {
+        String::new()
+    } else {
+        trimmed.to_string()
+    };
     let mut end = trimmed.len().min(255);
     while end > 0 && !trimmed.is_char_boundary(end) {
         end -= 1;
@@ -2025,1278 +2152,8 @@ pub fn sanitize_filename(input: &str) -> String {
     trimmed[..end].to_string()
 }
 
-fn emit_convert_progress(id: u64, percent: Option<f64>, status: &str) {
-    let value = percent.unwrap_or(f64::NAN);
-    emit_phase(
-        id,
-        Phase::Convert,
-        value,
-        status,
-        Some(percent.is_none() || !value.is_finite()),
-    );
-}
-
-fn show_ffmpeg_missing_dialog(ffmpeg: &Path) {
-    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
-    let Some(app) = crate::app_state::app() else {
-        return;
-    };
-    let mut dialog = app
-        .dialog()
-        .message(format!(
-            "Failed to start conversion: FFmpeg not found at {}.\n\nROSI uses bundled FFmpeg by default. If you set a custom FFmpeg path, make sure it points to a valid FFmpeg binary.",
-            ffmpeg.display()
-        ))
-        .title("FFmpeg Error")
-        .kind(MessageDialogKind::Error);
-    if let Some(window) = crate::app_state::main_window() {
-        dialog = dialog.parent(&window);
-    }
-    dialog.show(|_| {});
-}
-
-#[derive(Debug)]
-enum ConversionFailure {
-    Cancelled,
-    TimedOut,
-    Spawn(std::io::Error),
-    Exit(Option<i32>, String),
-    Setup(String),
-    SetupPublished { message: String, path: PathBuf },
-}
-
 fn active_not_cancelled(id: u64) -> bool {
     with_session(id, |session| !session.cancelled).unwrap_or(false)
-}
-
-fn install_conversion_output_for_session(
-    id: u64,
-    temp: &Path,
-    input: &Path,
-    target: &str,
-    download_dir: &Path,
-) -> Result<PathBuf, ConversionFailure> {
-    if !active_not_cancelled(id) {
-        return Err(ConversionFailure::Cancelled);
-    }
-    // File installation and fsync run without the session lock, so close
-    // requests, cancellation and progress never wait on disk flushes. A cancel
-    // that lands meanwhile still sees this output in the batch result.
-    let output = install_conversion_output(temp, input, target, download_dir)
-        .map_err(ConversionFailure::Setup)?;
-    with_session(id, |session| {
-        session.conversion_format = Some(target.to_string());
-        session.completed_paths.push(output.clone());
-    });
-    Ok(output)
-}
-
-fn record_conversion_failure(id: u64, path: &Path, detail: &str) {
-    with_session(id, |session| {
-        if !session.cancelled {
-            session.failed_paths.push(path.to_path_buf());
-            session
-                .conversion_failures
-                .push(format!("{}: {detail}", path.display()));
-        }
-    });
-}
-
-struct ConversionTemp {
-    directory: PathBuf,
-    output: PathBuf,
-}
-
-impl Drop for ConversionTemp {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.output);
-        let _ = std::fs::remove_dir(&self.directory);
-    }
-}
-
-fn reserve_conversion_temp(input: &Path, target: &str) -> Result<ConversionTemp, String> {
-    let parent = input.parent().unwrap_or_else(|| Path::new("."));
-    for _ in 0..32 {
-        let directory = parent.join(format!(".rosi-convert-{}", crate::fs_util::uuid_v4()));
-        match crate::fs_util::private_dir_builder().create(&directory) {
-            Ok(()) => {
-                crate::staging::hide_on_windows(&directory);
-                return Ok(ConversionTemp {
-                    output: directory.join(format!("output.{target}")),
-                    directory,
-                });
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Err("Could not reserve a unique conversion staging path.".to_string())
-}
-
-fn install_conversion_output(
-    temp: &Path,
-    input: &Path,
-    target: &str,
-    download_dir: &Path,
-) -> Result<PathBuf, String> {
-    let raw_stem = input
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let mut stem = sanitize_filename(&raw_stem);
-    if stem.trim().is_empty() {
-        stem = format!("download_{}", crate::fs_util::uuid_v4());
-    }
-    // Leave room for the largest collision suffix (` (9999)`) and the
-    // longest supported extension so every installed component stays within
-    // common 255-byte filesystem limits.
-    let max_stem_bytes = 255usize.saturating_sub(7 + 1 + target.len());
-    let mut end = stem.len().min(max_stem_bytes);
-    while end > 0 && !stem.is_char_boundary(end) {
-        end -= 1;
-    }
-    stem.truncate(end);
-    sync_staged_file(temp).map_err(|error| {
-        format!(
-            "Could not sync converted output {}: {error}",
-            temp.display()
-        )
-    })?;
-    for suffix in 0..10_000u32 {
-        let name = if suffix == 0 {
-            format!("{stem}.{target}")
-        } else {
-            format!("{stem} ({suffix}).{target}")
-        };
-        let candidate = download_dir.join(name);
-        match install_no_replace(temp, &candidate) {
-            Ok(()) => {
-                crate::fs_util::sync_directory(download_dir).map_err(|error| {
-                    format!(
-                        "Could not sync output directory {} after installing {}: {error}",
-                        download_dir.display(),
-                        candidate.display()
-                    )
-                })?;
-                return Ok(candidate);
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                return Err(format!(
-                "Could not atomically install converted output {} without replacing it: {error}",
-                candidate.display()
-            ))
-            }
-        }
-    }
-    Err("Could not find an unused filename for the converted output.".to_string())
-}
-
-fn execute_ffmpeg(
-    id: u64,
-    ffmpeg: &Path,
-    args: &[String],
-    duration_seconds: Option<f64>,
-    progress_start: f64,
-    progress_span: f64,
-) -> Result<(), ConversionFailure> {
-    if !active_not_cancelled(id) {
-        return Err(ConversionFailure::Cancelled);
-    }
-    let mut command = crate::process_util::command(ffmpeg, args, &[], true);
-    let child = crate::process_util::spawn(&mut command).map_err(ConversionFailure::Spawn)?;
-    let registered = with_session(id, |session| {
-        if session.cancelled {
-            false
-        } else {
-            session.ffmpeg = Some(Arc::clone(&child));
-            true
-        }
-    })
-    .unwrap_or(false);
-    if !registered {
-        crate::process_util::terminate_tree(&child);
-        return Err(ConversionFailure::Cancelled);
-    }
-
-    let progress_state = Arc::new(Mutex::new(progress::FfmpegProgressState::new(
-        duration_seconds,
-    )));
-    let last_output = Arc::new(Mutex::new(std::time::Instant::now()));
-    let stdout_reader = {
-        let state = Arc::clone(&progress_state);
-        let last_output = Arc::clone(&last_output);
-        read_lines(child.take_stdout(), move |line| {
-            if let Ok(mut at) = last_output.lock() {
-                *at = std::time::Instant::now();
-            }
-            if !active_not_cancelled(id) {
-                return;
-            }
-            let percent = state
-                .lock()
-                .ok()
-                .and_then(|mut state| state.push(&format!("{line}\n")));
-            if let Some(percent) = percent {
-                let aggregate =
-                    progress_start + (percent.clamp(0.0, 100.0) / 100.0) * progress_span;
-                emit_convert_progress(id, Some(aggregate), "Converting...");
-            }
-        })
-    };
-    let stderr = Arc::new(Mutex::new(String::new()));
-    let stderr_reader = {
-        let stderr = Arc::clone(&stderr);
-        let last_output = Arc::clone(&last_output);
-        read_lines(child.take_stderr(), move |line| {
-            if let Ok(mut at) = last_output.lock() {
-                *at = std::time::Instant::now();
-            }
-            let text = line.trim();
-            if !text.is_empty() {
-                append_bounded(&stderr, text, MAX_ERROR_BUFFER, true);
-                send_progress(id, format!("[ffmpeg] {text}"));
-            }
-        })
-    };
-
-    let mut timed_out = false;
-    // `-progress` reports about twice a second, so silence means a stall.
-    let waited = loop {
-        match child.wait_timeout(std::time::Duration::from_secs(1)) {
-            Ok(None) => {
-                let silent_for = last_output
-                    .lock()
-                    .map(|at| at.elapsed())
-                    .unwrap_or_default();
-                if silent_for >= FFMPEG_STALL_TIMEOUT {
-                    break Ok(None);
-                }
-            }
-            other => break other,
-        }
-    };
-    let status = match waited {
-        Ok(Some(status)) => Some(status),
-        Ok(None) => {
-            timed_out = true;
-            if with_session(id, |session| {
-                session
-                    .ffmpeg
-                    .as_ref()
-                    .is_some_and(|owned| Arc::ptr_eq(owned, &child))
-            })
-            .unwrap_or(false)
-            {
-                send_progress(
-                    id,
-                    "❌ Conversion stopped: FFmpeg made no progress for 10 minutes.",
-                );
-            }
-            crate::process_util::terminate_tree(&child);
-            child.wait().ok()
-        }
-        Err(_) => {
-            crate::process_util::terminate_tree(&child);
-            child.wait().ok()
-        }
-    };
-    let readers_complete = wait_for_readers([stdout_reader, stderr_reader]);
-    timed_out |= !readers_complete;
-    let was_cancelled = with_session(id, |session| {
-        if session
-            .ffmpeg
-            .as_ref()
-            .is_some_and(|owned| Arc::ptr_eq(owned, &child))
-        {
-            session.ffmpeg = None;
-        }
-        session.cancelled
-    })
-    .unwrap_or(true);
-    if was_cancelled {
-        return Err(ConversionFailure::Cancelled);
-    }
-    if timed_out {
-        return Err(ConversionFailure::TimedOut);
-    }
-    let Some(status) = status else {
-        return Err(ConversionFailure::Setup(
-            "Could not read FFmpeg's exit status.".to_string(),
-        ));
-    };
-    if status.success() {
-        Ok(())
-    } else {
-        Err(ConversionFailure::Exit(
-            status.code(),
-            stderr.lock().map(|text| text.clone()).unwrap_or_default(),
-        ))
-    }
-}
-
-fn probe_media_codecs_for_session(
-    id: u64,
-    ffmpeg: &Path,
-    input: &Path,
-) -> Result<crate::command_builders::SourceCodecs, String> {
-    let args = vec![
-        "-hide_banner".to_string(),
-        "-protocol_whitelist".to_string(),
-        "file".to_string(),
-        "-i".to_string(),
-        input.to_string_lossy().into_owned(),
-    ];
-    let mut command = crate::process_util::command(ffmpeg, &args, &[], true);
-    let child = match crate::process_util::spawn(&mut command) {
-        Ok(child) => child,
-        Err(error) => {
-            crate::logging::warn(&format!("Failed to spawn ffmpeg codec probe: {error}"));
-            return Err(format!("Could not start the codec probe: {error}"));
-        }
-    };
-    let registered = with_session(id, |session| {
-        if session.cancelled {
-            false
-        } else {
-            session.ffmpeg = Some(Arc::clone(&child));
-            true
-        }
-    })
-    .unwrap_or(false);
-    if !registered {
-        crate::process_util::terminate_tree(&child);
-        return Err("The download session ended before its codec probe completed.".into());
-    }
-
-    let output =
-        crate::process_util::wait_with_output(&child, CODEC_PROBE_TIMEOUT, 4096, MAX_ERROR_BUFFER);
-    let cancelled = with_session(id, |session| {
-        if session
-            .ffmpeg
-            .as_ref()
-            .is_some_and(|owned| Arc::ptr_eq(owned, &child))
-        {
-            session.ffmpeg = None;
-        }
-        session.cancelled
-    })
-    .unwrap_or(true);
-    if cancelled {
-        return Err("The download session was cancelled during its codec probe.".into());
-    }
-    match output {
-        Ok(output) if output.timed_out => {
-            crate::logging::warn("FFmpeg codec probe timed out or left output pipes open.");
-            Err("The codec probe timed out or left output pipes open.".into())
-        }
-        Ok(output) if output.stderr.len() >= MAX_ERROR_BUFFER => {
-            crate::logging::warn("FFmpeg codec probe diagnostics reached the capture limit.");
-            Err("The codec probe diagnostics were truncated at the capture limit.".into())
-        }
-        Ok(output) if !output.stderr.contains("Input #") || !output.stderr.contains("Stream #") => {
-            crate::logging::warn(
-                "FFmpeg codec probe returned no complete input stream diagnostics.",
-            );
-            Err("The codec probe did not identify the input streams.".into())
-        }
-        Ok(output) => Ok(crate::command_builders::parse_codecs(&output.stderr)),
-        Err(error) => {
-            crate::logging::warn(&format!("Failed to run ffmpeg codec probe: {error}"));
-            Err(format!("Failed to run the codec probe: {error}"))
-        }
-    }
-}
-
-struct ConversionPosition {
-    index: usize,
-    count: usize,
-}
-
-struct ConvertedOutput {
-    path: PathBuf,
-    unchanged: bool,
-    preserve_original: bool,
-}
-
-fn convert_one(
-    id: u64,
-    input: &Path,
-    download_dir: &Path,
-    target: &str,
-    effective: &Settings,
-    ffmpeg: &Path,
-    position: ConversionPosition,
-) -> Result<ConvertedOutput, ConversionFailure> {
-    let input_ext = input
-        .extension()
-        .map(|ext| ext.to_string_lossy().to_lowercase())
-        .unwrap_or_default();
-    let progress_start = position.index as f64 * 100.0 / position.count.max(1) as f64;
-    let progress_span = 100.0 / position.count.max(1) as f64;
-    if input_ext == target {
-        send_progress(
-            id,
-            format!(
-                "ℹ️ {} is already {}. Skipping conversion.",
-                input.file_name().unwrap_or_default().to_string_lossy(),
-                target.to_uppercase()
-            ),
-        );
-        emit_convert_progress(id, Some(progress_start + progress_span), "Entry complete");
-        return Ok(ConvertedOutput {
-            path: input.to_path_buf(),
-            unchanged: true,
-            preserve_original: false,
-        });
-    }
-    send_progress(
-        id,
-        format!(
-            "🎬 Converting {} to {}...",
-            input.file_name().unwrap_or_default().to_string_lossy(),
-            target.to_uppercase()
-        ),
-    );
-    let (codecs, probe_complete) = match probe_media_codecs_for_session(id, ffmpeg, input) {
-        Ok(codecs) => (codecs, true),
-        Err(error) => {
-            crate::logging::warn(&format!(
-                "Could not reliably inspect codecs for {}; retaining the original after conversion: {error}",
-                input.display()
-            ));
-            (crate::command_builders::SourceCodecs::default(), false)
-        }
-    };
-    if !active_not_cancelled(id) {
-        return Err(ConversionFailure::Cancelled);
-    }
-    let preserve_original =
-        crate::command_builders::must_preserve_original(target, &codecs, probe_complete);
-    let selected_encoder = resolve_video_encoder(effective);
-    let original_args = build_ffmpeg_args(input, input, target, &selected_encoder, Some(&codecs));
-    let gpu_encoder_used = effective.gpu_acceleration
-        && selected_encoder != "copy"
-        && original_args
-            .windows(2)
-            .any(|pair| pair[0] == "-c:v" && pair[1] == selected_encoder);
-    let encoders = if gpu_encoder_used {
-        vec![selected_encoder.clone(), "libx264".to_string()]
-    } else {
-        vec![selected_encoder]
-    };
-    for (attempt, encoder) in encoders.iter().enumerate() {
-        let staging = reserve_conversion_temp(input, target).map_err(ConversionFailure::Setup)?;
-        let temp = &staging.output;
-        let args = build_ffmpeg_args(input, temp, target, encoder, Some(&codecs));
-        if *encoder != "libx264" && *encoder != "copy" {
-            send_progress(id, format!("🖥️ Using GPU acceleration ({encoder})"));
-        } else if attempt > 0 {
-            send_progress(
-                id,
-                "⚠️ GPU encoder failed. Retrying conversion on the CPU (libx264).",
-            );
-        }
-        match execute_ffmpeg(
-            id,
-            ffmpeg,
-            &args,
-            codecs.duration_seconds,
-            progress_start,
-            progress_span,
-        ) {
-            Ok(()) => {
-                if !active_not_cancelled(id) {
-                    let _ = std::fs::remove_file(temp);
-                    return Err(ConversionFailure::Cancelled);
-                }
-                if !std::fs::symlink_metadata(temp)
-                    .is_ok_and(|metadata| metadata.file_type().is_file())
-                    || crate::fs_util::file_size(temp).unwrap_or(0) == 0
-                {
-                    let _ = std::fs::remove_file(temp);
-                    return Err(ConversionFailure::Setup(
-                        "FFmpeg reported success without creating a non-empty output.".to_string(),
-                    ));
-                }
-                let output = match install_conversion_output_for_session(
-                    id,
-                    temp,
-                    input,
-                    target,
-                    download_dir,
-                ) {
-                    Ok(output) => output,
-                    Err(error) => {
-                        let _ = std::fs::remove_file(temp);
-                        return Err(error);
-                    }
-                };
-                emit_convert_progress(id, Some(progress_start + progress_span), "Entry complete");
-                return Ok(ConvertedOutput {
-                    path: output,
-                    unchanged: false,
-                    preserve_original,
-                });
-            }
-            Err(ConversionFailure::Exit(code, _stderr)) if attempt + 1 < encoders.len() => {
-                let _ = std::fs::remove_file(temp);
-                send_progress(
-                    id,
-                    format!(
-                        "⚠️ GPU FFmpeg attempt exited with code {}; trying CPU encoder.",
-                        code.map_or("null".to_string(), |value| value.to_string())
-                    ),
-                );
-            }
-            Err(error) => {
-                let _ = std::fs::remove_file(temp);
-                return Err(error);
-            }
-        }
-    }
-    Err(ConversionFailure::Setup(
-        "No compatible FFmpeg encoder attempt completed.".to_string(),
-    ))
-}
-
-fn failure_message(failure: &ConversionFailure) -> String {
-    match failure {
-        ConversionFailure::Cancelled => "Conversion cancelled.".into(),
-        ConversionFailure::TimedOut => "FFmpeg made no progress for 10 minutes.".into(),
-        ConversionFailure::Spawn(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            "FFmpeg was not found at the configured path.".into()
-        }
-        ConversionFailure::Spawn(error) => format!("Could not start FFmpeg: {error}"),
-        ConversionFailure::Exit(code, details) => format!(
-            "FFmpeg exited with code {}. {}",
-            code.map_or("null".to_string(), |value| value.to_string()),
-            details
-                .lines()
-                .rev()
-                .take(8)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join(" | ")
-        ),
-        ConversionFailure::Setup(message) => message.clone(),
-        ConversionFailure::SetupPublished { message, .. } => message.clone(),
-    }
-}
-
-fn complete_conversion_batch(
-    id: u64,
-    target: String,
-    total_entries: usize,
-    completed: Vec<PathBuf>,
-    failed: Vec<PathBuf>,
-    failures: Vec<String>,
-    cancelled: bool,
-) {
-    let final_path = completed.last().cloned();
-    let format = final_path
-        .as_deref()
-        .and_then(output_format_from_path)
-        .or_else(|| Some(target.clone()));
-    let bytes = completed
-        .iter()
-        .filter_map(|path| crate::fs_util::file_size(path))
-        .fold(0u64, u64::saturating_add);
-    // Silent cancellations (queue shutdown, replaced sessions) stay silent,
-    // matching the download-phase cancellation path.
-    let notify = cancelled && with_session(id, |session| session.cancel_notify).unwrap_or(false);
-    let meta = CompletionMeta {
-        format,
-        bytes: (!completed.is_empty()).then_some(bytes),
-        file_path: final_path,
-        output_paths: (!completed.is_empty()).then_some(completed),
-        failed_paths: (!failed.is_empty()).then_some(failed.clone()),
-        error: (!failures.is_empty()).then(|| failures.join("; ")),
-        progress_message: notify.then(|| CANCELLED_PROGRESS.into()),
-        suppress_legacy_complete: cancelled && !notify,
-    };
-    if cancelled {
-        complete_session(id, CANCELLED_STATUS, Outcome::Cancelled, meta);
-    } else if failed.is_empty() {
-        complete_session(id, "🎬 Conversion complete.", Outcome::Success, meta);
-    } else {
-        let status = format!(
-            "❌ Conversion partially failed ({} of {} entries).",
-            failed.len(),
-            total_entries
-        );
-        complete_session(id, &status, Outcome::Failed, meta);
-    }
-}
-
-#[derive(Debug)]
-struct PublicationFailure {
-    media_path: Option<PathBuf>,
-    detail: String,
-}
-
-fn find_published_identity(download_dir: &Path, identity: FileIdentity) -> Option<PathBuf> {
-    std::fs::read_dir(download_dir)
-        .ok()?
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .find(|path| {
-            std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
-                && file_identity(path) == Some(identity)
-        })
-}
-
-fn publish_staged_source(
-    input: &Path,
-    download_dir: &Path,
-    stage: &mut DownloadStage,
-) -> Result<PathBuf, PublicationFailure> {
-    match install_download_output(input, download_dir) {
-        Ok(path) => Ok(path),
-        Err(error) => {
-            if input.exists() {
-                stage.preserve_on_drop = true;
-                Err(PublicationFailure {
-                    media_path: None,
-                    detail: format!(
-                        "{error} The original remains in owned staging at {}.",
-                        input.display()
-                    ),
-                })
-            } else {
-                // A post-install directory sync can fail after the no-replace
-                // move succeeded. In that case the source is already present
-                // at its final path, so preserving the now-empty staging
-                // directory would add no protection.
-                let media_path = stage
-                    .identity_for(input)
-                    .and_then(|identity| find_published_identity(download_dir, identity));
-                Err(PublicationFailure {
-                    media_path,
-                    detail: error,
-                })
-            }
-        }
-    }
-}
-
-fn publish_staged_source_with_captions(
-    input: &Path,
-    download_dir: &Path,
-    stage: &mut DownloadStage,
-    write_subtitles: bool,
-) -> Result<PathBuf, PublicationFailure> {
-    let published = publish_staged_source(input, download_dir, stage)?;
-    if write_subtitles {
-        if let Err(detail) = publish_caption_sidecars(input, &published, download_dir, stage) {
-            stage.preserve_on_drop = true;
-            return Err(PublicationFailure {
-                media_path: Some(published),
-                detail,
-            });
-        }
-    }
-    Ok(published)
-}
-
-fn push_completed_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !paths.contains(&path) {
-        paths.push(path);
-    }
-}
-
-fn publish_same_extension_for_session(
-    id: u64,
-    input: &Path,
-    target: &str,
-    download_dir: &Path,
-    stage: &mut DownloadStage,
-    write_subtitles: bool,
-) -> Result<PathBuf, ConversionFailure> {
-    if !active_not_cancelled(id) {
-        return Err(ConversionFailure::Cancelled);
-    }
-    // Publication runs without the session lock; see
-    // install_conversion_output_for_session.
-    match publish_staged_source_with_captions(input, download_dir, stage, write_subtitles) {
-        Ok(published) => {
-            with_session(id, |session| {
-                session.conversion_format = Some(target.to_string());
-                session.completed_paths.push(published.clone());
-            });
-            Ok(published)
-        }
-        Err(failure) => {
-            if let Some(path) = failure.media_path {
-                with_session(id, |session| session.completed_paths.push(path.clone()));
-                return Err(ConversionFailure::SetupPublished {
-                    message: failure.detail,
-                    path,
-                });
-            }
-            Err(ConversionFailure::Setup(failure.detail))
-        }
-    }
-}
-
-/// Remove only the source that was present in this session's ownership
-/// snapshot. Moving it to a fresh private quarantine first makes the identity
-/// recheck apply to the entry we actually remove. A replacement is instead
-/// installed with no-replace semantics in the user's selected folder.
-fn retire_staged_source(
-    input: &Path,
-    download_dir: &Path,
-    stage: &mut DownloadStage,
-) -> Result<Option<PathBuf>, PublicationFailure> {
-    let Some(expected_identity) = stage.identity_for(input) else {
-        return publish_staged_source(input, download_dir, stage).map(Some);
-    };
-    let Some(parent) = input.parent() else {
-        stage.preserve_on_drop = true;
-        return Err(PublicationFailure {
-            media_path: None,
-            detail: format!("Staged source has no parent: {}", input.display()),
-        });
-    };
-    let Some(file_name) = input.file_name() else {
-        stage.preserve_on_drop = true;
-        return Err(PublicationFailure {
-            media_path: None,
-            detail: format!("Staged source has no filename: {}", input.display()),
-        });
-    };
-
-    for _ in 0..32 {
-        let quarantine_dir =
-            parent.join(format!(".rosi-source-retire-{}", crate::fs_util::uuid_v4()));
-        match crate::fs_util::private_dir_builder().create(&quarantine_dir) {
-            Ok(()) => crate::staging::hide_on_windows(&quarantine_dir),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                stage.preserve_on_drop = input.exists();
-                return Err(PublicationFailure {
-                    media_path: None,
-                    detail: format!(
-                        "Could not reserve a private quarantine for staged original {}: {error}",
-                        input.display()
-                    ),
-                });
-            }
-        }
-        let quarantine = quarantine_dir.join(file_name);
-        match install_no_replace(input, &quarantine) {
-            Ok(()) => {
-                if file_identity(&quarantine) == Some(expected_identity) {
-                    if let Err(error) = std::fs::remove_file(&quarantine) {
-                        stage.preserve_on_drop = true;
-                        return Err(PublicationFailure {
-                            media_path: None,
-                            detail: format!(
-                                "Could not remove verified original {} from private quarantine {}: {error}",
-                                input.display(),
-                                quarantine.display()
-                            ),
-                        });
-                    }
-                    if let Err(error) = std::fs::remove_dir(&quarantine_dir) {
-                        stage.preserve_on_drop = true;
-                        return Err(PublicationFailure {
-                            media_path: None,
-                            detail: format!(
-                                "Could not remove empty source quarantine {}: {error}",
-                                quarantine_dir.display()
-                            ),
-                        });
-                    }
-                    return Ok(None);
-                }
-                return match install_download_output(&quarantine, download_dir) {
-                    Ok(path) => match std::fs::remove_dir(&quarantine_dir) {
-                        Ok(()) => Ok(Some(path)),
-                        Err(error) => {
-                            stage.preserve_on_drop = true;
-                            Err(PublicationFailure {
-                                media_path: Some(path.clone()),
-                                detail: format!(
-                                    "Preserved replaced source at {} but could not retire its empty quarantine {}: {error}",
-                                    path.display(),
-                                    quarantine_dir.display()
-                                ),
-                            })
-                        }
-                    },
-                    Err(error) => {
-                        let source_remains = quarantine.exists();
-                        if !source_remains {
-                            let _ = std::fs::remove_dir(&quarantine_dir);
-                        }
-                        stage.preserve_on_drop = source_remains || quarantine_dir.exists();
-                        Err(PublicationFailure {
-                            media_path: None,
-                            detail: format!(
-                                "A replaced source was retained in private staging at {}: {error}",
-                                quarantine.display()
-                            ),
-                        })
-                    }
-                };
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                stage.preserve_on_drop = true;
-                return Err(PublicationFailure {
-                    media_path: None,
-                    detail: format!(
-                        "The private source quarantine path was claimed unexpectedly: {}",
-                        quarantine.display()
-                    ),
-                });
-            }
-            Err(error) => {
-                let _ = std::fs::remove_dir(&quarantine_dir);
-                if input.exists() {
-                    stage.preserve_on_drop = true;
-                }
-                return Err(PublicationFailure {
-                    media_path: None,
-                    detail: format!(
-                        "Could not quarantine staged original {}: {error}",
-                        input.display()
-                    ),
-                });
-            }
-        }
-    }
-    stage.preserve_on_drop = input.exists();
-    Err(PublicationFailure {
-        media_path: None,
-        detail: format!(
-            "Could not reserve a private quarantine for staged original {}.",
-            input.display()
-        ),
-    })
-}
-
-struct PendingSourcePublication<'a> {
-    id: u64,
-    inputs: &'a [PathBuf],
-    download_dir: &'a Path,
-    stage: &'a mut DownloadStage,
-    write_subtitles: bool,
-    completed: &'a mut Vec<PathBuf>,
-    failed: &'a mut Vec<PathBuf>,
-    failures: &'a mut Vec<String>,
-}
-
-fn publish_pending_sources(publication: PendingSourcePublication<'_>) {
-    for input in publication.inputs {
-        if !input.exists() {
-            continue;
-        }
-        match publish_staged_source_with_captions(
-            input,
-            publication.download_dir,
-            publication.stage,
-            publication.write_subtitles,
-        ) {
-            Ok(path) => {
-                send_progress(
-                    publication.id,
-                    format!("ℹ️ Preserved original download: {}", path.display()),
-                );
-                if !publication.completed.contains(&path) {
-                    publication.completed.push(path);
-                }
-            }
-            Err(error) => {
-                let failed_path = error.media_path.unwrap_or_else(|| input.clone());
-                crate::logging::error(&format!(
-                    "Could not fully publish staged original {}: {}",
-                    input.display(),
-                    error.detail
-                ));
-                if !publication.completed.contains(&failed_path)
-                    && failed_path != *input
-                    && failed_path.exists()
-                {
-                    publication.completed.push(failed_path.clone());
-                }
-                publication.failed.push(failed_path.clone());
-                publication
-                    .failures
-                    .push(format!("{}: {}", failed_path.display(), error.detail));
-            }
-        }
-    }
-}
-
-fn run_conversion(
-    id: u64,
-    downloaded: Vec<PathBuf>,
-    mut stage: DownloadStage,
-    download_dir: PathBuf,
-    effective: Settings,
-    ffmpeg: PathBuf,
-) {
-    std::thread::spawn(move || {
-        send_progress(id, "⏳ Checking if conversion is needed...");
-        let target = if effective.convert_format.trim().is_empty() {
-            "mp4".to_string()
-        } else {
-            effective.convert_format.trim().to_lowercase()
-        };
-        let count = downloaded.len();
-        let total_entries = count;
-        let mut completed = Vec::new();
-        let mut failed = Vec::new();
-        let mut failures = Vec::new();
-        let mut missing_ffmpeg = false;
-        for (index, input) in downloaded.iter().enumerate() {
-            if !active_not_cancelled(id) {
-                publish_pending_sources(PendingSourcePublication {
-                    id,
-                    inputs: &downloaded[index..],
-                    download_dir: &download_dir,
-                    stage: &mut stage,
-                    write_subtitles: effective.write_subtitles,
-                    completed: &mut completed,
-                    failed: &mut failed,
-                    failures: &mut failures,
-                });
-                complete_conversion_batch(
-                    id,
-                    target,
-                    total_entries,
-                    completed,
-                    failed,
-                    failures,
-                    true,
-                );
-                return;
-            }
-            match convert_one(
-                id,
-                input,
-                &download_dir,
-                &target,
-                &effective,
-                &ffmpeg,
-                ConversionPosition { index, count },
-            ) {
-                Ok(result) if result.unchanged => {
-                    match publish_same_extension_for_session(
-                        id,
-                        input,
-                        &target,
-                        &download_dir,
-                        &mut stage,
-                        effective.write_subtitles,
-                    ) {
-                        Ok(output) => {
-                            completed.push(output);
-                        }
-                        Err(ConversionFailure::Cancelled) => {
-                            publish_pending_sources(PendingSourcePublication {
-                                id,
-                                inputs: &downloaded[index..],
-                                download_dir: &download_dir,
-                                stage: &mut stage,
-                                write_subtitles: effective.write_subtitles,
-                                completed: &mut completed,
-                                failed: &mut failed,
-                                failures: &mut failures,
-                            });
-                            complete_conversion_batch(
-                                id,
-                                target,
-                                total_entries,
-                                completed,
-                                failed,
-                                failures,
-                                true,
-                            );
-                            return;
-                        }
-                        Err(error) => {
-                            let detail = failure_message(&error);
-                            let failed_path = match &error {
-                                ConversionFailure::SetupPublished { path, .. } => {
-                                    push_completed_path(&mut completed, path.clone());
-                                    path.clone()
-                                }
-                                _ => input.clone(),
-                            };
-                            failed.push(failed_path.clone());
-                            failures.push(format!("{}: {detail}", failed_path.display()));
-                            record_conversion_failure(id, &failed_path, &detail);
-                            if input.exists() {
-                                stage.preserve_on_drop = true;
-                            }
-                        }
-                    }
-                }
-                Ok(result) => {
-                    let output = result.path;
-                    if !active_not_cancelled(id) {
-                        publish_pending_sources(PendingSourcePublication {
-                            id,
-                            inputs: &downloaded[index..],
-                            download_dir: &download_dir,
-                            stage: &mut stage,
-                            write_subtitles: effective.write_subtitles,
-                            completed: &mut completed,
-                            failed: &mut failed,
-                            failures: &mut failures,
-                        });
-                        if output.exists() && !completed.contains(&output) {
-                            completed.push(output);
-                        }
-                        complete_conversion_batch(
-                            id,
-                            target,
-                            total_entries,
-                            completed,
-                            failed,
-                            failures,
-                            true,
-                        );
-                        return;
-                    }
-                    let should_preserve_original = result.preserve_original;
-                    let mut preserve_publication_failed = false;
-                    if should_preserve_original {
-                        match publish_staged_source_with_captions(
-                            input,
-                            &download_dir,
-                            &mut stage,
-                            effective.write_subtitles,
-                        ) {
-                            Ok(path) => {
-                                send_progress(
-                                    id,
-                                    format!(
-                                        "ℹ️ Retained original to preserve artwork or unsupported or unverified captions: {}",
-                                        path.display()
-                                    ),
-                                );
-                                push_completed_path(&mut completed, path);
-                            }
-                            Err(error) => {
-                                preserve_publication_failed = true;
-                                let failed_path =
-                                    error.media_path.clone().unwrap_or_else(|| input.clone());
-                                if error.media_path.is_some() {
-                                    push_completed_path(&mut completed, failed_path.clone());
-                                }
-                                failed.push(failed_path.clone());
-                                failures.push(format!(
-                                    "{}: {}",
-                                    failed_path.display(),
-                                    error.detail
-                                ));
-                                record_conversion_failure(id, &failed_path, &error.detail);
-                            }
-                        }
-                    } else if effective.write_subtitles {
-                        if let Err(error) =
-                            publish_caption_sidecars(input, &output, &download_dir, &mut stage)
-                        {
-                            let detail = format!("Could not publish requested captions: {error}");
-                            let preserved = publish_staged_source_with_captions(
-                                input,
-                                &download_dir,
-                                &mut stage,
-                                true,
-                            );
-                            preserve_publication_failed = true;
-                            let (failed_path, detail) = match preserved {
-                                Ok(path) => {
-                                    push_completed_path(&mut completed, path.clone());
-                                    (path, detail)
-                                }
-                                Err(preserve_error) => {
-                                    let failed_path = preserve_error
-                                        .media_path
-                                        .clone()
-                                        .unwrap_or_else(|| input.clone());
-                                    if preserve_error.media_path.is_some() {
-                                        push_completed_path(&mut completed, failed_path.clone());
-                                    }
-                                    (failed_path, format!("{detail}; {}", preserve_error.detail))
-                                }
-                            };
-                            failed.push(failed_path.clone());
-                            failures.push(format!("{}: {detail}", failed_path.display()));
-                            record_conversion_failure(id, &failed_path, &detail);
-                        }
-                    }
-                    if !should_preserve_original
-                        && !effective.keep_original_after_convert
-                        && !preserve_publication_failed
-                    {
-                        match retire_staged_source(input, &download_dir, &mut stage) {
-                            Ok(None) => send_progress(
-                                id,
-                                format!("🗑️ Deleted owned original: {}", input.display()),
-                            ),
-                            Ok(Some(path)) => {
-                                send_progress(
-                                    id,
-                                    format!(
-                                        "ℹ️ Preserved replaced original file: {}",
-                                        path.display()
-                                    ),
-                                );
-                                push_completed_path(&mut completed, path);
-                            }
-                            Err(error) => {
-                                send_progress(
-                                    id,
-                                    format!(
-                                        "⚠️ Could not retire original safely: {}",
-                                        error.detail
-                                    ),
-                                );
-                                let failed_path =
-                                    error.media_path.clone().unwrap_or_else(|| input.clone());
-                                if error.media_path.is_some() {
-                                    push_completed_path(&mut completed, failed_path.clone());
-                                }
-                                failed.push(failed_path.clone());
-                                failures.push(format!(
-                                    "{}: {}",
-                                    failed_path.display(),
-                                    error.detail
-                                ));
-                                record_conversion_failure(id, &failed_path, &error.detail);
-                            }
-                        }
-                    } else if !should_preserve_original
-                        && effective.keep_original_after_convert
-                        && !preserve_publication_failed
-                    {
-                        match publish_staged_source(input, &download_dir, &mut stage) {
-                            Ok(path) => {
-                                send_progress(
-                                    id,
-                                    format!("ℹ️ Keeping original file: {}", path.display()),
-                                );
-                                push_completed_path(&mut completed, path);
-                            }
-                            Err(error) => {
-                                let failed_path =
-                                    error.media_path.clone().unwrap_or_else(|| input.clone());
-                                if error.media_path.is_some() {
-                                    push_completed_path(&mut completed, failed_path.clone());
-                                }
-                                failed.push(failed_path.clone());
-                                failures.push(format!(
-                                    "{}: {}",
-                                    failed_path.display(),
-                                    error.detail
-                                ));
-                                record_conversion_failure(id, &failed_path, &error.detail);
-                            }
-                        }
-                    }
-                    send_progress(
-                        id,
-                        format!("🎉 Successfully converted to {}", output.display()),
-                    );
-                    push_completed_path(&mut completed, output);
-                }
-                Err(ConversionFailure::Cancelled) => {
-                    publish_pending_sources(PendingSourcePublication {
-                        id,
-                        inputs: &downloaded[index..],
-                        download_dir: &download_dir,
-                        stage: &mut stage,
-                        write_subtitles: effective.write_subtitles,
-                        completed: &mut completed,
-                        failed: &mut failed,
-                        failures: &mut failures,
-                    });
-                    complete_conversion_batch(
-                        id,
-                        target,
-                        total_entries,
-                        completed,
-                        failed,
-                        failures,
-                        true,
-                    );
-                    return;
-                }
-                Err(error) => {
-                    if matches!(&error, ConversionFailure::Spawn(spawn) if spawn.kind() == std::io::ErrorKind::NotFound)
-                    {
-                        missing_ffmpeg = true;
-                    }
-                    let detail = failure_message(&error);
-                    let preserved = publish_staged_source_with_captions(
-                        input,
-                        &download_dir,
-                        &mut stage,
-                        effective.write_subtitles,
-                    );
-                    let failed_path = match preserved {
-                        Ok(path) => {
-                            send_progress(
-                                id,
-                                format!("❌ Conversion failed for {}: {detail}", path.display()),
-                            );
-                            push_completed_path(&mut completed, path.clone());
-                            path
-                        }
-                        Err(preserve_error) => {
-                            let failed_path = preserve_error
-                                .media_path
-                                .clone()
-                                .unwrap_or_else(|| input.clone());
-                            if preserve_error.media_path.is_some() {
-                                push_completed_path(&mut completed, failed_path.clone());
-                            }
-                            let detail = format!("{detail}; {}", preserve_error.detail);
-                            send_progress(
-                                id,
-                                format!(
-                                    "❌ Conversion failed for {}: {detail}",
-                                    failed_path.display()
-                                ),
-                            );
-                            failures.push(format!("{}: {detail}", failed_path.display()));
-                            record_conversion_failure(id, &failed_path, &detail);
-                            failed.push(failed_path);
-                            continue;
-                        }
-                    };
-                    record_conversion_failure(id, &failed_path, &detail);
-                    failed.push(failed_path.clone());
-                    failures.push(format!("{}: {detail}", failed_path.display()));
-                }
-            }
-        }
-        if missing_ffmpeg {
-            send_progress(
-                id,
-                format!("❌ FFmpeg was not found at {}.", ffmpeg.display()),
-            );
-            show_ffmpeg_missing_dialog(&ffmpeg);
-        }
-        if failed.is_empty() {
-            emit_convert_progress(id, Some(100.0), "Conversion complete");
-        }
-        complete_conversion_batch(
-            id,
-            target,
-            total_entries,
-            completed,
-            failed,
-            failures,
-            false,
-        );
-    });
 }
 
 #[derive(serde::Serialize)]
@@ -3306,38 +2163,74 @@ fn run_conversion(
 pub struct Started {
     started: bool,
     session_id: u64,
+    expect_merge: bool,
+    expect_convert: bool,
 }
 
-#[tauri::command(async)]
-pub fn download_video(options: Value) -> IpcResult<Started> {
-    let request = match crate::validation::validate_download_request(&options) {
-        Ok(request) => request,
-        Err(error) => return ipc::from_error(error),
+#[tauri::command]
+pub async fn download_video(options: FalliblePayload<DownloadRequestInput>) -> IpcResult<Started> {
+    crate::queue::run_blocking(move || download_video_blocking(options)).await
+}
+
+fn download_video_blocking(options: FalliblePayload<DownloadRequestInput>) -> IpcResult<Started> {
+    let settings = match crate::settings::load_for_network() {
+        Ok(settings) => settings,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Refused a manual download because settings could not be loaded: {error}"
+            ));
+            return ipc::err(
+                ipc::INTERNAL_ERROR,
+                format!("Could not load settings for this download: {error}"),
+            );
+        }
     };
+    let resolved =
+        match crate::download_options::resolve_value(&settings, &options.into_value(), None) {
+            Ok(resolved) => resolved,
+            Err(error) => return ipc::from_error(error),
+        };
     // The runner briefly holds no session between items, so the session slot
     // alone cannot tell that a queue run owns the downloader.
     if !can_start(Owner::Manual) || crate::queue::is_running() {
         return ipc::err(NOT_AVAILABLE, "A queue download is already in progress.");
     }
-    let on_complete: CompletionCallback =
-        Box::new(|completion| crate::activity::record(&completion));
-    match start_download(request, Owner::Manual, None, on_complete) {
+    // Manual completions are recorded by `complete_session` on the caller that
+    // finishes the session, so no detached writer can outlive shutdown. The
+    // coordinator's sink for this session is therefore unused: its receiver is
+    // dropped here and the coordinator ignores the failed send.
+    let (completion, _unused_sink) = std::sync::mpsc::channel::<DownloadCompletion>();
+    // The plan comes from the same effective settings `start_download` uses,
+    // so the renderer does not read global settings to plan phases.
+    let plan = progress::resolve_plan(&resolved.effective_settings);
+    match start_download(resolved, Owner::Manual, None, completion, |_| None) {
         Ok(session_id) => ipc::ok(Started {
             started: true,
             session_id,
+            expect_merge: plan.expect_merge,
+            expect_convert: plan.expect_convert,
         }),
         Err(conflict) => {
             crate::logging::warn(&format!("Refused a manual download: {}", conflict.message));
-            ipc::err(NOT_AVAILABLE, "A queue download is already in progress.")
+            // The slot holder is another manual download, or a queue item that
+            // won a race; the queue case is refused with its own text above.
+            ipc::err(NOT_AVAILABLE, "A download is already in progress.")
         }
     }
 }
 
 #[tauri::command]
-pub async fn cancel_download() {
+pub async fn cancel_download(session_id: Option<u64>) {
     // Cancellation waits for helper exit and file publication; keep that off
-    // the async runtime's worker threads.
-    let _ = tauri::async_runtime::spawn_blocking(|| cancel_active_session(true)).await;
+    // the async runtime's worker threads. Only a manual session is cancelled:
+    // a queue item keeps running under the queue's own cancel. With an id, only
+    // that session is cancelled, and only while it is still the manual session;
+    // a stale id (finished, or replaced by a newer download) is a no-op.
+    let _ = tauri::async_runtime::spawn_blocking(move || match session_id {
+        Some(id) => cancel_owned_session_by_id(id, Owner::Manual, true),
+        None => cancel_owned_session(Owner::Manual, true),
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -3347,7 +2240,7 @@ mod audit4_tests {
     use std::time::Duration;
     static SERIAL: Mutex<()> = Mutex::new(());
 
-    fn session(callback: CompletionCallback) -> Session {
+    fn session() -> Session {
         Session {
             id: u64::MAX,
             completion_id: "audit4".into(),
@@ -3355,15 +2248,15 @@ mod audit4_tests {
             request: DownloadRequestOptions::default(),
             owner: Owner::Queue,
             cancelled: false,
-            network_cancellation: Arc::new(AtomicBool::new(false)),
+            network_cancellation: watch::channel(false).0,
             cancel_notify: false,
             ytdlp: None,
             ytdlp_exit_pending: false,
             conversion_pending: false,
             ffmpeg: None,
-            on_complete: Some(callback),
             ytdlp_postprocess: false,
             ytdlp_download_finished: false,
+            ytdlp_playlist_index: None,
             conversion_format: None,
             completed_paths: vec![],
             failed_paths: vec![],
@@ -3374,46 +2267,13 @@ mod audit4_tests {
     }
 
     #[test]
-    fn cancellation_waits_for_callback_after_active_slot_is_empty() {
-        let _serial = SERIAL.lock().unwrap();
-        let (entered_tx, entered_rx) = mpsc::channel();
-        let (release_tx, release_rx) = mpsc::channel();
-        *lock() = Some(session(Box::new(move |_| {
-            entered_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        })));
-        let completion = std::thread::spawn(|| {
-            complete_session(
-                u64::MAX,
-                "Done",
-                Outcome::Success,
-                CompletionMeta::default(),
-            )
-        });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(lock().is_none());
-        let (cancel_tx, cancel_rx) = mpsc::channel();
-        let cancel = std::thread::spawn(move || {
-            cancel_active_session(false);
-            cancel_tx.send(()).unwrap();
-        });
-        let early = cancel_rx.recv_timeout(Duration::from_millis(100)).is_ok();
-        release_tx.send(()).unwrap();
-        completion.join().unwrap();
-        cancel.join().unwrap();
-        assert!(
-            !early,
-            "Cancellation returned before completion callback finished"
-        );
-    }
-
-    #[test]
     fn cancellation_retains_explicit_recovery_error() {
         let _serial = SERIAL.lock().unwrap();
         let (tx, rx) = mpsc::channel();
-        *lock() = Some(session(Box::new(move |completion| {
-            tx.send(completion).unwrap();
-        })));
+        assert!(matches!(
+            session_owner::install(Box::new(session()), tx),
+            Some(Installed::Accepted)
+        ));
         complete_session(
             u64::MAX,
             "Cancelled",
@@ -3424,8 +2284,70 @@ mod audit4_tests {
             },
         );
         assert_eq!(
-            rx.recv().unwrap().error.as_deref(),
+            rx.recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .error
+                .as_deref(),
             Some("Recovery at /tmp/staging")
         );
+    }
+
+    #[test]
+    fn ytdlp_failure_reason_is_none_without_error_line() {
+        assert_eq!(ytdlp_failure_reason(""), None);
+        assert_eq!(
+            ytdlp_failure_reason("WARNING: slow network\n[download] 10.0%\n"),
+            None
+        );
+        // Only the exact "ERROR:" prefix counts.
+        assert_eq!(ytdlp_failure_reason("ERRORS: not yt-dlp\n"), None);
+    }
+
+    #[test]
+    fn ytdlp_failure_reason_uses_last_error_line() {
+        let stderr = "ERROR: first failure\n[info] retrying\nERROR: HTTP Error 404: Not Found\n";
+        assert_eq!(
+            ytdlp_failure_reason(stderr).as_deref(),
+            Some("HTTP Error 404: Not Found")
+        );
+    }
+
+    #[test]
+    fn ytdlp_failure_reason_accepts_leading_whitespace() {
+        assert_eq!(
+            ytdlp_failure_reason("   \tERROR: Unsupported URL: x\n").as_deref(),
+            Some("Unsupported URL: x")
+        );
+    }
+
+    #[test]
+    fn ytdlp_failure_reason_strips_prefix_and_surrounding_whitespace() {
+        assert_eq!(
+            ytdlp_failure_reason("ERROR:    [youtube] abc: Video unavailable   \n").as_deref(),
+            Some("[youtube] abc: Video unavailable")
+        );
+    }
+
+    #[test]
+    fn ytdlp_failure_reason_is_none_when_error_prefix_has_no_text() {
+        assert_eq!(ytdlp_failure_reason("ERROR:"), None);
+        assert_eq!(ytdlp_failure_reason("ERROR:    \n"), None);
+        // The last ERROR line decides, even when an earlier one has text.
+        assert_eq!(ytdlp_failure_reason("ERROR: earlier\nERROR:\n"), None);
+    }
+
+    #[test]
+    fn ytdlp_failure_reason_caps_long_multibyte_text_on_char_boundary() {
+        let long = format!("ERROR: {}", "é".repeat(400));
+        let reason = ytdlp_failure_reason(&long).expect("reason");
+        assert_eq!(reason.chars().count(), 300);
+        assert!(reason.ends_with('…'));
+        assert!(reason.starts_with("ééé"));
+
+        // Exactly at the cap is kept whole, without an ellipsis.
+        let exact = format!("ERROR: {}", "é".repeat(300));
+        let reason = ytdlp_failure_reason(&exact).expect("reason");
+        assert_eq!(reason.chars().count(), 300);
+        assert!(!reason.ends_with('…'));
     }
 }

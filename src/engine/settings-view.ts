@@ -1,10 +1,14 @@
 // Settings controls: rendering from settings, search, and section collapse.
-import { RosiSettings, dockModule, renderFolderSummary, settingsModule } from './core';
+import { RosiSettings, renderFolderSummary } from './core';
+import { initDock } from '../modules/dock';
+import { bindExternalLink as bindExternalLinkTo } from '../modules/settings';
+import { refreshEffectiveOptionsSummary, UI_MESSAGES } from './messages';
 import { isModalActive, modalQueue, showModal } from './overlays';
 import { refs } from './refs';
-import { persistSettings, settingsStore } from './settings-store';
-import { applyTheme, updateBackgroundAnimation } from './theme';
-import { toggleAdvancedUI, updateConsoleVisibility } from './ui-helpers';
+import { applyDerivedSetting, persistSettings, settingsStore } from './settings-store';
+import { applyFlatUi, applyTheme, updateBackgroundAnimation } from './theme';
+import { openExternalLink, toggleAdvancedUI, updateConsoleVisibility } from './ui-helpers';
+import { api } from '../api';
 
 // update UI from settings
 export const updateUIFromSettings = () => {
@@ -20,9 +24,13 @@ export const updateUIFromSettings = () => {
     !refs.keepOriginalLabel
   )
     return;
+  // Flatpak: the sandbox cannot read browser profiles, so cookies never apply.
+  const isFlatpak = settingsStore.isFlatpakBuild === true;
   refs.consoleToggle.checked = settingsStore.settings.showConsoleOutput ?? false;
   refs.keepOriginalToggle.checked = settingsStore.settings.keepOriginalAfterConvert ?? true;
-  refs.hookBrowserToggle.checked = settingsStore.settings.hookBrowser ?? false;
+  refs.hookBrowserToggle.checked = isFlatpak
+    ? false
+    : (settingsStore.settings.hookBrowser ?? false);
   // Settings store yt-dlp's lowercase names; older builds sent TitleCase.
   refs.browserChoiceSelect.value = (settingsStore.settings.browserChoice ?? 'chrome').toLowerCase();
   refs.convertToggle.checked = settingsStore.settings.convertEnabled ?? false;
@@ -62,10 +70,16 @@ export const updateUIFromSettings = () => {
     refs.upstreamProxyInput.value = settingsStore.settings.upstreamProxy ?? '';
   }
 
-  if (settingsStore.settings.hookBrowser) {
+  if (settingsStore.settings.hookBrowser && !isFlatpak) {
     refs.browserChoiceContainer.classList.add('visible');
   } else {
     refs.browserChoiceContainer.classList.remove('visible');
+  }
+  if (isFlatpak) {
+    refs.hookBrowserToggle.disabled = true;
+    refs.hookBrowserToggle.closest('.toggle-switch')?.classList.add('disabled');
+    refs.browserChoiceContainer.classList.add('hidden');
+    document.getElementById('browserFlatpakHint')?.classList.remove('hidden');
   }
 
   updateConsoleVisibility(settingsStore.settings.showConsoleOutput);
@@ -82,15 +96,10 @@ export const updateUIFromSettings = () => {
       typeof settingsStore.settings.flatUi === 'boolean'
         ? settingsStore.settings.flatUi
         : localStorage.getItem('rosi-flat-ui') === 'true';
-    settingsStore.settings.flatUi = isFlat;
+    // A derived value is not a user edit, so it must not make the settings unsaved.
+    applyDerivedSetting('flatUi', isFlat);
     refs.flatUiToggle.checked = isFlat;
-    if (isFlat) {
-      document.documentElement.dataset.flatUi = 'true';
-      localStorage.setItem('rosi-flat-ui', 'true');
-    } else {
-      delete document.documentElement.dataset.flatUi;
-      localStorage.setItem('rosi-flat-ui', 'false');
-    }
+    applyFlatUi(isFlat);
   }
   if (refs.themeSelect) {
     const nextTheme =
@@ -124,29 +133,21 @@ export const updateUIFromSettings = () => {
   if (refs.downloadFolderSummary) {
     renderFolderSummary(refs.downloadFolderSummary, settingsStore.settings.downloadFolder);
   }
-  if (refs.downloadOutputSummary) {
-    if (settingsStore.settings.downloadMode === 'best-video') {
-      refs.downloadOutputSummary.textContent =
-        'Highest available video and audio quality, merged into one file';
-    } else if (settingsStore.settings.downloadMode === 'audio') {
-      refs.downloadOutputSummary.textContent = `Audio only, saved as ${(settingsStore.settings.audioFormat || 'mp3').toUpperCase()}`;
-    } else if (settingsStore.settings.downloadMode === 'custom') {
-      refs.downloadOutputSummary.textContent = 'Pick exact video and audio formats below';
-    } else {
-      refs.downloadOutputSummary.textContent =
-        'Prefer MP4 when available; otherwise use the best available format. Often low resolution';
-    }
-  }
   // disable convert when audio-only is enabled
   if (refs.convertToggle) {
-    refs.convertToggle.disabled = settingsStore.settings.audioOnly ?? false;
-    if (settingsStore.settings.audioOnly) {
+    const conversionUnavailable = settingsStore.settings.audioOnly ?? false;
+    refs.convertToggle.disabled = conversionUnavailable;
+    const conversionHint = document.getElementById('convertDisabledHint');
+    if (conversionUnavailable) {
       refs.convertToggle.parentElement!.classList.add('disabled');
-      refs.convertToggle.parentElement!.title = 'Disabled when Audio-only mode is enabled';
+      refs.convertToggle.parentElement!.title = UI_MESSAGES.controls.convertAudioOnly;
+      refs.convertToggle.setAttribute('aria-describedby', 'convertDisabledHint');
     } else {
       refs.convertToggle.parentElement!.classList.remove('disabled');
       refs.convertToggle.parentElement!.title = '';
+      refs.convertToggle.removeAttribute('aria-describedby');
     }
+    if (conversionHint instanceof HTMLElement) conversionHint.hidden = !conversionUnavailable;
   }
   if (refs.notificationsToggle) {
     refs.notificationsToggle.checked = settingsStore.settings.notifications ?? true;
@@ -177,7 +178,7 @@ export const updateUIFromSettings = () => {
     );
   }
 
-  const channel = window.api.getChannel();
+  const channel = api.getChannel();
   if (refs.checkUpdatesOnStartupToggle) {
     refs.checkUpdatesOnStartupToggle.checked = settingsStore.settings.checkUpdatesOnStartup ?? true;
     if (channel === 'msstore' && refs.checkUpdatesOnStartupLabel) {
@@ -192,6 +193,7 @@ export const updateUIFromSettings = () => {
       if (refs.showUpdateChannelBtn) refs.showUpdateChannelBtn.classList.add('hidden');
     }
   }
+  refreshEffectiveOptionsSummary();
 };
 
 export const applyDownloadProfile = (mode: RosiSettings['downloadMode']) => {
@@ -204,7 +206,7 @@ export const applyDownloadProfile = (mode: RosiSettings['downloadMode']) => {
 
 // Runs after a settings pass, so the Console tab is already offered or not.
 export function syncDockFromSettings() {
-  dockModule?.initDock({
+  initDock({
     initialTab: settingsStore.settings.dockTab,
     collapsed: settingsStore.settings.dockCollapsed,
     onChange: ({ tab, collapsed }) => {
@@ -231,13 +233,13 @@ export function maybeShowSupportModal() {
         icon: 'heart',
         primary: true,
         action: () => {
-          void window.api.openExternal('https://rosie.run/support');
+          void openExternalLink('https://rosie.run/support', 'the support page');
           settingsStore.settings.hideSupportModal = true;
           void persistSettings();
         },
       },
       {
-        label: 'No thanks',
+        label: 'No Thanks',
         action: () => {
           settingsStore.settings.hideSupportModal = true;
           void persistSettings();
@@ -248,18 +250,10 @@ export function maybeShowSupportModal() {
 }
 
 export const bindExternalLink = (element: HTMLElement | null, url: string) => {
-  if (settingsModule && typeof settingsModule.bindExternalLink === 'function') {
-    // Look the bridge up per click so it is never a stale reference.
-    settingsModule.bindExternalLink(element, url, (target) => window.api.openExternal(target));
-    return;
-  }
-  if (element) {
-    element.addEventListener('click', (event) => {
-      event.preventDefault();
-      event.stopPropagation();
-      void window.api.openExternal(url);
-    });
-  }
+  // Look the bridge up per click so it is never a stale reference.
+  bindExternalLinkTo(element, url, (target) => {
+    void openExternalLink(target, 'the link');
+  });
 };
 
 export function applySettingsSearch(rawQuery: string) {
@@ -270,14 +264,16 @@ export function applySettingsSearch(rawQuery: string) {
       section.querySelectorAll<HTMLElement>('.search-hidden').forEach((child) => {
         child.classList.remove('search-hidden');
       });
-      // Restore the collapse state the user had before searching.
+      // Restore the collapse state the user had before searching, through the same
+      // path as a header click so aria-expanded, aria-hidden, and inert agree.
       if (settingsViewState.collapseStateBeforeSearch) {
         const wasCollapsed = settingsViewState.collapseStateBeforeSearch[index] === true;
-        section.classList.toggle('collapsed', wasCollapsed);
         const header = section.querySelector<HTMLElement>('.settings-section-header');
-        header?.setAttribute('aria-expanded', String(!wasCollapsed));
-        const sectionBody = section.querySelector<HTMLElement>('.settings-section-body');
-        if (sectionBody) sectionBody.inert = wasCollapsed;
+        if (header) {
+          setSettingsSectionCollapsed(header, wasCollapsed);
+        } else {
+          section.classList.toggle('collapsed', wasCollapsed);
+        }
       }
     });
     settingsViewState.collapseStateBeforeSearch = null;
@@ -291,33 +287,44 @@ export function applySettingsSearch(rawQuery: string) {
     );
   }
 
+  // Clear the previous filter first, so the layout checks below see only what the
+  // platform and build hide.
+  refs.settingsSections.forEach((section) => {
+    section.classList.remove('search-hidden');
+    section.querySelectorAll<HTMLElement>('.search-hidden').forEach((child) => {
+      child.classList.remove('search-hidden');
+    });
+  });
+
   let matches = 0;
   refs.settingsSections.forEach((section) => {
+    // A row the platform or build hides is never searched, so it cannot make an
+    // empty section appear.
     const controls = Array.from(
       section.querySelectorAll<HTMLElement>('.setting-row, .settings-btn')
-    );
+    ).filter((control) => !isExcludedFromSearch(control, section));
+    const titleElement = section.querySelector<HTMLElement>('.settings-section-title');
+    const title = (titleElement ? visibleTextOf(titleElement) : '').toLowerCase();
+    const titleMatches = title.includes(query);
     let sectionMatches = false;
     controls.forEach((control) => {
-      const isMatch = (control.textContent || '').toLowerCase().includes(query);
+      // Text inside hidden descendants (a hidden sub-control, a platform-only note)
+      // is not on screen, so it never counts as a match.
+      const isMatch = titleMatches || visibleTextOf(control).toLowerCase().includes(query);
       control.classList.toggle('search-hidden', !isMatch);
       if (isMatch) sectionMatches = true;
     });
-    const title = (
-      section.querySelector('.settings-section-title')?.textContent || ''
-    ).toLowerCase();
-    if (title.includes(query)) {
-      sectionMatches = true;
-      controls.forEach((control) => control.classList.remove('search-hidden'));
-    }
+    // A section with no visible rows is empty, even when its title matches.
+    if (controls.length === 0) sectionMatches = false;
     section.classList.toggle('search-hidden', !sectionMatches);
     if (sectionMatches) {
       matches += 1;
-      section.classList.remove('collapsed');
-      const sectionBody = section.querySelector<HTMLElement>('.settings-section-body');
-      if (sectionBody) sectionBody.inert = false;
-      section
-        .querySelector<HTMLElement>('.settings-section-header')
-        ?.setAttribute('aria-expanded', 'true');
+      const header = section.querySelector<HTMLElement>('.settings-section-header');
+      if (header) {
+        setSettingsSectionCollapsed(header, false);
+      } else {
+        section.classList.remove('collapsed');
+      }
     }
   });
 
@@ -327,6 +334,40 @@ export function applySettingsSearch(rawQuery: string) {
         ? 'No settings match your search.'
         : `${matches} ${matches === 1 ? 'section matches' : 'sections match'} your search.`;
   }
+}
+
+/**
+ * True when the platform or build hides the control. Collapsed sections only shrink
+ * through max-height, so a collapsed row still counts as visible here.
+ */
+/** Whether the element itself is hidden from the page, by attribute, class or display. */
+function isHiddenElement(element: HTMLElement): boolean {
+  if (element.hidden || element.classList.contains('hidden')) return true;
+  return window.getComputedStyle(element).display === 'none';
+}
+
+/** The text a user can read in the element: text under hidden descendants is skipped. */
+function visibleTextOf(root: HTMLElement): string {
+  const parts: string[] = [];
+  const collect = (parent: Node) => {
+    parent.childNodes.forEach((child) => {
+      if (child.nodeType === Node.TEXT_NODE) {
+        parts.push(child.textContent ?? '');
+      } else if (child instanceof HTMLElement && !isHiddenElement(child)) {
+        collect(child);
+      }
+    });
+  };
+  collect(root);
+  return parts.join(' ');
+}
+
+function isExcludedFromSearch(control: HTMLElement, section: HTMLElement): boolean {
+  for (let node: HTMLElement | null = control; node; node = node.parentElement) {
+    if (isHiddenElement(node)) return true;
+    if (node === section) break;
+  }
+  return false;
 }
 
 export const setSettingsSectionCollapsed = (header: HTMLElement, collapsed: boolean) => {

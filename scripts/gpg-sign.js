@@ -15,7 +15,10 @@ import githubCli from "./github-cli.cjs";
 import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
 import draftMetadata from "./release-draft-metadata.cjs";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
+import { createRequire } from "module";
 
+const require = createRequire(import.meta.url);
+const { gpgFlavor, gpgPath, resolveGpg } = require("./fetch-ytdlp.cjs");
 const { assertGitHubCliAuthenticated, githubApi, uploadReleaseAsset } =
   githubCli;
 const {
@@ -121,16 +124,17 @@ const ARTIFACT_RULES = [
   ext(".flatpak"),
   rx(/\.appimage$/i),
 
-  rx(/^ROSI(?:-MacOS-universal)?\.zip$/i),
+  rx(/^ROSI(?:-MacOS-(?:universal|arm64|x64))?\.zip$/i),
 
   rx(/\.nsis\.zip$/i),
   rx(/\.app\.tar\.gz$/i),
+  rx(/\.app\.tar\.zst$/i),
   rx(/\.appimage\.tar\.gz$/i),
 
   rx(/\.(?:exe|msi|dmg|flatpak|appimage)\.sig$/i),
-  rx(/^ROSI(?:-MacOS-universal)?\.zip\.sig$/i),
+  rx(/^ROSI(?:-MacOS-(?:universal|arm64|x64))?\.zip\.sig$/i),
   rx(/\.nsis\.zip\.sig$/i),
-  rx(/\.tar\.gz\.sig$/i),
+  rx(/\.tar\.(?:gz|zst)\.sig$/i),
 
   exact("latest.json"),
   isPerTargetManifest,
@@ -142,9 +146,10 @@ const SIGN_RULES = [
   ext(".dmg"),
   ext(".flatpak"),
   rx(/\.appimage$/i),
-  rx(/^ROSI(?:-MacOS-universal)?\.zip$/i),
+  rx(/^ROSI(?:-MacOS-(?:universal|arm64|x64))?\.zip$/i),
   rx(/\.nsis\.zip$/i),
   rx(/\.app\.tar\.gz$/i),
+  rx(/\.app\.tar\.zst$/i),
   rx(/\.appimage\.tar\.gz$/i),
 ];
 
@@ -274,7 +279,7 @@ function clearPreStagedUpdaterManifests() {
 function pickNewestByBasename(paths) {
   const latest = new Map();
   for (const filePath of paths) {
-    const name = path.basename(filePath);
+    const name = cleanArtifactName(path.basename(filePath), filePath);
     let stat;
     try {
       stat = fs.statSync(filePath);
@@ -282,11 +287,32 @@ function pickNewestByBasename(paths) {
       continue;
     }
     const current = latest.get(name);
+    if (
+      current &&
+      /^ROSI-MacOS-(?:universal|arm64|x64)\.(?:dmg|zip)$/i.test(name)
+    ) {
+      throw new Error(
+        `Multiple current macOS package artifacts normalize to ${name}: ${current.filePath}, ${filePath}`,
+      );
+    }
     if (!current || stat.mtimeMs > current.mtimeMs) {
       latest.set(name, { filePath, mtimeMs: stat.mtimeMs });
     }
   }
   return Array.from(latest.values()).map((entry) => entry.filePath);
+}
+
+// `tauri build --target {aarch64,x86_64}-apple-darwin` (the per-arch updater
+// builds) also writes an arch-less ROSI.app.tar.gz. Only the universal build's
+// archive may serve the arch-less `darwin-*-app` targets.
+function isPerArchTauriAppArchive(filePath) {
+  const name = path.basename(filePath);
+  if (!/\.app\.tar\.gz(?:\.sig)?$/i.test(name) || inferArchFromName(name)) {
+    return false;
+  }
+  return filePath
+    .split(/[\\/]+/)
+    .some((part) => /^(?:aarch64|x86_64)-apple-darwin$/i.test(part));
 }
 
 function walk(dir, results = []) {
@@ -302,12 +328,42 @@ function walk(dir, results = []) {
   return results;
 }
 
-function cleanArtifactBaseName(name) {
-  if (/\.tar\.gz$/i.test(name)) return name;
+function inferMacosPackageArch(name, filePath = "") {
+  const canonical = name.match(
+    /^ROSI-MacOS-(universal|arm64|x64)\.(?:dmg|zip)$/i,
+  );
+  if (canonical) return canonical[1].toLowerCase();
+
+  const source = `${name} ${filePath}`;
+  if (/universal-apple-darwin|(?:^|[-_.])universal(?:[-_.]|$)/i.test(source)) {
+    return "universal";
+  }
+  if (
+    /aarch64-apple-darwin|(?:^|[-_.])(?:aarch64|arm64)(?:[-_.]|$)/i.test(source)
+  ) {
+    return "arm64";
+  }
+  if (
+    /x86_64-apple-darwin|(?:^|[-_.])(?:x86_64|amd64|x64)(?:[-_.]|$)/i.test(
+      source,
+    )
+  ) {
+    return "x64";
+  }
+  // Old universal outputs named ROSI.dmg/ROSI.zip have no architecture token.
+  return "universal";
+}
+
+function cleanArtifactBaseName(name, filePath = "") {
+  if (/\.tar\.(?:gz|zst)$/i.test(name)) return name;
   if (/\.nsis\.zip$/i.test(name)) return name;
 
-  if (/\.dmg$/i.test(name)) return "ROSI-MacOS-universal.dmg";
-  if (/^ROSI\.zip$/i.test(name)) return "ROSI-MacOS-universal.zip";
+  if (/\.dmg$/i.test(name)) {
+    return `ROSI-MacOS-${inferMacosPackageArch(name, filePath)}.dmg`;
+  }
+  if (/^ROSI\.zip$/i.test(name)) {
+    return `ROSI-MacOS-${inferMacosPackageArch(name, filePath)}.zip`;
+  }
 
   if (/x64-setup\.exe$/i.test(name)) return "ROSI-Windows-x64.exe";
   if (/arm64-setup\.exe$/i.test(name)) return "ROSI-Windows-arm64.exe";
@@ -322,14 +378,18 @@ function cleanArtifactBaseName(name) {
   return name;
 }
 
-function cleanArtifactName(name) {
+function cleanArtifactName(name, filePath = "") {
   if (name === "latest.json") return name;
   if (name.endsWith(".sig")) {
     const base = name.slice(0, -4);
-    return `${cleanArtifactBaseName(base)}.sig`;
+    return `${cleanArtifactBaseName(base, filePath)}.sig`;
   }
-  return cleanArtifactBaseName(name);
+  return cleanArtifactBaseName(name, filePath);
 }
+
+// Installers that only custom-target clients request, on every channel. They
+// never become the generic `{os}-{arch}` fallback that older clients read.
+const CUSTOM_TARGET_INSTALLERS = new Set(["app-zst"]);
 
 const FALLBACK_INSTALLER_PRIORITY = {
   windows: { nsis: 3, msi: 2 },
@@ -399,6 +459,14 @@ function canPopulateFallbackTarget(_target) {
 
 function resolveUpdaterTargets(name) {
   const targets = [];
+  if (/\.app\.tar\.zst$/i.test(name)) {
+    // Per-arch only (scripts/pack-macos-updater-zst.js). Packaged macOS apps
+    // request these through the custom `darwin[-beta]-{arch}-app-zst` target.
+    const arch = inferArchFromName(name);
+    if (arch) targets.push({ os: "darwin", arch, installer: "app-zst" });
+    return targets;
+  }
+
   if (/\.app\.tar\.gz$/i.test(name)) {
     const arch = inferArchFromName(name);
     const arches = arch ? [arch] : ["x86_64", "aarch64"];
@@ -449,7 +517,10 @@ function updaterChannelVariants(
   ];
 }
 
-function generateUpdaterManifests(files) {
+function generateUpdaterManifests(
+  files,
+  { outputDir = releaseDir, publicKey } = {},
+) {
   const byName = new Map();
   for (const filePath of files) {
     byName.set(path.basename(filePath), filePath);
@@ -463,10 +534,11 @@ function generateUpdaterManifests(files) {
   }
   verifyUpdaterSignatures({
     root,
-    releaseDir,
+    releaseDir: outputDir,
     byName,
     signatureByBaseName,
     resolveUpdaterTargets,
+    publicKey,
   });
 
   const manifests = new Map();
@@ -517,10 +589,13 @@ function generateUpdaterManifests(files) {
         const installerKey = `${targetName}-${target.arch}-${target.installer}`;
         const fallbackKey = `${targetName}-${target.arch}`;
         manifest.platforms[installerKey] = { url, signature };
-        if (channel.targetSuffix) {
-          // A beta check uses the full installer-aware key as its custom Tauri
-          // target. Give that key its own endpoint manifest so installers do
-          // not fall through to the generic fallback.
+        if (
+          channel.targetSuffix ||
+          CUSTOM_TARGET_INSTALLERS.has(target.installer)
+        ) {
+          // A beta or compact check uses the full installer-aware key as its
+          // custom Tauri target. Give that key its own endpoint manifest so
+          // installers do not fall through to the generic fallback.
           const installerManifestName = `latest-${installerKey}.json`;
           manifests.set(installerManifestName, {
             version: VERSION,
@@ -582,7 +657,7 @@ function generateUpdaterManifests(files) {
     if (manifest.notes) {
       output.notes = manifest.notes;
     }
-    const dest = path.join(releaseDir, manifestName);
+    const dest = path.join(outputDir, manifestName);
     fs.writeFileSync(dest, JSON.stringify(output, null, 2) + "\n");
     console.log(
       `  + ${manifestName} (${Object.keys(output.platforms).length} platform entries)`,
@@ -639,6 +714,24 @@ function checksumTargetKeysForArtifactName(
   if (manifestKey) return [manifestKey];
 
   const baseName = name.endsWith(".sig") ? name.slice(0, -4) : name;
+  const macosPackage = baseName.match(
+    /^ROSI-MacOS-(universal|arm64|x64)\.(?:dmg|zip)$/i,
+  );
+  if (macosPackage) {
+    const arches =
+      macosPackage[1].toLowerCase() === "universal"
+        ? ["x86_64", "aarch64"]
+        : [macosPackage[1].toLowerCase() === "arm64" ? "aarch64" : "x86_64"];
+    return Array.from(
+      new Set(
+        arches.flatMap((arch) =>
+          channelVariants.map(
+            (channel) => `darwin${channel.targetSuffix}-${arch}`,
+          ),
+        ),
+      ),
+    );
+  }
   return Array.from(
     new Set(
       resolveUpdaterTargets(baseName).flatMap((target) =>
@@ -650,11 +743,47 @@ function checksumTargetKeysForArtifactName(
   );
 }
 
+function checksumGroupsForArtifacts(
+  files,
+  channelVariants = updaterChannelVariants(IS_PRERELEASE),
+) {
+  const candidates = files.filter((filePath) => {
+    const name = path.basename(filePath);
+    return !name.endsWith(".asc") && !isChecksumTextName(name);
+  });
+  const manifestTargetKeys = Array.from(
+    new Set(
+      candidates
+        .map((filePath) => parseManifestTargetKey(path.basename(filePath)))
+        .filter(Boolean),
+    ),
+  );
+  const buckets = new Map();
+  for (const filePath of candidates) {
+    const name = path.basename(filePath);
+    let targetKeys = checksumTargetKeysForArtifactName(name, channelVariants);
+    if (targetKeys.length === 0 && manifestTargetKeys.length > 0) {
+      targetKeys = manifestTargetKeys;
+    }
+    if (targetKeys.length === 0) targetKeys = ["generic"];
+    for (const targetKey of targetKeys) {
+      if (!buckets.has(targetKey)) buckets.set(targetKey, []);
+      buckets.get(targetKey).push(filePath);
+    }
+  }
+  return new Map(
+    Array.from(buckets, ([key, values]) => [
+      key,
+      Array.from(new Set(values)),
+    ]).sort(([left], [right]) => left.localeCompare(right)),
+  );
+}
+
 function normalizePreStagedArtifacts(staged) {
   const selected = new Map();
   for (const filePath of staged) {
     const originalName = path.basename(filePath);
-    const cleanName = cleanArtifactName(originalName);
+    const cleanName = cleanArtifactName(originalName, filePath);
     let stat;
     try {
       stat = fs.statSync(filePath);
@@ -693,7 +822,9 @@ function collectArtifacts() {
   fs.mkdirSync(releaseDir, { recursive: true });
   const buildSession = readBuildSession();
 
-  const discovered = SEARCH_DIRS.flatMap((d) => walk(d));
+  const discovered = SEARCH_DIRS.flatMap((d) => walk(d)).filter(
+    (filePath) => !isPerArchTauriAppArchive(filePath),
+  );
   const found = discovered.filter(
     (filePath) =>
       artifactMatchesVersion(path.basename(filePath)) &&
@@ -711,7 +842,7 @@ function collectArtifacts() {
     const collected = [];
     for (const src of selected) {
       const originalName = path.basename(src);
-      const cleanName = cleanArtifactName(originalName);
+      const cleanName = cleanArtifactName(originalName, src);
       const dest = path.join(releaseDir, cleanName);
       fs.copyFileSync(src, dest);
       if (cleanName !== originalName) {
@@ -775,41 +906,8 @@ function sha256(filePath) {
 }
 
 function generateChecksums(files) {
-  const candidates = files.filter((f) => {
-    const name = path.basename(f);
-    return !name.endsWith(".asc") && !isChecksumTextName(name);
-  });
   const channelVariants = updaterChannelVariants(IS_PRERELEASE);
-
-  const manifestTargetKeys = Array.from(
-    new Set(
-      candidates
-        .map((f) => parseManifestTargetKey(path.basename(f)))
-        .filter(Boolean),
-    ),
-  );
-
-  const buckets = new Map();
-  const addToBucket = (targetKey, filePath) => {
-    if (!buckets.has(targetKey)) {
-      buckets.set(targetKey, []);
-    }
-    buckets.get(targetKey).push(filePath);
-  };
-
-  for (const filePath of candidates) {
-    const name = path.basename(filePath);
-    let targetKeys = checksumTargetKeysForArtifactName(name, channelVariants);
-    if (targetKeys.length === 0 && manifestTargetKeys.length > 0) {
-      targetKeys = manifestTargetKeys;
-    }
-    if (targetKeys.length === 0) {
-      targetKeys = ["generic"];
-    }
-    for (const targetKey of targetKeys) {
-      addToBucket(targetKey, filePath);
-    }
-  }
+  const buckets = checksumGroupsForArtifacts(files, channelVariants);
 
   const outputs = [];
   for (const targetKey of Array.from(buckets.keys()).sort()) {
@@ -826,7 +924,78 @@ function generateChecksums(files) {
   return outputs;
 }
 
-function signFile(filePath) {
+// Each platform run records the commit it built from. --skip-check can upload
+// assets that were built from another commit, and nothing else ties them to
+// the draft's target, so verify-release-draft compares these records to it.
+const BUILD_COMMIT_ASSET = /^build-commit-[a-z0-9_-]+\.json$/i;
+
+function buildCommitAssetName(checksumName) {
+  const match = String(checksumName || "").match(
+    /^SHA256SUMS-([a-z0-9_-]+)\.txt$/i,
+  );
+  if (!match) {
+    throw new Error(
+      `Cannot derive a build record for ${checksumName}; expected SHA256SUMS-<platform>.txt.`,
+    );
+  }
+  return `build-commit-${match[1]}.json`;
+}
+
+function buildCommitRecord({ commit, version, tag, platform }) {
+  if (!/^[0-9a-f]{40}$/i.test(String(commit || ""))) {
+    throw new Error(
+      "Build record commit must be a 40-character hexadecimal SHA.",
+    );
+  }
+  if (!version || !tag || !platform) {
+    throw new Error("Build record needs a version, tag, and platform.");
+  }
+  return { commit, version, tag, platform };
+}
+
+function writeBuildCommitRecords({
+  checksumFiles,
+  commit,
+  version,
+  tag,
+  directory = releaseDir,
+}) {
+  return checksumFiles.map((checksumFile) => {
+    const checksumName = path.basename(checksumFile);
+    const assetName = buildCommitAssetName(checksumName);
+    const platform = checksumName.slice("SHA256SUMS-".length, -".txt".length);
+    const record = buildCommitRecord({ commit, version, tag, platform });
+    const destination = path.join(directory, assetName);
+    fs.writeFileSync(destination, `${JSON.stringify(record, null, 2)}\n`);
+    console.log(`  + ${assetName}`);
+    return destination;
+  });
+}
+
+let cachedGpgTools = null;
+
+// Real runs find gpg on PATH or in Git for Windows. An injected spawn is a
+// test double, so it never probes the machine.
+function gpgToolsFor({ spawn, gpg, platform }) {
+  const real = spawn === spawnSync && gpg === undefined;
+  if (real && cachedGpgTools && cachedGpgTools.platform === platform) {
+    return cachedGpgTools.tools;
+  }
+  const command = gpg ?? (spawn === spawnSync ? resolveGpg() : "gpg");
+  const flavor = gpgFlavor(command, { platform });
+  const tools = {
+    command,
+    toGpg: (filePath) => gpgPath(filePath, platform, flavor),
+  };
+  if (real) cachedGpgTools = { platform, tools };
+  return tools;
+}
+
+function signFile(
+  filePath,
+  { spawn = spawnSync, gpg, platform = process.platform } = {},
+) {
+  const { command, toGpg } = gpgToolsFor({ spawn, gpg, platform });
   const asc = `${filePath}.asc`;
   const args = ["--batch", "--yes", "--armor", "--detach-sign"];
   if (GPG_KEY_ID) {
@@ -836,9 +1005,9 @@ function signFile(filePath) {
   if (usePassphraseStdin) {
     args.push("--pinentry-mode", "loopback", "--passphrase-fd", "0");
   }
-  args.push("--output", asc, filePath);
+  args.push("--output", toGpg(asc), toGpg(filePath));
 
-  const result = spawnSync("gpg", args, {
+  const result = spawn(command, args, {
     stdio: "pipe",
     input: usePassphraseStdin ? `${GPG_PASSPHRASE}\n` : undefined,
     timeout: 120_000,
@@ -973,7 +1142,11 @@ async function downloadUrlToFile(url, destination) {
     Accept: "application/octet-stream",
     "User-Agent": "ROSI-Release",
   };
-  const response = await fetch(url, { headers, redirect: "follow" });
+  const response = await githubCli.fetchWithTimeout(
+    url,
+    { headers, redirect: "follow" },
+    { timeoutMs: 10 * 60 * 1000 },
+  );
   if (!response.ok) {
     throw new Error(`Download ${url} failed with HTTP ${response.status}.`);
   }
@@ -1264,9 +1437,14 @@ async function uploadAssetWithReplace(
       (asset) => asset?.name === fileName && typeof asset.id === "number",
     );
     if (!existing) throw err;
-    if (!release.draft && !allowPublishedReplace) {
+    // A published release is live: deleting before the upload would leave the
+    // name missing, or gone for good if the upload fails. uploadAllAssets swaps
+    // known clashes in transactionally; a clash that appears later stops here.
+    if (!release.draft) {
       throw new Error(
-        `Refusing to replace existing asset "${fileName}" on published release ${TAG}. Set ALLOW_ASSET_REPLACE=true to override.`,
+        allowPublishedReplace
+          ? `Asset "${fileName}" appeared on published release ${TAG} during the upload. Run the upload again to replace it safely.`
+          : `Refusing to replace existing asset "${fileName}" on published release ${TAG}. Set ALLOW_ASSET_REPLACE=true to override.`,
       );
     }
 
@@ -1278,6 +1456,58 @@ async function uploadAssetWithReplace(
   }
 }
 
+/** Upload file names that already exist as release assets, sorted. */
+function findAssetConflicts(existingAssets, files) {
+  const present = new Set(
+    existingAssets.map((asset) => asset?.name).filter(Boolean),
+  );
+  return Array.from(new Set(files.map((filePath) => path.basename(filePath))))
+    .filter((name) => present.has(name))
+    .sort();
+}
+
+/**
+ * Finds every name clash first and refuses a published release up front when
+ * replacement is not allowed. On a published release the clashing files are
+ * staged and renamed into place (replaceReleaseAssetsTransactionally); the
+ * rest upload normally. A draft replaces in place.
+ */
+async function uploadAllAssets(
+  release,
+  files,
+  {
+    allowReplace = ALLOW_ASSET_REPLACE,
+    listAssets = listReleaseAssets,
+    upload = uploadAssetWithReplace,
+    replaceTransactionally = replaceReleaseAssetsTransactionally,
+    log = console.log,
+  } = {},
+) {
+  const conflicts = findAssetConflicts(await listAssets(release.id), files);
+  if (conflicts.length > 0 && !release.draft && !allowReplace) {
+    throw new Error(
+      `Refusing to replace existing asset(s) on published release ${TAG}: ${conflicts.join(", ")}. Set ALLOW_ASSET_REPLACE=true to override.`,
+    );
+  }
+  const swapNames = new Set(release.draft ? [] : conflicts);
+  for (const filePath of files) {
+    if (swapNames.has(path.basename(filePath))) continue;
+    await upload(release, filePath, { allowPublishedReplace: allowReplace });
+    log(`  ^ ${path.basename(filePath)}`);
+  }
+  const swapFiles = files.filter((filePath) =>
+    swapNames.has(path.basename(filePath)),
+  );
+  if (swapFiles.length > 0) {
+    await replaceTransactionally(release, swapFiles);
+    for (const filePath of swapFiles) {
+      log(`  ^ ${path.basename(filePath)} (replaced)`);
+    }
+  }
+}
+
+// Both a platform upload and published-release recovery use the same locked
+// swap. Never replace stable endpoints or another VM's manifests.
 async function syncBetaManifestsToLatestStable(
   uploadedFiles,
   currentReleaseId,
@@ -1285,7 +1515,9 @@ async function syncBetaManifestsToLatestStable(
   const betaManifests = uploadedFiles.filter((filePath) =>
     /^latest-[a-z0-9]+-beta-[a-z0-9_-]+\.json$/i.test(path.basename(filePath)),
   );
-  if (betaManifests.length === 0) return;
+  if (betaManifests.length === 0) {
+    throw new Error(`No beta manifests to sync for ${TAG}.`);
+  }
 
   let latestStable;
   try {
@@ -1299,12 +1531,16 @@ async function syncBetaManifestsToLatestStable(
     );
   }
 
-  if (!latestStable?.id || !latestStable?.upload_url) return;
-  if (latestStable.id === currentReleaseId) {
-    console.warn(
-      "  ! syncBetaManifests: latest stable is the current release; sync skipped. Publish a stable release before running beta builds.",
+  if (
+    !latestStable?.id ||
+    !latestStable.upload_url ||
+    latestStable.draft ||
+    latestStable.prerelease ||
+    latestStable.id === currentReleaseId
+  ) {
+    throw new Error(
+      `Cannot sync ${TAG}: /releases/latest must be a separate published stable release.`,
     );
-    return;
   }
 
   await withBetaManifestSyncLock(latestStable, async ({ assertStillHeld }) => {
@@ -1322,7 +1558,7 @@ async function syncBetaManifestsToLatestStable(
   }
 }
 
-function requiredPublishedBetaManifestNames() {
+function requiredPublishedBetaManifestNames(availableNames) {
   const targets = new Set([
     "windows-beta-x86_64",
     "windows-beta-x86_64-nsis",
@@ -1332,9 +1568,23 @@ function requiredPublishedBetaManifestNames() {
     "darwin-beta-x86_64-app",
     "darwin-beta-aarch64",
     "darwin-beta-aarch64-app",
+    "darwin-beta-x86_64-app-zst",
+    "darwin-beta-aarch64-app-zst",
     "linux-beta-x86_64",
     "linux-beta-x86_64-appimage",
   ]);
+  // Explicit recovery can omit a whole platform, never individual endpoints.
+  // Apply operator-required targets below even if the platform is absent.
+  if (availableNames !== undefined) {
+    for (const target of targets) {
+      const [platform] = target.split("-");
+      const prefix = `latest-${platform}-beta-`;
+      if (!availableNames.some((name) => name.startsWith(prefix))) {
+        targets.delete(target);
+      }
+    }
+    if (!targets.size) throw new Error(`No beta manifests found for ${TAG}.`);
+  }
   if (REQUIRE_LINUX_AARCH64) {
     for (const suffix of ["", "-appimage"]) {
       targets.add(`linux-beta-aarch64${suffix}`);
@@ -1351,8 +1601,13 @@ function requiredPublishedBetaManifestNames() {
   return Array.from(targets, (target) => `latest-${target}.json`).sort();
 }
 
-function expectedPublishedBetaManifestNames(actualNames = []) {
-  const expected = new Set(requiredPublishedBetaManifestNames());
+function expectedPublishedBetaManifestNames(
+  actualNames = [],
+  { availableOnly = false } = {},
+) {
+  const expected = new Set(
+    requiredPublishedBetaManifestNames(availableOnly ? actualNames : undefined),
+  );
   const optionalGroups = [
     ["", "-appimage"].map(
       (suffix) => `latest-linux-beta-aarch64${suffix}.json`,
@@ -1439,18 +1694,31 @@ function validatePublishedBetaManifest({ name, contents, releaseAssetNames }) {
   return referencedArtifacts;
 }
 
-async function loadAndVerifyPublishedBetaManifests(currentRelease) {
+async function loadAndVerifyPublishedBetaManifests(currentRelease, options) {
   const assets = await listReleaseAssets(currentRelease.id);
   const byName = new Map(assets.map((asset) => [asset.name, asset]));
   const actualNames = assets
     .map((asset) => asset.name)
     .filter((name) => /^latest-[a-z0-9]+-beta-[a-z0-9_-]+\.json$/i.test(name))
     .sort();
-  const expectedNames = expectedPublishedBetaManifestNames(actualNames);
+  const expectedNames = expectedPublishedBetaManifestNames(
+    actualNames,
+    options,
+  );
   if (JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
     throw new Error(
       `Published beta manifest set is incomplete or unexpected. Expected: ${expectedNames.join(", ")}. Found: ${actualNames.join(", ")}.`,
     );
+  }
+  if (options.availableOnly) {
+    const skipped = requiredPublishedBetaManifestNames().filter(
+      (name) => !actualNames.includes(name),
+    );
+    if (skipped.length) {
+      console.warn(
+        `Leaving absent beta targets unchanged: ${skipped.join(", ")}`,
+      );
+    }
   }
 
   const temporaryDirectory = fs.mkdtempSync(
@@ -1519,6 +1787,7 @@ async function loadAndVerifyPublishedBetaManifests(currentRelease) {
       signatureByBaseName: localSignatures,
       resolveUpdaterTargets,
     });
+    fs.mkdirSync(releaseDir, { recursive: true });
     return manifests.map((manifestPath) => {
       const destination = path.join(releaseDir, path.basename(manifestPath));
       fs.copyFileSync(manifestPath, destination);
@@ -1532,16 +1801,24 @@ async function loadAndVerifyPublishedBetaManifests(currentRelease) {
 function buildUploadList({
   artifacts,
   checksumFiles,
+  buildCommitFiles = [],
   signatureFiles,
   stagingDirectory = releaseDir,
 }) {
   const resolvedStagingDirectory = path.resolve(stagingDirectory);
   const unsigned = new Set(
-    [...artifacts, ...checksumFiles].map((filePath) => path.resolve(filePath)),
+    [...artifacts, ...checksumFiles, ...buildCommitFiles].map((filePath) =>
+      path.resolve(filePath),
+    ),
   );
   const groups = [
     [artifacts, (name) => isArtifact(name), "artifact or manifest"],
     [checksumFiles, (name) => isChecksumTextName(name), "checksum manifest"],
+    [
+      buildCommitFiles,
+      (name) => BUILD_COMMIT_ASSET.test(name),
+      "build commit record",
+    ],
     [
       signatureFiles,
       (name, filePath) =>
@@ -1593,9 +1870,13 @@ async function main() {
     process.exit(1);
   }
   try {
-    execSync("gpg --version", { stdio: "pipe" });
-  } catch {
-    console.error("gpg not found. Install GnuPG and try again.");
+    gpgToolsFor({
+      spawn: spawnSync,
+      gpg: undefined,
+      platform: process.platform,
+    });
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);
   }
 
@@ -1605,12 +1886,24 @@ async function main() {
 
   console.log("[3/5] Generating checksums...");
   const checksumFiles = generateChecksums(artifacts);
+  // The real checked-out commit, recorded even when FORCE_UPLOAD bypasses the
+  // draft target check in getOrCreateRelease.
+  const buildCommitFiles = writeBuildCommitRecords({
+    checksumFiles,
+    commit: currentReleaseCommit(),
+    version: VERSION,
+    tag: TAG,
+  });
 
   console.log("[4/5] Signing...");
   const ascFiles = signArtifacts(artifacts);
   for (const checksumFile of checksumFiles) {
     ascFiles.push(signFile(checksumFile));
     console.log(`  + ${path.basename(checksumFile)}.asc`);
+  }
+  for (const recordFile of buildCommitFiles) {
+    ascFiles.push(signFile(recordFile));
+    console.log(`  + ${path.basename(recordFile)}.asc`);
   }
 
   console.log("[5/5] Uploading to GitHub...");
@@ -1625,18 +1918,13 @@ async function main() {
   const everything = buildUploadList({
     artifacts,
     checksumFiles,
+    buildCommitFiles,
     signatureFiles: ascFiles,
   });
-  for (const f of everything) {
-    await uploadAssetWithReplace(release, f);
-    console.log(`  ^ ${path.basename(f)}`);
-  }
-  // Beta clients poll /releases/latest for latest-*-beta-*.json. Sync those
-  // manifests onto the latest *stable* release during every beta sign upload,
-  // including while this tag is still a draft. That is intentional: each
-  // release:*:continue VM should publish its platform feed as soon as it
-  // signs, preserving the established automatic beta-feed behavior.
-  // Keep release:sync-beta-manifests for recovery/re-sync only.
+  await uploadAllAssets(release, everything);
+  // By design, each beta VM syncs its own signed targets even on a draft.
+  // Publishing in GitHub's UI runs no local hook. Until then the tagged
+  // download URLs can return 404.
   if (IS_PRERELEASE) {
     await syncBetaManifestsToLatestStable(everything, release.id);
   }
@@ -1672,11 +1960,14 @@ async function syncBetaManifestsAfterPublish() {
       `Release ${TAG} is still a draft. Publish it on GitHub before syncing beta manifests to /latest.`,
     );
   }
+  assertExpectedRelease(currentRelease, TAG, VERSION, "Beta manifest sync");
   if (!currentRelease.published_at) {
     throw new Error(`Release ${TAG} has no published timestamp.`);
   }
-  const betaManifests =
-    await loadAndVerifyPublishedBetaManifests(currentRelease);
+  const betaManifests = await loadAndVerifyPublishedBetaManifests(
+    currentRelease,
+    { availableOnly: process.argv.includes("--available") },
+  );
 
   console.log(
     `Syncing ${betaManifests.length} beta updater manifest(s) from ${TAG} onto /releases/latest…`,
@@ -1704,9 +1995,17 @@ export {
   cleanArtifactName,
   generateUpdaterManifests,
   isArtifact,
+  isPerArchTauriAppArchive,
   assertReleaseTargetsCommit,
+  buildCommitAssetName,
+  buildCommitRecord,
   buildUploadList,
   checksumTargetKeysForArtifactName,
+  checksumGroupsForArtifacts,
+  pickNewestByBasename,
+  isSignable,
+  signFile,
+  uploadAllAssets,
   isChecksumTextName,
   isDirectExecution,
   isExplicitTruthy,
@@ -1714,10 +2013,12 @@ export {
   isTransactionalStagingAssetName,
   listAllGithubPages,
   expectedPublishedBetaManifestNames,
+  findAssetConflicts,
   requiredPublishedBetaManifestNames,
   requiredLinuxTargetKeys,
   resolveUpdaterTargets,
   validatePublishedBetaManifest,
   syncBetaManifestsToLatestStable,
   updaterChannelVariants,
+  writeBuildCommitRecords,
 };

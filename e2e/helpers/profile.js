@@ -75,6 +75,15 @@ export function hostBinaryName(platform = process.platform) {
   return platform === "win32" ? "rosi.exe" : "rosi";
 }
 
+/** Use the same window mode for standalone profiles and orchestrated runs. */
+export function e2eBackgroundValue({ env, platform }) {
+  if (env.ROSI_E2E_BACKGROUND !== undefined) return env.ROSI_E2E_BACKGROUND;
+  if (platform !== "darwin" && platform !== "win32") return null;
+  if (env.ROSI_E2E_FOREGROUND === "1") return null;
+  const ci = (env.CI ?? "").trim().toLowerCase();
+  return ci === "" || ci === "false" || ci === "0" ? "1" : null;
+}
+
 export function e2eBinaryPath(repoRoot = REPO_ROOT) {
   return path.join(repoRoot, "src-tauri", "target", "debug", hostBinaryName());
 }
@@ -102,6 +111,17 @@ export function e2eSettings({ downloadFolder, ffmpegPath = "" }) {
     downloadFolder,
     ffmpegPath,
   };
+}
+
+/**
+ * Windows resolves Roaming and Local AppData under the overridden USERPROFILE
+ * and fails with "unknown path" when those folders are missing, so a temp home
+ * needs them before the app starts.
+ */
+export function ensureWindowsProfileFolders(home) {
+  for (const name of ["Roaming", "Local"]) {
+    fs.mkdirSync(path.join(home, "AppData", name), { recursive: true });
+  }
 }
 
 export function createE2eProfile({
@@ -136,9 +156,15 @@ export function createE2eProfile({
     XDG_STATE_HOME: path.join(profileDir, "state"),
     XDG_CACHE_HOME: path.join(profileDir, "cache"),
   };
+  const background = e2eBackgroundValue({
+    env: process.env,
+    platform: process.platform,
+  });
+  if (background !== null) env.ROSI_E2E_BACKGROUND = background;
   if (process.platform === "win32") {
     const webview2 = path.join(profileDir, "webview2");
     fs.mkdirSync(webview2, { recursive: true });
+    ensureWindowsProfileFolders(home);
     env.WEBVIEW2_USER_DATA_FOLDER = webview2;
     env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = mergeWebView2BrowserArgs(
       process.env.WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS,

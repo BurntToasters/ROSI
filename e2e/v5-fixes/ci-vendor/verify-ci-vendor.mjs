@@ -42,6 +42,120 @@ const ci = yaml.load(read(".github/workflows/ci.yml"));
 const jobs = ci.jobs;
 const onTriggers = ci.on ?? ci[true];
 const SHA_RE = /^[0-9a-f]{40}$/;
+const PATCHES_REL = "src-tauri/vendor/tauri-plugin-updater/PATCHES.md";
+const VERSION_RE = /^\d+\.\d+\.\d+$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
+
+// Rows of the "## Upstream base" table in PATCHES.md.
+function upstreamRows(patches) {
+  const lines = patches.split("\n");
+  const start = lines.indexOf("## Upstream base");
+  assert(start !== -1, 'PATCHES.md has no "## Upstream base" section');
+  const rows = [];
+  for (const line of lines.slice(start + 1)) {
+    if (line.startsWith("## ")) break;
+    rows.push(line);
+  }
+  return rows;
+}
+
+// Backticked value of the table row whose first cell is `label`.
+function upstreamCell(rows, label) {
+  const line = rows.find((row) => row.startsWith(`| ${label} |`));
+  if (line === undefined) {
+    throw new Error(`PATCHES.md "Upstream base" table has no "${label}" row`);
+  }
+  const match = line.match(/^\|[^|]*\|\s*`([^`]*)`\s*\|\s*$/);
+  if (!match) throw new Error(`PATCHES.md "${label}" row is malformed: ${line}`);
+  return match[1];
+}
+
+function parseUpstreamBase(patches) {
+  const rows = upstreamRows(patches);
+  const version = upstreamCell(rows, "Base version");
+  assert(
+    VERSION_RE.test(version),
+    `PATCHES.md "Base version" is not x.y.z: ${version}`,
+  );
+  const sha256 = upstreamCell(rows, "crates.io sha256");
+  assert(
+    SHA256_RE.test(sha256),
+    `PATCHES.md "crates.io sha256" is not 64 lowercase hex digits`,
+  );
+  return { version, sha256 };
+}
+
+// Parsed once. A missing or malformed row fails only the checks that need it.
+let upstream = null;
+let upstreamError = null;
+try {
+  upstream = parseUpstreamBase(read(PATCHES_REL));
+} catch (error) {
+  upstreamError = error;
+}
+const upstreamLabel = upstream?.version ?? "(unparsed)";
+function requireUpstream() {
+  if (upstreamError) throw upstreamError;
+  return upstream;
+}
+
+// Fixtures that depend on the vendored release are generated from PATCHES.md
+// "Base version", so the checker rules are tested against the vendored crate
+// after every rebase. The temp directory is removed at the end of the run.
+let derived = null;
+function derivedFixtures() {
+  if (derived) return derived;
+  const { version } = requireUpstream();
+  const [major, minor, patch] = version.split(".").map(Number);
+  const newer = `${major}.${minor}.${patch + 1}`;
+  const nextMinor = `${major}.${minor + 1}.0`;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-ci-vendor-"));
+  const crates = path.join(dir, "crates-newer.json");
+  const listing = {
+    crate: { name: "tauri-plugin-updater", max_stable_version: newer },
+    versions: [
+      { num: "3.0.0-alpha.2", yanked: false },
+      { num: newer, yanked: false },
+      { num: version, yanked: false },
+    ],
+  };
+  fs.writeFileSync(crates, `${JSON.stringify(listing, null, 2)}\n`);
+  const db = (name) => path.join(dir, `advisory-db-${name}`);
+  const writeAdvisory = (name, id, title, versions) => {
+    const crateDir = path.join(db(name), "crates", "tauri-plugin-updater");
+    fs.mkdirSync(crateDir, { recursive: true });
+    const lines = [
+      "```toml",
+      "[advisory]",
+      `id = "${id}"`,
+      'package = "tauri-plugin-updater"',
+      'date = "2026-10-01"',
+      `title = "${title}"`,
+      "",
+      "[versions]",
+      ...versions,
+      "```",
+      "",
+      `# ${title}`,
+      "",
+    ];
+    fs.writeFileSync(path.join(crateDir, `${id}.md`), lines.join("\n"));
+  };
+  writeAdvisory(
+    "unpatched",
+    "RUSTSEC-0000-0002",
+    `Fixture: vendored ${version} is affected`,
+    [`patched = [">= ${nextMinor}"]`, 'unaffected = ["< 2.0.0"]'],
+  );
+  writeAdvisory(
+    "unaffected",
+    "RUSTSEC-0000-0004",
+    `Fixture: vendored ${version} is unaffected`,
+    [`unaffected = ["< ${nextMinor}"]`],
+  );
+  derived = { dir, newer, crates, db };
+  return derived;
+}
 
 function stepRuns(job) {
   return (job.steps ?? []).map((step) => step.run ?? "");
@@ -176,18 +290,23 @@ check("scheduled security jobs and live feed validation still run", () => {
   );
 });
 
-check("ci-gate accepts skipped heavy jobs only on schedule", () => {
-  const gate = jobs["ci-gate"].steps.find(
+// Heavy jobs are skipped only on the scheduled run, which ci-gate never
+// evaluates (scheduled-gate reports that run instead).
+check("ci-gate does not run on schedule and requires heavy jobs to succeed", () => {
+  const gateJob = jobs["ci-gate"];
+  assert(
+    String(gateJob.if ?? "").includes("github.event_name != 'schedule'"),
+    "ci-gate does not exclude schedule",
+  );
+  const gate = gateJob.steps.find(
     (s) => s.name === "Require every release check",
   ).run;
-  assert(
-    /EVENT_NAME" = schedule|"\$EVENT_NAME" = schedule|= schedule/.test(gate),
-    "no schedule branch",
-  );
-  assert(
-    gate.includes('test "$QUALITY_GATE" = skipped'),
-    "schedule branch does not require skipped quality-gate",
-  );
+  for (const job of ["QUALITY_GATE", "RUST_CHECK", "SMOKE_BUILD"]) {
+    assert(
+      gate.includes(`test "$${job}" = success`),
+      `ci-gate does not require ${job} to succeed`,
+    );
+  }
 });
 
 check("yt-dlp binaries are fetched before every job that needs them", () => {
@@ -233,14 +352,15 @@ check("dependabot ignores tauri-plugin-updater for cargo", () => {
 });
 
 check("PATCHES.md records upstream version and checksum", () => {
-  const patches = read("src-tauri/vendor/tauri-plugin-updater/PATCHES.md");
-  assert(patches.includes("2.10.1"), "version missing");
+  const { version, sha256 } = requireUpstream();
+  const patches = read(PATCHES_REL);
+  const source = upstreamCell(upstreamRows(patches), "Source");
   assert(
-    patches.includes(
-      "806d9dac662c2e4594ff03c647a552f2c9bd544e7d0f683ec58f872f952ce4af",
-    ),
-    "checksum missing",
+    source.includes(version),
+    `Source row does not name version ${version}: ${source}`,
   );
+  assert(patches.includes(version), "version missing");
+  assert(patches.includes(sha256), "checksum missing");
 });
 
 check("PATCHES.md describes the advisory-db check, not cargo-audit", () => {
@@ -257,27 +377,32 @@ check("PATCHES.md describes the advisory-db check, not cargo-audit", () => {
 });
 
 check(
-  "ROSI.patch applies to pristine upstream 2.10.1 and reproduces the vendored tree",
+  `ROSI.patch applies to pristine upstream ${upstreamLabel} and reproduces the vendored tree`,
   () => {
+    const { version, sha256 } = requireUpstream();
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-updater-verify-"));
     const crate = path.join(tmp, "up.crate");
     execFileSync("curl", [
       "-sSfL",
       "-o",
       crate,
-      "https://crates.io/api/v1/crates/tauri-plugin-updater/2.10.1/download",
+      `https://crates.io/api/v1/crates/tauri-plugin-updater/${version}/download`,
     ]);
     const digest = createHash("sha256")
       .update(fs.readFileSync(crate))
       .digest("hex");
     assert(
-      digest ===
-        "806d9dac662c2e4594ff03c647a552f2c9bd544e7d0f683ec58f872f952ce4af",
-      `checksum ${digest}`,
+      digest === sha256,
+      `checksum ${digest} does not match PATCHES.md ${sha256}`,
     );
     const up = path.join(tmp, "up");
     fs.mkdirSync(up);
-    execFileSync("tar", ["-xzf", crate, "-C", up, "--strip-components=1"]);
+    // Relative names with cwd: GNU tar reads a drive letter ("C:") as a host.
+    execFileSync(
+      "tar",
+      ["-xzf", "up.crate", "-C", "up", "--strip-components=1"],
+      { cwd: tmp },
+    );
     const dry = spawnSync(
       "patch",
       ["-p1", "--dry-run", "-d", up, "-i", path.join(vendorDir, "ROSI.patch")],
@@ -341,13 +466,20 @@ check(
   () => {
     const out = runChecker([
       "--crates-json",
-      fixture("crates-newer.json"),
+      derivedFixtures().crates,
       "--advisory-db",
       advisoryDb("none"),
     ]);
     assert(out.status === 0, `exit ${out.status}`);
+    const { newer } = derivedFixtures();
     assert(
-      /::warning::.*is behind 2\.13\.2/.test(out.stdout + out.stderr),
+      out.stdout
+        .split("\n")
+        .some(
+          (line) =>
+            line.startsWith("::warning::") &&
+            line.includes(`is behind ${newer}.`),
+        ),
       "no behind ::warning annotation",
     );
   },
@@ -358,9 +490,9 @@ check(
   () => {
     const out = runChecker([
       "--crates-json",
-      fixture("crates-newer.json"),
+      derivedFixtures().crates,
       "--advisory-db",
-      advisoryDb("unpatched"),
+      derivedFixtures().db("unpatched"),
     ]);
     assert(
       out.status === 1,
@@ -378,7 +510,7 @@ check(
   () => {
     const out = runChecker([
       "--crates-json",
-      fixture("crates-newer.json"),
+      derivedFixtures().crates,
       "--advisory-db",
       advisoryDb("patched"),
     ]);
@@ -391,9 +523,9 @@ check(
   () => {
     const out = runChecker([
       "--crates-json",
-      fixture("crates-newer.json"),
+      derivedFixtures().crates,
       "--advisory-db",
-      advisoryDb("unaffected"),
+      derivedFixtures().db("unaffected"),
     ]);
     assert(out.status === 0, `exit ${out.status}: ${out.stdout}${out.stderr}`);
   },
@@ -402,7 +534,7 @@ check(
 check("check-vendored-updater: withdrawn advisory is ignored", () => {
   const out = runChecker([
     "--crates-json",
-    fixture("crates-newer.json"),
+    derivedFixtures().crates,
     "--advisory-db",
     advisoryDb("withdrawn"),
   ]);
@@ -414,7 +546,7 @@ check(
   () => {
     const out = runChecker([
       "--crates-json",
-      fixture("crates-newer.json"),
+      derivedFixtures().crates,
       "--advisory-db",
       advisoryDb("multiline"),
     ]);
@@ -425,7 +557,7 @@ check(
 check("check-vendored-updater: advisory without front matter exits 2", () => {
   const out = runChecker([
     "--crates-json",
-    fixture("crates-newer.json"),
+    derivedFixtures().crates,
     "--advisory-db",
     advisoryDb("malformed"),
   ]);
@@ -521,6 +653,7 @@ function runChecker(args) {
   );
 }
 
+if (derived) fs.rmSync(derived.dir, { recursive: true, force: true });
 const failed = results.filter((r) => !r.ok);
 const artifact = {
   generatedAt: new Date().toISOString(),

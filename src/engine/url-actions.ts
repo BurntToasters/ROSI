@@ -1,5 +1,5 @@
 // URL field state, primary action buttons, and activity replay.
-import { applyActiveDownloadProgressPhases, extractHttpUrls, isValidUrl, logError } from './core';
+import { applyActiveDownloadProgressPhases, batchHintUrls, isValidUrl, logError } from './core';
 import { clearAdvancedFormatSelections, invalidateFormatRequest } from './formats';
 import {
   beginManualDownloadOperation,
@@ -7,50 +7,120 @@ import {
   manualDownload,
   prepareManualDownloadStart,
   receiveManualDownloadStart,
+  showManualDownloadRunning,
 } from './manual-download';
+import { refreshEffectiveOptionsSummary } from './messages';
 import { resetPlaylistScope } from './playlist';
 import { hideVideoPreview } from './preview';
 import { cancelScheduledPreview, previewController, schedulePreview } from './preview-controller';
 import { downloadState, hideProgressBar } from './progress';
+import { queueController } from './queue-controller';
 import { refs } from './refs';
-import { settingsStore } from './settings-store';
+import { capturePrivacyActionToken, persistSettings, settingsStore } from './settings-store';
 import { setButtonLoading, showToast } from './ui-helpers';
+import { api } from '../api';
+
+// ── Queue ownership of the download slot ────────────────────────────────────
+const QUEUE_RUNNING_REASON =
+  'A queue download is running. Download this link after the queue finishes.';
+let queueReasonTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Refuses a manual download while a queue item downloads. Returns true when
+ * refused. The reason goes to #downloadReadiness only, so callers must return
+ * before they touch the console or progress bar.
+ */
+export function refuseDuringQueueRun(): boolean {
+  if (!queueController.currentQueue.some((item) => item.status === 'downloading')) return false;
+  const hint = document.getElementById('downloadReadiness');
+  if (hint instanceof HTMLElement) {
+    hint.textContent = QUEUE_RUNNING_REASON;
+    hint.dataset.tone = 'blocked';
+    if (queueReasonTimer !== null) clearTimeout(queueReasonTimer);
+    queueReasonTimer = setTimeout(() => {
+      queueReasonTimer = null;
+      // Rebuild the readiness hint only if the reason is still the one showing.
+      if (hint.textContent === QUEUE_RUNNING_REASON) refreshEffectiveOptionsSummary(true);
+    }, 8000);
+  }
+  return true;
+}
+
+/** True when Enter or a click may start the idle Download action. */
+export function isDownloadButtonIdle(): boolean {
+  const button = refs.downloadBtn;
+  return (
+    !!button && !button.classList.contains('loading') && manualDownload.downloadResult === null
+  );
+}
 
 // ── Activity replay ─────────────────────────────────────────────────────────
-export async function replayActivityDownload(entry: RosiDownloadActivity) {
-  if (downloadState.isDownloading) {
+// True while a replay waits on the folder dialog or the settings flush.
+let replayPending = false;
+
+function replayBlocked(): boolean {
+  if (downloadState.isDownloading || manualDownload.manualDownloadStartPending) {
     showToast('Wait for the current download to finish first.', { type: 'warning' });
-    return;
+    return true;
   }
+  return refuseDuringQueueRun();
+}
+
+export async function replayActivityDownload(entry: RosiDownloadActivity) {
+  if (replayPending || replayBlocked()) return;
+  const privacyToken = capturePrivacyActionToken();
   const request = { ...(entry.request || {}) } as Record<string, unknown>;
   if (typeof request.url !== 'string' || !request.url.trim()) request.url = entry.url;
-  const outputPath =
-    typeof request.outputPath === 'string' && request.outputPath.trim()
-      ? request.outputPath
-      : settingsStore.settings.downloadFolder?.trim() ||
-        (await window.api.selectDownloadLocation());
-  if (!outputPath) return;
-  request.outputPath = outputPath;
+  replayPending = true;
+  try {
+    // Same rule as the Download button: ask when the setting says so, else use
+    // the saved folder, else let the backend pick its default.
+    let outputPath: string | null = null;
+    if (settingsStore.settings.askDownloadLocation) {
+      try {
+        outputPath = (await api.selectDownloadLocation()) || null;
+      } catch (error) {
+        logError('Error opening save dialog', error);
+        showToast('Could not open the save location dialog. Please try again.', {
+          type: 'error',
+        });
+        return;
+      }
+      if (!outputPath) return;
+    } else {
+      const stored = typeof request.outputPath === 'string' ? request.outputPath.trim() : '';
+      outputPath = stored || settingsStore.settings.downloadFolder?.trim() || null;
+    }
+    if (outputPath) request.outputPath = outputPath;
+    else delete request.outputPath;
+
+    // The backend reads settings from disk when a download starts.
+    if (!(await persistSettings({ immediate: true, privacyToken }))) {
+      showToast('Could not save download settings. Please try again.', { type: 'error' });
+      return;
+    }
+    // A download may have started while the dialog or the save was open.
+    if (replayBlocked()) return;
+  } finally {
+    replayPending = false;
+  }
 
   const operation = beginManualDownloadOperation();
   downloadState.isDownloading = true;
   if (refs.outputEl) refs.outputEl.textContent = '';
-  downloadState.downloadAbort = () => {
-    if (operation !== manualDownload.manualDownloadOperation) return;
-    downloadState.isDownloading = false;
-    setButtonLoading(refs.downloadBtn, false);
-    syncPrimaryActionState();
-  };
-  setButtonLoading(refs.downloadBtn, true, () => {
-    window.api.cancelDownload();
-    downloadState.downloadAbort?.();
-    hideProgressBar();
-  });
+  showManualDownloadRunning(operation);
+  // The Cancel control must be clickable; a stale idle-state disabled class would hide it.
+  refs.downloadBtn?.classList.remove('is-disabled');
   applyActiveDownloadProgressPhases(settingsStore.settings, 'Starting download...');
   try {
     prepareManualDownloadStart(operation);
-    const result = await window.api.downloadVideo(request);
-    if (operation !== manualDownload.manualDownloadOperation) return;
+    const result = await api.downloadVideo(request);
+    if (operation !== manualDownload.manualDownloadOperation) {
+      // A stale reply still settles its own start (see receiveManualDownloadStart).
+      if (result?.ok === true) receiveManualDownloadStart(result.data, operation);
+      else failManualDownloadStart(operation);
+      return;
+    }
     if (!result || result.ok !== true) {
       failManualDownloadStart(operation);
       downloadState.isDownloading = false;
@@ -97,8 +167,8 @@ export function syncPrimaryActionState() {
     clearAdvancedFormatSelections();
   }
   const hasValue = trimmed.length > 0;
-  const extracted = extractHttpUrls(raw);
-  urlActionState.pendingBatchUrls = extracted.urls.length > 1 ? extracted.urls : [];
+  const hintUrls = batchHintUrls(raw);
+  urlActionState.pendingBatchUrls = hintUrls.length > 1 ? hintUrls : [];
   const isBatch = urlActionState.pendingBatchUrls.length > 1;
   const validUrl = hasValue && (isBatch || isValidUrl(trimmed));
   const showInvalid = urlActionState.hasUrlValidationIntent && hasValue && !validUrl;
@@ -126,8 +196,10 @@ export function syncPrimaryActionState() {
     }
   }
 
+  // The result state (Open File Location / Download complete) owns the button
+  // until clearDownloadResult runs, so a sync must not relabel it.
   const isLoading = refs.downloadBtn.classList.contains('loading');
-  if (!isLoading) {
+  if (!isLoading && manualDownload.downloadResult === null) {
     refs.downloadBtn.disabled = !validUrl;
     refs.downloadBtn.classList.toggle('is-disabled', !validUrl);
     setDownloadButtonLabel(
@@ -165,10 +237,12 @@ export function updateUrlButtons() {
 // Owned by the renderer controller; set during startup and updated while it runs.
 export const urlActionState: {
   hasUrlValidationIntent: boolean;
+  inputGeneration: number;
   lastFormatUrl: string | null;
   pendingBatchUrls: string[];
 } = {
   hasUrlValidationIntent: false,
+  inputGeneration: 0,
   lastFormatUrl: null,
   pendingBatchUrls: [],
 };

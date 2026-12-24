@@ -22,12 +22,26 @@ aggregates every CI proof job, requires the branch to be up to date, allows the
 intentional administrator bypass, and disables force pushes and branch
 deletion. CI remains limited to tests, audits, validation, and unsigned compile
 smoke; all release building, signing, and publishing stays on the manually
-operated release VMs. Branch protection is optional: `release:preflight` does
-not check it and does not wait for hosted CI. For both stable and beta it
-requires a clean local checkout of the release branch that exactly matches its
-`origin` branch.
+operated release VMs. Branch protection is not a release gate. `release:[os]`
+reads the protection of the release branch and prints a warning when it is
+missing or weaker, then continues.
 
-Confirm the repository Settings page shows the rule before continuing.
+`release:preflight` keeps its source checks strict for both stable and beta: a
+clean local checkout of the release branch that exactly matches its `origin`
+branch, a pushed upstream, an authenticated `gh`, and (on macOS) a runnable
+`zstd`. It also reads the hosted `ci-gate` check runs for the exact HEAD commit.
+If that `ci-gate` is missing, pending, failed, or unreadable, preflight prints an
+"UNVERIFIED CI" warning and continues. `ROSI_RELEASE_ALLOW_UNVERIFIED_CI` is still
+read, but it has no effect and preflight notes that it is not needed. Stable
+releases still refuse the other overrides listed in `scripts/release-policy.cjs`.
+Because a red or missing `ci-gate` no longer stops a release, the release record
+must show the `ci-gate` run that was checked (see step 4).
+
+If the protection check fails with HTTP 404, the response alone cannot tell two
+causes apart: either `main` is not protected, or the GitHub CLI token lacks
+repository administration access and cannot read the protection. Run the
+command above with an account that has administration access. Confirm the
+repository Settings page shows the rule before continuing.
 
 ## 2. Freeze and prove the stable candidate
 
@@ -50,6 +64,13 @@ beta tag's age. Every condition below must hold before the candidate is frozen:
   The maintainer sets the minimum download count before the soak starts. Write
   it, with the observed counts and the date, in the stable promotion record.
   Until that minimum is recorded and met, the gate is not met.
+
+The maintainer can waive this gate for one release. Record the waiver in that
+release's implementation ledger, with the date, the reason, the runtime changes
+since the last published beta, and what is still unproven. A waiver covers the
+soak and the "no change since the beta" comparison only. The full gate on the
+exact candidate, green pull-request CI, and the packaged-artifact QA in step 6
+still apply.
 
 ### Microsoft Store gate
 
@@ -74,18 +95,27 @@ for this product and is replaced.
 
 ### Candidate freeze and proof
 
-The only stable candidate source branch is `next-X.Y.Z`, promoted directly to
-`main`; promotion CI enforces this source/target pairing. The published `beta`
-branch is not an intermediate merge target and does not need to contain
-post-beta test-only fixes.
+The only stable candidate source branch is `next-X.Y.Z`, where `X.Y.Z` is
+derived from the version in the promotion head's `package.json` (`X.Y.Z` or
+`X.Y.Z-beta.N`), promoted directly to `main`. Promotion CI requires that exact
+branch name and requires the head to come from the canonical repository;
+lookalike `next-*` names and fork heads are rejected even when they target
+`main`. The published `beta` branch is not an intermediate merge target and does
+not need to contain post-beta test-only fixes.
+
+CI never creates, moves, or deletes release tags. The tag remains a manual,
+immutable release step: a draft that already has a tag must resolve it to the
+exact release commit, and publication verifies the tag it creates before any
+artifact or feed is trusted.
 
 The production source must remain the accepted beta source users tested.
 Review every post-beta difference and prove that any accepted difference is
 limited to tests or documentation and cannot enter release binaries. No
 production, packaging, updater, installer, build, or release-toolchain path may
 change without another beta. Any such change requires a fresh beta, repeated
-beta smoke testing, and a full new burn-in period before stable promotion. Then
-run the complete gate, including E2E:
+beta smoke testing, and a full new burn-in period before stable promotion,
+unless the maintainer has recorded a waiver of the soak gate. Then run the
+complete gate, including E2E:
 
 ```sh
 git fetch --tags origin
@@ -105,18 +135,42 @@ mutable `origin/beta` branch tip.
 
 Do not run `release:preflight` on `next-X.Y.Z`; it deliberately accepts only an
 actual release branch (`beta` for beta versions and `main` for stable versions).
-Open the promotion pull request from `next-X.Y.Z` directly to `main`. All GitHub
-Actions jobs for that exact pull-request head must be green on every supported
-runner before merge. Do not treat a platform-local release build as a
-replacement for cross-platform CI. If the production-tree comparison above
-finds a runtime change, stop: that runtime must be beta-tested before stable
-promotion. Download the `e2e-*` evidence artifacts from that CI run and confirm each
-report lists every scenario as passed.
+Open the promotion pull request from `next-X.Y.Z` directly to `main`. The
+pull-request CI jobs for that exact head must be green before merge.
+
+Hosted CI does not run the full native E2E gate. The full gate needs the real
+FFmpeg distribution from `FFMPEG_DL_SERVER`, which is configured only on the
+maintainer's machines, and a multi-OS run costs too many hosted minutes. Do not
+dispatch the `native-e2e` matrix as release proof. Instead, run the full gate
+locally on the same head on each available platform (Windows x64 and macOS):
+
+```sh
+npm run test:e2e
+```
+
+Each run writes `e2e/artifacts/e2e-report-<platform>-<arch>.json`. Confirm that
+each report sets `passed: true` and `fullSuite: true`, and lists no missing
+scenarios or scenario problems. Record any platform without a local run, such as
+Linux x64 or Windows arm64, as not run; hosted smoke builds do not prove a
+native app run. If the production-tree comparison above finds a runtime change,
+stop: that runtime must be beta-tested before stable promotion, unless the soak
+gate is waived.
+
+On a Mac, the local E2E gate runs ROSI in background mode by default
+(`ROSI_E2E_BACKGROUND=1`, see `e2e/README.md`). CI runs in the foreground. The
+gate report does not record the window mode, so the release record for any
+macOS evidence must state the mode that produced it: background (the default)
+or foreground (`ROSI_E2E_FOREGROUND=1`).
 
 If the accepted beta still needs to be published, use the normal beta release
 flow first and complete beta smoke testing before the stable version change.
 
 ## 3. Promote the tested source to main
+
+There are two routes. If the `next-X.Y.Z` head already has the stable version
+`X.Y.Z` and its final changelog, one pull request is enough: merge it, require
+the post-merge `main` CI run to pass, and go to step 4. If the head still has a
+beta version, use both pull requests described below.
 
 Merge the exact accepted `next-X.Y.Z` pull-request head into protected `main`
 through the normal GitHub merge flow. Do not merge it through `beta` first and
@@ -159,6 +213,13 @@ npm run licenses:cargo:strict
 npm run release:preflight
 ```
 
+`release:preflight` reads the hosted `ci-gate` for this exact commit and warns
+"UNVERIFIED CI" when it is not green. It does not stop the release. Do not start
+the stable release until a green `ci-gate` exists for this commit (a push run on
+`main`, or a manual `ci.yml` run), and record that run's URL in the release
+record. `ROSI_RELEASE_ALLOW_UNVERIFIED_CI` has no effect and is not a way to
+skip this check.
+
 The strict Cargo license step may fetch the exact immutable VCS revisions
 recorded by crates.io when a published crate omitted a workspace-root license.
 It accepts only HTTPS repositories and exact recorded commit hashes. If the
@@ -174,6 +235,21 @@ Also confirm:
 - `npm run audit:dev-reviewed` passes (fails only if an advisory is production-reachable).
 - `cargo audit` reports no unignored vulnerability.
 - The stable version is `X.Y.Z` everywhere and contains no `-beta.N` suffix.
+
+On the macOS release machine, also run the E2E stability run on the exact
+stable commit, after the gate above has passed:
+
+```sh
+npm run test:e2e:stability
+```
+
+It repeats the full E2E gate five times (`scripts/test-e2e.js --repeat 5`), so
+expect several hours. It writes `e2e/artifacts/e2e-stability-darwin-arm64.json`,
+and the release record must cite that file. Known flake: the macOS
+`download-process-repairs` scenario (spec `e2e/download-process.spec.js`, runner
+`e2e/run-download-process.mjs`) can fail on execute or async timeouts. Re-run
+the failing pass once before debugging, and record both the first result and
+the re-run result in the release record.
 
 ## 5. Build and sign on isolated platform VMs
 
@@ -197,9 +273,17 @@ npm run release:linux
 Linux ARM64 wiring is retained for future development but is not part of the
 v5 release matrix. Do not use beta recovery overrides for a stable release.
 
+Each platform run signs and uploads `build-commit-<platform>.json` next to its
+checksum files. The record names the commit that platform built from, even when
+`--skip-check` (FORCE_UPLOAD) lets the upload target a different draft commit.
+`release:verify:draft` (step 7) fails unless every platform record names the
+draft's target commit, so assets built from another commit cannot ship under
+the stable draft.
+
 The platform release commands intentionally skip GUI E2E on the signing VM.
-That is acceptable only because step 4 and protected CI already proved the
-exact stable commit with E2E enabled.
+That is acceptable only because step 4 already ran the complete gate with E2E
+enabled on the exact stable commit. The release command's own gate uses
+`--skip-e2e`, and hosted CI does not run native E2E without a manual dispatch.
 
 ## 6. Packaged-artifact QA
 
@@ -211,8 +295,8 @@ and Linux desktop integration (AppImage/Flatpak launchers).
 ### Updater gate
 
 Test the update path from the accepted beta to the stable candidate on each
-platform. Install the accepted beta artifact, then update in-app to the stable
-candidate's signed artifacts:
+platform. If the soak gate was waived, use the last published beta. Install that
+beta's artifact, then update in-app to the stable candidate's signed artifacts:
 
 - **macOS, user-owned app location:** the update replaces the app, and the app
   relaunches as `X.Y.Z`.
@@ -240,8 +324,9 @@ npm run release:verify:draft
 
 This must pass against the complete stable draft. Resolve duplicate drafts,
 missing signatures, incorrect manifest URLs, a missing or misdirected ROSI 4
-update feed (see build-setup.md), or a wrong target commit instead of
-overriding the verifier.
+update feed (see build-setup.md), a missing `build-commit-*.json` record, a
+record naming a commit other than the draft target, or a wrong target commit
+instead of overriding the verifier.
 
 ## 8. Publish, then verify the live feed
 
@@ -265,3 +350,61 @@ may remain unprotected.
 
 If any publish-time verification fails, stop distribution work and repair the
 release metadata or assets. Do not create a second same-version stable release.
+
+## 10. Recovering an interrupted macOS update
+
+The macOS in-app updater replaces only the `Contents` directory of the installed
+app, so the outer `ROSI.app` directory and its Dock identity stay in place. Where
+the disk supports it, `swap_macos_app_contents` in
+`src-tauri/vendor/tauri-plugin-updater/src/updater.rs` exchanges the old and new
+`Contents` in one step, so an interruption cannot leave the app without
+`Contents`.
+
+The recovery below is for the two cases that still use two renames: a disk that
+does not support the exchange, and an update that needs an administrator
+password. Those renames are:
+
+1. `ROSI.app/Contents` moves into a hidden sibling backup directory named
+   `.ROSI-app.rosi-update-backup-<hash>`, where `<hash>` is 16 lowercase hex
+   digits. The app name's `.` becomes `-` in that name, so the old `Contents` is
+   at `/Applications/.ROSI-app.rosi-update-backup-<hash>/Contents`.
+2. The staged `Contents` moves into `ROSI.app/Contents`, and the bundle identity
+   is checked.
+
+A crash or power loss between the two renames leaves `ROSI.app` with no
+`Contents`. macOS cannot launch that bundle, and the updater's recovery
+(`recover_macos_live_bundle`) runs inside an update install, so ROSI cannot
+start to trigger it. Restore the app by hand. The paths below assume
+`/Applications`; substitute the folder that contains `ROSI.app`.
+
+1. Quit ROSI if it is running.
+2. Check the state. `ls -la /Applications/ROSI.app` must show no `Contents`
+   directory. If `ROSI.app/Contents` exists, stop: this is not the state
+   described here. Do not move anything, and keep the backup.
+3. Find the backup and confirm it holds `Contents`:
+   `ls -la /Applications | grep rosi-update-backup` and then
+   `ls /Applications/.ROSI-app.rosi-update-backup-*/Contents`. A backup with no
+   `Contents` is empty, which means the first rename never happened and
+   `ROSI.app` still has its `Contents`, so this case does not apply.
+4. Move the backup's `Contents` back into the app, using the exact backup name
+   from step 3:
+
+   ```sh
+   mv "/Applications/.ROSI-app.rosi-update-backup-<hash>/Contents" "/Applications/ROSI.app/Contents"
+   ```
+
+   If `/Applications` is owned by an administrator and `mv` is denied, run the
+   same command with `sudo`.
+
+5. Remove the emptied backup directory. `rmdir` refuses to remove a directory
+   that still has files, which is a safe check:
+
+   ```sh
+   rmdir "/Applications/.ROSI-app.rosi-update-backup-<hash>"
+   ```
+
+6. Launch ROSI. The restored `Contents` is the pre-update build. The next update
+   check offers the update again.
+
+Record any case that does not match these steps, with the output of the `ls`
+commands, before retrying the update.

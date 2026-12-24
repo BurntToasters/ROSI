@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { parseFfmpegNoticeSummary } from "./ffmpeg-notice-summary.js";
 
 const defaultRoot = dirname(dirname(fileURLToPath(import.meta.url)));
 
@@ -82,11 +83,17 @@ export function copyBundledNotices(root = defaultRoot) {
       throw new Error(`Missing bundled license notice: ${notice.source}`);
     }
     copyFileSync(notice.source, notice.destination);
-    index.push({
+    const entry = {
       label: notice.label,
       file: notice.destination.slice(publicDir.length + 1),
       bytes: readFileSync(notice.source).length,
-    });
+    };
+    if (notice.label === "FFmpeg notice") {
+      entry.ffmpegSummary = parseFfmpegNoticeSummary(
+        readFileSync(notice.source, "utf8"),
+      );
+    }
+    index.push(entry);
   }
   writeFileSync(
     join(publicDir, "bundled-licenses.json"),

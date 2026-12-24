@@ -4,7 +4,7 @@
 
 use crate::app_state::{MAIN_WINDOW, SPLASH_WINDOW};
 use crate::constants::{SETTINGS_FLUSH_TIMEOUT, SPLASH_FADE_DELAY};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -19,6 +19,18 @@ static CLOSE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CLOSE_TIMEOUT_DIALOG_VISIBLE: AtomicBool = AtomicBool::new(false);
 static CLOSE_STATE_LOCK: Mutex<()> = Mutex::new(());
 pub static APP_QUITTING: AtomicBool = AtomicBool::new(false);
+// Set only by an explicit quit request. APP_QUITTING is cleared whenever a
+// close is cancelled, so a forced close needs this to know the quit still applies.
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+// Background stops started when the macOS window closes. A reopened window
+// stays hidden until they finish, so a stop cannot cancel work started in it.
+static BACKGROUND_STOPS: AtomicUsize = AtomicUsize::new(0);
+// Claimed by the first readiness report or the fallback timer. MAIN_READY is
+// published only when the claimed reveal runs, after the splash fade and the
+// background-stop wait.
+static REVEAL_CLAIMED: AtomicBool = AtomicBool::new(false);
+// Set while a forced-close prompt is open, so a second prompt is not stacked.
+static FORCED_CLOSE_DIALOG_VISIBLE: AtomicBool = AtomicBool::new(false);
 
 pub fn create_splash(app: &AppHandle) {
     if app.get_webview_window(SPLASH_WINDOW).is_some() {
@@ -144,6 +156,8 @@ fn build_main(app: &AppHandle) -> Result<WebviewWindow, String> {
     let builder =
         WebviewWindowBuilder::from_config(app, &config).map_err(|error| error.to_string())?;
     // E2E specs keep sampling the page while the window sits behind other apps.
+    // Windows ignores `focused` for a window created hidden; `e2e_windows`
+    // keeps the reveal from activating it there.
     #[cfg(feature = "e2e")]
     let builder = builder
         .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
@@ -164,7 +178,13 @@ fn build_main(app: &AppHandle) -> Result<WebviewWindow, String> {
         })
         .build()
         .map_err(|error| error.to_string())
-        .inspect(fit_to_work_area)
+        .inspect(|window| {
+            #[cfg(all(feature = "e2e", target_os = "macos"))]
+            if e2e_background() {
+                e2e_macos::keep_rendering(window);
+            }
+            fit_to_work_area(window);
+        })
 }
 
 /// The configured 1200x900 (logical) window is taller than the work area of
@@ -197,24 +217,172 @@ fn fit_to_work_area(window: &WebviewWindow) {
     let _ = window.center();
 }
 
-/// Background E2E runs on macOS: the app never takes focus and its window
-/// stays below other apps. scripts/test-e2e.js sets `ROSI_E2E_BACKGROUND=1`
-/// unless CI or `ROSI_E2E_FOREGROUND=1` is set.
+/// Background E2E runs on macOS and Windows: the app never takes focus and its
+/// window stays below other apps. scripts/test-e2e.js sets
+/// `ROSI_E2E_BACKGROUND=1` unless CI or `ROSI_E2E_FOREGROUND=1` is set.
 #[cfg(feature = "e2e")]
 pub fn e2e_background() -> bool {
-    cfg!(target_os = "macos") && std::env::var("ROSI_E2E_BACKGROUND").as_deref() == Ok("1")
+    (cfg!(target_os = "macos") || cfg!(target_os = "windows"))
+        && std::env::var("ROSI_E2E_BACKGROUND").as_deref() == Ok("1")
+}
+
+/// Win32 reveal for Windows background runs. tao cannot show a window that was
+/// created hidden without activating it: it removes its no-activate marker when
+/// creation ends, so its `show` calls `ShowWindow(SW_SHOW)`, and `unminimize`
+/// restores with activation. This path therefore uses Win32 directly.
+///
+/// tao's VISIBLE flag stays clear on purpose. With it set, every later tao flag
+/// change runs `ShowWindow(SW_SHOW)` and activates the window. With it clear,
+/// every later tao flag change runs `ShowWindow(SW_HIDE)` and hides it. So the
+/// background path makes no tao flag setter calls after the reveal, and it does
+/// not call tao's `set_always_on_bottom`, which goes through the same path.
+/// `is_visible` reads `IsWindowVisible`, so it still reports the real state.
+#[cfg(all(feature = "e2e", target_os = "windows"))]
+mod e2e_windows {
+    use tauri::WebviewWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, ShowWindow, HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+        SW_SHOWNOACTIVATE,
+    };
+
+    pub fn reveal_without_activation(window: &WebviewWindow) {
+        let hwnd = match window.hwnd() {
+            Ok(hwnd) => hwnd.0,
+            Err(error) => {
+                crate::logging::warn(&format!(
+                    "E2E background: could not reach the main window ({error}); it stays hidden."
+                ));
+                return;
+            }
+        };
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+        // SAFETY: `hwnd` is the live main-window handle from tauri. These calls
+        // only change z-order and show state; none of them activates a window.
+        unsafe {
+            // Move to the bottom while hidden, so the first visible frame is
+            // already below other windows.
+            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            // A newly shown window may land on top, so move it down again.
+            let _ = SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 0, 0, flags);
+        }
+    }
+}
+
+/// E2E background runs keep the main page rendering while the window sits
+/// behind other apps. WebKit treats a covered window as occluded and marks the
+/// page hidden, which stops animation frames and CSS transitions. Turning
+/// WebKit's occlusion detection off for the main webview leaves the window's
+/// level, focus and visibility alone. The selector is private, so every call
+/// goes through `respondsToSelector:` first and a missing selector is only
+/// logged.
+#[cfg(all(feature = "e2e", target_os = "macos"))]
+mod e2e_macos {
+    use std::ffi::{c_char, c_void};
+    use tauri::WebviewWindow;
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn sel_registerName(name: *const c_char) -> Sel;
+        // Never called through this declaration. Each call casts its address to
+        // the exact signature it uses, which arm64 requires.
+        fn objc_msgSend();
+    }
+
+    pub fn reveal_without_activation(window: &WebviewWindow) {
+        let _ = window.set_always_on_bottom(true);
+        // Tao's show() calls makeKeyAndOrderFront:. Order the window behind its
+        // peers without making it key or disturbing the user's active app.
+        if let Err(error) = window.with_webview(|webview| unsafe {
+            let order_back: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            order_back(
+                webview.ns_window(),
+                sel_registerName(c"orderBack:".as_ptr()),
+                std::ptr::null_mut(),
+            );
+        }) {
+            crate::logging::warn(&format!("Could not reveal the E2E window: {error}"));
+        }
+    }
+
+    /// Stops WebKit from reporting the main webview as occluded. `with_webview`
+    /// runs the closure on the main thread (WKWebView access requires it) and
+    /// does nothing if the webview is already gone.
+    pub fn keep_rendering(window: &WebviewWindow) {
+        let result = window.with_webview(|webview| {
+            // SAFETY: called on the main thread by `with_webview`; the pointer
+            // is the live WKWebView that wry owns for this webview.
+            let outcome = unsafe { disable_occlusion_detection(webview.inner()) };
+            match outcome {
+                Ok(previous) => crate::logging::info(&format!(
+                    "E2E background: WebKit occlusion detection off for the main webview (was {}).",
+                    if previous { "on" } else { "off" }
+                )),
+                Err(reason) => crate::logging::warn(&format!(
+                    "E2E background: occlusion detection not changed ({reason}); the page may pause while hidden."
+                )),
+            }
+        });
+        if let Err(error) = result {
+            crate::logging::warn(&format!(
+                "E2E background: could not reach the main webview ({error})."
+            ));
+        }
+    }
+
+    /// Returns the previous setting when the private accessors exist.
+    ///
+    /// # Safety
+    /// `view` must be null or a valid WKWebView pointer, and the caller must be
+    /// on the main thread.
+    unsafe fn disable_occlusion_detection(view: *mut c_void) -> Result<bool, &'static str> {
+        if view.is_null() {
+            return Err("no WKWebView");
+        }
+        let send_responds: unsafe extern "C" fn(Id, Sel, Sel) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_get: unsafe extern "C" fn(Id, Sel) -> i8 =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let send_set: unsafe extern "C" fn(Id, Sel, i8) =
+            std::mem::transmute(objc_msgSend as *const c_void);
+
+        let responds = sel_registerName(c"respondsToSelector:".as_ptr());
+        let getter = sel_registerName(c"_windowOcclusionDetectionEnabled".as_ptr());
+        let setter = sel_registerName(c"_setWindowOcclusionDetectionEnabled:".as_ptr());
+        if send_responds(view, responds, getter) == 0 || send_responds(view, responds, setter) == 0
+        {
+            return Err("private selector missing on this WebKit");
+        }
+        let previous = send_get(view, getter) != 0;
+        send_set(view, setter, 0);
+        Ok(previous)
+    }
 }
 
 fn reveal(window: &WebviewWindow) {
-    let _ = window.unminimize();
     #[cfg(feature = "e2e")]
     if e2e_background() {
-        let _ = window.set_always_on_bottom(true);
-        let _ = window.show();
+        reveal_e2e_background(window);
         return;
     }
+    let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
+}
+
+/// Only macOS and Windows enable background mode; each has a non-activating reveal.
+#[cfg(feature = "e2e")]
+fn reveal_e2e_background(window: &WebviewWindow) {
+    #[cfg(target_os = "windows")]
+    e2e_windows::reveal_without_activation(window);
+    #[cfg(target_os = "macos")]
+    e2e_macos::reveal_without_activation(window);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window;
 }
 
 /// Create the (hidden) main window if needed, or focus the existing one.
@@ -230,6 +398,12 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
     MAIN_READY.store(false, Ordering::SeqCst);
+    REVEAL_CLAIMED.store(false, Ordering::SeqCst);
+    // Only a successful shutdown destroys the main window, so a window built
+    // here follows finished shutdown work. A quit keeps its marker.
+    if !APP_QUITTING.load(Ordering::SeqCst) {
+        reset_shutdown_marker();
+    }
     let window = build_main(app)?;
     let generation = CLOSE_GENERATION.load(Ordering::SeqCst);
     let handle = app.clone();
@@ -237,13 +411,14 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(15));
         if CLOSE_GENERATION.load(Ordering::SeqCst) != generation
-            || MAIN_READY.load(Ordering::SeqCst)
+            || REVEAL_CLAIMED.swap(true, Ordering::SeqCst)
         {
             return;
         }
         crate::logging::warn("Main window did not report ready in time; showing it anyway.");
         let main_thread = handle.clone();
         let _ = handle.run_on_main_thread(move || {
+            MAIN_READY.store(true, Ordering::SeqCst);
             close_splash(&main_thread);
             reveal(&window);
         });
@@ -253,7 +428,7 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn mark_main_window_ready(app: AppHandle, window: WebviewWindow) {
-    if window.label() != MAIN_WINDOW || MAIN_READY.swap(true, Ordering::SeqCst) {
+    if window.label() != MAIN_WINDOW || REVEAL_CLAIMED.swap(true, Ordering::SeqCst) {
         return;
     }
     crate::logging::info("Main window reported ready.");
@@ -264,8 +439,16 @@ pub fn mark_main_window_ready(app: AppHandle, window: WebviewWindow) {
     };
     std::thread::spawn(move || {
         std::thread::sleep(delay);
+        // Bounded, so a stuck stop cannot keep the window hidden forever.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while BACKGROUND_STOPS.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
+            // Published here, after both waits, so a relaunch that finds the
+            // window cannot reveal it earlier.
+            MAIN_READY.store(true, Ordering::SeqCst);
             close_splash(&handle);
             reveal(&window);
             crate::app_menu::flush_pending_menu_actions(&handle);
@@ -289,6 +472,8 @@ fn cancel_close() {
     let _state = CLOSE_STATE_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Every caller abandons the close for good, so a quit it belonged to is over.
+    QUIT_REQUESTED.store(false, Ordering::SeqCst);
     cancel_close_locked();
 }
 
@@ -420,11 +605,29 @@ fn begin_flush_and_close(app: AppHandle) {
     });
 }
 
-/// Main window close: confirm while a download or queue is active, ask the
-/// renderer to flush pending settings, then destroy the window.
+/// Main window close: refuse while a Deno install runs, confirm while a
+/// download or queue is active, ask the renderer to flush pending settings,
+/// then destroy the window.
 pub fn on_main_close_requested(app: &AppHandle, api: &tauri::CloseRequestApi) {
     api.prevent_close();
-    if CLOSE_IN_PROGRESS.load(Ordering::SeqCst) || CLOSE_CONFIRMING.swap(true, Ordering::SeqCst) {
+    if CLOSE_IN_PROGRESS.load(Ordering::SeqCst) {
+        return;
+    }
+    if crate::deno::install_running() {
+        // A package manager is running Deno's installer. Closing under it would
+        // leave the install half-done, so the window stays open and any quit
+        // request is withdrawn, as a cancelled close is.
+        QUIT_REQUESTED.store(false, Ordering::SeqCst);
+        APP_QUITTING.store(false, Ordering::SeqCst);
+        crate::notices::show(
+            "Deno Is Installing",
+            "ROSI will stay open until the Deno install finishes. Close ROSI again after it completes.",
+            crate::notices::NoticeKind::Warning,
+            true,
+        );
+        return;
+    }
+    if CLOSE_CONFIRMING.swap(true, Ordering::SeqCst) {
         return;
     }
     let busy = crate::downloader::is_busy() || crate::queue::is_running();
@@ -452,6 +655,7 @@ pub fn on_main_close_requested(app: &AppHandle, api: &tauri::CloseRequestApi) {
         if confirmed {
             begin_flush_and_close(handle);
         } else {
+            QUIT_REQUESTED.store(false, Ordering::SeqCst);
             APP_QUITTING.store(false, Ordering::SeqCst);
         }
     });
@@ -481,26 +685,39 @@ pub async fn notify_settings_flushed(
         shutdown_for_close(generation)
     })
     .await;
-    let shutdown = match shutdown {
+    let claim = match shutdown {
         Ok(result) => result,
         Err(error) => Err(format!("Could not finish application shutdown: {error}")),
     };
-    if let Err(error) = shutdown {
-        cancel_close_generation(generation);
-        offer_forced_close(
-            &app,
-            "Could Not Save Before Closing",
-            &format!("ROSI could not durably save its state before closing.\n\n{error}\n\nKeep ROSI open to retry, or close without saving the latest changes."),
-            || {},
-        );
-        return Err(format!(
-            "Could not durably save application state before closing: {error}"
-        ));
-    }
+    let claim = match claim {
+        Ok(claim) => claim,
+        Err(error) => {
+            cancel_close_generation(generation);
+            offer_forced_close(
+                &app,
+                "Could Not Save Before Closing",
+                &format!("ROSI could not durably save its state before closing.\n\n{error}\n\nKeep ROSI open to retry, or close without saving the latest changes."),
+                || {},
+            );
+            return Err(format!(
+                "Could not durably save application state before closing: {error}"
+            ));
+        }
+    };
     if !consume_close_generation(generation) {
+        // The close expired while shutdown ran; the app stays open, so the
+        // completed preflush must not keep blocking installs.
+        claim.release();
         return Err("The close request expired before its state flush completed.".into());
     }
-    destroy_main(&app)?;
+    if let Err(error) = destroy_main(&app) {
+        // A missing window means the close already completed; a failed destroy
+        // keeps the window open, so give the claim back for that case.
+        if app.get_webview_window(MAIN_WINDOW).is_some() {
+            claim.release();
+        }
+        return Err(error);
+    }
     crate::logging::info("Settings and download queue flushed; closing main window.");
     Ok(())
 }
@@ -517,9 +734,12 @@ pub fn on_main_destroyed(app: &AppHandle) {
         CLOSE_GENERATION.fetch_add(1, Ordering::SeqCst);
     }
     close_splash(app);
-    if cfg!(target_os = "macos") && !APP_QUITTING.load(Ordering::SeqCst) {
+    #[cfg(target_os = "macos")]
+    if !APP_QUITTING.load(Ordering::SeqCst) {
         // macOS keeps the app in the Dock; a closed window still stops work.
-        stop_active_work();
+        // Stopping waits for child processes, which must not block this UI
+        // thread.
+        stop_active_work_in_background();
         return;
     }
     if APP_QUITTING.load(Ordering::SeqCst) {
@@ -530,30 +750,45 @@ pub fn on_main_destroyed(app: &AppHandle) {
 /// Quit from the app menu: run the normal close flow first, then exit.
 #[cfg(target_os = "macos")]
 pub fn request_quit(app: &AppHandle) {
-    APP_QUITTING.store(true, Ordering::SeqCst);
+    // The single "shutting down" guard: a repeated quit request while a quit
+    // is already under way (or a restart) is ignored.
+    if APP_QUITTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    QUIT_REQUESTED.store(true, Ordering::SeqCst);
     match app.get_webview_window(MAIN_WINDOW) {
         Some(window) => {
             if let Err(error) = window.close() {
                 cancel_close();
                 crate::logging::error(&format!("Could not begin a durable quit: {error}"));
-                app.dialog()
-                    .message(format!("ROSI could not begin quitting safely: {error}"))
-                    .title("Could Not Quit ROSI")
-                    .kind(MessageDialogKind::Error)
-                    .show(|_| {});
+                crate::notices::show(
+                    "Could Not Quit ROSI",
+                    &format!("ROSI could not begin quitting safely: {error}"),
+                    crate::notices::NoticeKind::Error,
+                    false,
+                );
             }
         }
-        None => match shutdown() {
-            Ok(()) => app.exit(0),
-            Err(error) => {
-                APP_QUITTING.store(false, Ordering::SeqCst);
-                app.dialog()
-                    .message(format!("ROSI could not save the download queue, so it will remain open.\n\n{error}"))
-                    .title("Could Not Quit ROSI")
-                    .kind(MessageDialogKind::Error)
-                    .show(|_| {});
-            }
-        },
+        // Shutdown flushes to disk and waits for child processes, so it runs
+        // off the main thread; the outcome is handled the same way.
+        None => {
+            let handle = app.clone();
+            std::thread::spawn(move || match join_shutdown() {
+                Ok(()) => handle.exit(0),
+                Err(error) => {
+                    QUIT_REQUESTED.store(false, Ordering::SeqCst);
+                    APP_QUITTING.store(false, Ordering::SeqCst);
+                    crate::notices::show(
+                        "Could Not Quit ROSI",
+                        &format!(
+                            "ROSI could not save the download queue, so it will remain open.\n\n{error}"
+                        ),
+                        crate::notices::NoticeKind::Error,
+                        false,
+                    );
+                }
+            });
+        }
     }
 }
 
@@ -566,6 +801,13 @@ fn offer_forced_close(
     message: &str,
     on_dismiss: impl FnOnce() + Send + 'static,
 ) {
+    if FORCED_CLOSE_DIALOG_VISIBLE.swap(true, Ordering::SeqCst) {
+        // The open prompt already offers the same two choices. This caller's
+        // dialog will never show, so release its guard now.
+        crate::logging::warn("A forced-close prompt is already open; not showing another.");
+        on_dismiss();
+        return;
+    }
     let handle = app.clone();
     let mut dialog = app
         .dialog()
@@ -580,8 +822,10 @@ fn offer_forced_close(
         dialog = dialog.parent(&window);
     }
     dialog.show(move |close| {
+        FORCED_CLOSE_DIALOG_VISIBLE.store(false, Ordering::SeqCst);
         on_dismiss();
         if !close {
+            QUIT_REQUESTED.store(false, Ordering::SeqCst);
             APP_QUITTING.store(false, Ordering::SeqCst);
             return;
         }
@@ -597,12 +841,22 @@ fn force_close(app: AppHandle) {
             "Best-effort queue save before forced close failed: {error}"
         ));
     }
+    if let Err(error) = crate::activity::flush_pending() {
+        crate::logging::error(&format!(
+            "Best-effort activity save before forced close failed: {error}"
+        ));
+    }
     {
         let _state = CLOSE_STATE_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         CLOSE_IN_PROGRESS.store(true, Ordering::SeqCst);
         CLOSE_GENERATION.fetch_add(1, Ordering::SeqCst);
+    }
+    if QUIT_REQUESTED.load(Ordering::SeqCst) {
+        // The window is about to be destroyed; keep the quit exit path armed
+        // so the macOS close handler exits instead of leaving the app in the Dock.
+        APP_QUITTING.store(true, Ordering::SeqCst);
     }
     let main_thread = app.clone();
     let _ = app.run_on_main_thread(move || {
@@ -620,9 +874,169 @@ pub fn stop_active_work() {
     crate::media_info::cancel_all();
 }
 
+/// Runs `stop_active_work` on a worker thread. Only the macOS window-close
+/// path calls this, so it is unused on other platforms.
+#[cfg(target_os = "macos")]
+fn stop_active_work_in_background() {
+    struct Pending;
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            BACKGROUND_STOPS.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    BACKGROUND_STOPS.fetch_add(1, Ordering::SeqCst);
+    let pending = Pending;
+    let spawned = std::thread::Builder::new()
+        .name("rosi-stop-work".into())
+        .spawn(move || {
+            let _pending = pending;
+            stop_active_work();
+        });
+    if let Err(error) = spawned {
+        // The closure (and its guard) was dropped with the failed spawn.
+        crate::logging::warn(&format!("Could not start the stop-work thread: {error}"));
+        stop_active_work();
+    }
+}
+
+/// One owned claim on the latched marker. Every operation that may decide to
+/// stay open takes its own claim, so releasing one claim leaves the marker set
+/// while another operation still owns it. Dropping a claim keeps the marker:
+/// the process is expected to leave.
+#[must_use = "dropping the claim keeps the shutdown marker latched"]
+pub struct ShutdownClaim {
+    epoch: u64,
+}
+
+impl ShutdownClaim {
+    /// Gives this operation's claim back when it does not leave the app after
+    /// all (a refused restart or install, or a failed save after shutdown). The
+    /// marker is cleared only when the last live claim is released; a later
+    /// run has a different epoch, so a stale claim cannot clear it.
+    pub fn release(self) {
+        let mut state = SHUTDOWN_STATE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let clear = match state.complete.as_mut() {
+            Some(complete) if complete.epoch == self.epoch => {
+                complete.claims = complete.claims.saturating_sub(1);
+                complete.claims == 0
+            }
+            _ => false,
+        };
+        if clear {
+            state.complete = None;
+            SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+struct CompletedShutdown {
+    epoch: u64,
+    /// How many owner claims are still live. A claim-less join (the plugin
+    /// before-exit hook or the final Exit) does not add one.
+    claims: usize,
+}
+
+struct ShutdownState {
+    next_epoch: u64,
+    /// The completed run whose marker is still latched.
+    complete: Option<CompletedShutdown>,
+}
+
+static SHUTDOWN_STATE: Mutex<ShutdownState> = Mutex::new(ShutdownState {
+    next_epoch: 1,
+    complete: None,
+});
+
+/// Runs the steps while the state lock is held and records the completed run
+/// with `claims` initial owners. A failure stays retryable and clears the
+/// marker, so ROSI can install again while it stays open.
+fn run_shutdown_steps(
+    state: &mut ShutdownState,
+    generation: Option<u64>,
+    claims: usize,
+) -> Result<ShutdownClaim, String> {
+    let epoch = state.next_epoch;
+    state.next_epoch += 1;
+    SHUTDOWN_STARTED.store(true, Ordering::SeqCst);
+    match shutdown_steps(generation) {
+        Ok(()) => {
+            state.complete = Some(CompletedShutdown { epoch, claims });
+            Ok(ShutdownClaim { epoch })
+        }
+        Err(error) => {
+            SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+            Err(error)
+        }
+    }
+}
+
 /// Flush once before stopping work so a failed write leaves it running, then
 /// flush the post-cancellation queue state before the process exits.
-fn shutdown_with_close_generation(generation: Option<u64>) -> Result<(), String> {
+///
+/// Runs the shutdown steps once and keeps the marker latched on success. The
+/// lock is held across the steps, so a concurrent shutdown waits and then joins
+/// the completed run instead of flushing twice. Each owner gets its own claim;
+/// the marker clears only when every owner releases.
+fn shutdown_with_close_generation(generation: Option<u64>) -> Result<ShutdownClaim, String> {
+    let mut state = SHUTDOWN_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(complete) = state.complete.as_mut() {
+        complete.claims += 1;
+        return Ok(ShutdownClaim {
+            epoch: complete.epoch,
+        });
+    }
+    run_shutdown_steps(&mut state, generation, 1)
+}
+
+/// Runs the shutdown if none has completed, but joins without adding a claim.
+/// The plugin's before-exit hook uses this so its nested call cannot outlive
+/// the install that owns the marker; the final Exit uses it because the process
+/// is leaving and cannot release anything.
+///
+/// A completed run may be older than the work still alive: the window stays
+/// usable while an install writes its bundle. The join then settles that work
+/// (stop, then flush the queue and Activity) under the same lock, without
+/// touching the completed run, its claims or the started flag.
+pub fn join_shutdown() -> Result<(), String> {
+    let mut state = SHUTDOWN_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if state.complete.is_some() {
+        return settle_after_shutdown();
+    }
+    run_shutdown_steps(&mut state, None, 0).map(|_| ())
+}
+
+/// Clears a completed shutdown before a window that follows it is built. Only a
+/// reopen without a quit calls this; a quit keeps its marker.
+fn reset_shutdown_marker() {
+    let mut state = SHUTDOWN_STATE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    state.complete = None;
+    SHUTDOWN_STARTED.store(false, Ordering::SeqCst);
+}
+
+/// Set while shutdown runs or after it completed. A Deno install confirmed
+/// after this point does not start its package manager.
+static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
+
+pub fn shutdown_started() -> bool {
+    SHUTDOWN_STARTED.load(Ordering::SeqCst)
+}
+
+fn shutdown_steps(generation: Option<u64>) -> Result<(), String> {
+    // A running Deno package manager is waited for, not killed. The install
+    // has its own timeout, so this wait is bounded. An unanswered confirm
+    // dialog is not waited for: it has no timeout, and an install confirmed
+    // after SHUTDOWN_STARTED is set does not start.
+    while crate::deno::installer_process_running() {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
     crate::queue::flush().map_err(|error| {
         crate::logging::error(&format!(
             "Could not confirm the queue before shutdown: {error}"
@@ -638,14 +1052,34 @@ fn shutdown_with_close_generation(generation: Option<u64>) -> Result<(), String>
     crate::queue::flush().map_err(|error| {
         crate::logging::error(&format!("Could not confirm the final queue state: {error}"));
         error
+    })?;
+    // Activity is saved last: completions from the stop above are recorded
+    // as they arrive, and a failed earlier save is retried here.
+    crate::activity::flush_pending().map_err(|error| {
+        crate::logging::error(&format!("Could not save download activity: {error}"));
+        error
     })
 }
 
-fn shutdown_for_close(generation: u64) -> Result<(), String> {
+/// Stops work started after a completed shutdown and saves what it changed.
+/// The caller holds the state lock, so a real shutdown cannot interleave.
+fn settle_after_shutdown() -> Result<(), String> {
+    stop_active_work();
+    crate::queue::flush().map_err(|error| {
+        crate::logging::error(&format!("Could not confirm the final queue state: {error}"));
+        error
+    })?;
+    crate::activity::flush_pending().map_err(|error| {
+        crate::logging::error(&format!("Could not save download activity: {error}"));
+        error
+    })
+}
+
+fn shutdown_for_close(generation: u64) -> Result<ShutdownClaim, String> {
     shutdown_with_close_generation(Some(generation))
 }
 
-pub fn shutdown() -> Result<(), String> {
+pub fn shutdown() -> Result<ShutdownClaim, String> {
     shutdown_with_close_generation(None)
 }
 
@@ -653,9 +1087,23 @@ pub fn restart_with(
     app: &AppHandle,
     before_restart: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    APP_QUITTING.store(true, Ordering::SeqCst);
-    if let Err(error) = shutdown().and_then(|()| before_restart()) {
+    // Only the first restart or quit request proceeds. A concurrent one is
+    // refused and must not reset the flag that the first one still needs.
+    if APP_QUITTING.swap(true, Ordering::SeqCst) {
+        return Err("ROSI is already restarting or quitting.".into());
+    }
+    let claim = match shutdown() {
+        Ok(claim) => claim,
+        Err(error) => {
+            APP_QUITTING.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    if let Err(error) = before_restart() {
+        // The app stays open, so this operation's claim must not keep blocking
+        // installs; another live claim still keeps its marker.
         APP_QUITTING.store(false, Ordering::SeqCst);
+        claim.release();
         return Err(error);
     }
     app.restart()
@@ -663,6 +1111,66 @@ pub fn restart_with(
 
 pub fn restart(app: &AppHandle) -> Result<(), String> {
     restart_with(app, || Ok(()))
+}
+
+/// Packaged macOS in-app update restart: wait for this process to exit before
+/// reopening the existing bundle through LaunchServices, without `-n`.
+#[cfg(target_os = "macos")]
+pub fn restart_after_update(app: &AppHandle) -> Result<(), String> {
+    restart_with(app, || {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+        let env = app.env();
+        let binary = tauri::process::current_binary(&env).map_err(|error| {
+            format!("Could not resolve the running application binary for restart: {error}")
+        })?;
+        let Some(bundle) = macos_bundle_root(&binary) else {
+            // Unpackaged runs keep Tauri's normal restart path.
+            return Ok(());
+        };
+        let spawned = Command::new("/bin/sh")
+            .arg("-c")
+            .arg(include_str!("macos-update-relaunch.sh"))
+            .arg("rosi-update-relaunch")
+            .arg(std::process::id().to_string())
+            .arg(bundle)
+            .args(env.args_os.iter().skip(1))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn();
+        if let Err(error) = spawned {
+            return Err(format!(
+                "Could not start the macOS update relaunch helper for {}: {error}",
+                bundle.display()
+            ));
+        }
+        // Request a graceful exit so RunEvent::Exit still runs the watchdog and
+        // final shutdown, then wait off the main thread as AppHandle::restart does.
+        app.exit(0);
+        loop {
+            std::thread::sleep(std::time::Duration::MAX);
+        }
+    })
+}
+
+/// Returns the bundle root for an absolute `*.app/Contents/MacOS/<executable>`
+/// binary path. Any other shape is treated as an unpackaged run.
+#[cfg(target_os = "macos")]
+fn macos_bundle_root(binary: &std::path::Path) -> Option<&std::path::Path> {
+    if !binary.is_absolute() {
+        return None;
+    }
+    let macos = binary.parent()?;
+    let bundle = macos.parent()?.parent()?;
+    if !macos.ends_with("Contents/MacOS") {
+        return None;
+    }
+    bundle
+        .extension()?
+        .eq_ignore_ascii_case(std::ffi::OsStr::new("app"))
+        .then_some(bundle)
 }
 
 #[tauri::command]

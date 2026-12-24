@@ -3,20 +3,20 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 
+// This suite has never rendered Lucide icons: the icons module was not loaded
+// here, so icon-only buttons kept their text labels. The stub keeps that fixture.
+vi.mock('../modules/icons', () => ({
+  icon: () => null,
+  initializeIcons: () => {},
+  parseStatus: (text: string) => ({ icon: null, tone: null, text }),
+  renderStatus: (target: HTMLElement, text: string) => {
+    target.textContent = text;
+  },
+}));
+
 const REPO = path.resolve(__dirname, '..', '..');
 const RENDERER = path.join(REPO, 'src');
 const INDEX_HTML = path.join(RENDERER, 'index.html');
-// Renderer modules attach to window.rosiModules when imported, in index.html order.
-const loadRendererModules = async () => {
-  await import('../modules/ui');
-  await import('../modules/downloads');
-  await import('../modules/activity');
-  await import('../modules/queue');
-  await import('../modules/settings');
-  await import('../modules/updates');
-  await import('../modules/dock');
-};
-
 // Extract the <body> markup from the real index.html (minus its <script> tags,
 // which we run ourselves) so the engine binds against the shipping DOM.
 const bodyHtml = (() => {
@@ -25,6 +25,14 @@ const bodyHtml = (() => {
   const inner = match?.[1] ?? '';
   return inner.replace(/<script[\s\S]*?<\/script>/gi, '');
 })();
+
+// The engine reads the API through its module. Each test swaps in its mock.
+const apiMock = vi.hoisted(() => ({ current: {} as unknown }));
+vi.mock('../api', () => ({
+  get api() {
+    return apiMock.current;
+  },
+}));
 
 interface MockApi {
   [key: string]: ReturnType<typeof vi.fn> | (() => unknown);
@@ -89,9 +97,18 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
     cancelVideoInfo: vi.fn(),
     selectDownloadLocation: vi.fn(() => Promise.resolve(null)),
     downloadVideo: vi.fn(() => ok({ started: true })),
+    resolveDownloadOptions: vi.fn(() => ok({})),
     cancelDownload: vi.fn(),
     cancelFormats: vi.fn(),
     addToQueue: vi.fn(() => ok({ added: 1, skipped: 0 })),
+    // Answers like extract_queue_urls for plain http(s) tokens.
+    extractQueueUrls: vi.fn((text: string) => {
+      const urls: string[] = [];
+      for (const token of text.split(/\s+/)) {
+        if (/^https?:\/\//.test(token) && !urls.includes(token)) urls.push(token);
+      }
+      return ok({ urls, rejected: [], rejectedCount: 0 });
+    }),
     removeFromQueue: vi.fn(() => ok(undefined)),
     retryQueueItem: vi.fn(() => ok(undefined)),
     reorderQueueItem: vi.fn(() => ok(undefined)),
@@ -101,17 +118,15 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
     getStats: vi.fn(() => Promise.resolve({})),
     resetStats: vi.fn(() => ok(undefined)),
     getDefaultSettings: vi.fn(() => ok(defaultSettings())),
-    getDownloadActivity: vi.fn(() => ok([])),
-    clearDownloadActivity: vi.fn(() => ok(undefined)),
+    getDownloadActivity: vi.fn(() => ok({ revision: 1, entries: [] })),
+    clearDownloadActivity: vi.fn(() => ok({ revision: 1, entries: [] })),
     openExternal: vi.fn(() => ok({ opened: true })),
     openFileLocation: vi.fn(() => ok({ opened: true })),
     showNotification: vi.fn(() => ok({ shown: true })),
     exportSettings: vi.fn(() => ok({ exported: true })),
     importSettings: vi.fn(() => ok({ imported: true })),
     checkForUpdates: vi.fn(() => Promise.resolve(null)),
-    downloadUpdate: vi.fn(() => Promise.resolve({ success: true })),
     cancelUpdateDownload: vi.fn(),
-    installUpdate: vi.fn(),
     restartApp: vi.fn(),
     logError: vi.fn(),
     notifySettingsFlushed: vi.fn(),
@@ -125,7 +140,6 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
     onDownloadActivityUpdate: noop,
     onQueueUpdate: noop,
     onPrepareForClose: noop,
-    onUpdaterStatus: noop,
     onUpdaterProgress: noop,
     onSettingsImported: noop,
     ...overrides,
@@ -162,7 +176,7 @@ function clearTrackedDocListeners() {
 // DOMContentLoaded the engine waits on.
 async function loadEngine(api: MockApi) {
   document.body.innerHTML = bodyHtml;
-  (window as unknown as { api: MockApi }).api = api;
+  apiMock.current = api;
   // matchMedia is not implemented in jsdom; stub it for theme resolution.
   (window as unknown as { matchMedia: unknown }).matchMedia = (query: string) => ({
     matches: false,
@@ -172,12 +186,9 @@ async function loadEngine(api: MockApi) {
     addListener: () => {},
     removeListener: () => {},
   });
-  // Load the renderer modules first (they attach to window.rosiModules), then
-  // the engine, mirroring index.html's script order.
-  // Fresh module instances per test, so engine state never leaks between tests.
+  // Fresh module instances per test, so engine and module state never leak
+  // between tests. The engine imports the renderer modules directly.
   vi.resetModules();
-  delete (window as unknown as { rosiModules?: unknown }).rosiModules;
-  await loadRendererModules();
   await import('../rosiEngine');
   document.dispatchEvent(new Event('DOMContentLoaded'));
   await flush(50);
@@ -270,14 +281,21 @@ describe('rosiEngine DOM wiring', () => {
     expect(
       document.getElementById('profileAudioFormatContainer')?.classList.contains('hidden')
     ).toBe(false);
-    expect(api.saveSettings).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        downloadMode: 'audio',
-        audioOnly: true,
-        advancedOptions: false,
-        bestQuality: false,
-      })
-    );
+    // Saves send only the keys that differ from the backend baseline. The switch
+    // changes three keys; advancedOptions stays false and is not resent.
+    const sent = (api.saveSettings as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as Record<
+      string,
+      unknown
+    >;
+    expect(sent).toMatchObject({ downloadMode: 'audio', audioOnly: true, bestQuality: false });
+    // The stored result is the baseline plus the patch: the audio profile, with advancedOptions still false.
+    const merged = { ...defaultSettings(), downloadMode: 'best-video', bestQuality: true, ...sent };
+    expect(merged).toMatchObject({
+      downloadMode: 'audio',
+      audioOnly: true,
+      advancedOptions: false,
+      bestQuality: false,
+    });
   });
 
   it('asks once for a destination when Ask every time is enabled', async () => {
@@ -359,6 +377,8 @@ describe('rosiEngine DOM wiring', () => {
     ) as HTMLInputElement;
     currentRadio.checked = true;
 
+    // The visible scope applies only to the main URL, so the link is also the main URL.
+    (document.getElementById('url') as HTMLInputElement).value = 'https://example.com/watch';
     const queueInput = document.getElementById('queueUrlInput') as HTMLTextAreaElement;
     queueInput.value = 'https://example.com/watch';
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
@@ -385,7 +405,18 @@ describe('rosiEngine DOM wiring', () => {
       getFormats: vi.fn(() =>
         Promise.resolve({
           ok: true,
-          data: '137 mp4 1920x1080 video only\n140 m4a audio only',
+          data: {
+            formats: [
+              {
+                formatId: '137',
+                streamKind: 'video',
+                vcodec: 'avc1.640028',
+                resolution: '1920x1080',
+                fps: 30,
+              },
+              { formatId: '140', streamKind: 'audio', acodec: 'mp4a.40.2' },
+            ],
+          },
         })
       ) as unknown as ReturnType<typeof vi.fn>,
     });
@@ -443,7 +474,18 @@ describe('rosiEngine DOM wiring', () => {
       getFormats: vi.fn(() =>
         Promise.resolve({
           ok: true,
-          data: '137 mp4 1920x1080 video only\n140 m4a audio only',
+          data: {
+            formats: [
+              {
+                formatId: '137',
+                streamKind: 'video',
+                vcodec: 'avc1.640028',
+                resolution: '1920x1080',
+                fps: 30,
+              },
+              { formatId: '140', streamKind: 'audio', acodec: 'mp4a.40.2' },
+            ],
+          },
         })
       ) as unknown as ReturnType<typeof vi.fn>,
     });
@@ -492,6 +534,19 @@ describe('rosiEngine DOM wiring', () => {
           ],
         })
       ) as unknown as ReturnType<typeof vi.fn>,
+      // Apply takes the preset's values from Rust's resolution (B2), so the mock answers
+      // the preset resolution the way resolve_preset_options would.
+      resolvePresetOptions: vi.fn(() =>
+        Promise.resolve({
+          ok: true,
+          data: {
+            url: '',
+            outputPath: '/tmp/rosi',
+            presetId: 'p-range',
+            playlist: { mode: 'range', start: 2, end: 5 },
+          },
+        })
+      ),
     });
     await loadEngine(api);
 
@@ -542,16 +597,10 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
     await flush();
 
-    expect(api.addToQueue).toHaveBeenCalledWith(
-      ['https://example.com/watch'],
-      expect.objectContaining({
-        presetId: 'p-all',
-        convertEnabled: false,
-      })
-    );
-    const overrides = (api.addToQueue as ReturnType<typeof vi.fn>).mock.calls[0]?.[1] as
-      Record<string, unknown> | undefined;
-    expect(overrides?.playlist).toBeUndefined();
+    // A selected preset that was not applied is authoritative: only its id is sent.
+    expect(api.addToQueue).toHaveBeenCalledWith(['https://example.com/watch'], {
+      presetId: 'p-all',
+    });
   });
 
   it('detects multi-link paste into the download field using spaces', async () => {
@@ -584,31 +633,36 @@ describe('rosiEngine DOM wiring', () => {
   });
 
   it('replays activity using the entry url when the stored request omitted it', async () => {
-    let activityCb: ((entries: unknown[]) => void) | null = null;
+    let activityCb: ((snapshot: { revision: number; entries: unknown[] }) => void) | null = null;
     const api = buildMockApi({
-      onDownloadActivityUpdate: ((cb: (entries: unknown[]) => void) => {
+      onDownloadActivityUpdate: ((
+        cb: (snapshot: { revision: number; entries: unknown[] }) => void
+      ) => {
         activityCb = cb;
         return () => {};
       }) as unknown as ReturnType<typeof vi.fn>,
     });
     await loadEngine(api);
-    activityCb!([
-      {
-        id: 'a-replay',
-        owner: 'manual',
-        outcome: 'success',
-        statusMessage: 'Download complete.',
-        url: 'https://example.com/again',
-        request: { outputPath: '/tmp/rosi' },
-        filename: 'again.mp4',
-        startedAt: Date.now() - 1000,
-        completedAt: Date.now(),
-      },
-    ]);
+    activityCb!({
+      revision: 2,
+      entries: [
+        {
+          id: 'a-replay',
+          owner: 'manual',
+          outcome: 'success',
+          statusMessage: 'Download complete.',
+          url: 'https://example.com/again',
+          request: { outputPath: '/tmp/rosi' },
+          filename: 'again.mp4',
+          startedAt: Date.now() - 1000,
+          completedAt: Date.now(),
+        },
+      ],
+    });
     await flush();
 
     const replayBtn = Array.from(document.querySelectorAll('button')).find(
-      (button) => button.textContent === 'Download again'
+      (button) => button.textContent === 'Download Again'
     );
     expect(replayBtn).toBeTruthy();
     replayBtn!.click();
@@ -649,13 +703,18 @@ describe('rosiEngine DOM wiring', () => {
     });
 
     queueInput.dispatchEvent(dropEvent);
+    await flush(10);
 
     expect(queueInput.value).toBe('https://example.com/existing\nhttps://example.com/dropped');
   });
 
   it('renders queue updates pushed from the main process', async () => {
     let queueUpdateCb = null as
-      ((queue: Array<{ id: string; status: string; url: string; addedAt: number }>) => void) | null;
+      | ((snapshot: {
+          revision: number;
+          items: Array<{ id: string; status: string; url: string; addedAt: number }>;
+        }) => void)
+      | null;
     const api = buildMockApi({
       onQueueUpdate: ((cb: typeof queueUpdateCb) => {
         queueUpdateCb = cb;
@@ -664,14 +723,17 @@ describe('rosiEngine DOM wiring', () => {
     });
     await loadEngine(api);
 
-    queueUpdateCb?.([
-      {
-        id: 'q_1',
-        status: 'pending',
-        url: 'https://example.com/queued',
-        addedAt: Date.now(),
-      },
-    ]);
+    queueUpdateCb?.({
+      revision: 1,
+      items: [
+        {
+          id: 'q_1',
+          status: 'pending',
+          url: 'https://example.com/queued',
+          addedAt: Date.now(),
+        },
+      ],
+    });
     await flush();
 
     expect(document.getElementById('queueCount')?.textContent).toBe('1');
@@ -738,7 +800,12 @@ describe('rosiEngine DOM wiring', () => {
 
   it('starts a direct download from a valid URL and selected folder', async () => {
     const savePath = '/Users/test/Downloads';
+    // Ask every time keeps the folder picker path. With it off and no folder, the
+    // download saves to the Downloads folder without a picker.
     const api = buildMockApi({
+      getSettings: vi.fn(() =>
+        Promise.resolve({ ...defaultSettings(), askDownloadLocation: true })
+      ),
       selectDownloadLocation: vi.fn(() => Promise.resolve(savePath)),
     });
     await loadEngine(api);
@@ -875,9 +942,11 @@ describe('rosiEngine DOM wiring', () => {
   });
 
   it('renders activity from the main process instead of localStorage', async () => {
-    let activityCb: ((entries: unknown[]) => void) | null = null;
+    let activityCb: ((snapshot: { revision: number; entries: unknown[] }) => void) | null = null;
     const api = buildMockApi({
-      onDownloadActivityUpdate: ((cb: (entries: unknown[]) => void) => {
+      onDownloadActivityUpdate: ((
+        cb: (snapshot: { revision: number; entries: unknown[] }) => void
+      ) => {
         activityCb = cb;
         return () => {};
       }) as unknown as ReturnType<typeof vi.fn>,
@@ -887,20 +956,23 @@ describe('rosiEngine DOM wiring', () => {
     expect(document.querySelector('.history-empty')?.textContent).toContain('No downloads yet');
 
     expect(typeof activityCb).toBe('function');
-    activityCb!([
-      {
-        id: 'a1',
-        owner: 'manual',
-        outcome: 'success',
-        statusMessage: 'Download complete.',
-        url: 'https://example.com/video',
-        request: { url: 'https://example.com/video', outputPath: '/tmp' },
-        filename: 'video.mp4',
-        sizeBytes: 2048,
-        startedAt: Date.now() - 1000,
-        completedAt: Date.now(),
-      },
-    ]);
+    activityCb!({
+      revision: 2,
+      entries: [
+        {
+          id: 'a1',
+          owner: 'manual',
+          outcome: 'success',
+          statusMessage: 'Download complete.',
+          url: 'https://example.com/video',
+          request: { url: 'https://example.com/video', outputPath: '/tmp' },
+          filename: 'video.mp4',
+          sizeBytes: 2048,
+          startedAt: Date.now() - 1000,
+          completedAt: Date.now(),
+        },
+      ],
+    });
     await flush();
 
     expect(document.getElementById('history-count')?.textContent).toBe('1');
@@ -913,30 +985,33 @@ describe('rosiEngine DOM wiring', () => {
       getDownloadActivity: vi.fn(() =>
         Promise.resolve({
           ok: true,
-          data: [
-            {
-              id: 'ok1',
-              owner: 'manual',
-              outcome: 'success',
-              statusMessage: 'done',
-              url: 'https://example.com/a',
-              request: { url: 'https://example.com/a', outputPath: '/tmp' },
-              filename: 'a.mp4',
-              startedAt: 1,
-              completedAt: 2,
-            },
-            {
-              id: 'bad1',
-              owner: 'queue',
-              outcome: 'failed',
-              statusMessage: 'failed',
-              url: 'https://example.com/b',
-              request: { url: 'https://example.com/b', outputPath: '/tmp' },
-              error: 'network unreachable',
-              startedAt: 1,
-              completedAt: 2,
-            },
-          ],
+          data: {
+            revision: 1,
+            entries: [
+              {
+                id: 'ok1',
+                owner: 'manual',
+                outcome: 'success',
+                statusMessage: 'done',
+                url: 'https://example.com/a',
+                request: { url: 'https://example.com/a', outputPath: '/tmp' },
+                filename: 'a.mp4',
+                startedAt: 1,
+                completedAt: 2,
+              },
+              {
+                id: 'bad1',
+                owner: 'queue',
+                outcome: 'failed',
+                statusMessage: 'failed',
+                url: 'https://example.com/b',
+                request: { url: 'https://example.com/b', outputPath: '/tmp' },
+                error: 'network unreachable',
+                startedAt: 1,
+                completedAt: 2,
+              },
+            ],
+          },
         })
       ) as unknown as ReturnType<typeof vi.fn>,
     });
@@ -1040,19 +1115,22 @@ describe('rosiEngine DOM wiring', () => {
       getDownloadActivity: vi.fn(() =>
         Promise.resolve({
           ok: true,
-          data: [
-            {
-              id: 'cancel-recovery',
-              owner: 'manual',
-              outcome: 'cancelled',
-              statusMessage: 'Cancelled',
-              url: 'https://example.com/video',
-              request: {},
-              error: 'Staging retained for recovery at /tmp/recovery',
-              startedAt: 1,
-              completedAt: 2,
-            },
-          ],
+          data: {
+            revision: 1,
+            entries: [
+              {
+                id: 'cancel-recovery',
+                owner: 'manual',
+                outcome: 'cancelled',
+                statusMessage: 'Cancelled',
+                url: 'https://example.com/video',
+                request: {},
+                error: 'Staging retained for recovery at /tmp/recovery',
+                startedAt: 1,
+                completedAt: 2,
+              },
+            ],
+          },
         })
       ),
     });

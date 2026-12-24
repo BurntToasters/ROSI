@@ -40,10 +40,15 @@ webview, so installers and memory use are much smaller.
 
 ## System requirements
 
-- macOS 15 or later (universal build for Intel and Apple silicon). The bundled
-  FFmpeg is built for macOS 15.
+- macOS 15 or later. Choose the arm64 package for Apple silicon, the x64
+  package for Intel or Rosetta, or the universal package for either processor.
+  The bundled FFmpeg is built for macOS 15.
 - Windows 10 version 2004 (build 19041) or later, on x64 or ARM64, with the
-  Microsoft Edge WebView2 runtime (installed automatically when missing).
+  Microsoft Edge WebView2 Evergreen Runtime. The NSIS installer downloads
+  Microsoft's WebView2 bootstrapper when needed. Microsoft Store installs and
+  sideloaded builds do not run that installer; ROSI checks that WebView2 is
+  installed before opening its window and offers Microsoft's download page if
+  it is absent.
 - Linux x64 with WebKitGTK 4.1 (Ubuntu 24.04+, Debian 13+, Fedora 43+, or a
   compatible distribution).
 
@@ -83,7 +88,8 @@ See the Microsoft Store section of [build-setup.md](build-setup.md).
    convert).
 5. Packaged builds:
    - Windows: `npm run build:win`
-   - macOS: `npm run build:mac:universal`, then `npm run build:mac:zip`
+   - macOS: `npm run build:mac:universal`, then `npm run build:mac:zip` for
+     universal packages; `npm run build:mac:native` for arm64 and x64 packages
    - Linux x64: `npm run build:linux` (or `npm run build:linux:x64`)
    - Linux ARM64 (native ARM64 hardware only): `npm run build:linux:arm64`
    - Flatpak: `npm run flatpak:bundle`
@@ -98,6 +104,12 @@ and bundled yt-dlp sidecar. `npm run test:e2e` runs only the E2E suite and
 writes a reproducible evidence report to
 `e2e/artifacts/e2e-report-<platform>-<arch>.json`.
 
+Hosted CI (`.github/workflows/ci.yml`) runs the fast checks on pushes to `main`
+and `beta` and on pull requests to them. It does not run the full native E2E
+gate (that needs the FFmpeg download server and too many hosted minutes), so a
+green CI run is not native app proof. Release E2E proof comes from local
+`npm run test:e2e` runs; see [docs/RELEASE-STABLE.md](docs/RELEASE-STABLE.md).
+
 # Releases
 
 Releases follow the same destructive, VM-based pipeline as Zinnia. See
@@ -105,11 +117,22 @@ Releases follow the same destructive, VM-based pipeline as Zinnia. See
 
 - Beta: on each release VM run `npm run b`, then `npm run release:win`,
   `npm run release:mac` (or `release:mac:ssh`), or `npm run release:linux:x64`.
+  `b` and `r` reset the Git worktree without confirmation; run them only on a
+  disposable build VM.
 - Stable: `npm run r`, then the same platform commands.
-- Beta signing publishes `latest-*-beta-*.json` onto the latest stable release
-  so beta clients update immediately. After the draft is complete, run
-  `npm run release:verify:draft`, then `npm run release:publish` and
-  `npm run release:verify:published`.
+- Every `release:[os]` command warns, and does not stop, when the hosted
+  `ci-gate` for the commit is missing or not green. Its source checks (branch,
+  clean tree, pushed upstream, `gh` auth, `zstd`) still stop the release.
+- **Beta manifests sync during upload by design.** Each `release:[os]` VM
+  copies its own verified `latest-*-beta-*.json` files to the latest stable
+  release, where beta clients look for updates. This includes draft uploads:
+  publishing through GitHub's UI needs no follow-up sync. The manifests are
+  live immediately, but their downloads can return 404 until publication.
+- Run `npm run release:verify:draft` before publishing and
+  `npm run release:verify:published` afterwards. `npm run release:publish`
+  also rechecks and syncs the full beta feed after publication. For an
+  already published beta with stale feeds, see
+  [Beta updater sync and recovery](build-setup.md#beta-updater-sync-and-recovery).
 
 # ROSI LTS Version
 

@@ -14,14 +14,20 @@ body.splash-screen {
   height: 100vh;
   overflow: hidden;
   background: var(--bg-gradient-mid);
+  /* Where a taller splash overflows, keep the logo at the top edge instead of
+     pushing it out of the window. Browsers without safe alignment ignore it. */
+  justify-content: center;
+  justify-content: safe center;
 }
 
+/* Padding is trimmed so the long "still loading" message (added after 15 s by
+   splash-init.js) wraps inside the 360x360 window without pushing the logo out. */
 .splash-container {
   display: flex;
   flex-direction: column;
   align-items: center;
   text-align: center;
-  padding: 2rem;
+  padding: 1.5rem;
 }
 
 .logo-wrapper {
@@ -178,8 +184,9 @@ body.splash-screen {
   animation: splashTitleEntrance 0.6s cubic-bezier(0.16, 1, 0.3, 1) 0.35s both;
 }
 
+/* Wide enough that the 15 s message wraps to two or three short lines. */
 .loading-container {
-  width: 180px;
+  width: 240px;
   animation: splashTitleEntrance 0.6s cubic-bezier(0.16, 1, 0.3, 1) 0.5s both;
 }
 
@@ -213,14 +220,26 @@ body.splash-screen {
 }
 
 .loading-label {
-  display: flex;
-  justify-content: center;
+  display: block;
   margin-top: 1rem;
   font-size: 0.7rem;
+  line-height: 1.4;
   color: var(--text-muted);
   letter-spacing: 0.15em;
+  text-align: center;
   text-transform: uppercase;
   animation: splashLoadingFade 2s ease-in-out infinite;
+}
+
+/* Light: the surface-2 track is almost white on the light background (about
+   1.05:1). This slate reaches 3.4:1 against it, and the sweep is the darker
+   accent so it stands out on the track. */
+:root[data-theme='light'] .loading-track {
+  background: #7a8497;
+}
+
+:root[data-theme='light'] .loading-track::after {
+  background: linear-gradient(90deg, transparent, var(--accent-dark), transparent);
 }
 
 @keyframes splashLoadingFade {
@@ -251,12 +270,37 @@ body.splash-screen {
   }
 }
 
+/* Entrance animations use a delay with fill-mode both or forwards. Shortening
+   only the duration would leave the content hidden for the whole delay, so the
+   delay is cleared too. The content then shows at its final state at once. */
 @media (prefers-reduced-motion: reduce) {
   .splash-screen *,
   .splash-screen *::before,
   .splash-screen *::after {
     animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
+  }
+}
+
+/* Forced colors drops the gradient fills, which left the track invisible. Its
+   outline and the sweep get system colors. The decorative glow is hidden. */
+@media (forced-colors: active) {
+  .loading-track {
+    background: Canvas;
+    outline: 1px solid ButtonText;
+  }
+
+  .loading-track::after {
+    background: Highlight;
+  }
+
+  .logo-ring::before {
+    background: CanvasText;
+  }
+
+  .logo-glow {
+    display: none;
   }
 }

@@ -1,50 +1,63 @@
 // Startup bindings for backend events.
+import { noteActivityUpdate } from './activity';
+import { acceptActivityRevision } from '../../modules/activity';
 import { logError } from '../core';
 import {
-  handleLegacyManualCompletion,
   handleManualDownloadCompletion,
+  isManualDownloadCancelled,
   manualDownload,
+  progressIsIdle,
 } from '../manual-download';
-import { showLicenses } from '../overlays';
+import { currentModalData, showLicenses } from '../overlays';
 import { renderPresetOptions } from '../presets';
-import { applyJobProgress, downloadState, showProgressBar } from '../progress';
+import {
+  applyJobProgress,
+  downloadState,
+  scheduleProgressHide,
+  showProgressBar,
+} from '../progress';
 import { applyQueueItemProgress, renderQueue } from '../queue-controller';
 import { refs } from '../refs';
 import { reconcileSettingsInPlace, settingsStore } from '../settings-store';
 import { syncDockFromSettings, updateUIFromSettings } from '../settings-view';
 import { applyTheme } from '../theme';
-import { appendConsoleOutput, setButtonLoading, toggleSidebar } from '../ui-helpers';
-import { checkForUpdates } from '../updater-ui';
+import { appendConsoleOutput, toggleSidebar } from '../ui-helpers';
+import { checkForUpdates, notifyUpdateChannelChanged } from '../updater-ui';
+import { api } from '../../api';
+
+// A visible prompt or the setup wizard must stay on top: menu actions cannot open
+// the settings sidebar over them.
+function isSidebarOpenBlocked(): boolean {
+  return (
+    currentModalData !== null ||
+    document.getElementById('setup-wizard')?.classList.contains('active') === true
+  );
+}
 
 /** Backend events: progress, completion, queue, activity, and menu actions. */
 export function bindBackendEvents() {
-  const { activityPanel, fetchFormatsBtn, ipcCleanupFunctions, outputEl } = refs;
+  const { activityPanel, ipcCleanupFunctions, outputEl } = refs;
+  // Newest queue revision rendered so far. Snapshots older than it are dropped.
+  let latestQueueRevision = 0;
+  // Queue snapshots received so far. The startup read carries no revision, so
+  // it is applied only if no snapshot arrived while it was in flight.
+  let queueSnapshotsSeen = 0;
   ipcCleanupFunctions.push(
-    window.api.onProgress((message) => {
+    api.onProgress((message) => {
       if (!outputEl) return;
       appendConsoleOutput(outputEl, message);
-
-      if (
-        !manualDownload.manualDownloadStartPending &&
-        manualDownload.manualSessionIdentityReceived &&
-        manualDownload.manualDownloadSessionId === null &&
-        downloadState.isDownloading &&
-        (message.includes('Identified file:') || message.includes('Successfully converted to'))
-      ) {
-        const fileMatch = message.match(/(?:Identified file:|Successfully converted to)\s*(.+)$/);
-        if (fileMatch && fileMatch[1]) {
-          downloadState.lastDownloadedFilePath = fileMatch[1].trim();
-        }
-      }
     })
   );
 
   ipcCleanupFunctions.push(
-    window.api.onJobProgress((event) => {
+    api.onJobProgress((event) => {
+      // Manual events count only for the live session the user has not cancelled.
       if (
         !event.queueItemId &&
-        (manualDownload.manualDownloadStartPending ||
+        (isManualDownloadCancelled() ||
+          manualDownload.manualDownloadStartPending ||
           !manualDownload.manualSessionIdentityReceived ||
+          manualDownload.manualDownloadSessionId === null ||
           (event.sessionId ?? null) !== manualDownload.manualDownloadSessionId)
       ) {
         return;
@@ -63,6 +76,7 @@ export function bindBackendEvents() {
       }
       applyQueueItemProgress(event);
       if (event.phase === 'idle') {
+        if (event.queueItemId) scheduleProgressHide(progressIsIdle);
         return;
       }
       applyJobProgress(event);
@@ -70,20 +84,25 @@ export function bindBackendEvents() {
   );
 
   ipcCleanupFunctions.push(
-    window.api.onMenuAction((action) => {
+    api.onMenuAction((action) => {
       if (action === 'check-for-updates') {
         void checkForUpdates();
         return;
       }
       if (action === 'open-settings') {
         const sidebar = document.getElementById('sidebar');
-        if (sidebar && !sidebar.classList.contains('open')) {
+        if (sidebar && !sidebar.classList.contains('open') && !isSidebarOpenBlocked()) {
           toggleSidebar();
         }
         return;
       }
       if (action === 'toggle-sidebar') {
-        toggleSidebar();
+        // Closing an open sidebar is always allowed; only opening waits for the
+        // prompt or setup wizard to be dismissed.
+        const sidebar = document.getElementById('sidebar');
+        if (sidebar?.classList.contains('open') || !isSidebarOpenBlocked()) {
+          toggleSidebar();
+        }
         return;
       }
       if (action === 'show-licenses') {
@@ -93,44 +112,43 @@ export function bindBackendEvents() {
   );
 
   ipcCleanupFunctions.push(
-    window.api.onComplete((statusMessage) => {
-      if (fetchFormatsBtn) setButtonLoading(fetchFormatsBtn, false);
+    api.onComplete((statusMessage) => {
       if (outputEl) appendConsoleOutput(outputEl, statusMessage);
-      handleLegacyManualCompletion(statusMessage);
     })
   );
 
   ipcCleanupFunctions.push(
-    window.api.onDownloadComplete((completion) => {
+    api.onDownloadComplete((completion) => {
       handleManualDownloadCompletion(completion);
     })
   );
 
-  if (typeof window.api.onDownloadActivityUpdate === 'function') {
-    ipcCleanupFunctions.push(
-      window.api.onDownloadActivityUpdate((activity) => {
-        activityPanel?.setEntries(activity);
-      })
-    );
-  }
-
   ipcCleanupFunctions.push(
-    window.api.onQueueUpdate((queue) => {
-      renderQueue(queue);
+    api.onDownloadActivityUpdate((snapshot) => {
+      noteActivityUpdate();
+      if (!acceptActivityRevision(snapshot.revision)) return;
+      activityPanel?.setEntries(snapshot.entries);
     })
   );
 
   ipcCleanupFunctions.push(
-    window.api.onSettingsImported((importedSettings) => {
-      const previousChannel = settingsStore.settings.updateChannel ?? 'auto';
+    api.onQueueUpdate((snapshot) => {
+      // The coordinator always publishes a revisioned snapshot.
+      if (snapshot.revision < latestQueueRevision) return;
+      latestQueueRevision = snapshot.revision;
+      queueSnapshotsSeen += 1;
+      renderQueue(snapshot.items);
+    })
+  );
+
+  ipcCleanupFunctions.push(
+    api.onSettingsImported((importedSettings) => {
       settingsStore.settingsRevision += 1;
       reconcileSettingsInPlace(importedSettings);
-      if (window.api.getChannel() !== 'msstore') {
-        window.api.notifyUpdaterChannelChanged?.(
-          settingsStore.settings.updateChannel ?? 'auto',
-          undefined,
-          previousChannel
-        );
+      // The backend saved the imported settings itself, so they are the saved state.
+      settingsStore.settingsSavedRevision = settingsStore.settingsRevision;
+      if (api.getChannel() !== 'msstore') {
+        notifyUpdateChannelChanged(settingsStore.settings.updateChannel ?? 'auto');
       }
       try {
         updateUIFromSettings();
@@ -144,8 +162,11 @@ export function bindBackendEvents() {
     })
   );
 
-  window.api
+  const snapshotsBeforeRead = queueSnapshotsSeen;
+  api
     .getQueue()
-    .then((queue) => renderQueue(queue))
+    .then((queue) => {
+      if (queueSnapshotsSeen === snapshotsBeforeRead) renderQueue(queue);
+    })
     .catch(() => {});
 }

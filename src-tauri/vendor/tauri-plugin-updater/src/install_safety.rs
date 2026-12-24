@@ -14,11 +14,13 @@ use std::path::{Component, Path, PathBuf};
 ///
 /// Paths and identity are handler arguments, quoted before reaching the
 /// shell. Every candidate must have the expected bundle identifier,
-/// executable, and Resources directory. A backup is removed only after its
-/// identity has been verified and a complete replacement is live.
+/// executable, and Resources directory. Only `Contents` moves: the outer
+/// `.app` directory keeps its file id, which the Dock item points at. `$BAK`
+/// holds the old `Contents` and is removed only after its identity has been
+/// verified and a complete replacement is live.
 pub const MACOS_PRIVILEGED_INSTALL_SCRIPT: &str = r#"
 on installUpdate(srcPath, newPath, backupPath, bundleIdentifier, executableName)
-  do shell script "NEW=" & quoted form of newPath & "; SRC=" & quoted form of srcPath & "; BAK=" & quoted form of backupPath & "; BID=" & quoted form of bundleIdentifier & "; EXE=" & quoted form of executableName & "; set -e; valid_bundle() { B=\"$1\"; /bin/test ! -L \"$B\" && /bin/test -d \"$B\" && /bin/test ! -L \"$B/Contents\" && /bin/test -d \"$B/Contents\" && /bin/test ! -L \"$B/Contents/Info.plist\" && /bin/test -f \"$B/Contents/Info.plist\" && /bin/test ! -L \"$B/Contents/Resources\" && /bin/test -d \"$B/Contents/Resources\" && /bin/test ! -L \"$B/Contents/MacOS\" && /bin/test -d \"$B/Contents/MacOS\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$BID\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/$EXE\" && /bin/test -f \"$B/Contents/MacOS/$EXE\" && /bin/test -s \"$B/Contents/MacOS/$EXE\" && /bin/test -x \"$B/Contents/MacOS/$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -f \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -s \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -x \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffprobe\"; }; /bin/test -d \"$NEW/Contents\" || exit 1; valid_bundle \"$NEW\" || exit 1; if ! valid_bundle \"$SRC\"; then if valid_bundle \"$BAK\"; then if /bin/test -e \"$SRC\"; then /bin/rm -rf \"$SRC\"; fi; /bin/mv -f \"$BAK\" \"$SRC\" || exit 1; /bin/test -d \"$SRC/Contents\" || exit 1; else exit 1; fi; fi; if /bin/test -e \"$BAK\" && ! valid_bundle \"$BAK\"; then exit 1; fi; if /bin/test -e \"$BAK\"; then /bin/rm -rf \"$BAK\"; fi; /bin/mv -f \"$SRC\" \"$BAK\" || exit 1; valid_bundle \"$BAK\" || { /bin/mv -f \"$BAK\" \"$SRC\"; exit 1; }; if /bin/mv -f \"$NEW\" \"$SRC\" && valid_bundle \"$SRC\"; then if ! /bin/rm -rf \"$BAK\"; then :; fi; exit 0; fi; if /bin/test -e \"$SRC\"; then /bin/rm -rf \"$SRC\"; fi; /bin/mv -f \"$BAK\" \"$SRC\"; exit 1" with administrator privileges
+  do shell script "NEW=" & quoted form of newPath & "; SRC=" & quoted form of srcPath & "; BAK=" & quoted form of backupPath & "; BID=" & quoted form of bundleIdentifier & "; EXE=" & quoted form of executableName & "; set -e; valid_bundle() { B=\"$1\"; /bin/test ! -L \"$B\" && /bin/test -d \"$B\" && /bin/test ! -L \"$B/Contents\" && /bin/test -d \"$B/Contents\" && /bin/test ! -L \"$B/Contents/Info.plist\" && /bin/test -f \"$B/Contents/Info.plist\" && /bin/test ! -L \"$B/Contents/Resources\" && /bin/test -d \"$B/Contents/Resources\" && /bin/test ! -L \"$B/Contents/MacOS\" && /bin/test -d \"$B/Contents/MacOS\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$BID\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/$EXE\" && /bin/test -f \"$B/Contents/MacOS/$EXE\" && /bin/test -s \"$B/Contents/MacOS/$EXE\" && /bin/test -x \"$B/Contents/MacOS/$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -f \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -s \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -x \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffprobe\"; }; /bin/test -d \"$NEW/Contents\" || exit 1; valid_bundle \"$NEW\" || exit 1; if ! valid_bundle \"$SRC\"; then if valid_bundle \"$BAK\"; then if /bin/test -L \"$SRC\" || { /bin/test -e \"$SRC\" && /bin/test ! -d \"$SRC\"; }; then /bin/rm -f \"$SRC\" || exit 1; fi; /bin/mkdir -p \"$SRC\" || exit 1; if /bin/test -e \"$SRC/Contents\" || /bin/test -L \"$SRC/Contents\"; then /bin/rm -rf \"$SRC/Contents\" || exit 1; fi; /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\" || exit 1; valid_bundle \"$SRC\" || exit 1; /bin/rm -rf \"$BAK\" || exit 1; else exit 1; fi; fi; /bin/test -d \"$SRC/Contents\" || exit 1; if /bin/test -e \"$BAK\" && ! valid_bundle \"$BAK\"; then /bin/rmdir \"$BAK\" 2>/dev/null || exit 1; fi; if /bin/test -e \"$BAK\"; then /bin/rm -rf \"$BAK\"; fi; /bin/mkdir \"$BAK\" || exit 1; /bin/mv -f \"$SRC/Contents\" \"$BAK/Contents\" || { /bin/rmdir \"$BAK\"; exit 1; }; valid_bundle \"$BAK\" || { /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\"; /bin/rmdir \"$BAK\"; exit 1; }; if /bin/mv -f \"$NEW/Contents\" \"$SRC/Contents\" && valid_bundle \"$SRC\"; then if ! /bin/rm -rf \"$BAK\"; then :; fi; exit 0; fi; if /bin/test -e \"$SRC/Contents\" || /bin/test -L \"$SRC/Contents\"; then /bin/rm -rf \"$SRC/Contents\"; fi; /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\" && /bin/rmdir \"$BAK\"; exit 1" with administrator privileges
 end installUpdate
 "#;
 
@@ -161,6 +163,178 @@ fn macos_bundle_executable_complete(path: &Path) -> bool {
     {
         true
     }
+}
+
+#[cfg(target_os = "macos")]
+fn is_rosetta_translated() -> bool {
+    let mut ret: libc::c_int = 0;
+    let mut size: libc::size_t = std::mem::size_of_val(&ret);
+    let name = c"sysctl.proc_translated";
+    let res = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            &mut ret as *mut _ as *mut libc::c_void,
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    res == 0 && ret == 1
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_rosetta_translated() -> bool {
+    false
+}
+
+/// Z02.4: verifies that a Mach-O executable supports the host architecture
+/// before swapping into place.
+pub fn macos_bundle_executable_supports_host_arch(path: &Path) -> bool {
+    macos_executable_supports_runtime_host(path, std::env::consts::ARCH, is_rosetta_translated())
+}
+
+pub fn macos_executable_supports_runtime_host(
+    path: &Path,
+    compile_arch: &str,
+    rosetta_translated: bool,
+) -> bool {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read;
+    let mut header = [0u8; 4096];
+    let Ok(n) = file.read(&mut header) else {
+        return false;
+    };
+    macho_bytes_support_runtime_host(&header[..n], compile_arch, rosetta_translated)
+}
+
+pub fn macos_bundle_supports_runtime_host(
+    bundle_path: &Path,
+    compile_arch: &str,
+    rosetta_translated: bool,
+) -> bool {
+    let Some(identity) = macos_app_bundle_identity(bundle_path) else {
+        return false;
+    };
+    let macos_dir = bundle_path.join("Contents/MacOS");
+    let executable = macos_dir.join(&identity.executable);
+    if !macos_executable_supports_runtime_host(&executable, compile_arch, rosetta_translated) {
+        return false;
+    }
+    ["rosi-yt-dlp", "rosi-ffmpeg", "rosi-ffprobe"]
+        .iter()
+        .all(|sidecar| {
+            macos_executable_supports_runtime_host(
+                &macos_dir.join(sidecar),
+                compile_arch,
+                rosetta_translated,
+            )
+        })
+}
+
+pub fn macho_bytes_support_host_arch(bytes: &[u8]) -> bool {
+    macho_bytes_support_runtime_host(bytes, std::env::consts::ARCH, is_rosetta_translated())
+}
+
+pub fn macho_bytes_support_runtime_host(
+    bytes: &[u8],
+    compile_arch: &str,
+    rosetta_translated: bool,
+) -> bool {
+    match compile_arch {
+        "aarch64" => macho_bytes_support_arch(bytes, "aarch64"),
+        "x86_64" if rosetta_translated => {
+            macho_bytes_support_arch(bytes, "aarch64") || macho_bytes_support_arch(bytes, "x86_64")
+        }
+        "x86_64" => macho_bytes_support_arch(bytes, "x86_64"),
+        _ => false,
+    }
+}
+
+pub fn macho_bytes_support_arch(bytes: &[u8], target_arch: &str) -> bool {
+    const MH_MAGIC_64: [u8; 4] = [0xcf, 0xfa, 0xed, 0xfe];
+    const MH_CIGAM_64: [u8; 4] = [0xfe, 0xed, 0xfa, 0xcf];
+    const FAT_MAGIC: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
+    const FAT_CIGAM: [u8; 4] = [0xbe, 0xba, 0xfe, 0xca];
+    const FAT_MAGIC_64: [u8; 4] = [0xca, 0xfe, 0xba, 0xbf];
+    const FAT_CIGAM_64: [u8; 4] = [0xbf, 0xba, 0xfe, 0xca];
+
+    const CPU_TYPE_X86_64: u32 = 0x01000007;
+    const CPU_TYPE_ARM64: u32 = 0x0100000c;
+
+    let expected_cputype = match target_arch {
+        "aarch64" | "arm64" => CPU_TYPE_ARM64,
+        "x86_64" | "amd64" => CPU_TYPE_X86_64,
+        _ => return false,
+    };
+
+    if bytes.len() < 8 {
+        return false;
+    }
+
+    if bytes.starts_with(&MH_MAGIC_64) {
+        let cputype = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        return cputype == expected_cputype;
+    }
+    if bytes.starts_with(&MH_CIGAM_64) {
+        let cputype = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        return cputype == expected_cputype;
+    }
+    if bytes.starts_with(&FAT_MAGIC) || bytes.starts_with(&FAT_CIGAM) {
+        let is_be = bytes.starts_with(&FAT_MAGIC);
+        let nfat = if is_be {
+            u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+        } else {
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+        };
+        let count = (nfat as usize).min(64);
+        for i in 0..count {
+            let Some(offset) = i.checked_mul(20).and_then(|o| o.checked_add(8)) else {
+                return false;
+            };
+            let Some(slice) = bytes.get(offset..offset + 4) else {
+                return false;
+            };
+            let cputype = if is_be {
+                u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
+            } else {
+                u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+            };
+            if cputype == expected_cputype {
+                return true;
+            }
+        }
+        return false;
+    }
+    if bytes.starts_with(&FAT_MAGIC_64) || bytes.starts_with(&FAT_CIGAM_64) {
+        let is_be = bytes.starts_with(&FAT_MAGIC_64);
+        let nfat = if is_be {
+            u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+        } else {
+            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])
+        };
+        let count = (nfat as usize).min(64);
+        for i in 0..count {
+            let Some(offset) = i.checked_mul(32).and_then(|o| o.checked_add(8)) else {
+                return false;
+            };
+            let Some(slice) = bytes.get(offset..offset + 4) else {
+                return false;
+            };
+            let cputype = if is_be {
+                u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
+            } else {
+                u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+            };
+            if cputype == expected_cputype {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    false
 }
 
 /// Session variables pkexec, zenity, and polkit agents need after `env_clear`.
@@ -491,6 +665,11 @@ pub fn move_dir_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
                     .prefix(".rosi-update-staging-")
                     .tempdir_in(parent)?;
                 copy_dir_all(src, staging.path())?;
+                // The tempdir is created 0700. Give the staged root the source
+                // root's mode before it becomes `dst`, or the installed bundle
+                // root keeps 0700. Set after the copy, so a read-only source
+                // mode cannot block the copy itself.
+                std::fs::set_permissions(staging.path(), std::fs::metadata(src)?.permissions())?;
                 std::fs::rename(staging.path(), dst)?;
                 let _ = std::fs::remove_dir_all(src);
                 Ok(())
@@ -499,6 +678,33 @@ pub fn move_dir_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
             }
         }
         Err(err) => Err(err),
+    }
+}
+
+/// Swaps two existing paths in one `renamex_np(RENAME_SWAP)` call, so no
+/// reader sees either side missing. Returns `Ok(false)` without changing
+/// anything when the swap is unavailable for these paths (ENOTSUP, EINVAL or
+/// EXDEV), so the caller can use the two-step move instead.
+#[cfg(target_os = "macos")]
+pub fn swap_dirs_atomically(first: &Path, second: &Path) -> std::io::Result<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let from = CString::new(first.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })?;
+    let to = CString::new(second.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains a NUL byte")
+    })?;
+    // SAFETY: both pointers come from live NUL-terminated CStrings for the call.
+    let status = unsafe { libc::renamex_np(from.as_ptr(), to.as_ptr(), libc::RENAME_SWAP) };
+    if status == 0 {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ENOTSUP) | Some(libc::EINVAL) | Some(libc::EXDEV) => Ok(false),
+        _ => Err(error),
     }
 }
 
@@ -592,26 +798,36 @@ mod tests {
         assert!(
             MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("/bin/test -s \\\"$B/Contents/MacOS/$EXE\\\"")
         );
-        assert!(MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("/bin/mv -f \\\"$BAK\\\" \\\"$SRC\\\""));
+        assert!(MACOS_PRIVILEGED_INSTALL_SCRIPT
+            .contains("/bin/mv -f \\\"$BAK/Contents\\\" \\\"$SRC/Contents\\\""));
         assert!(
-            MACOS_PRIVILEGED_INSTALL_SCRIPT
-                .contains("/bin/rm -rf \\\"$SRC\\\"; fi; /bin/mv -f \\\"$BAK\\\" \\\"$SRC\\\""),
-            "failed swap must remove the incomplete new tree before restoring the backup"
+            MACOS_PRIVILEGED_INSTALL_SCRIPT.contains(concat!(
+                "/bin/rm -rf \\\"$SRC/Contents\\\"; fi; ",
+                "/bin/mv -f \\\"$BAK/Contents\\\" \\\"$SRC/Contents\\\""
+            )),
+            "failed swap must remove the incomplete new Contents before restoring the backup"
+        );
+        assert!(
+            !MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("/bin/mv -f \\\"$SRC\\\" \\\"$BAK\\\"")
+                && !MACOS_PRIVILEGED_INSTALL_SCRIPT
+                    .contains("/bin/mv -f \\\"$NEW\\\" \\\"$SRC\\\""),
+            "the outer app directory must never move; the Dock item points at it"
         );
         let swap_at = MACOS_PRIVILEGED_INSTALL_SCRIPT
-            .find("/bin/mv -f \\\"$SRC\\\" \\\"$BAK\\\"")
-            .expect("live bundle must be renamed to the sibling backup first");
+            .find("/bin/mv -f \\\"$SRC/Contents\\\" \\\"$BAK/Contents\\\"")
+            .expect("live Contents must be moved to the sibling backup first");
         let stale_backup_rm = MACOS_PRIVILEGED_INSTALL_SCRIPT
             .find(concat!(
                 "if /bin/test -e \\\"$BAK\\\"; then /bin/rm -rf \\\"$BAK\\\"; fi; ",
-                "/bin/mv -f \\\"$SRC\\\" \\\"$BAK\\\""
+                "/bin/mkdir \\\"$BAK\\\" || exit 1; ",
+                "/bin/mv -f \\\"$SRC/Contents\\\" \\\"$BAK/Contents\\\""
             ))
             .expect(
                 "stale backup may be removed only after live Contents exists and immediately before the swap",
             );
         assert!(
             stale_backup_rm < swap_at,
-            "must not delete the sibling backup before the live bundle is moved"
+            "must not delete the sibling backup before the live Contents is moved"
         );
         assert!(
             !MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("rm -rf \" & quoted form of srcPath"),

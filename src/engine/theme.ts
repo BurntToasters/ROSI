@@ -1,3 +1,4 @@
+import { api } from '../api';
 // Theme resolution, the system theme listener, and theme-dependent styling.
 export type ThemeName = 'system' | 'light' | 'dark' | 'purple';
 
@@ -18,22 +19,36 @@ export function resolveAppliedTheme(preference: ThemeName): ThemeName {
   return query && query.matches ? 'dark' : 'light';
 }
 
-export function syncLicensesTheme(theme: ThemeName) {
+function licensesRoot(): HTMLElement | null {
   try {
     const frame = document.getElementById('licenses-frame') as HTMLIFrameElement | null;
-    const root = frame?.contentDocument?.documentElement;
-    if (root) {
-      root.dataset.theme = theme;
-    }
+    return frame?.contentDocument?.documentElement ?? null;
   } catch {
-    /* ignore */
+    return null;
   }
+}
+
+/** Mirrors the app's theme and Flat UI state into the licenses frame. */
+export function syncLicensesTheme(theme: ThemeName) {
+  const root = licensesRoot();
+  if (root) {
+    root.dataset.theme = theme;
+  }
+  syncLicensesFlatUi(document.documentElement.dataset.flatUi === 'true');
+}
+
+/** The licenses frame follows Flat UI live, the same as the app does. */
+export function syncLicensesFlatUi(isFlat: boolean) {
+  const root = licensesRoot();
+  if (!root) return;
+  if (isFlat) root.dataset.flatUi = 'true';
+  else delete root.dataset.flatUi;
 }
 
 // Pin the native title bar to the rendered theme rather than the system
 // appearance, so a dark page never sits under a light bar.
 export function syncWindowTheme(theme: ThemeName) {
-  window.api?.setWindowTheme?.(theme === 'light' ? 'light' : 'dark');
+  api.setWindowTheme?.(theme === 'light' ? 'light' : 'dark');
 }
 
 export function teardownSystemThemeListener() {
@@ -105,6 +120,7 @@ export function updateBackgroundAnimation(animate: boolean) {
 export function applyFlatUi(isFlat: boolean) {
   if (isFlat) document.documentElement.dataset.flatUi = 'true';
   else delete document.documentElement.dataset.flatUi;
+  syncLicensesFlatUi(isFlat);
   try {
     localStorage.setItem('rosi-flat-ui', isFlat ? 'true' : 'false');
   } catch {
