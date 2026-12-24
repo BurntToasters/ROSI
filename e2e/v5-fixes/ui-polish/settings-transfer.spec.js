@@ -15,7 +15,7 @@ import {
 } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
 
-// Must match E2E_DIALOG_ANSWER_FILE in src-tauri/src/settings.rs. The app
+// Must match E2E_DIALOG_ANSWER_FILE in src-tauri/src/settings/transfer.rs. The app
 // reads and removes this file instead of opening a native file dialog.
 const DATA_DIR = process.env.ROSI_E2E_DATA_DIR;
 const SEAM_FILE = path.join(DATA_DIR ?? "", "e2e-settings-dialog.json");
@@ -264,7 +264,7 @@ describe("ROSI settings export and import through the dialog seam", () => {
     const exportFile = path.join(transferDir, "roundtrip.json");
 
     // The change and the export click run in one page task. The export must
-    // flush the pending change, which the debounced save has not written yet.
+    // flush the pending change, whose save is still in flight.
     queueDialogAnswer({ path: exportFile });
     await browser.execute(
       (control, value, exportId) => {
@@ -376,7 +376,7 @@ describe("ROSI settings export and import through the dialog seam", () => {
           assert.equal(
             observed.afterImport.backendNotifications,
             observed.changed,
-            "get_settings does not show the imported value",
+            "e2e_get_settings does not show the imported value",
           );
           assert.equal(
             observed.afterImport.sidebarNotifications,

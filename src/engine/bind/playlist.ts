@@ -1,6 +1,5 @@
 // Startup bindings for playlist scope controls.
 import { resetPlaylistScope, syncPlaylistRangeVisibility } from '../playlist';
-import { RosiVideoInfo } from '../preview';
 import { byId, refs } from '../refs';
 
 /** Playlist scope radios and range inputs. */
@@ -25,5 +24,4 @@ export function initPlaylistScope() {
     });
   });
   resetPlaylistScope();
-  refs.previewCache = new Map<string, { info: RosiVideoInfo; storedAt: number }>();
 }

@@ -54,6 +54,7 @@ const defaults = testSource.slice(
 w.eval(defaults);
 const s = w.defaultSettings();
 s.downloadFolder = "/tmp/downloads";
+s.downloadMode = "custom";
 s.advancedOptions = true;
 s.downloadPresets = [
   {
@@ -77,18 +78,18 @@ s.downloadPresets = [
     audioFormatId: "89",
   },
 ];
-let downloadArgs;
-let queueArgs;
+// Submissions as sent, and the replies the harness still holds.
+const submissions = [];
+const submissionReplies = [];
+let holdNextSubmission = false;
 let getFormatsImpl;
 let formatRequests = [];
 let cancelFormatsCount = 0;
-const settingsSaveResolvers = [];
-let deferNextSettingsSave = false;
 const ok = (data) => Promise.resolve({ ok: true, data });
 getFormatsImpl = () =>
   ok(formatList([videoFormat("137", "1920x1080"), audioFormat("140")]));
 // Rust's preset-to-request mapping (settings::preset_to_request_options) for the
-// fields this harness uses, so resolveDownloadOptions answers like the backend.
+// fields this harness uses, so resolvePresetOptions answers like the backend.
 function presetRequestFields(preset) {
   return {
     profile: preset.profile,
@@ -110,26 +111,24 @@ function presetRequestFields(preset) {
     sponsorblockRemove: preset.sponsorblockRemove,
   };
 }
+// Stands in for the Rust settings authority: one client that applies patches.
+let revision = 0;
+const snapshot = () => ({
+  settings: JSON.parse(JSON.stringify(s)),
+  revision: ++revision,
+  privacyEpoch: 0,
+  clientId: 1,
+});
 const api = new Proxy(
   {
-    getChannel: () => "github",
     getSettings: () => Promise.resolve(s),
-    resolveDownloadOptions: (request) => {
-      const preset = s.downloadPresets.find((p) => p.id === request?.presetId);
-      const explicit = Object.fromEntries(
-        Object.entries(request ?? {}).filter(
-          ([, v]) => v !== null && v !== undefined,
-        ),
-      );
-      return ok({
-        url: "https://example.com/",
-        outputPath: "/tmp/rosi",
-        profile: s.downloadMode,
-        ...(preset ? presetRequestFields(preset) : {}),
-        ...explicit,
-        ...(preset ? { presetId: preset.id, presetName: preset.name } : {}),
-      });
+    openSettings: () => Promise.resolve(snapshot()),
+    updateSettings: (_clientId, seq, change) => {
+      Object.assign(s, change.patch);
+      return ok({ snapshot: snapshot(), seq, rejected: [], status: "saved" });
     },
+    describeSubmission: () =>
+      ok({ request: { profile: s.downloadMode }, needsFormat: false }),
     // Apply's URL-less preset resolution, answered like resolve_preset_options.
     resolvePresetOptions: (presetId) => {
       const preset = s.downloadPresets.find((p) => p.id === presetId);
@@ -151,32 +150,41 @@ const api = new Proxy(
         presetName: preset.name,
       });
     },
-    // Saves may send only changed keys, so store the patch and answer with the
-    // full stored settings, as the backend does.
-    saveSettings: (v) => {
-      Object.assign(s, v);
-      const stored = JSON.parse(JSON.stringify(s));
-      if (!deferNextSettingsSave) return ok(stored);
-      deferNextSettingsSave = false;
-      return new Promise((resolve) =>
-        settingsSaveResolvers.push(() => resolve({ ok: true, data: stored })),
-      );
-    },
-    getAppVersion: () => Promise.resolve("5.0.0-beta.2"),
-    getAppPlatform: () => Promise.resolve("darwin"),
+    getAppInfo: () =>
+      Promise.resolve({
+        version: "5.0.0-beta.2",
+        isBeta: true,
+        channel: "github",
+        platform: "darwin",
+        flatpak: false,
+        packaged: false,
+      }),
     checkDenoInstalled: () => Promise.resolve(true),
     getQueue: () => Promise.resolve([]),
-    getFormats: (url) => {
+    lookUpFormats: ({ url }) => {
       formatRequests.push(url);
       return getFormatsImpl(url);
     },
     cancelFormats: () => {
       cancelFormatsCount++;
     },
-    getVideoInfo: () => ok({}),
-    downloadVideo: (a) => {
-      downloadArgs = a;
-      return ok({ started: true, sessionId: 1 });
+    lookUpVideo: () => ok(null),
+    submitDownload: (sent) => {
+      submissions.push(sent);
+      const reply =
+        sent.action === "queue"
+          ? { status: "queued", added: 1, skipped: 0, rejected: 0 }
+          : {
+              status: "started",
+              sessionId: 1,
+              expectMerge: false,
+              expectConvert: false,
+            };
+      if (!holdNextSubmission) return ok(reply);
+      holdNextSubmission = false;
+      return new Promise((resolve) =>
+        submissionReplies.push(() => resolve({ ok: true, data: reply })),
+      );
     },
     // Same split as extract_queue_urls for plain http(s) tokens.
     extractQueueUrls: (text) => {
@@ -187,12 +195,7 @@ const api = new Proxy(
       }
       return ok({ urls, rejected: [], rejectedCount: 0 });
     },
-    addToQueue: (urls, options) => {
-      queueArgs = { urls, options };
-      return ok({ added: urls.length, skipped: 0 });
-    },
-    isPackaged: () => Promise.resolve(false),
-    getDownloadActivity: () => ok({ revision: 1, entries: [] }),
+    getDownloadActivity: () => ok({ revision: 1, rows: [] }),
   },
   {
     get: (o, k) =>
@@ -485,11 +488,11 @@ const optionValues = (id) =>
       .getElementById("main-content")
       .getAttribute("aria-hidden"),
   };
-  deferNextSettingsSave = true;
+  holdNextSubmission = true;
   w.document.getElementById("downloadBtn").click();
   await until(
-    () => settingsSaveResolvers.length >= 1,
-    "the download did not wait on its settings save",
+    () => submissionReplies.length >= 1,
+    "the download was not submitted",
   );
   input.value = "https://example.com/e";
   input.dispatchEvent(new w.Event("input", { bubbles: true }));
@@ -502,18 +505,14 @@ const optionValues = (id) =>
   );
   w.document.getElementById("videoFormat").value = "277";
   w.document.getElementById("audioFormat").value = "278";
-  settingsSaveResolvers[0]?.();
-  await until(
-    () => downloadArgs !== undefined,
-    "the download did not start after its save",
-  );
-  // The rest of the start path is promise-only; one turn finishes it.
+  submissionReplies[0]?.();
+  // The rest of the reply path is promise-only; one turn finishes it.
   await turn();
+  const downloadSource = submissions[0]?.source;
   const manualSubmission = {
-    url: downloadArgs?.url,
-    videoFormat: downloadArgs?.videoFormat,
-    audioFormat: downloadArgs?.audioFormat,
-    pendingSaveCount: settingsSaveResolvers.length,
+    url: downloadSource?.text,
+    videoFormat: downloadSource?.formats?.video,
+    audioFormat: downloadSource?.formats?.audio,
     presetOptions: [...presetSelect.options].map((option) => option.value),
     presetValue: presetSelect.value,
     urlValue: input.value,
@@ -523,11 +522,11 @@ const optionValues = (id) =>
   };
 
   w.document.getElementById("queueUrlInput").value = "https://example.com/e";
-  deferNextSettingsSave = true;
+  holdNextSubmission = true;
   w.document.getElementById("addToQueueBtn").click();
   await until(
-    () => settingsSaveResolvers.length >= 2,
-    "the queue add did not wait on its settings save",
+    () => submissionReplies.length >= 2,
+    "the queue add was not submitted",
   );
   input.value = "https://example.com/f";
   input.dispatchEvent(new w.Event("input", { bubbles: true }));
@@ -540,12 +539,9 @@ const optionValues = (id) =>
   );
   w.document.getElementById("videoFormat").value = "377";
   w.document.getElementById("audioFormat").value = "378";
-  settingsSaveResolvers[1]?.();
-  await until(
-    () => queueArgs !== undefined,
-    "the queue add did not run after its save",
-  );
-  const queuedSubmission = queueArgs;
+  submissionReplies[1]?.();
+  await turn();
+  const queuedSubmission = submissions[1]?.source;
 
   let resolvePresetLookup;
   getFormatsImpl = () =>
@@ -615,7 +611,6 @@ const optionValues = (id) =>
         afterUrlChangeFormats,
         staleReplyFormats,
         beforeManualDownload,
-        downloadArgs,
         manualSubmission,
         queuedSubmission,
         presetSurvivesStaleLookup,

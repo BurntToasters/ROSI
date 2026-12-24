@@ -3,7 +3,7 @@ const path = require("node:path");
 
 // Vite values that src reads through import.meta.env, as a non-E2E build sees
 // them. The DOM checks never run the E2E seam, so VITE_ROSI_E2E stays empty.
-const VITE_ENV = { VITE_ROSI_E2E: "", VITE_ROSI_CHANNEL: "" };
+const VITE_ENV = { VITE_ROSI_E2E: "" };
 
 /**
  * Replaces import.meta.env.KEY with its VITE_ENV value. The transpiler leaves

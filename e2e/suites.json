@@ -62,7 +62,7 @@
     {
       "id": "queue",
       "owners": ["main", "offline-queue", "state-repairs", "v5-fixes"],
-      "v5FixAreas": ["queue-coordinator"]
+      "v5FixAreas": ["queue-coordinator", "submit"]
     },
     {
       "id": "settings",
@@ -1166,7 +1166,7 @@
     "owner": "v5-fixes",
     "groupAreas": {
       "downloads": ["downloader"],
-      "queue": ["queue-coordinator"],
+      "queue": ["queue-coordinator", "submit"],
       "conversion": ["download-options", "media-dispatch", "typed-formats"],
       "network-policy": ["async-proxy", "network", "upstream-proxy"],
       "persistence": ["persistence"],

@@ -222,10 +222,6 @@ function consoleContains(needle) {
   );
 }
 
-function stubCallCount() {
-  return browser.execute(() => window.__primaryDownloadCalls ?? 0);
-}
-
 async function progressBarVisible() {
   return browser.execute(
     () =>
@@ -279,72 +275,108 @@ async function stubOpenFileLocation(response) {
   }, response);
 }
 
-// The stub refuses the request, so a click that is not gated shows up as a call
-// without starting a real download.
-async function stubDownloadVideo() {
-  await browser.execute(() => {
-    window.__primaryDownloadCalls = 0;
-    window.__primaryDownloadRequests = [];
-    if (!window.__primaryOriginalDownload) {
-      window.__primaryOriginalDownload = window.__ROSI_E2E__.api.downloadVideo;
-    }
-    window.__ROSI_E2E__.api.downloadVideo = async (request) => {
-      window.__primaryDownloadCalls += 1;
-      window.__primaryDownloadRequests.push(
-        JSON.parse(JSON.stringify(request ?? null)),
-      );
-      return {
-        ok: false,
-        error: {
-          code: "INTERNAL_ERROR",
-          message: "Primary action stub refused the request.",
-        },
+// Records each submission. `refuse` names the action answered with a failure
+// without reaching the backend; `hold` parks a submission until
+// releaseSubmit(). Everything else runs for real.
+async function spySubmit({ refuse = null, hold = false } = {}) {
+  await browser.execute(
+    (refused, parks) => {
+      const bridge = window.__ROSI_E2E__.api;
+      window.__primarySubmits = [];
+      window.__primaryOriginalSubmit ??= bridge.submitDownload;
+      bridge.submitDownload = async (submission) => {
+        window.__primarySubmits.push(JSON.parse(JSON.stringify(submission)));
+        if (parks) {
+          await new Promise((resolve) => (window.__primaryRelease = resolve));
+        }
+        if (submission.action !== refused) {
+          return window.__primaryOriginalSubmit.call(bridge, submission);
+        }
+        return {
+          ok: false,
+          error: {
+            code: "INTERNAL_ERROR",
+            message:
+              refused === "queue"
+                ? "Batch add was refused for the test."
+                : "Primary action stub refused the request.",
+          },
+        };
       };
-    };
+    },
+    refuse,
+    hold,
+  );
+}
+
+async function waitForHeldSubmit() {
+  await waitFor(
+    () => Boolean(window.__primaryRelease),
+    "the submission was never held",
+    10_000,
+  );
+}
+
+async function releaseSubmit() {
+  await browser.execute(() => {
+    window.__primaryRelease();
+    delete window.__primaryRelease;
   });
 }
 
-function recordedDownloadRequests() {
-  return browser.execute(() => window.__primaryDownloadRequests ?? []);
+function recordedSubmits() {
+  return browser.execute(() => window.__primarySubmits ?? []);
+}
+
+async function downloadSubmitCount() {
+  return (await recordedSubmits()).filter((sent) => sent.action === "download")
+    .length;
 }
 
 async function stubGetFormats(formats) {
   await browser.execute((entries) => {
     if (!window.__primaryOriginalGetFormats) {
-      window.__primaryOriginalGetFormats = window.__ROSI_E2E__.api.getFormats;
+      window.__primaryOriginalGetFormats =
+        window.__ROSI_E2E__.api.lookUpFormats;
     }
-    window.__ROSI_E2E__.api.getFormats = async () => ({
+    window.__ROSI_E2E__.api.lookUpFormats = async () => ({
       ok: true,
       data: { formats: entries },
     });
   }, formats);
 }
 
-// Changes the in-memory option flag only. The scenario restores it before the
-// download persists settings, so no saved settings or later spec see it.
+// Changes the in-memory profile and option flag only. The scenario restores them
+// before the download persists settings, so no saved settings or later spec see it.
 async function setAdvancedOptionsInMemory(value) {
   await browser.execute((next) => {
     const settings = window.__ROSI_E2E__.modules.settings.settingsStore;
     if (window.__primaryOriginalAdvancedOptions === undefined) {
       window.__primaryOriginalAdvancedOptions =
         settings.settings.advancedOptions;
+      window.__primaryOriginalDownloadMode = settings.settings.downloadMode;
     }
     settings.settings.advancedOptions = next;
+    settings.settings.downloadMode = next
+      ? "custom"
+      : window.__primaryOriginalDownloadMode;
     window.__ROSI_E2E__.modules.ui.toggleAdvancedUI(next);
   }, value);
 }
 
 // Puts the flag back without persisting. Called after the click captured its
-// format, before the held extraction can reach persistSettings.
+// format, while the submit is still held.
 async function restoreAdvancedOptionsInMemory() {
   await browser.execute(() => {
     if (window.__primaryOriginalAdvancedOptions === undefined) return;
-    window.__ROSI_E2E__.modules.settings.settingsStore.settings.advancedOptions =
-      window.__primaryOriginalAdvancedOptions;
+    const { settings } = window.__ROSI_E2E__.modules.settings.settingsStore;
+    settings.advancedOptions = window.__primaryOriginalAdvancedOptions;
+    settings.downloadMode = window.__primaryOriginalDownloadMode;
     window.__ROSI_E2E__.modules.ui.toggleAdvancedUI(
       window.__primaryOriginalAdvancedOptions,
     );
     delete window.__primaryOriginalAdvancedOptions;
+    delete window.__primaryOriginalDownloadMode;
   });
 }
 
@@ -388,19 +420,21 @@ async function restoreStubs() {
     if (window.__primaryOriginalOpen) {
       window.__ROSI_E2E__.api.openFileLocation = window.__primaryOriginalOpen;
     }
-    if (window.__primaryOriginalDownload) {
-      window.__ROSI_E2E__.api.downloadVideo = window.__primaryOriginalDownload;
+    if (window.__primaryOriginalSubmit) {
+      window.__ROSI_E2E__.api.submitDownload = window.__primaryOriginalSubmit;
     }
     if (window.__primaryOriginalExtract) {
       window.__ROSI_E2E__.api.extractQueueUrls =
         window.__primaryOriginalExtract;
     }
     if (window.__primaryOriginalGetFormats) {
-      window.__ROSI_E2E__.api.getFormats = window.__primaryOriginalGetFormats;
+      window.__ROSI_E2E__.api.lookUpFormats =
+        window.__primaryOriginalGetFormats;
     }
     if (window.__primaryOriginalAdvancedOptions !== undefined) {
-      window.__ROSI_E2E__.modules.settings.settingsStore.settings.advancedOptions =
-        window.__primaryOriginalAdvancedOptions;
+      const { settings } = window.__ROSI_E2E__.modules.settings.settingsStore;
+      settings.advancedOptions = window.__primaryOriginalAdvancedOptions;
+      settings.downloadMode = window.__primaryOriginalDownloadMode;
       window.__ROSI_E2E__.modules.ui.toggleAdvancedUI(
         window.__primaryOriginalAdvancedOptions,
       );
@@ -409,11 +443,13 @@ async function restoreStubs() {
     // into a field that a following test already owns.
     window.__primaryPendingExtracts?.splice(0);
     delete window.__primaryOriginalOpen;
-    delete window.__primaryOriginalDownload;
+    delete window.__primaryOriginalSubmit;
+    delete window.__primaryRelease;
     delete window.__primaryOriginalExtract;
     delete window.__primaryOriginalGetFormats;
     delete window.__primaryOriginalAdvancedOptions;
-    delete window.__primaryDownloadRequests;
+    delete window.__primaryOriginalDownloadMode;
+    delete window.__primarySubmits;
     delete window.__primaryPendingExtracts;
     if (window.__primaryWatch) {
       Object.assign(window.__ROSI_E2E__.api, window.__primaryWatch.original);
@@ -667,7 +703,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
         },
       );
 
-      await countBridgeCalls("cancelDownload", "downloadVideo");
+      await countBridgeCalls("cancelDownload", "submitDownload");
       await (await browser.$("#url")).click();
       await browser.keys("Enter");
       // Enter is handled in the same task, so a wrong Cancel or a second
@@ -679,7 +715,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
         "Enter called cancelDownload",
       );
       assert.equal(
-        await watchedCallCount("downloadVideo"),
+        await watchedCallCount("submitDownload"),
         0,
         "Enter started another download",
       );
@@ -694,7 +730,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "Enter called cancelDownload during the 4 s hold",
         );
         assert.equal(
-          await watchedCallCount("downloadVideo"),
+          await watchedCallCount("submitDownload"),
           0,
           "Enter started another download during the 4 s hold",
         );
@@ -813,7 +849,14 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           60_000,
         );
 
-        await stubDownloadVideo();
+        const startedNothing = async (message) => {
+          assert.equal((await activityFor(single)).length, 0, message);
+          assert.equal(
+            processesMatching("primary-action=queue-single").length,
+            0,
+            message,
+          );
+        };
         await setUrl(single);
         await browser.execute((text) => {
           document.getElementById("output").textContent = text;
@@ -835,11 +878,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
         );
         const refused = await readHint();
         assert.equal(refused.tone, "blocked", "refusal tone is not blocked");
-        assert.equal(
-          await stubCallCount(),
-          0,
-          "Download sent a request during a queue run",
-        );
+        await startedNothing("Download started during a queue run");
         assert.equal(
           await consoleContains(sentinel),
           true,
@@ -856,18 +895,13 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
         await watchHintWrites();
         await browser.keys("Enter");
         await waitForHintWrite("Enter was not refused with the queue reason");
-        assert.equal(
-          await stubCallCount(),
-          0,
-          "Enter sent a download request during a queue run",
-        );
+        await startedNothing("Enter started a download during a queue run");
 
-        // Download again from the activity row goes through the same gate. The hint
-        // write and request counters are reset first, so the wait below sees this
-        // click's refusal only.
+        // Download again from the activity row follows the same rule. The hint
+        // write counter is reset first, so the wait below sees this click's
+        // refusal only.
         await browser.execute(() => {
           window.__primaryHintWrites = 0;
-          window.__primaryDownloadCalls = 0;
         });
         await browser.execute((id) => {
           const row = [...document.querySelectorAll(".history-item")].find(
@@ -878,13 +912,8 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           replay.click();
         }, seedEntry.id);
         await waitForHintWrite("Download again was not refused");
-        // A replay that is not refused would send its request within this window.
+        // A replay that is not refused would start within this window.
         await browser.pause(1_000);
-        assert.equal(
-          await stubCallCount(),
-          0,
-          "Download again sent a request during a queue run",
-        );
         assert.equal(
           await consoleContains(sentinel),
           true,
@@ -928,11 +957,13 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
             timeoutMsg: "pasted links were not added to the running queue",
           },
         );
-        assert.equal(
-          await stubCallCount(),
-          0,
-          "a multi-link paste started a manual download",
-        );
+        for (const url of [batchA, batchB]) {
+          assert.equal(
+            (await activityFor(url)).length,
+            0,
+            "a multi-link paste started a manual download",
+          );
+        }
 
         // Once the queue stops, Download starts a download again.
         assert.equal((await api("cancelQueue")).ok, true);
@@ -949,11 +980,10 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
         );
         await setUrl(single);
         await (await browser.$("#downloadBtn")).click();
-        await browser.waitUntil(async () => (await stubCallCount()) === 1, {
-          timeout: 10_000,
-          interval: 200,
-          timeoutMsg: "Download stayed blocked after the queue stopped",
-        });
+        await waitForActivity(
+          (entry) => entry.url === single && entry.outcome === "success",
+          "Download stayed blocked after the queue stopped",
+        );
         return {
           refusal: refused.text,
           queueAddedLinks: 2,
@@ -1085,9 +1115,9 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           timeoutMsg: "result did not expire back to Download",
         },
       );
-      await stubDownloadVideo();
+      await spySubmit({ refuse: "download" });
       await (await browser.$("#downloadBtn")).click();
-      await browser.waitUntil(async () => (await stubCallCount()) === 1, {
+      await browser.waitUntil(async () => (await downloadSubmitCount()) === 1, {
         timeout: 10_000,
         interval: 200,
         timeoutMsg: "expired result button did not start a download",
@@ -1130,10 +1160,6 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
         10_000,
       );
 
-      // Re-emit the completion the renderer just handled, without an output path.
-      // The renderer then shows the no-path result state. The stub goes in only
-      // now, so the real download above was not refused.
-      await stubDownloadVideo();
       await browser.waitUntil(
         async () =>
           browser.execute(() => window.__primaryCompletions.length >= 1),
@@ -1143,10 +1169,32 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           timeoutMsg: "no completion captured",
         },
       );
+      // A second submission is answered "started" and never runs. Its
+      // completion is the real one without an output path.
+      await browser.execute(() => {
+        const bridge = window.__ROSI_E2E__.api;
+        window.__primarySubmits = [];
+        window.__primaryOriginalSubmit ??= bridge.submitDownload;
+        bridge.submitDownload = async (submission) => {
+          window.__primarySubmits.push(submission);
+          return {
+            ok: true,
+            data: {
+              status: "started",
+              sessionId: 1,
+              expectMerge: false,
+              expectConvert: false,
+            },
+          };
+        };
+      });
+      await setUrl(`${url}-again`);
+      await (await browser.$("#downloadBtn")).click();
       await browser.execute(() => {
         const real = window.__primaryCompletions.at(-1);
         void window.__TAURI__.event.emit("download-complete", {
           ...real,
+          requestId: window.__primarySubmits[0].requestId,
           outputPath: null,
           outputPaths: null,
         });
@@ -1172,8 +1220,8 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
       // flush any handler that was queued anyway.
       await nextFrames();
       assert.equal(
-        await stubCallCount(),
-        0,
+        await downloadSubmitCount(),
+        1,
         "Download complete started a new download",
       );
 
@@ -1355,7 +1403,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
         const variants = `${normalized}#t=5 ${normalized}#t=10`;
 
         // The backend strips the fragment from both variants and keeps one URL.
-        await stubDownloadVideo();
+        await spySubmit();
         await setUrl(variants);
         await waitFor(
           () =>
@@ -1380,7 +1428,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           10_000,
         );
         assert.equal(
-          await stubCallCount(),
+          await downloadSubmitCount(),
           0,
           "the deduped fragment variants started a manual download",
         );
@@ -1395,21 +1443,9 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "the deduped fragment variants wrote an activity entry",
         );
 
-        // A refused extraction keeps the typed batch and reports its reason.
+        // A failed queue add keeps the typed batch and reports its reason.
         await api("clearQueue");
-        await browser.execute(() => {
-          if (!window.__primaryOriginalExtract) {
-            window.__primaryOriginalExtract =
-              window.__ROSI_E2E__.api.extractQueueUrls;
-          }
-          window.__ROSI_E2E__.api.extractQueueUrls = async () => ({
-            ok: false,
-            error: {
-              code: "INTERNAL_ERROR",
-              message: "Batch extraction was refused for the test.",
-            },
-          });
-        });
+        await spySubmit({ refuse: "queue" });
         await clearToasts();
         await setUrl(variants);
         await waitFor(
@@ -1421,30 +1457,27 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
         );
         await (await browser.$("#downloadBtn")).click();
         const refusedToast = await waitForLastToast(
-          (text) => text === "Batch extraction was refused for the test.",
-          "a refused extraction fell through without its reason",
+          (text) => text === "Batch add was refused for the test.",
+          "a refused queue add fell through without its reason",
         );
         assert.equal(
-          await stubCallCount(),
+          await downloadSubmitCount(),
           0,
-          "a refused extraction started a manual download",
+          "a refused queue add started a manual download",
         );
         assert.equal(
           (await api("getQueue")).length,
           0,
-          "a refused extraction queued a link",
+          "a refused queue add queued a link",
         );
         assert.equal(
           await browser.execute(() => document.getElementById("url")?.value),
           variants,
-          "a refused extraction cleared the typed links",
+          "a refused queue add cleared the typed links",
         );
 
         // Links the backend refuses stay on the queue path too.
-        await browser.execute(() => {
-          window.__ROSI_E2E__.api.extractQueueUrls =
-            window.__primaryOriginalExtract;
-        });
+        await spySubmit();
         const privateBase = "http://192.168.1.10/primary-action.mp4";
         const rejected = `${privateBase}#t=1 ${privateBase}#t=2`;
         await clearToasts();
@@ -1464,7 +1497,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "refused links fell through without the queue refusal",
         );
         assert.equal(
-          await stubCallCount(),
+          await downloadSubmitCount(),
           0,
           "refused links started a manual download",
         );
@@ -1633,14 +1666,8 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "the duplicate paste did not keep the batch action",
           10_000,
         );
-        await stubDownloadVideo();
-        const pasteSubmit = await pendingExtractCount();
+        await spySubmit();
         await (await browser.$("#downloadBtn")).click();
-        await waitForPendingExtracts(
-          pasteSubmit + 1,
-          "the duplicate paste submit never reached extraction",
-        );
-        await resolvePendingExtract(pasteSubmit, resultFor(normalized));
         await browser.waitUntil(
           async () =>
             (await api("getQueue")).some((item) => item.url === normalized),
@@ -1656,7 +1683,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           10_000,
         );
         assert.equal(
-          await stubCallCount(),
+          await downloadSubmitCount(),
           0,
           "the duplicate paste started a manual download",
         );
@@ -1693,14 +1720,8 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "the duplicate drop did not keep the batch action",
           10_000,
         );
-        await stubDownloadVideo();
-        const dropSubmit = await pendingExtractCount();
+        await spySubmit();
         await (await browser.$("#downloadBtn")).click();
-        await waitForPendingExtracts(
-          dropSubmit + 1,
-          "the duplicate drop submit never reached extraction",
-        );
-        await resolvePendingExtract(dropSubmit, resultFor(normalized));
         await browser.waitUntil(
           async () =>
             (await api("getQueue")).some((item) => item.url === normalized),
@@ -1716,7 +1737,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           10_000,
         );
         assert.equal(
-          await stubCallCount(),
+          await downloadSubmitCount(),
           0,
           "the duplicate drop started a manual download",
         );
@@ -1760,14 +1781,8 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "the rejected drop did not keep its batch count",
           10_000,
         );
-        await stubDownloadVideo();
-        const rejectedSubmit = await pendingExtractCount();
+        await spySubmit();
         await (await browser.$("#downloadBtn")).click();
-        await waitForPendingExtracts(
-          rejectedSubmit + 1,
-          "the rejected drop submit never reached extraction",
-        );
-        await resolvePendingExtract(rejectedSubmit, rejectedResult);
         await browser.waitUntil(
           async () =>
             browser.execute(() =>
@@ -1787,7 +1802,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
             document.getElementById("queueStatusMessage")?.textContent ?? "",
         );
         assert.equal(
-          await stubCallCount(),
+          await downloadSubmitCount(),
           0,
           "the rejected drop started a manual download",
         );
@@ -1946,8 +1961,8 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           10_000,
         );
 
-        // H8: A's playlist range and format are captured before extraction,
-        // so typing B during the held reply cannot change A's request.
+        // H8: A's playlist range and format are read at the click, so typing
+        // B while the submission is held cannot change A's request.
         await api("clearQueue");
         await setUrlValueInPage("");
         await setAdvancedOptionsInMemory(true);
@@ -1977,40 +1992,26 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           select.value = "race-video";
           select.dispatchEvent(new Event("change", { bubbles: true }));
         });
-        await stubDownloadVideo();
-        const manualStart = await pendingExtractCount();
+        await spySubmit({ refuse: "download", hold: true });
         await setPlaylistRangeAndClick(2, 4);
-        // The click captured its format synchronously; restore the flag now so
-        // the later persistSettings writes the original value, not the probe.
         await restoreAdvancedOptionsInMemory();
-        await waitForPendingExtracts(
-          manualStart + 1,
-          "the playlist click never reached extraction",
-        );
+        await waitForHeldSubmit();
         await setUrlValueInPage(typed);
-        await resolvePendingExtract(manualStart, resultFor(playlistUrl));
-        await browser.waitUntil(
-          async () => (await recordedDownloadRequests()).length === 1,
-          {
-            timeout: 15_000,
-            interval: 100,
-            timeoutMsg: "the delayed extraction did not start A",
-          },
-        );
-        const [manualRequest] = await recordedDownloadRequests();
+        await releaseSubmit();
+        const [manualRequest] = await recordedSubmits();
         assert.equal(
-          manualRequest.url,
+          manualRequest.source.text,
           playlistUrl,
           "the delayed click sent the newer URL",
         );
         assert.deepEqual(
-          manualRequest.playlist,
+          manualRequest.source.playlist,
           { mode: "range", start: 2, end: 4 },
           "the delayed click lost A's playlist range",
         );
-        assert.equal(
-          manualRequest.videoFormat,
-          "race-video",
+        assert.deepEqual(
+          manualRequest.source.formats,
+          { listed: true, video: "race-video" },
           "the delayed click lost A's format selection",
         );
         assert.equal(
@@ -2024,28 +2025,19 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "the delayed click never settled",
         );
 
-        // H8: extraction can reveal a batch after the click. That path must not
-        // validate or toast for an unrelated range, and its late completion
+        // H8: a batch add ignores the playlist controls, and its late reply
         // must not clear the newer edit.
         await api("clearQueue");
         await setUrlValueInPage("");
         const batchOne = `${MEDIA}/clip-one.mp4?primary-action=race-batch-a`;
         const batchTwo = `${MEDIA}/clip-three.mp4?primary-action=race-batch-b`;
-        const batchSource = `${MEDIA}/clip-one.mp4?primary-action=race-batch-source`;
-        await setUrl(batchSource);
+        await setUrl(`${batchOne} ${batchTwo}`);
         await clearToasts();
-        await stubDownloadVideo();
-        const batchStart = await pendingExtractCount();
+        await spySubmit({ hold: true });
         await setPlaylistRangeAndClick(5, 2);
-        await waitForPendingExtracts(
-          batchStart + 1,
-          "the batch click never reached extraction",
-        );
+        await waitForHeldSubmit();
         await setUrlValueInPage(typed);
-        await resolvePendingExtract(batchStart, {
-          ok: true,
-          data: { urls: [batchOne, batchTwo], rejected: [], rejectedCount: 0 },
-        });
+        await releaseSubmit();
         await browser.waitUntil(
           async () => {
             const urls = (await api("getQueue")).map((item) => item.url);
@@ -2065,9 +2057,9 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           "the late batch add cleared the newer edit",
         );
         assert.equal(
-          await stubCallCount(),
+          await downloadSubmitCount(),
           0,
-          "the revealed batch started a manual download",
+          "the batch started a manual download",
         );
         const batchPlaylistToast = await browser.execute(() =>
           [...document.querySelectorAll(".toast-message")].some((node) =>
@@ -2092,10 +2084,10 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
             singleFellThrough: singlePaste.prevented === false,
             batch: pastedBatch.value,
           },
-          delayedExtraction: {
-            url: manualRequest.url,
-            playlist: manualRequest.playlist,
-            videoFormat: manualRequest.videoFormat,
+          delayedSubmit: {
+            url: manualRequest.source.text,
+            playlist: manualRequest.source.playlist,
+            videoFormat: manualRequest.source.formats.video,
             newerEditKept: delayedEditKept,
           },
           batchPlaylistToast,

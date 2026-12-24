@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 import { deterministicBytes, sha256 } from "../../helpers/media-server.js";
+import { lookUpVideo, lookUpFormats } from "../../helpers/lookup.js";
 
 // Acceptance for the optional upstream HTTP proxy. The spec starts its own
 // upstream proxy (CONNECT tunnel plus absolute-form HTTP forwarding), points
@@ -49,10 +50,18 @@ const SOURCE_FILES = [
   "e2e/v5-fixes/upstream-proxy/upstream-proxy.spec.js",
   "e2e/v5-fixes/upstream-proxy/failure-modes.md",
   "src-tauri/src/network_security.rs",
-  "src-tauri/src/settings.rs",
+  "src-tauri/src/settings/mod.rs",
+  "src-tauri/src/settings/migrate.rs",
+  "src-tauri/src/settings/presets.rs",
+  "src-tauri/src/settings/sections.rs",
+  "src-tauri/src/settings/transfer.rs",
   "src-tauri/src/validation.rs",
   "src-tauri/src/types.rs",
   "src-tauri/src/downloader.rs",
+  "src-tauri/src/downloader/commands.rs",
+  "src-tauri/src/downloader/events.rs",
+  "src-tauri/src/downloader/exit.rs",
+  "src-tauri/src/downloader/prepare.rs",
   "src-tauri/src/media_info.rs",
   "docs/NETWORK-POLICY.md",
 ];
@@ -736,8 +745,8 @@ describe("V5 optional upstream HTTP proxy", () => {
     await setUpstream(upstream.url);
     upstream.state.mode = "relay";
     const priorEntries = upstream.state.log.length;
-    const info = await api("getVideoInfo", pageUrl);
-    const formats = await api("getFormats", pageUrl);
+    const info = await lookUpVideo(pageUrl);
+    const formats = await lookUpFormats(pageUrl);
     const entries = upstream.state.log.slice(priorEntries);
     const sawPage = entries.some(
       (entry) => entry.kind === "GET" && entry.target === pageUrl,

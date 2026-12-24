@@ -9,6 +9,8 @@ mod coordinator;
 mod deno;
 mod download_options;
 mod downloader;
+#[cfg(feature = "e2e")]
+mod e2e_adapters;
 mod ffmpeg_guard;
 mod fs_util;
 mod gpu;
@@ -19,7 +21,9 @@ mod logging;
 mod media_info;
 mod network_security;
 mod notices;
+mod notifications;
 mod platform;
+mod preview_cache;
 mod process_util;
 #[cfg(unix)]
 mod process_watchdog;
@@ -29,6 +33,7 @@ mod settings;
 mod sidecars;
 mod staging;
 mod stats;
+mod submit;
 mod types;
 mod updater;
 mod validation;
@@ -217,25 +222,24 @@ fn e2e_network_pipelining_probe(window: tauri::WebviewWindow) -> Result<serde_js
 macro_rules! generate_app_handler {
     ($($extra:path),* $(,)?) => {
         tauri::generate_handler![
-            settings::get_settings,
+            settings::open_settings,
+            settings::update_settings,
             settings::get_default_settings,
-            settings::save_settings,
             settings::reset_settings,
-            settings::export_settings,
-            settings::import_settings,
+            settings::transfer::export_settings,
+            settings::transfer::import_settings,
             stats::get_stats,
             stats::reset_stats,
             activity::get_download_activity,
             activity::clear_download_activity,
-            media_info::get_formats,
             media_info::cancel_formats,
-            media_info::get_video_info,
             media_info::cancel_video_info,
-            downloader::download_video,
+            media_info::look_up_formats,
+            media_info::look_up_video,
             downloader::cancel_download,
-            download_options::resolve_download_options,
+            submit::submit_download,
+            submit::describe_submission,
             download_options::resolve_preset_options,
-            queue::add_to_queue,
             queue::extract_queue_urls,
             queue::remove_from_queue,
             queue::retry_queue_item,
@@ -243,18 +247,15 @@ macro_rules! generate_app_handler {
             queue::clear_queue,
             queue::clear_finished_queue,
             queue::get_queue,
+            queue::queue_item_report,
             queue::start_queue,
             queue::cancel_queue,
             platform::select_download_location,
             platform::open_external,
             platform::open_file_location,
-            platform::show_notification,
             deno::check_deno_installed,
             deno::install_deno,
-            gpu::detect_gpu,
-            platform::is_packaged,
-            platform::is_flatpak,
-            platform::get_app_platform,
+            platform::get_app_info,
             updater::check_for_updates,
             updater::download_update,
             updater::install_update,
@@ -354,6 +355,15 @@ fn main() {
             updater::e2e_updater_probe,
             window::e2e_cancel_close_request,
             notices::e2e_native_notices,
+            notifications::e2e_notifications,
+            activity::e2e_record_activity,
+            updater::e2e_startup_check,
+            e2e_adapters::e2e_get_settings,
+            e2e_adapters::e2e_save_settings,
+            e2e_adapters::e2e_download_video,
+            e2e_adapters::e2e_add_to_queue,
+            e2e_adapters::e2e_resolve_download_options,
+            e2e_adapters::e2e_detect_gpu,
         ]);
     #[cfg(not(feature = "e2e"))]
     let invoke_handler: Box<tauri::ipc::InvokeHandler<tauri::Wry>> =

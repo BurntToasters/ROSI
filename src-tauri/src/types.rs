@@ -1,7 +1,7 @@
 //! Shared data model. Field names serialize as camelCase so the frontend sees
 //! the same shapes the Electron preload bridge exposed in ROSI v4.
 
-use crate::ipc::{present_payload, FalliblePayload};
+use crate::ipc::{present_payload, FalliblePayload, JsonObject};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -295,6 +295,9 @@ pub struct DownloadCompletion {
     pub error: Option<String>,
     pub started_at: u64,
     pub completed_at: u64,
+    /// The submission this ended. Set on the event only, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// Download activity with the revision of the change that produced it. The
@@ -305,7 +308,80 @@ pub struct DownloadCompletion {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DownloadActivitySnapshot {
     pub revision: u64,
+    /// E2E builds only: the complete records, which specs read.
+    #[cfg(feature = "e2e")]
+    #[cfg_attr(test, ts(skip))]
     pub entries: Vec<DownloadCompletion>,
+    /// One row per record, newest first.
+    pub rows: Vec<ActivityRow>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ActivityClass {
+    Success,
+    /// A failed download that still saved some of its files.
+    Partial,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum ActivityErrorKind {
+    Forbidden,
+    NotFound,
+    RateLimited,
+    UnsupportedUrl,
+}
+
+/// What the activity panel shows for one record, without any wording.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ActivityRow {
+    pub id: String,
+    pub class: ActivityClass,
+    pub title: String,
+    /// Null when the title already is the host, or there is none.
+    pub host: Option<String>,
+    #[cfg_attr(test, ts(as = "Option<DownloadProfile>"))]
+    pub profile: Option<String>,
+    pub preset_name: Option<String>,
+    pub size_bytes: Option<u64>,
+    pub saved_count: usize,
+    pub failed_count: usize,
+    /// Null when there is no file to offer.
+    pub reveal_path: Option<String>,
+    pub url: String,
+    pub error: Option<String>,
+    pub error_kind: Option<ActivityErrorKind>,
+    pub completed_at: u64,
+    pub can_replay: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum DistributionChannel {
+    Github,
+    Msstore,
+}
+
+/// What this build is and where it runs.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct AppInfo {
+    pub version: String,
+    pub is_beta: bool,
+    pub channel: DistributionChannel,
+    #[cfg_attr(test, ts(type = "\"darwin\" | \"win32\" | \"linux\""))]
+    pub platform: &'static str,
+    pub flatpak: bool,
+    pub packaged: bool,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -326,6 +402,9 @@ pub struct JobProgressEvent {
     pub phase: Phase,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<u64>,
+    /// The submission that started the session, if one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     /// `null` when the phase has no determinate percentage.
     pub phase_percent: Option<f64>,
     /// Progress for only the active item, before queue weighting.
@@ -415,6 +494,18 @@ pub struct VideoInfo {
     pub webpage_url: Option<String>,
 }
 
+/// A preview from `look_up_video`.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct VideoLookup {
+    pub info: VideoInfo,
+    #[cfg_attr(test, ts(type = "\"current\" | \"all\""))]
+    pub playlist_mode: &'static str,
+    /// Whether the preview came from the cache.
+    pub cached: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -470,33 +561,10 @@ pub struct DownloadStats {
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct GpuDetectionResult {
     pub nvidia: bool,
     pub amd: bool,
     pub intel: bool,
-}
-
-/// A notification after validation: trimmed title and body.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct NotificationRequest {
-    pub title: Option<String>,
-    pub body: Option<String>,
-}
-
-/// `show_notification` options as sent. Each field is typed on its own, so a
-/// wrong type is refused by `validate_notification` with the group message.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub struct NotificationInput {
-    #[cfg_attr(test, ts(type = "string", optional))]
-    pub title: Option<FalliblePayload<String>>,
-    #[cfg_attr(test, ts(type = "string", optional))]
-    pub body: Option<FalliblePayload<String>>,
-    #[cfg_attr(test, ts(type = "string", optional))]
-    pub file_path: Option<FalliblePayload<String>>,
 }
 
 /// `reorder_queue_item` request as sent. A missing or wrong-typed field is
@@ -590,6 +658,253 @@ pub struct SettingsPatchInput {
     pub upstream_proxy: Option<FalliblePayload<String>>,
     #[serde(default, deserialize_with = "present_payload")]
     pub download_folder: Option<FalliblePayload<String>>,
+}
+
+/// The accepted fields of a settings patch. `None` keeps the stored value.
+#[derive(Clone, Debug, Default)]
+pub struct SettingsChanges {
+    pub settings_version: Option<u32>,
+    pub theme: Option<Theme>,
+    pub show_console_output: Option<bool>,
+    pub dock_tab: Option<DockTab>,
+    pub dock_collapsed: Option<bool>,
+    pub download_mode: Option<DownloadProfile>,
+    pub download_presets: Option<Vec<DownloadPreset>>,
+    pub ask_download_location: Option<bool>,
+    pub advanced_options: Option<bool>,
+    pub audio_only: Option<bool>,
+    pub audio_format: Option<String>,
+    pub convert_enabled: Option<bool>,
+    pub convert_format: Option<String>,
+    pub keep_original_after_convert: Option<bool>,
+    pub first_launch: Option<bool>,
+    pub hook_browser: Option<bool>,
+    pub browser_choice: Option<String>,
+    pub animate_background: Option<bool>,
+    pub flat_ui: Option<bool>,
+    pub notifications: Option<bool>,
+    pub deno_reminder_dismissed: Option<bool>,
+    pub gpu_acceleration: Option<bool>,
+    pub gpu_type: Option<GpuType>,
+    pub best_quality: Option<bool>,
+    pub ffmpeg_path: Option<String>,
+    pub upstream_proxy: Option<String>,
+    pub download_folder: Option<String>,
+    pub hide_support_modal: Option<bool>,
+    pub check_updates_on_startup: Option<bool>,
+    pub update_channel: Option<UpdateChannel>,
+    pub write_subtitles: Option<bool>,
+    pub subtitle_langs: Option<String>,
+    pub embed_thumbnail: Option<bool>,
+    pub embed_metadata: Option<bool>,
+    pub sponsorblock_remove: Option<bool>,
+    pub show_taskbar_progress: Option<bool>,
+}
+
+impl SettingsChanges {
+    pub fn apply_to(self, settings: &mut Settings) {
+        fn set<T>(stored: &mut T, change: Option<T>) {
+            if let Some(value) = change {
+                *stored = value;
+            }
+        }
+        // Destructured in full so a new field cannot be accepted and then lost.
+        let Self {
+            settings_version,
+            theme,
+            show_console_output,
+            dock_tab,
+            dock_collapsed,
+            download_mode,
+            download_presets,
+            ask_download_location,
+            advanced_options,
+            audio_only,
+            audio_format,
+            convert_enabled,
+            convert_format,
+            keep_original_after_convert,
+            first_launch,
+            hook_browser,
+            browser_choice,
+            animate_background,
+            flat_ui,
+            notifications,
+            deno_reminder_dismissed,
+            gpu_acceleration,
+            gpu_type,
+            best_quality,
+            ffmpeg_path,
+            upstream_proxy,
+            download_folder,
+            hide_support_modal,
+            check_updates_on_startup,
+            update_channel,
+            write_subtitles,
+            subtitle_langs,
+            embed_thumbnail,
+            embed_metadata,
+            sponsorblock_remove,
+            show_taskbar_progress,
+        } = self;
+        set(&mut settings.settings_version, settings_version);
+        set(&mut settings.theme, theme);
+        set(&mut settings.show_console_output, show_console_output);
+        set(&mut settings.dock_tab, dock_tab);
+        set(&mut settings.dock_collapsed, dock_collapsed);
+        set(&mut settings.download_mode, download_mode);
+        set(&mut settings.download_presets, download_presets);
+        set(&mut settings.ask_download_location, ask_download_location);
+        set(&mut settings.advanced_options, advanced_options);
+        set(&mut settings.audio_only, audio_only);
+        set(&mut settings.audio_format, audio_format);
+        set(&mut settings.convert_enabled, convert_enabled);
+        set(&mut settings.convert_format, convert_format);
+        set(
+            &mut settings.keep_original_after_convert,
+            keep_original_after_convert,
+        );
+        set(&mut settings.first_launch, first_launch);
+        set(&mut settings.hook_browser, hook_browser);
+        set(&mut settings.browser_choice, browser_choice);
+        set(&mut settings.animate_background, animate_background);
+        set(&mut settings.flat_ui, flat_ui);
+        set(&mut settings.notifications, notifications);
+        set(
+            &mut settings.deno_reminder_dismissed,
+            deno_reminder_dismissed,
+        );
+        set(&mut settings.gpu_acceleration, gpu_acceleration);
+        set(&mut settings.gpu_type, gpu_type);
+        set(&mut settings.best_quality, best_quality);
+        set(&mut settings.ffmpeg_path, ffmpeg_path);
+        set(&mut settings.upstream_proxy, upstream_proxy);
+        set(&mut settings.download_folder, download_folder);
+        set(&mut settings.hide_support_modal, hide_support_modal);
+        set(
+            &mut settings.check_updates_on_startup,
+            check_updates_on_startup,
+        );
+        set(&mut settings.update_channel, update_channel);
+        set(&mut settings.write_subtitles, write_subtitles);
+        set(&mut settings.subtitle_langs, subtitle_langs);
+        set(&mut settings.embed_thumbnail, embed_thumbnail);
+        set(&mut settings.embed_metadata, embed_metadata);
+        set(&mut settings.sponsorblock_remove, sponsorblock_remove);
+        set(&mut settings.show_taskbar_progress, show_taskbar_progress);
+    }
+}
+
+/// The settings as of one revision. `client_id` names the client whose edits are
+/// currently accepted; `privacy_epoch` rises when the cookie or proxy settings
+/// differ from what that client was last shown.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SettingsSnapshot {
+    pub settings: Settings,
+    pub revision: u64,
+    pub privacy_epoch: u64,
+    pub client_id: u64,
+}
+
+/// Names the edit an action depends on and the privacy settings it was shown.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SettingsTicket {
+    pub client_id: u64,
+    pub seq: u64,
+    pub privacy_epoch: u64,
+}
+
+/// One settings key that was refused, with the message to show.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct RejectedSetting {
+    pub key: String,
+    pub message: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum SettingsSaveStatus {
+    Saved,
+    /// A newer ROSI owns the file, so it was left as it is.
+    NewerVersion,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub struct SaveSettingsOutcome {
+    pub snapshot: SettingsSnapshot,
+    pub seq: u64,
+    pub rejected: Vec<RejectedSetting>,
+    pub status: SettingsSaveStatus,
+    /// The preset a `savePreset` change wrote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<String>,
+}
+
+/// A group of settings that resets together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum SettingsSection {
+    Download,
+    Enhancements,
+    Browser,
+    Interface,
+    Application,
+}
+
+/// One `update_settings` edit. Rust applies each as a single read-modify-write.
+#[derive(Debug, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub enum SettingsChange {
+    Patch {
+        #[cfg_attr(test, ts(type = "Partial<Settings>"))]
+        patch: FalliblePayload<JsonObject<SettingsPatchInput>>,
+    },
+    SetProfile {
+        mode: DownloadProfile,
+    },
+    ResetSection {
+        section: SettingsSection,
+    },
+    /// Saves the stored download options under `name`. The format ids and the
+    /// playlist scope describe the URL on screen, so the caller supplies them.
+    SavePreset {
+        name: String,
+        video_format: Option<String>,
+        audio_format_id: Option<String>,
+        playlist: Option<PlaylistSelection>,
+    },
+    DeletePreset {
+        id: String,
+    },
+    CompleteSetup {
+        #[cfg_attr(test, ts(type = "Partial<Settings>"))]
+        patch: FalliblePayload<JsonObject<SettingsPatchInput>>,
+        mode: Option<DownloadProfile>,
+    },
+    SkipSetup,
+    /// E2E only: runs a barrier for a ticket. Kept out of the renderer's types.
+    #[cfg(feature = "e2e")]
+    #[cfg_attr(test, ts(skip))]
+    E2eBarrier {
+        ticket: SettingsTicket,
+        lifecycle: bool,
+    },
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -752,6 +1067,143 @@ pub struct PresetOptionsInput {
     pub preset_id: String,
 }
 
+/// What the user submitted to `submit_download`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub enum SubmissionSource {
+    /// The URL field and the controls around it.
+    Fields {
+        text: String,
+        /// The link the format pickers and playlist controls belong to.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        main_url: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preset_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preset_applied: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        formats: Option<SubmissionFormats>,
+        /// Present only while the playlist controls are visible.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        playlist: Option<SubmissionPlaylist>,
+    },
+    /// A stored record, to download again. `id` is its `DownloadCompletion.id`.
+    Activity { id: String },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub struct SubmissionFormats {
+    /// Whether the pickers list formats for the main link.
+    pub listed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub video: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum PlaylistMode {
+    Current,
+    All,
+    Range,
+}
+
+/// The playlist controls as typed. The range is checked by Rust.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(optional_fields = nullable))]
+pub struct SubmissionPlaylist {
+    pub mode: PlaylistMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum SubmissionAction {
+    Download,
+    Queue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum SubmissionRefusal {
+    Settings,
+    Preset,
+    Empty,
+    Url,
+    Links,
+    Format,
+    Playlist,
+    QueueRunning,
+    DownloadRunning,
+    FolderDialog,
+    NotFound,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum CancelReason {
+    /// `cancel_download` named the request before anything started.
+    Request,
+    /// The folder dialog was dismissed.
+    Folder,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(
+    tag = "status",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum SubmissionReply {
+    Started {
+        session_id: u64,
+        expect_merge: bool,
+        expect_convert: bool,
+    },
+    Queued {
+        added: usize,
+        skipped: usize,
+        /// Pasted links that were not usable.
+        rejected: usize,
+    },
+    Cancelled {
+        reason: CancelReason,
+    },
+    Refused {
+        code: SubmissionRefusal,
+        message: String,
+    },
+}
+
+/// What a submit of the same source would run.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct SubmissionDescription {
+    pub request: DownloadRequestOptions,
+    /// Whether this request waits for a chosen video or audio format.
+    pub needs_format: bool,
+}
+
 #[cfg(test)]
 mod ts_bindings {
     //! `src/generated/ipc-types.ts` is generated from these types. Run
@@ -775,37 +1227,53 @@ mod ts_bindings {
             PlaylistSelection::decl(&cfg),
             DownloadPreset::decl(&cfg),
             Settings::decl(&cfg),
+            SettingsSnapshot::decl(&cfg),
+            SettingsTicket::decl(&cfg),
+            RejectedSetting::decl(&cfg),
+            SettingsSaveStatus::decl(&cfg),
+            SaveSettingsOutcome::decl(&cfg),
+            SettingsSection::decl(&cfg),
+            SettingsChange::decl(&cfg),
             DownloadRequestOptions::decl(&cfg),
             Owner::decl(&cfg),
             Outcome::decl(&cfg),
             DownloadCompletion::decl(&cfg),
             DownloadActivitySnapshot::decl(&cfg),
+            ActivityClass::decl(&cfg),
+            ActivityErrorKind::decl(&cfg),
+            ActivityRow::decl(&cfg),
+            DistributionChannel::decl(&cfg),
+            AppInfo::decl(&cfg),
             Phase::decl(&cfg),
             JobProgressEvent::decl(&cfg),
             QueueStatus::decl(&cfg),
             QueueItem::decl(&cfg),
             QueueSnapshot::decl(&cfg),
             VideoInfo::decl(&cfg),
+            VideoLookup::decl(&cfg),
             StreamKind::decl(&cfg),
             FormatEntry::decl(&cfg),
             FormatList::decl(&cfg),
             DownloadStats::decl(&cfg),
-            GpuDetectionResult::decl(&cfg),
             crate::ipc::IpcError::decl(&cfg),
-            crate::ipc::DownloadRequestInput::decl(&cfg),
             PresetOptionsInput::decl(&cfg),
             QueueTextInput::decl(&cfg),
             ExtractedQueueUrls::decl(&cfg),
-            crate::downloader::Started::decl(&cfg),
+            SubmissionSource::decl(&cfg),
+            SubmissionFormats::decl(&cfg),
+            PlaylistMode::decl(&cfg),
+            SubmissionPlaylist::decl(&cfg),
+            SubmissionAction::decl(&cfg),
+            SubmissionRefusal::decl(&cfg),
+            CancelReason::decl(&cfg),
+            SubmissionReply::decl(&cfg),
+            SubmissionDescription::decl(&cfg),
             crate::queue::Started::decl(&cfg),
-            crate::queue::AddResult::decl(&cfg),
             crate::queue::RemovedCount::decl(&cfg),
             crate::platform::Opened::decl(&cfg),
-            crate::platform::Shown::decl(&cfg),
             crate::settings::Exported::decl(&cfg),
             crate::settings::Imported::decl(&cfg),
             crate::deno::InstallResult::decl(&cfg),
-            NotificationInput::decl(&cfg),
             QueueReorderInput::decl(&cfg),
             UpdaterStatusEvent::decl(&cfg),
             CheckOrigin::decl(&cfg),

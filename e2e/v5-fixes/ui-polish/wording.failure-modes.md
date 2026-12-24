@@ -63,23 +63,8 @@ checks each row by the check name in the Check column.
 
 ## C4 (manual part): one notification on manual failure, none on cancel
 
-12. **Manual failure sends no notification.** Check `manual-failure-one-notification`:
-    a manual download of `missing.mp4` with notifications on sends exactly one
-    `showNotification` call with title `Download Failed`.
-13. **Manual failure sends two notifications.** An early completion and a normal
-    completion could both notify. Check `manual-failure-one-notification`: the
-    count is exactly 1 after a 2 s settle.
-14. **Notifications off still notify on failure.** The gate is
-    `settingsStore.settings.notifications`. Check `manual-failure-one-notification`:
-    with notifications off, a second manual failure sends zero calls.
-15. **Cancel sends a failure notification.** `cancelled` must not notify. Check
-    `manual-cancel-no-notification`: a manual cancel of `slow.mp4` sends zero
-    `Download Failed` calls and zero calls in total.
-16. **Failure body is raw multi-line stderr or unbounded.** The body must be one
-    line of at most 160 characters. Check `manual-failure-one-notification`: the
-    body has no line break and length is at most 160 characters.
-17. **Title drifts from "Download Failed".** Check `manual-failure-one-notification`:
-    the title equals `Download Failed`.
+Rows 12 to 17. Rust sends the notification, so the checks live in
+`e2e/v5-fixes/submit/notify.spec.js`.
 
 ## B11: error and warning toasts stay longer and pause on hover or focus
 

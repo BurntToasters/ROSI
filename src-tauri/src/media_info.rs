@@ -1,15 +1,20 @@
 //! yt-dlp format listing (`-F`) and metadata previews (`--dump-single-json`).
 
 use crate::constants::*;
-use crate::download_options::browser_choice_for_platform;
+use crate::download_options::ResolvedDownloadOptions;
 use crate::ipc::{
-    self, FalliblePayload, IpcError, IpcResult, INTERNAL_ERROR, INVALID_URL, NOT_AVAILABLE,
-    VALIDATION_ERROR,
+    self, FalliblePayload, Field, IpcError, IpcResult, JsonObject, INTERNAL_ERROR, INVALID_URL,
+    NOT_AVAILABLE, VALIDATION_ERROR,
 };
+use crate::preview_cache;
 use crate::process_util::{TrackedError, TrackedReservation, TrackedSlot};
-use crate::types::{FormatEntry, FormatList, StreamKind, VideoInfo};
+use crate::types::{
+    FormatEntry, FormatList, Settings, SettingsTicket, StreamKind, VideoInfo, VideoLookup,
+};
 use crate::validation::{is_safe_http_url, is_syntactically_safe_http_url};
-use serde_json::{Map, Value};
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::Deserialize;
+use serde_json::{Number, Value};
 
 static FORMATS: TrackedSlot = TrackedSlot::new();
 static VIDEO_INFO: TrackedSlot = TrackedSlot::new();
@@ -27,6 +32,9 @@ fn format_fetch_timed_out() -> String {
 const VIDEO_INFO_CANCELLED: &str = "Video info request cancelled.";
 const VIDEO_INFO_TIMED_OUT: &str =
     "Video info request timed out. The server may be slow or unresponsive.";
+pub(crate) const PRESET_UNRESOLVED: &str =
+    "Could not resolve the selected preset settings. Please try again.";
+const INVALID_TICKET: &str = "The settings ticket is invalid.";
 
 /// Why a metadata lookup failed. Only `Cancelled` maps to NOT_AVAILABLE.
 #[derive(Debug)]
@@ -68,48 +76,6 @@ fn stderr_tail(stderr: &str, proxy_url: &str) -> String {
     format!("...{tail}")
 }
 
-/// Cookie choice a format listing or preview uses in place of the saved
-/// settings. The renderer sends the choice the next download would resolve. An
-/// absent field keeps the saved value, and no field means the saved settings.
-#[derive(Clone, Debug, Default)]
-pub struct CookieChoice {
-    pub hook_browser: Option<bool>,
-    pub browser_choice: Option<String>,
-}
-
-impl CookieChoice {
-    fn cookie_args(&self, settings: &crate::types::Settings) -> Vec<String> {
-        let hook_browser = self.hook_browser.unwrap_or(settings.hook_browser);
-        let browser = self
-            .browser_choice
-            .as_deref()
-            .unwrap_or(&settings.browser_choice);
-        crate::command_builders::build_browser_cookie_args(hook_browser, browser)
-    }
-}
-
-fn cookie_choice_from_args(
-    hook_browser: Option<FalliblePayload<bool>>,
-    browser_choice: Option<FalliblePayload<String>>,
-) -> Result<CookieChoice, IpcError> {
-    let hook_browser = match hook_browser {
-        None => None,
-        Some(value) => {
-            Some(value.into_typed(VALIDATION_ERROR, "hookBrowser must be true or false.")?)
-        }
-    };
-    let browser_choice = match browser_choice {
-        None => None,
-        Some(value) => Some(browser_choice_for_platform(
-            &value.into_typed(VALIDATION_ERROR, "browserChoice must be a string.")?,
-        )),
-    };
-    Ok(CookieChoice {
-        hook_browser,
-        browser_choice,
-    })
-}
-
 /// E2E builds with `ROSI_E2E_YTDLP_ARGS_LOG` set append each yt-dlp argument
 /// list to that file as one JSON line, with the proxy value redacted, and then
 /// stop before yt-dlp starts. Specs read the file to check the cookie arguments
@@ -145,67 +111,148 @@ fn e2e_capture_ytdlp_args(command: &str, args: &[String]) -> Option<String> {
     })
 }
 
-fn pick_string(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
-        .filter(|text| !text.trim().is_empty())
-        .map(str::to_string)
+/// yt-dlp metadata. Each field takes a value of another type as absent, so one
+/// odd value never fails the document, and only what ROSI reads is kept.
+#[derive(Deserialize)]
+struct VideoMetadata {
+    #[serde(rename = "_type")]
+    kind: Field<String>,
+    entries: Field<PlaylistEntries>,
+    thumbnail: Field<String>,
+    thumbnails: Field<Vec<FalliblePayload<JsonObject<ThumbnailMetadata>>>>,
+    title: Field<String>,
+    fulltitle: Field<String>,
+    uploader: Field<String>,
+    channel: Field<String>,
+    creator: Field<String>,
+    ext: Field<String>,
+    webpage_url: Field<String>,
+    playlist_count: Field<f64>,
+    duration: Field<f64>,
+    view_count: Field<f64>,
 }
 
-fn pick_number(value: Option<&Value>) -> Option<f64> {
-    value
-        .and_then(Value::as_f64)
-        .filter(|number| number.is_finite())
+#[derive(Deserialize)]
+struct ThumbnailMetadata {
+    url: Field<String>,
 }
 
-fn pick_web_url(value: Option<&Value>) -> Option<String> {
-    value
-        .and_then(Value::as_str)
+#[derive(Deserialize)]
+struct EntryMetadata {
+    thumbnail: Field<String>,
+}
+
+/// A playlist's entries. A preview reads only their number and the first
+/// thumbnail, so nothing else is kept from a long list.
+#[derive(Deserialize)]
+#[serde(from = "Vec<FalliblePayload<JsonObject<EntryMetadata>>>")]
+struct PlaylistEntries {
+    count: usize,
+    first_thumbnail: Field<String>,
+}
+
+impl From<Vec<FalliblePayload<JsonObject<EntryMetadata>>>> for PlaylistEntries {
+    fn from(entries: Vec<FalliblePayload<JsonObject<EntryMetadata>>>) -> Self {
+        Self {
+            count: entries.len(),
+            first_thumbnail: entries
+                .into_iter()
+                .next()
+                .and_then(|first| first.into_result().ok())
+                .and_then(|first| first.0.thumbnail),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FormatListMetadata {
+    #[serde(rename = "_type")]
+    kind: Field<String>,
+    entries: Field<Vec<IgnoredAny>>,
+    formats: Field<Vec<FalliblePayload<JsonObject<FormatMetadata>>>>,
+}
+
+#[derive(Deserialize)]
+struct FormatMetadata {
+    format_id: Field<String>,
+    protocol: Field<String>,
+    ext: Field<String>,
+    format_note: Field<String>,
+    vcodec: Field<String>,
+    acodec: Field<String>,
+    resolution: Field<String>,
+    width: Field<u64>,
+    height: Field<u64>,
+    fps: Field<f64>,
+    filesize: Field<Number>,
+    filesize_approx: Field<Number>,
+}
+
+/// Parsed as a `Value` first: there a repeated key keeps its last value, while
+/// a derived struct would refuse the whole document. Only an object is metadata.
+fn parse_metadata<T: DeserializeOwned>(json: &str) -> Option<T> {
+    let value: Value = serde_json::from_str(json).ok()?;
+    serde_json::from_value::<JsonObject<T>>(value)
+        .ok()
+        .map(|object| object.0)
+}
+
+fn typed<T>(field: &Field<T>) -> Option<&T> {
+    field.as_ref().and_then(FalliblePayload::typed)
+}
+
+fn pick_string(field: &Field<String>) -> Option<String> {
+    typed(field).filter(|text| !text.trim().is_empty()).cloned()
+}
+
+fn pick_number(field: &Field<f64>) -> Option<f64> {
+    typed(field).copied().filter(|number| number.is_finite())
+}
+
+fn pick_web_url(field: &Field<String>) -> Option<String> {
+    typed(field)
         .filter(|url| is_syntactically_safe_http_url(url))
-        .map(str::to_string)
+        .cloned()
 }
 
 pub fn parse_video_info(json: &str, entry_limit: usize) -> Option<VideoInfo> {
-    let parsed: Value = serde_json::from_str(json).ok()?;
-    let data: &Map<String, Value> = parsed.as_object()?;
-    let entries = data.get("entries").and_then(Value::as_array);
-    let is_playlist =
-        data.get("_type").and_then(Value::as_str) == Some("playlist") || entries.is_some();
+    let data: VideoMetadata = parse_metadata(json)?;
+    let entries = typed(&data.entries);
+    let is_playlist = typed(&data.kind).is_some_and(|kind| kind == "playlist") || entries.is_some();
 
-    let mut thumbnail = pick_web_url(data.get("thumbnail"));
+    let mut thumbnail = pick_web_url(&data.thumbnail);
     if thumbnail.is_none() {
-        thumbnail = data
-            .get("thumbnails")
-            .and_then(Value::as_array)
+        thumbnail = typed(&data.thumbnails)
             .and_then(|list| list.last())
-            .and_then(|last| pick_web_url(last.get("url")));
+            .and_then(FalliblePayload::typed)
+            .and_then(|last| pick_web_url(&last.0.url));
     }
     if thumbnail.is_none() {
-        thumbnail = entries
-            .and_then(|list| list.first())
-            .and_then(|first| pick_web_url(first.get("thumbnail")));
+        thumbnail = entries.and_then(|list| pick_web_url(&list.first_thumbnail));
     }
-    let title = pick_string(data.get("title"))
-        .or_else(|| pick_string(data.get("fulltitle")))
+    let title = pick_string(&data.title)
+        .or_else(|| pick_string(&data.fulltitle))
         .unwrap_or_else(|| if is_playlist { "Playlist" } else { "Untitled" }.to_string());
     // Prefer the extractor's own total; only count entries when the listing
     // was not truncated by the preview limit.
-    let reported_count = pick_number(data.get("playlist_count"));
-    let truncated = entries.is_some_and(|list| list.len() >= entry_limit);
-    let playlist_count =
-        reported_count.or_else(|| entries.filter(|_| !truncated).map(|list| list.len() as f64));
+    let reported_count = pick_number(&data.playlist_count);
+    let playlist_count = reported_count.or_else(|| {
+        entries
+            .filter(|list| list.count < entry_limit)
+            .map(|list| list.count as f64)
+    });
     Some(VideoInfo {
         title,
-        uploader: pick_string(data.get("uploader"))
-            .or_else(|| pick_string(data.get("channel")))
-            .or_else(|| pick_string(data.get("creator"))),
-        duration_seconds: pick_number(data.get("duration")),
+        uploader: pick_string(&data.uploader)
+            .or_else(|| pick_string(&data.channel))
+            .or_else(|| pick_string(&data.creator)),
+        duration_seconds: pick_number(&data.duration),
         thumbnail,
-        ext: pick_string(data.get("ext")),
-        view_count: pick_number(data.get("view_count")),
+        ext: pick_string(&data.ext),
+        view_count: pick_number(&data.view_count),
         is_playlist,
         playlist_count,
-        webpage_url: pick_web_url(data.get("webpage_url")),
+        webpage_url: pick_web_url(&data.webpage_url),
     })
 }
 
@@ -215,8 +262,8 @@ enum CodecMetadata {
     Codec(String),
 }
 
-fn codec_metadata(value: Option<&Value>) -> CodecMetadata {
-    let Some(codec) = value.and_then(Value::as_str).map(str::trim) else {
+fn codec_metadata(field: &Field<String>) -> CodecMetadata {
+    let Some(codec) = typed(field).map(|codec| codec.trim()) else {
         return CodecMetadata::Missing;
     };
     if codec.is_empty() {
@@ -235,8 +282,8 @@ fn codec_name(metadata: &CodecMetadata) -> Option<String> {
     }
 }
 
-fn pick_file_size(value: Option<&Value>) -> Option<u64> {
-    value.and_then(|value| {
+fn pick_file_size(field: &Field<Number>) -> Option<u64> {
+    typed(field).and_then(|value| {
         value.as_u64().or_else(|| {
             value
                 .as_f64()
@@ -246,22 +293,22 @@ fn pick_file_size(value: Option<&Value>) -> Option<u64> {
     })
 }
 
-fn pick_resolution(data: &Map<String, Value>) -> Option<String> {
-    pick_string(data.get("resolution"))
+fn pick_resolution(data: &FormatMetadata) -> Option<String> {
+    pick_string(&data.resolution)
         .filter(|resolution| {
             !resolution.eq_ignore_ascii_case("unknown")
                 && !resolution.eq_ignore_ascii_case("audio only")
         })
         .or_else(|| {
-            let width = data.get("width").and_then(Value::as_u64)?;
-            let height = data.get("height").and_then(Value::as_u64)?;
+            let width = *typed(&data.width)?;
+            let height = *typed(&data.height)?;
             (width > 0 && height > 0).then(|| format!("{width}x{height}"))
         })
 }
 
-fn is_non_media_format(data: &Map<String, Value>) -> bool {
-    let ext = pick_string(data.get("ext"));
-    let note = pick_string(data.get("format_note"));
+fn is_non_media_format(data: &FormatMetadata) -> bool {
+    let ext = pick_string(&data.ext);
+    let note = pick_string(&data.format_note);
     ext.is_some_and(|ext| ext.eq_ignore_ascii_case("mhtml"))
         || note.is_some_and(|note| {
             let note = note.to_ascii_lowercase();
@@ -271,8 +318,8 @@ fn is_non_media_format(data: &Map<String, Value>) -> bool {
         })
 }
 
-fn fallback_stream_kind(data: &Map<String, Value>) -> Option<StreamKind> {
-    let ext = pick_string(data.get("ext"))?.to_ascii_lowercase();
+fn fallback_stream_kind(data: &FormatMetadata) -> Option<StreamKind> {
+    let ext = pick_string(&data.ext)?.to_ascii_lowercase();
     match ext.as_str() {
         "aac" | "ac3" | "alac" | "eac3" | "flac" | "m4a" | "m4b" | "mp3" | "opus" | "wav"
         | "wma" => Some(StreamKind::Audio),
@@ -282,18 +329,17 @@ fn fallback_stream_kind(data: &Map<String, Value>) -> Option<StreamKind> {
     }
 }
 
-fn parse_format_entry(value: &Value) -> Option<FormatEntry> {
-    let data = value.as_object()?;
-    let format_id = pick_string(data.get("format_id"))?;
-    let protocol = pick_string(data.get("protocol"))?;
+fn parse_format_entry(data: &FormatMetadata) -> Option<FormatEntry> {
+    let format_id = pick_string(&data.format_id)?;
+    let protocol = pick_string(&data.protocol)?;
     if !is_format_id(&format_id)
         || !crate::command_builders::is_safe_format_protocol(&protocol)
         || is_non_media_format(data)
     {
         return None;
     }
-    let vcodec_metadata = codec_metadata(data.get("vcodec"));
-    let acodec_metadata = codec_metadata(data.get("acodec"));
+    let vcodec_metadata = codec_metadata(&data.vcodec);
+    let acodec_metadata = codec_metadata(&data.acodec);
     let vcodec = codec_name(&vcodec_metadata);
     let acodec = codec_name(&acodec_metadata);
     let stream_kind = match (&vcodec_metadata, &acodec_metadata) {
@@ -317,9 +363,9 @@ fn parse_format_entry(value: &Value) -> Option<FormatEntry> {
         vcodec,
         acodec,
         resolution: pick_resolution(data),
-        fps: pick_number(data.get("fps")).filter(|fps| *fps > 0.0),
-        file_size_bytes: pick_file_size(data.get("filesize")),
-        estimated_size_bytes: pick_file_size(data.get("filesize_approx")),
+        fps: pick_number(&data.fps).filter(|fps| *fps > 0.0),
+        file_size_bytes: pick_file_size(&data.filesize),
+        estimated_size_bytes: pick_file_size(&data.filesize_approx),
         display_label: String::new(),
     };
     entry.display_label = display_label(&entry);
@@ -444,25 +490,21 @@ fn display_label(entry: &FormatEntry) -> String {
 }
 
 pub fn parse_format_list(json: &str) -> Result<FormatList, String> {
-    let parsed: Value =
-        serde_json::from_str(json).map_err(|_| "Could not parse format metadata.".to_string())?;
-    let data = parsed
-        .as_object()
-        .ok_or_else(|| "Could not parse format metadata.".to_string())?;
-    if data.get("_type").and_then(Value::as_str) == Some("playlist")
-        || data.get("entries").and_then(Value::as_array).is_some()
-    {
+    let unreadable = || "Could not parse format metadata.".to_string();
+    let data: FormatListMetadata = parse_metadata(json).ok_or_else(unreadable)?;
+    if typed(&data.kind).is_some_and(|kind| kind == "playlist") || typed(&data.entries).is_some() {
         return Err(
             "Format lookup needs a single video URL. Open a specific playlist item and try again."
                 .into(),
         );
     }
-    let formats = data
-        .get("formats")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Could not parse format metadata.".to_string())?;
+    let formats = typed(&data.formats).ok_or_else(unreadable)?;
     Ok(FormatList {
-        formats: formats.iter().filter_map(parse_format_entry).collect(),
+        formats: formats
+            .iter()
+            .filter_map(FalliblePayload::typed)
+            .filter_map(|format| parse_format_entry(&format.0))
+            .collect(),
     })
 }
 
@@ -487,12 +529,21 @@ fn e2e_protocol_fixture(url: &str) -> Option<&'static str> {
     )
 }
 
-fn resolve_playlist_mode(url: &str, requested: Option<&str>) -> &'static str {
-    match requested {
-        Some("all") => return "all",
-        Some("current") => return "current",
-        _ => {}
-    }
+/// E2E-only stand-in for yt-dlp's `-J` output, so specs can give the parsers
+/// shapes no real extractor produces.
+#[cfg(feature = "e2e")]
+fn e2e_metadata_fixture(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    let requested = parsed
+        .query_pairs()
+        .any(|(key, value)| key == "rosi-e2e-metadata-fixture" && value == "1");
+    requested.then(|| {
+        std::fs::read_to_string(crate::app_state::data_dir().join("e2e-metadata-fixture.json"))
+            .unwrap_or_default()
+    })
+}
+
+fn resolve_playlist_mode(url: &str) -> &'static str {
     let Ok(parsed) = url::Url::parse(url) else {
         return "current";
     };
@@ -509,7 +560,6 @@ fn resolve_playlist_mode(url: &str, requested: Option<&str>) -> &'static str {
 fn insert_common_args(
     args: &mut Vec<String>,
     settings: &crate::types::Settings,
-    cookies: &CookieChoice,
     guard: &crate::network_security::NetworkSecurityGuard,
     ffmpeg_guard: &crate::ffmpeg_guard::FfmpegToolGuard,
 ) {
@@ -518,7 +568,10 @@ fn insert_common_args(
         .position(|argument| argument == "--")
         .unwrap_or(args.len());
     let mut common = crate::command_builders::build_ytdlp_runtime_args();
-    common.extend(cookies.cookie_args(settings));
+    common.extend(crate::command_builders::build_browser_cookie_args(
+        settings.hook_browser,
+        &settings.browser_choice,
+    ));
     common.extend(["--proxy".into(), guard.proxy_url().to_string()]);
     common.extend([
         "--ffmpeg-location".into(),
@@ -534,20 +587,6 @@ fn ytdlp_command(args: Vec<String>) -> std::process::Command {
         .map(|certificate| vec![("SSL_CERT_FILE", certificate)])
         .unwrap_or_default();
     crate::process_util::command(crate::sidecars::ytdlp_path(), &args, &extra_env, true)
-}
-
-/// Settings for a request that will reach the network. A missing file keeps
-/// the documented defaults; an unreadable or damaged file fails closed so the
-/// request never runs with a direct connection the user did not choose.
-fn network_settings(
-    reservation: &TrackedReservation<'_>,
-    cancelled: &'static str,
-) -> Result<crate::types::Settings, FetchError> {
-    match crate::settings::load_for_network() {
-        Ok(settings) => Ok(settings),
-        Err(_) if reservation.is_cancelled() => Err(FetchError::Cancelled(cancelled)),
-        Err(error) => Err(FetchError::Other(error)),
-    }
 }
 
 fn tracked_error(
@@ -574,7 +613,7 @@ fn ipc_error<T: serde::Serialize>(error: FetchError) -> IpcResult<T> {
 
 fn fetch_formats(
     url: String,
-    cookies: CookieChoice,
+    settings: Settings,
     reservation: TrackedReservation<'static>,
 ) -> Result<FormatList, FetchError> {
     if reservation.is_cancelled() {
@@ -584,6 +623,10 @@ fn fetch_formats(
     if let Some(json) = e2e_protocol_fixture(&url) {
         return parse_format_list(json).map_err(FetchError::Other);
     }
+    #[cfg(feature = "e2e")]
+    if let Some(json) = e2e_metadata_fixture(&url) {
+        return parse_format_list(&json).map_err(FetchError::Other);
+    }
     let ytdlp = crate::sidecars::ytdlp_path();
     if reservation.is_cancelled() {
         return Err(FetchError::Cancelled(FORMAT_FETCH_CANCELLED));
@@ -591,7 +634,6 @@ fn fetch_formats(
     if !ytdlp.exists() {
         return Err(format!("yt-dlp binary not found at {}", ytdlp.display()).into());
     }
-    let settings = network_settings(&reservation, FORMAT_FETCH_CANCELLED)?;
     let guard = crate::network_security::NetworkSecurityGuard::start_with_cancel_signal(
         reservation.cancellation_flag(),
         &settings.upstream_proxy,
@@ -625,7 +667,7 @@ fn fetch_formats(
         "--".into(),
         url,
     ];
-    insert_common_args(&mut args, &settings, &cookies, &guard, &ffmpeg_guard);
+    insert_common_args(&mut args, &settings, &guard, &ffmpeg_guard);
     #[cfg(feature = "e2e")]
     {
         if let Some(message) = e2e_capture_ytdlp_args("get_formats", &args) {
@@ -670,12 +712,17 @@ fn fetch_formats(
 
 fn fetch_video_info(
     url: String,
-    playlist_mode: Option<String>,
-    cookies: CookieChoice,
+    mode: &str,
+    settings: Settings,
     reservation: TrackedReservation<'static>,
 ) -> Result<VideoInfo, FetchError> {
     if reservation.is_cancelled() {
         return Err(FetchError::Cancelled(VIDEO_INFO_CANCELLED));
+    }
+    #[cfg(feature = "e2e")]
+    if let Some(json) = e2e_metadata_fixture(&url) {
+        return parse_video_info(&json, PLAYLIST_PREVIEW_ENTRY_LIMIT)
+            .ok_or_else(|| FetchError::Other("Could not parse video information.".into()));
     }
     let ytdlp = crate::sidecars::ytdlp_path();
     if reservation.is_cancelled() {
@@ -684,9 +731,7 @@ fn fetch_video_info(
     if !ytdlp.exists() {
         return Err(format!("yt-dlp binary not found at {}", ytdlp.display()).into());
     }
-    let mode = resolve_playlist_mode(&url, playlist_mode.as_deref());
     let cancellation = reservation.cancellation_flag();
-    let settings = network_settings(&reservation, VIDEO_INFO_CANCELLED)?;
     let guard = crate::network_security::NetworkSecurityGuard::start_with_cancel_signal(
         cancellation.clone(),
         &settings.upstream_proxy,
@@ -729,7 +774,7 @@ fn fetch_video_info(
         "--".to_string(),
         url,
     ]);
-    insert_common_args(&mut args, &settings, &cookies, &guard, &ffmpeg_guard);
+    insert_common_args(&mut args, &settings, &guard, &ffmpeg_guard);
     #[cfg(feature = "e2e")]
     {
         if let Some(message) = e2e_capture_ytdlp_args("get_video_info", &args) {
@@ -788,53 +833,6 @@ fn fetch_video_info(
     }
 }
 
-/// `playlistMode` as the renderer sends it: `current`, `all`, or absent/`null`.
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum PlaylistPreviewMode {
-    Current,
-    All,
-}
-
-impl PlaylistPreviewMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Current => "current",
-            Self::All => "all",
-        }
-    }
-}
-
-#[tauri::command]
-pub async fn get_formats(
-    url: FalliblePayload<String>,
-    hook_browser: Option<FalliblePayload<bool>>,
-    browser_choice: Option<FalliblePayload<String>>,
-) -> IpcResult<FormatList> {
-    // Reserving can end the previous lookup's process tree, which waits.
-    let Ok(reservation) = tauri::async_runtime::spawn_blocking(|| FORMATS.reserve()).await else {
-        return ipc::err(INTERNAL_ERROR, "Format lookup could not start.");
-    };
-    let Some(url) = url
-        .into_typed(INVALID_URL, "Invalid URL provided.")
-        .ok()
-        .filter(|url| is_safe_http_url(url))
-    else {
-        return ipc::err(INVALID_URL, "Invalid URL provided.");
-    };
-    let cookies = match cookie_choice_from_args(hook_browser, browser_choice) {
-        Ok(cookies) => cookies,
-        Err(error) => return ipc::from_error(error),
-    };
-    match tauri::async_runtime::spawn_blocking(move || fetch_formats(url, cookies, reservation))
-        .await
-    {
-        Ok(Ok(formats)) => ipc::ok(formats),
-        Ok(Err(error)) => ipc_error(error),
-        Err(error) => ipc::err(INTERNAL_ERROR, error.to_string()),
-    }
-}
-
 #[tauri::command]
 pub async fn cancel_formats() {
     // Cancelling terminates the lookup's process tree.
@@ -842,52 +840,185 @@ pub async fn cancel_formats() {
 }
 
 #[tauri::command]
-pub async fn get_video_info(
-    url: FalliblePayload<String>,
-    playlist_mode: Option<FalliblePayload<PlaylistPreviewMode>>,
-    hook_browser: Option<FalliblePayload<bool>>,
-    browser_choice: Option<FalliblePayload<String>>,
-) -> IpcResult<VideoInfo> {
-    let Ok(reservation) = tauri::async_runtime::spawn_blocking(|| VIDEO_INFO.reserve()).await
-    else {
-        return ipc::err(INTERNAL_ERROR, "Video info lookup could not start.");
-    };
-    let Some(url) = url
-        .into_typed(INVALID_URL, "Invalid URL provided.")
-        .ok()
-        .filter(|url| is_safe_http_url(url))
-        .map(|url| url.trim().to_string())
-    else {
-        return ipc::err(INVALID_URL, "Invalid URL provided.");
-    };
-    let playlist_mode = match playlist_mode {
-        None => None,
-        Some(mode) => match mode.into_typed(
-            VALIDATION_ERROR,
-            "Playlist preview mode must be current or all.",
-        ) {
-            Ok(mode) => Some(mode.as_str().to_string()),
-            Err(error) => return ipc::from_error(error),
-        },
-    };
-    let cookies = match cookie_choice_from_args(hook_browser, browser_choice) {
-        Ok(cookies) => cookies,
-        Err(error) => return ipc::from_error(error),
-    };
-    match tauri::async_runtime::spawn_blocking(move || {
-        fetch_video_info(url, playlist_mode, cookies, reservation)
-    })
-    .await
-    {
-        Ok(Ok(info)) => ipc::ok(info),
-        Ok(Err(error)) => ipc_error(error),
-        Err(error) => ipc::err(INTERNAL_ERROR, error.to_string()),
-    }
-}
-
-#[tauri::command]
 pub async fn cancel_video_info() {
     let _ = tauri::async_runtime::spawn_blocking(|| VIDEO_INFO.cancel()).await;
+}
+
+/// Marks a refusal with what the renderer branches on: `settings` or `preset`.
+fn refusal(mut error: IpcError, reason: &str) -> IpcError {
+    error.details = Some(reason.into());
+    error
+}
+
+/// Waits until the click's settings are saved, then resolves from them the
+/// options the next download of this URL would use. Blocking pool only.
+fn lookup_options(
+    url: &str,
+    preset_id: Option<FalliblePayload<String>>,
+    ticket: &SettingsTicket,
+    reservation: Option<&TrackedReservation<'static>>,
+    cancelled: &'static str,
+) -> Result<ResolvedDownloadOptions, IpcError> {
+    let barrier = crate::settings::barrier_for_media(ticket);
+    // A cancel during the wait wins over whatever the barrier answered.
+    if reservation.is_some_and(TrackedReservation::is_cancelled) {
+        return Err(IpcError::new(NOT_AVAILABLE, cancelled));
+    }
+    let settings = barrier.map_err(|error| refusal(error, "settings"))?;
+    let unresolved = || refusal(IpcError::new(VALIDATION_ERROR, PRESET_UNRESOLVED), "preset");
+    let preset_id = preset_id
+        .map(FalliblePayload::into_result)
+        .transpose()
+        .map_err(|_| unresolved())?
+        .map(|id| id.trim().to_string())
+        .filter(|id| !id.is_empty());
+    let mut request = serde_json::json!({ "url": url });
+    if let Some(id) = &preset_id {
+        // Resolution skips an unknown ID, which would look up without it.
+        if !settings.download_presets.iter().any(|p| p.id == *id) {
+            return Err(unresolved());
+        }
+        request["presetId"] = id.as_str().into();
+    }
+    crate::download_options::resolve_value(&settings, request).map_err(|error| {
+        if preset_id.is_some() {
+            unresolved()
+        } else {
+            error
+        }
+    })
+}
+
+fn checked_url(url: FalliblePayload<String>) -> Option<String> {
+    url.into_typed(INVALID_URL, "Invalid URL provided.")
+        .ok()
+        .filter(|url| is_safe_http_url(url))
+}
+
+/// Lists a URL's formats with the cookies and settings decided here.
+#[tauri::command]
+pub async fn look_up_formats(
+    url: FalliblePayload<String>,
+    preset_id: Option<FalliblePayload<String>>,
+    ticket: FalliblePayload<SettingsTicket>,
+) -> IpcResult<FormatList> {
+    let Ok(reservation) = tauri::async_runtime::spawn_blocking(|| FORMATS.reserve()).await else {
+        return ipc::err(INTERNAL_ERROR, "Format lookup could not start.");
+    };
+    let Some(url) = checked_url(url) else {
+        return ipc::err(INVALID_URL, "Invalid URL provided.");
+    };
+    let ticket = match ticket.into_typed(VALIDATION_ERROR, INVALID_TICKET) {
+        Ok(ticket) => ticket,
+        Err(error) => return ipc::from_error(error),
+    };
+    crate::queue::run_blocking(move || {
+        let resolved = match lookup_options(
+            &url,
+            preset_id,
+            &ticket,
+            Some(&reservation),
+            FORMAT_FETCH_CANCELLED,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => return ipc::from_error(error),
+        };
+        // The resolved settings hold the cookie choice.
+        match fetch_formats(
+            resolved.request.url,
+            resolved.effective_settings,
+            reservation,
+        ) {
+            Ok(formats) => ipc::ok(formats),
+            Err(error) => ipc_error(error),
+        }
+    })
+    .await
+}
+
+/// How `look_up_video` uses the preview cache.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PreviewCacheUse {
+    /// The cache or nothing. Never starts a process.
+    Only,
+    /// The cache, else a lookup.
+    Prefer,
+    /// Always a lookup.
+    Refresh,
+}
+
+/// Previews a URL with the cookies, playlist mode and cache decided here.
+/// Answers no data when `cache` is `only` and nothing is stored.
+#[tauri::command]
+pub async fn look_up_video(
+    url: FalliblePayload<String>,
+    preset_id: Option<FalliblePayload<String>>,
+    ticket: FalliblePayload<SettingsTicket>,
+    cache: FalliblePayload<PreviewCacheUse>,
+) -> IpcResult<Option<VideoLookup>> {
+    let cache = match cache.into_typed(VALIDATION_ERROR, "cache must be only, prefer, or refresh.")
+    {
+        Ok(cache) => cache,
+        Err(error) => return ipc::from_error(error),
+    };
+    // A cache-only read takes no reservation: reserving ends the running lookup.
+    let reservation = if cache == PreviewCacheUse::Only {
+        None
+    } else {
+        let reserved = tauri::async_runtime::spawn_blocking(|| VIDEO_INFO.reserve()).await;
+        let Ok(reservation) = reserved else {
+            return ipc::err(INTERNAL_ERROR, "Video info lookup could not start.");
+        };
+        Some(reservation)
+    };
+    let Some(url) = checked_url(url) else {
+        return ipc::err(INVALID_URL, "Invalid URL provided.");
+    };
+    let ticket = match ticket.into_typed(VALIDATION_ERROR, INVALID_TICKET) {
+        Ok(ticket) => ticket,
+        Err(error) => return ipc::from_error(error),
+    };
+    crate::queue::run_blocking(move || {
+        let resolved = match lookup_options(
+            &url,
+            preset_id,
+            &ticket,
+            reservation.as_ref(),
+            VIDEO_INFO_CANCELLED,
+        ) {
+            Ok(resolved) => resolved,
+            Err(error) => return ipc::from_error(error),
+        };
+        let url = resolved.request.url;
+        let settings = resolved.effective_settings;
+        let playlist_mode = resolve_playlist_mode(&url);
+        let key = preview_cache::Key::new(&url, playlist_mode, &settings);
+        if cache != PreviewCacheUse::Refresh {
+            if let Some(info) = preview_cache::get(&key, ticket.privacy_epoch) {
+                return ipc::ok(Some(VideoLookup {
+                    info,
+                    playlist_mode,
+                    cached: true,
+                }));
+            }
+        }
+        let Some(reservation) = reservation else {
+            return ipc::ok(None);
+        };
+        match fetch_video_info(url, playlist_mode, settings, reservation) {
+            Ok(info) => {
+                preview_cache::put(key, ticket.privacy_epoch, &info);
+                ipc::ok(Some(VideoLookup {
+                    info,
+                    playlist_mode,
+                    cached: false,
+                }))
+            }
+            Err(error) => ipc_error(error),
+        }
+    })
+    .await
 }
 
 pub fn cancel_all() {

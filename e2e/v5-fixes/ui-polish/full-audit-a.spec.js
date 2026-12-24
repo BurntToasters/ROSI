@@ -204,6 +204,10 @@ async function stubBridge(name, value, hold = false) {
       }
       state.calls[target] = [];
       const stub = (...args) => {
+        // A cache-only read is not a lookup: the stub has nothing stored.
+        if (args[0]?.cache === "only") {
+          return Promise.resolve({ ok: true, data: null });
+        }
         state.calls[target].push(JSON.parse(JSON.stringify(args)));
         if (!holdCalls) return Promise.resolve(result);
         return new Promise((resolve) => state.held.push(() => resolve(result)));
@@ -351,7 +355,7 @@ async function modalState() {
         (button) => button.textContent.trim(),
       ),
       saveInFlight:
-        window.__ROSI_E2E__.modules.settings.settingsStore.settingsSaveInFlight,
+        window.__ROSI_E2E__.modules.settings.settingsSaveState() === "saving",
     };
   });
 }
@@ -366,6 +370,25 @@ async function emitUpdaterStatus(payload) {
     );
   }, payload);
   assert.equal(result, true, "updater-status event was not emitted");
+}
+
+// A flush sends only what is waiting, so the failed-flush checks give it one
+// edit. Returns the value to put back.
+async function makeSettingEdit() {
+  const original = await browser.execute(
+    () => document.getElementById("notificationsToggle").checked,
+  );
+  await setControl("notificationsToggle", !original);
+  return original;
+}
+
+async function putSettingBack(original) {
+  await setControl("notificationsToggle", original);
+  await waitForBackendSetting(
+    "notifications",
+    original,
+    "notifications were not restored",
+  );
 }
 
 function downloadedStatus(candidateId, version) {
@@ -597,8 +620,9 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
       "update-ready-reoffered-after-failed-flush",
       [10, 11, 12],
       async () => {
-        await stubBridge("saveSettings", SAVE_FAILED);
+        await stubBridge("updateSettings", SAVE_FAILED);
         await installInstallStub();
+        const original = await makeSettingEdit();
         try {
           await emitUpdaterStatus(downloadedStatus(9301, "9.3.1"));
           const shown = await settled(
@@ -622,8 +646,9 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
           );
           assert.equal(reoffered.title, "Update Ready!");
           assert.deepEqual(reoffered.buttons, ["Restart Now", "Later"]);
+          // The edit itself, then the flush sending it again.
           assert.ok(
-            (await callCount("saveSettings")) >= 1,
+            (await callCount("updateSettings")) >= 2,
             "the flush never saved",
           );
           assert.equal(
@@ -649,6 +674,7 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
           await emitUpdaterStatus({ status: "checking" });
           await removeInstallStub();
           await restoreBridge();
+          await putSettingBack(original);
         }
       },
     ));
@@ -658,8 +684,9 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
       "update-ready-not-reoffered-for-stale-candidate",
       [13],
       async () => {
-        await stubBridge("saveSettings", SAVE_FAILED, true);
+        await stubBridge("updateSettings", SAVE_FAILED, true);
         await installInstallStub();
+        const original = await makeSettingEdit();
         try {
           await emitUpdaterStatus(downloadedStatus(9302, "9.3.2"));
           await settled(
@@ -668,7 +695,7 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
           );
           await clickModalButton("Restart Now");
           const held = await settled(
-            () => callCount("saveSettings"),
+            () => callCount("updateSettings"),
             (count) => count >= 1,
           );
           assert.ok(held >= 1, "the flush never reached the save");
@@ -709,6 +736,7 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
           await emitUpdaterStatus({ status: "checking" });
           await removeInstallStub();
           await restoreBridge();
+          await putSettingBack(original);
         }
       },
     ));
@@ -732,7 +760,13 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
         const args = await browser.execute(
           () => window.__fullAuditA.calls.install_update[0],
         );
-        assert.deepEqual(args, { candidateId: 9303 });
+        assert.deepEqual(Object.keys(args).sort(), ["candidateId", "ticket"]);
+        assert.equal(args.candidateId, 9303);
+        assert.deepEqual(Object.keys(args.ticket).sort(), [
+          "clientId",
+          "privacyEpoch",
+          "seq",
+        ]);
         // See the replaced-candidate row: frames let the handler finish.
         await nextFrames();
         const after = await modalState();
@@ -754,7 +788,7 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
       "preview-failure-containing-cancel-shows-error",
       [17],
       async () => {
-        await stubBridge("getVideoInfo", CANCEL_TEXT_FAILURE);
+        await stubBridge("lookUpVideo", CANCEL_TEXT_FAILURE);
         try {
           await setPreviewUrl(PREVIEW_URL);
           // Let the debounced automatic preview finish before the manual one.
@@ -787,20 +821,20 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
 
   it("C3 a NOT_AVAILABLE cancel stays silent", async () =>
     scenario("preview-not-available-stays-silent", [18], async () => {
-      await stubBridge("getVideoInfo", NOT_AVAILABLE_FAILURE);
+      await stubBridge("lookUpVideo", NOT_AVAILABLE_FAILURE);
       try {
         await setPreviewUrl(PREVIEW_URL);
         await browser.pause(AUTO_PREVIEW_SETTLE_MS);
         await clearToasts();
-        const before = await callCount("getVideoInfo");
+        const before = await callCount("lookUpVideo");
         await clickPreview();
         const calls = await settled(
-          () => callCount("getVideoInfo"),
+          () => callCount("lookUpVideo"),
           (count) => count > before,
         );
         assert.ok(
           calls > before,
-          "the manual preview never called getVideoInfo",
+          "the manual preview never called lookUpVideo",
         );
         // The preview flow ends by clearing the button's loading state, after
         // the point where a failure toast would have been shown.
@@ -832,9 +866,11 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
   it("shared state is put back", async () =>
     scenario("shared-state-restored", [9, 21], async () => {
       const state = await browser.execute(() => ({
-        saveIsStub: Boolean(window.__ROSI_E2E__.api.saveSettings.fullAuditStub),
+        saveIsStub: Boolean(
+          window.__ROSI_E2E__.api.updateSettings.fullAuditStub,
+        ),
         previewIsStub: Boolean(
-          window.__ROSI_E2E__.api.getVideoInfo.fullAuditStub,
+          window.__ROSI_E2E__.api.lookUpVideo.fullAuditStub,
         ),
         registryEntry: Boolean(window.__ROSI_E2E_IPC_STUBS__?.install_update),
         opener: Boolean(document.getElementById("full-audit-a-opener")),
@@ -845,8 +881,8 @@ describe("ROSI full audit A: licenses reopen, GPU select, update prompt, preview
           (data) => data.key === "updater-downloaded",
         ),
       }));
-      assert.equal(state.saveIsStub, false, "saveSettings is still stubbed");
-      assert.equal(state.previewIsStub, false, "getVideoInfo is still stubbed");
+      assert.equal(state.saveIsStub, false, "updateSettings is still stubbed");
+      assert.equal(state.previewIsStub, false, "lookUpVideo is still stubbed");
       assert.equal(state.registryEntry, false, "install_update stub remains");
       assert.equal(state.opener, false, "temporary opener remains");
       assert.equal(

@@ -13,24 +13,6 @@ pub enum FalliblePayload<T> {
     Invalid(Value),
 }
 
-impl<T: Serialize> FalliblePayload<T> {
-    pub fn into_value(self) -> Value {
-        match self {
-            Self::Typed(value) => serde_json::to_value(value).unwrap_or(Value::Null),
-            Self::Invalid(value) => value,
-        }
-    }
-
-    /// The JSON the renderer sent for this field: the re-serialized typed
-    /// value, or the raw value that failed the typed shape.
-    pub fn as_json(&self) -> Value {
-        match self {
-            Self::Typed(value) => serde_json::to_value(value).unwrap_or(Value::Null),
-            Self::Invalid(value) => value.clone(),
-        }
-    }
-}
-
 impl<T> FalliblePayload<T> {
     /// The typed value, or the error a malformed shape maps to. Commands pass
     /// the message their `Value` validator used for that shape.
@@ -38,6 +20,14 @@ impl<T> FalliblePayload<T> {
         match self {
             Self::Typed(value) => Ok(value),
             Self::Invalid(_) => Err(IpcError::new(code, message)),
+        }
+    }
+
+    /// The value, if it had the expected type.
+    pub fn typed(&self) -> Option<&T> {
+        match self {
+            Self::Typed(value) => Some(value),
+            Self::Invalid(_) => None,
         }
     }
 
@@ -50,6 +40,10 @@ impl<T> FalliblePayload<T> {
         }
     }
 }
+
+/// One field of loosely typed JSON: `None` when absent or `null`, `Invalid`
+/// for a value of another type.
+pub type Field<T> = Option<FalliblePayload<T>>;
 
 /// Deserializes a field that must be present to be typed. A missing key is
 /// `None`; `null` and any other wrong type are `Invalid`, so a settings patch
@@ -91,84 +85,69 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for JsonObject<T> {
     }
 }
 
-/// Validly shaped manual/preview request fields. Values are checked again by
-/// `validate_download_request` for URL, path and allow-list policy.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// A download request before validation, from a command payload or a stored
+/// row. Each field is typed on its own, so `validate_download_request` can word
+/// each refusal. It also reads the legacy `profileEnabled` flag that stored
+/// rows may carry.
+#[derive(Clone, Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(optional_fields = nullable))]
-pub struct DownloadRequestOverrides {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ffmpeg_path: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub convert_enabled: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub convert_format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub keep_original: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub video_format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub playlist: Option<crate::types::PlaylistSelection>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub profile: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preset_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preset_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub best_quality: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub advanced_options: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_only: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_output_format: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hook_browser: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub browser_choice: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu_acceleration: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub gpu_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub write_subtitles: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subtitle_langs: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embed_thumbnail: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub embed_metadata: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sponsorblock_remove: Option<bool>,
+pub struct RawDownloadRequest {
+    pub url: Field<String>,
+    pub output_path: Field<String>,
+    pub ffmpeg_path: Field<String>,
+    pub convert_enabled: Field<bool>,
+    pub convert_format: Field<String>,
+    pub keep_original: Field<bool>,
+    pub video_format: Field<String>,
+    pub audio_format: Field<String>,
+    pub playlist: Field<JsonObject<RawPlaylist>>,
+    pub profile: Field<String>,
+    pub profile_enabled: Field<bool>,
+    pub preset_id: Field<String>,
+    pub preset_name: Field<String>,
+    pub best_quality: Field<bool>,
+    pub advanced_options: Field<bool>,
+    pub audio_only: Field<bool>,
+    pub audio_output_format: Field<String>,
+    pub hook_browser: Field<bool>,
+    pub browser_choice: Field<String>,
+    pub gpu_acceleration: Field<bool>,
+    pub gpu_type: Field<String>,
+    pub write_subtitles: Field<bool>,
+    pub subtitle_langs: Field<String>,
+    pub embed_thumbnail: Field<bool>,
+    pub embed_metadata: Field<bool>,
+    pub sponsorblock_remove: Field<bool>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(optional_fields = nullable))]
-pub struct DownloadRequestInput {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub url: Option<String>,
-    #[serde(flatten)]
-    pub options: DownloadRequestOverrides,
+impl RawDownloadRequest {
+    /// Only an object is a request.
+    pub fn from_json(value: Value) -> Result<Self, IpcError> {
+        serde_json::from_value::<JsonObject<Self>>(value)
+            .map(|object| object.0)
+            .map_err(|_| IpcError::new(VALIDATION_ERROR, "Download payload must be an object."))
+    }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum QueueUrlInput {
-    Text(String),
-    Other(Value),
+/// A playlist choice before validation. Bounds stay `f64` so a fraction or an
+/// oversized number gets the range message.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RawPlaylist {
+    pub mode: Field<String>,
+    pub start: Field<f64>,
+    pub end: Field<f64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct QueueUrlsInput(pub Vec<QueueUrlInput>);
+impl From<crate::types::PlaylistSelection> for RawPlaylist {
+    fn from(playlist: crate::types::PlaylistSelection) -> Self {
+        let bound = |value: Option<u32>| value.map(|v| FalliblePayload::Typed(f64::from(v)));
+        Self {
+            mode: Some(FalliblePayload::Typed(playlist.mode)),
+            start: bound(playlist.start),
+            end: bound(playlist.end),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -211,6 +190,17 @@ pub struct IpcResult<T: Serialize> {
     data: Option<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<IpcError>,
+}
+
+impl<T: Serialize> IpcResult<T> {
+    /// The data or the error, for Rust callers of a command body.
+    pub fn into_result(self) -> Result<T, IpcError> {
+        match (self.data, self.error) {
+            (Some(data), _) => Ok(data),
+            (None, error) => Err(error
+                .unwrap_or_else(|| IpcError::new(INTERNAL_ERROR, "The request had no result."))),
+        }
+    }
 }
 
 pub fn ok<T: Serialize>(data: T) -> IpcResult<T> {

@@ -6,47 +6,31 @@ verified by build commands or by review, because WebDriver cannot observe them.
 ## Wave 2 A7: preview and format cookie choice
 
 Spec: `e2e/v5-fixes/network/preview-cookies.spec.js`, run by `run.mjs`. The spec
-writes `preview-cookies.observations.json` into the runner's results directory.
+writes `preview-cookies.observations.json` into the runner's results directory,
+and `preview-renderer.observations.json` for the 5.2 renderer checks below.
 Each check names the row it proves. In E2E builds with
-`ROSI_E2E_YTDLP_ARGS_LOG` set, `get_formats` and `get_video_info` record their
-yt-dlp argument list to that file, redact the `--proxy` value, and return before
-yt-dlp starts. The spec clears the log before each call, so a check sees only
-its own call.
+`ROSI_E2E_YTDLP_ARGS_LOG` set, both lookups record their yt-dlp argument list to
+that file under the labels `get_formats` and `get_video_info`, redact the
+`--proxy` value, and return before yt-dlp starts. The spec clears the log before
+each call, so a check sees only its own call.
 
-Scope: `src-tauri/src/media_info.rs` (optional cookie choice on both commands,
-E2E capture), `src-tauri/src/download_options.rs` (Windows coercion of a
-per-request `browserChoice`, shared with the listing path),
-`src/api.ts`, `src/commands.ts`, `src/engine/formats.ts`, and
-`src/engine/preview-controller.ts`.
+5.2 lookups take no cookie argument: `look_up_formats` and `look_up_video` send
+the saved choice behind the settings ticket. Rows 1 to 3 and 14 to 16 covered
+the removed argument and are gone; the other rows keep their numbers.
 
-1. **Explicit choice is ignored, so listings use the global setting.** With
-   global cookies off, a listing or preview given `{ hookBrowser: true,
-browserChoice: "firefox" }` still passes no cookie arguments. Check
-   `explicit-choice-reaches-listing-and-preview`: the recorded `get_formats` and
-   `get_video_info` argument lists contain `--cookies-from-browser firefox`.
-2. **Explicit `false` does not win over a global `true`.** With global cookies on,
-   `{ hookBrowser: false }` still passes cookie arguments. Check
-   `explicit-false-suppresses-global`: neither recorded call contains
-   `--cookies-from-browser`.
-3. **A partial choice ignores the saved flag.** `{ browserChoice: "firefox" }`
-   without `hookBrowser` must keep the saved `hookBrowser` value. The spec sets
-   the saved flag on, so a version that drops the flag fails. Check
-   `partial-choice-keeps-saved-flag`.
-4. **No-argument calls stop following the global setting.** Calls without the new
-   argument are the old path: with global cookies on they pass the saved browser,
-   with global cookies off they pass none. Check `no-argument-follows-global`.
-   The global values differ from the choices used in rows 1 and 2, so a no-op
-   fallback cannot pass by accident.
-5. **Listing ignores the saved choice in the other direction.** Global on with
-   choice off must not pass the saved browser, which is row 2. A partial choice
-   that replaces the browser but keeps the saved flag is row 3.
-6. **Windows per-request `chrome` reaches the listing path.** On win32 a preview
-   given `browserChoice: "chrome"` passes `--cookies-from-browser firefox`. On
-   other platforms it passes `chrome`. Check `windows-coerces-preview-browser`.
+4. **Lookups stop following the saved setting.** With saved cookies on they pass
+   the saved browser, with saved cookies off they pass none. Check
+   `no-argument-follows-global`.
+5. **A preset changes the cookie choice.** Presets carry no cookie fields, so a
+   lookup that names one passes the saved browser with saved cookies on, and
+   none with them off. Check `preset-lookup-keeps-saved-cookies`.
+6. **A saved Windows `chrome` reaches the lookups.** On win32 a saved browser
+   `chrome` passes `--cookies-from-browser firefox`. On other platforms it
+   passes `chrome`. Check `windows-coerces-preview-browser`.
 7. **Windows per-request `chrome` reaches downloads.** On win32
-   `resolve_download_options` with `browserChoice: "chrome"` returns `firefox`; on
-   other platforms it returns `chrome`. The download path copies this same
-   resolved value. Check `windows-coerces-request-browser`.
+   `resolve_download_options` (the E2E adapter) with `browserChoice: "chrome"`
+   returns `firefox`; on other platforms it returns `chrome`. Check
+   `windows-coerces-request-browser`.
 8. **The coercion runs on every platform.** A Windows-only rule that also
    rewrites `chrome` on macOS or Linux breaks rows 6 and 7 there. Both checks
    compare against the platform value, not a fixed `firefox`.
@@ -65,21 +49,8 @@ browserChoice: "firefox" }` still passes no cookie arguments. Check
 13. **Capture write failure hides the real result.** An unwritable log returns an
     error from the command, which is visible to the spec as a missing entry
     (row 10). Not E2E: review only.
-14. **The renderer does not pass the next download's choice.** The renderer
-    resolves its download overrides with `resolve_download_options` and passes
-    the result. Not E2E: while the presets and the renderer download overrides
-    carry no cookie fields, the resolved value equals the saved setting, so this
-    cannot be told apart from row 4 in WebDriver. Covered by typecheck and review.
-15. **Renderer resolve failure or a cancel during resolve starts an uncancelled
-    fetch.** A failed resolve falls back to the saved setting. A cancel during
-    the resolve must not start the listing or preview request. Not E2E: review of
-    the `wasCancelled` and request-token checks before the second call.
-16. **The IPC shape changes for existing callers.** The new arguments are
-    optional and absent when not given, so older callers keep working. Row 4
-    covers the no-argument call. Not E2E: `src/generated/ipc-types.ts` is
-    unchanged, checked by `git diff`.
 17. **The runner does not run the new spec.** The gate runs only
-    `network/run.mjs`, which sets `ROSI_E2E_SPECS`. Run.mjs requires exactly 7
+    `network/run.mjs`, which sets `ROSI_E2E_SPECS`. Run.mjs requires exactly 5
     passing preview-cookie observations, so a missing or skipped spec fails the
     area.
 
@@ -94,7 +65,7 @@ treated as a committed context change. Check names refer to
 H2.1. **`persistCookieContextChange` ignores the save result.** Its
 `.then(() => ...)` runs on failure, so a refused disable still invalidates and
 auto-previews. Check `failed-cookie-disable-does-not-preview`: with
-`saveSettings` refused, the toggle-off must not add a recorded
+`updateSettings` refused, the toggle-off must not add a recorded
 `--cookies-from-browser` lookup after the failure.
 H2.2. **Automatic preview uses the stored cookies after the failed disable.** The
 renderer shows cookies off while the file still says on, so any auto lookup uses
@@ -130,22 +101,24 @@ null and Rust fall back to the saved setting. Check row H2.5.
 
 A partial settings save can refuse `upstreamProxy` while storing the other
 fields. Renderer actions that read the saved file must see that rejection.
+Download, Add to Queue and Queue start send a settings ticket, and Rust refuses
+them.
 
 H3.1. **The refused proxy resolves the save as successful.** The backend restores
 the old proxy and reports `VALIDATION_ERROR` with `["upstreamProxy"]`, but the
 waiter resolves true. Check `proxy-rejection-blocks-privacy-actions`: the
 immediate save resolves false.
-H3.2. **Download dispatches after the refusal.** Download awaits
-`persistSettings({ immediate: true })`; a true result starts it with the old
-proxy. Check: `downloadVideo` is not called after the refused edit.
+H3.2. **Download starts after the refusal.** Download's ticket covers the edit
+made before the click. Check: `submit_download` answers `refused` with code
+`settings`, and nothing is downloaded or recorded.
 H3.3. **Pending proxy edits reach Preview or Formats.** Both used to resolve the
 cookie choice while the 300 ms save was pending, sending the stored choice or
 the direct route. Check: with the save unconfirmed, neither `getVideoInfo` nor
 `getFormats` is called; after the refusal the input is restored and they are
 still not called.
-H3.4. **Start Queue skips the flush.** The handler used to call `startQueue`
-directly. Check: with a pending queue item and a refused proxy save,
-`startQueue` is not called.
+H3.4. **Start Queue ignores the refused edit.** Check: with a pending queue item
+and a refused proxy save, `start_queue` is refused for settings and the item
+stays pending.
 H3.5. **A queued or in-flight save reports success for a rejected proxy.**
 Waiters enqueued before the rejection settle from that save. Check row H3.1 for
 the immediate waiter; `settleSettingsSaveWaiters` also marks the debounced
@@ -189,19 +162,12 @@ preset selected, Preview and Formats must fail closed instead of sending no
 choice and letting Rust use the saved (possibly authenticated) cookies. Not E2E:
 the preset type has no cookie fields today, so the failure cannot be produced
 through the shipped controls; review of `NextDownloadCookieResolution`.
-H3.14. **A tokenless waiter for the refused value resolves true.** The refusal
-passes `rejectedPrivacy` to `settleSettingsSaveWaiters`, but the comparison was
-negated (`!settingsValuesMatch`), so waiters whose captured value is the refused
-one were not marked and resolved on the partial save's `saved = true`. Check
-`proxy-refusal-settles-tokenless-save`: a tokenless
-`persistSettings({ immediate: true })` started in the same page turn as a
-refused proxy edit resolves false, and the input is restored.
-H3.15. **An unrelated refusal fails a waiter holding a distinct value.** The
-same negated comparison marked waiters whose captured value was the corrected
-one, so a successful corrected edit reported false. Check
-`proxy-refusal-settles-tokenless-save`, which enqueues both waiters behind one
-held save: the waiter holding the refused value resolves false and the waiter
-holding the restored value resolves true.
+H3.14. **An action taken with the refused value goes through.** Check
+`proxy-refusal-settles-tokenless-save`: Add to Queue clicked in the same page
+turn as a refused proxy edit queues nothing.
+H3.15. **An earlier refusal blocks a later action on the restored value.** Check
+`proxy-refusal-settles-tokenless-save`: the same Add to Queue clicked after the
+proxy was restored queues the link.
 H3.16. **A scheduled auto-preview captures the refusal epoch too late.**
 `schedulePreview` armed the 450 ms timer, but `runVideoPreview` captured the
 epoch only when the timer fired, so a refusal between scheduling and the timer
@@ -246,3 +212,113 @@ pre-check, with no connection.
    covered by the existing `address-policy-matrix` case, which uses the
    product's fixed table. That table is not changed here.
 5. Windows: IPv6 literal handling is the same code; no Windows run here.
+
+## 5.2 blocking DNS wait wakes instead of polling
+
+Scope: the wait in `resolve_system_dns_with_cancel` (`network_security.rs`).
+The pool, its workers, its limits, and the async path do not change. The caller
+polls the reply with a waker that unparks its own thread, then parks until a
+wake-up or the deadline. A caller that sets the cancel flag unparks the waiting
+thread. Checks are in the `bounded-dns-cancellation` scenario of
+`security-release-checks.spec.js`.
+
+B1. **Lost wake-up on the answer.** The worker replies between the pending poll
+and the park. The poll registers the waker first, and an early unpark makes the
+park return at once. A lost wake-up waits 5 s. Check: every one of 20 sequential
+lookups is answered and their median is below 20 ms. The 25 ms poll loop fails
+this check.
+B2. **Lost wake-up on cancel.** The flag is set between the flag check and the
+park. The canceller stores the flag before it unparks. Check:
+`maxCallerReturnMs` stays below 1000.
+B3. **The flag is set with no unpark.** The caller then waits for the answer or
+the timeout. Same check as B2: the probe holds every answer at its gate until the
+callers have returned, so only the unpark can release them early.
+B4. **Cancel before the wait begins.** A flag already set returns before the job
+is queued. A flag set after that test is read before the first park. Not
+separately observable: review.
+B5. **Answer racing cancel.** The flag is read before the reply on every pass, so
+a cancel that is visible on wake-up returns no answer. A cancel set after that
+read, with the answer already there, returns the answer, as before. Not E2E:
+review.
+B6. **Answer racing the timeout.** The deadline is read before the reply, so an
+answer seen at or after 5 s is refused. Not E2E: review, because reaching it
+needs an answer timed to the deadline.
+B7. **Early or spurious wake-up, or a leftover unpark from an earlier lookup.**
+A wake-up is never taken as an answer: the loop reads the flag, the remaining
+time, and the reply again. Check: the 20 lookups of B1 run on one thread and all
+return an answer.
+B8. **Worker drop or panic.** Dropping the job drops the reply sender, which
+wakes the caller, and a closed reply returns no answer. Not E2E: review.
+B9. **Stopped pool.** A stopped pool rejects new jobs, and stopping drops the
+queued jobs, which wakes their callers with no answer. Not E2E: the pool does
+not stop while the app runs.
+B10. **Late answer after timeout or cancel.** The reply receiver is gone with the
+pending job, so the send fails and no later lookup can read it. A late unpark
+only causes the wake-up of B7. Not E2E: review.
+B11. **A cancelled queued job keeps its queue place.** The cancel call is
+unchanged and removes it. Check: `cancelledWaits` above zero and
+`pendingAfterDrain` zero.
+B12. **A rejected job waits.** A full queue returns before any wait. Check:
+`rejectedRequests` above zero and `maxCallerReturnMs` below 1000.
+B13. **The caller is on a Tokio runtime thread.** A Tokio blocking call would
+panic, so none is used. With the task's cooperative budget spent, the reply poll
+would report pending and defer the wake-up to the thread that is parked; the
+reply is polled unconstrained. Not E2E: review.
+B14. **Busy waiting.** The wait is one park per wake-up, with no sleep. Not E2E:
+review.
+B15. **The measurement changes the capacity counters.** It runs after the final
+snapshot. Check: `requestAttempts` stays 72.
+B16. **The measurement passes without lookups.** A rejected or failed lookup
+returns fast. Check: all 20 are counted as answered.
+
+## 5.2 thin preview and format lookups (renderer)
+
+Written before the code. Previews and format checks ask `look_up_video` and
+`look_up_formats` with the settings ticket, and the renderer's own cookie,
+preset, playlist mode, cache and privacy-token decisions are gone. Where H2 and
+H3 above name a privacy token or a lookup that is "not called", the ticket now
+does that work: the renderer may ask, and Rust must refuse.
+
+T1. **Cookies turned off, then Preview in the same page turn, still sends them.**
+The ticket must name the edit that was just made. Check
+`same-turn-cookie-disable` in `preview-cookies.spec.js`: yt-dlp gets no cookie
+argument, while the lookup before the edit had one.
+T2. **A cached preview starts a lookup or shows the loading card again.** Check
+`cached-preview-shown-at-once` in `preview-cookies.spec.js`: typing a URL seen
+before shows the stored title although the source now answers another one.
+T3. **The Preview button answers from the cache.** Same check: the click shows
+the new title.
+T4. **A cookie change leaves the old preview on screen.** Same check: turning
+cookies on drops the card in the same page turn.
+T5. **A deferred lookup refused by Rust is retried with a newer ticket.** Check
+`scheduled-preview-blocked-after-quick-refusal` in
+`ui-polish/settings-feedback.spec.js`: every reply to the scheduled lookup is a
+`settings` refusal, no later one is asked, and the card stays hidden.
+T6. **A lookup runs while a cookie or proxy edit is unconfirmed or refused.**
+Check `proxy-rejection-blocks-privacy-actions` there: Preview and Formats get no
+answer while the edit is held, and a `settings` refusal after it.
+T7. **A manual refusal is silent or shows a generic sentence.** Same check: the
+toast is Rust's sentence.
+T8. **A failed cookie change auto-previews.** Check
+`does not auto-preview after a failed cookie disable` in
+`preview-cookies.spec.js`.
+T9. **An older reply wins over a newer URL, cancel or manual preview.** Checks:
+`renderer-dom-checks/preview.cjs` and `ui-polish/longterm-audit.spec.js`.
+T10. **A refusal is taken for a cancel.** A barrier refusal can carry
+`NOT_AVAILABLE`, so `details` is read before the code. Not E2E: review, the
+refusal needs a save slower than the 10 s barrier.
+T11. **The cancel of a superseded lookup lands after the new reservation and
+stops the new one.** A superseding lookup sends no cancel; Rust's reservation
+ends the old one. Not E2E: review, the order of two blocking tasks cannot be
+forced.
+T12. **The reschedule after an older change runs while a newer cookie or proxy
+change is unconfirmed.** Only the newest change reschedules. Not E2E: review of
+`prepareCookieContextPreview`.
+T13. **A manual preview during the typing delay is followed by the automatic
+one.** The manual click clears the timer. Not E2E: review.
+T14. **Every keystroke or passive redraw takes a ticket.** A ticket is taken for
+a user action or a new target URL only. Not E2E: review of the
+`settingsTicket` callers.
+T15. **A renderer check is missing, skipped or failed and the runner still
+passes.** `run.mjs` requires exactly 2 passing observations in
+`preview-renderer.observations.json`.

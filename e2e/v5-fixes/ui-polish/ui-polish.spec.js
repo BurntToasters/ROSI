@@ -8,6 +8,7 @@ import {
   api,
   clickById,
   clickModalButton,
+  recordActivity,
   setControl,
   waitFor,
   waitForAppReady,
@@ -706,11 +707,17 @@ describe("ROSI full-app UI polish", () => {
       });
       await browser.execute(() => {
         window.__idleSaves = [];
-        window.__idleOriginalSaveSettings =
-          window.__ROSI_E2E__.api.saveSettings;
-        window.__ROSI_E2E__.api.saveSettings = async (settings) => {
-          window.__idleSaves.push(Object.keys(settings ?? {}));
-          return window.__idleOriginalSaveSettings(settings);
+        window.__idleOriginalUpdateSettings =
+          window.__ROSI_E2E__.api.updateSettings;
+        window.__ROSI_E2E__.api.updateSettings = async (
+          clientId,
+          seq,
+          change,
+        ) => {
+          window.__idleSaves.push(
+            Object.keys(change.patch ?? { [change.type]: true }),
+          );
+          return window.__idleOriginalUpdateSettings(clientId, seq, change);
         };
       });
       await setSidebarOpen(true);
@@ -720,21 +727,15 @@ describe("ROSI full-app UI polish", () => {
         requestAnimationFrame(() => requestAnimationFrame(() => done(true)));
       });
       await waitFor(
-        () => {
-          const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-          return (
-            !store.persistDebounceTimer &&
-            !store.settingsSaveInFlight &&
-            store.settingsSaveWaiters.length === 0
-          );
-        },
+        () =>
+          window.__ROSI_E2E__.modules.settings.settingsSaveState() !== "saving",
         "settings saves did not go idle after opening the sidebar",
         10_000,
       );
       const openSaves = await browser.execute(() => {
-        window.__ROSI_E2E__.api.saveSettings =
-          window.__idleOriginalSaveSettings;
-        delete window.__idleOriginalSaveSettings;
+        window.__ROSI_E2E__.api.updateSettings =
+          window.__idleOriginalUpdateSettings;
+        delete window.__idleOriginalUpdateSettings;
         return window.__idleSaves;
       });
       const footer = () =>
@@ -797,9 +798,9 @@ describe("ROSI full-app UI polish", () => {
       await setSidebarOpen(true);
       const state = await browser.execute(() => {
         window.__uiPolishSaveCalls = 0;
-        window.__uiPolishOriginalSaveSettings =
-          window.__ROSI_E2E__.api.saveSettings;
-        window.__ROSI_E2E__.api.saveSettings = async (settings) => {
+        window.__uiPolishOriginalUpdateSettings =
+          window.__ROSI_E2E__.api.updateSettings;
+        window.__ROSI_E2E__.api.updateSettings = async (...args) => {
           window.__uiPolishSaveCalls += 1;
           if (window.__uiPolishSaveCalls === 1) {
             return {
@@ -810,7 +811,7 @@ describe("ROSI full-app UI polish", () => {
               },
             };
           }
-          return window.__uiPolishOriginalSaveSettings(settings);
+          return window.__uiPolishOriginalUpdateSettings(...args);
         };
         return document.getElementById("notificationsToggle").checked;
       });
@@ -844,9 +845,9 @@ describe("ROSI full-app UI polish", () => {
       assert.equal(saved.notifications, !state);
       const calls = await browser.execute(() => window.__uiPolishSaveCalls);
       await browser.execute(() => {
-        window.__ROSI_E2E__.api.saveSettings =
-          window.__uiPolishOriginalSaveSettings;
-        delete window.__uiPolishOriginalSaveSettings;
+        window.__ROSI_E2E__.api.updateSettings =
+          window.__uiPolishOriginalUpdateSettings;
+        delete window.__uiPolishOriginalUpdateSettings;
       });
       return { saveCalls: calls, notifications: saved.notifications };
     }));
@@ -945,70 +946,82 @@ describe("ROSI full-app UI polish", () => {
 
   it("renders partial failure actions from the native activity event", async () =>
     scenario("activity-partial-success-output-action", async () => {
-      const outputPath = "C:/rosi-e2e/partial-output.mkv";
-      const activityReply = await api("getDownloadActivity");
-      await browser.execute(
-        (filePath, revision) => {
-          window.__uiPolishOpenedPaths = [];
-          window.__uiPolishOriginalOpenFileLocation =
-            window.__ROSI_E2E__.api.openFileLocation;
-          window.__ROSI_E2E__.api.openFileLocation = async (target) => {
-            window.__uiPolishOpenedPaths.push(target);
-            return { ok: true, data: { opened: true } };
-          };
-          const entry = {
-            id: "ui-polish-partial-outcome",
-            owner: "manual",
-            outcome: "failed",
-            statusMessage: "One playlist item failed after another was saved.",
-            url: "https://www.youtube.com/playlist?list=ui-polish",
-            request: {
-              url: "https://www.youtube.com/playlist?list=ui-polish",
-              outputPath: filePath,
-            },
-            filename: "ui-polish-playlist",
-            outputPath: filePath,
-            outputPaths: [filePath, `${filePath}.part`],
-            failedPaths: [`${filePath}.part`],
-            error: "One item could not be converted.",
-            startedAt: Date.now() - 2000,
-            completedAt: Date.now(),
-          };
-          window.__TAURI__.event.emit("download-activity-update", {
-            revision,
-            entries: [entry],
-          });
+      const downloads = process.env.ROSI_E2E_DOWNLOADS;
+      const outputPath = path.join(downloads, "partial-output.mkv");
+      const playlist = "https://www.youtube.com/playlist?list=ui-polish";
+      assert.equal((await api("clearDownloadActivity")).ok, true);
+      await browser.execute(() => {
+        window.__uiPolishOpenedPaths = [];
+        window.__uiPolishOriginalOpenFileLocation =
+          window.__ROSI_E2E__.api.openFileLocation;
+        window.__ROSI_E2E__.api.openFileLocation = async (target) => {
+          window.__uiPolishOpenedPaths.push(target);
+          return { ok: true, data: { opened: true } };
+        };
+      });
+      const failed = {
+        owner: "manual",
+        outcome: "failed",
+        statusMessage: "One playlist item failed after another was saved.",
+        url: playlist,
+        request: { outputPath: downloads },
+        error: "One item could not be converted.",
+        startedAt: Date.now() - 2000,
+        completedAt: Date.now(),
+      };
+      await recordActivity([
+        { ...failed, id: "ui-polish-no-file", filename: "ui-polish-no-file" },
+        {
+          ...failed,
+          id: "ui-polish-partial-outcome",
+          filename: "ui-polish-playlist",
+          outputPath,
+          outputPaths: [outputPath, `${outputPath}.part`],
+          failedPaths: [`${outputPath}.part`],
         },
-        outputPath,
-        activityReply.data.revision,
-      );
+      ]);
       await waitFor(
         () =>
-          [...document.querySelectorAll("#history-list .history-item")].some(
-            (row) => row.textContent.includes("ui-polish-playlist"),
-          ),
+          document.querySelectorAll("#history-list .history-item").length === 2,
         "partial activity entry did not render",
         5_000,
       );
-      const row = await browser.execute(() => {
-        const item = [
-          ...document.querySelectorAll("#history-list .history-item"),
-        ].find((candidate) =>
-          candidate.textContent.includes("ui-polish-playlist"),
-        );
+      const { row, noFile } = await browser.execute(() => {
+        document.querySelector('[data-activity-filter="failed"]').click();
+        const read = (id) => {
+          const item = document.querySelector(
+            `#history-list .history-item[data-activity-id="${id}"]`,
+          );
+          if (!item) return null;
+          const status = item.querySelector(".history-status");
+          return {
+            status: status?.textContent.trim(),
+            statusClass: status?.className,
+            details: item.querySelector(".history-time")?.textContent,
+            errorText: item.querySelector(".history-error")?.textContent.trim(),
+            // The bridge turns undefined into null, so say null here.
+            action:
+              [...item.querySelectorAll(".history-open-btn")]
+                .map((button) => button.getAttribute("aria-label"))
+                .find((label) => /file location/i.test(label ?? "")) ?? null,
+          };
+        };
         return {
-          status: item.querySelector(".history-status")?.textContent.trim(),
-          errorText: item.querySelector(".history-error")?.textContent.trim(),
-          action: [...item.querySelectorAll(".history-open-btn")]
-            .map((button) => button.getAttribute("aria-label"))
-            .find((label) => /file location/i.test(label ?? "")),
+          row: read("ui-polish-partial-outcome"),
+          noFile: read("ui-polish-no-file"),
         };
       });
       // One output was saved before the failure, so the 5.1 activity model
       // reports a partial completion rather than a plain failure.
+      assert.ok(row, "the Failed filter hid the partial row");
       assert.equal(row.status, "Partially Completed");
+      assert.equal(row.statusClass, "history-status failed partial");
+      assert.match(row.details, /1 of 2 entries completed/);
       assert.match(row.errorText, /could not be converted/i);
       assert.match(row.action, /file location/i);
+      assert.ok(noFile, "the Failed filter hid the failure without a file");
+      assert.equal(noFile.status, "Failed");
+      assert.equal(noFile.action, null, "Open Folder without a file");
       await browser.execute(() =>
         [
           ...document.querySelectorAll(
@@ -1038,11 +1051,15 @@ describe("ROSI full-app UI polish", () => {
         return captured;
       });
       assert.deepEqual(paths, [outputPath]);
+      await browser.execute(() =>
+        document.querySelector('[data-activity-filter="all"]').click(),
+      );
+      assert.equal((await api("clearDownloadActivity")).ok, true);
       return {
         outcome: row.status,
         action: row.action,
         outputPath,
-        fixture: "native-event",
+        fixture: "native-record",
       };
     }));
 

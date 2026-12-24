@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-queue-item-report"
+description = "Enables the queue_item_report command without any pre-configured scope."
+commands.allow = ["queue_item_report"]
+
+[[permission]]
+identifier = "deny-queue-item-report"
+description = "Denies the queue_item_report command without any pre-configured scope."
+commands.deny = ["queue_item_report"]

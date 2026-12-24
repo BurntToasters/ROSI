@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
+import { lookUpFormats } from "../../helpers/lookup.js";
 
 // Wave 2 command_builders.rs, progress.rs and gpu.rs. The failure-modes inventory
 // is e2e/v5-fixes/download-options/failure-modes.md ("Beta.3 wave 2"). Every
@@ -71,7 +72,7 @@ describe("V5 Wave 2: audio extraction, progress flags, GPU status", () => {
 
   it("audioOnly with an explicit audio format ID still extracts audio", async () => {
     const url = `${MEDIA}/tone.mp4?explicit-audio=${Date.now()}`;
-    const listed = await api("getFormats", url);
+    const listed = await lookUpFormats(url);
     assert.equal(listed.ok, true, JSON.stringify(listed).slice(0, 300));
     const formatId = listed.data?.formats?.[0]?.formatId;
     assert.ok(formatId, "the listing has no format ID to request");

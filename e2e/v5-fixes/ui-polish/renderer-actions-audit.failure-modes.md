@@ -21,34 +21,25 @@ polls a state that the code under test sets.
 
 ## Download again from the activity list (F3)
 
-3. **A download started during the folder dialog loses its session identity.**
-   The replay checked the busy state, awaited the dialog, then called
-   `beginManualDownloadOperation()` without checking again. Check
-   `renderer-actions-replay-recheck`: with Ask every time on and the dialog
-   held open, a manual download starts and stays running. When the dialog
-   returns, the replay must send no second `downloadVideo` request, must show
-   the wait warning, and the running download keeps its session id (the Download
-   button stays in its loading state).
+3. **A download that starts while Download Again waits on its folder dialog is
+   joined or replaced by the replay.** Check `renderer-actions-replay-recheck`:
+   with Ask every time on and the dialog slow to answer, another download starts.
+   The replay must record nothing, show the wait warning and leave the other
+   download running.
 4. **A failing folder dialog leaves the button stuck or throws unhandled.**
-   Check `renderer-actions-replay-dialog-failure`: the dialog rejects, no
-   `downloadVideo` request is sent, an error toast appears, and the Download
-   button is not loading.
+   Check `renderer-actions-replay-dialog-failure`: the dialog fails, nothing is
+   recorded, an error toast appears, and the Download button is not loading.
 5. **Replay asks for a folder when the normal path would not, or skips it when
    it would ask.** Check `renderer-actions-replay-ask-setting`: with Ask every
-   time off the dialog is never called and the request is sent; with it on the
-   dialog is called once and its folder is the request's `outputPath`.
-6. **Replay sends a request before pending settings reach disk.** Rust reads
-   settings from disk when a download starts. The replay now flushes first.
-   Check `renderer-actions-replay-ask-setting`: Ask every time is set on and
-   saved, then turned off by a change event that is not awaited. The replay
-   starts while that change is pending. The `saveSettings` call that carries
-   `askDownloadLocation: false` must be recorded before the replayed
-   `downloadVideo` call. If no such save is recorded, the row fails.
+   time off the dialog answer file is left unread and the replay downloads; with
+   it on the dialog takes the answer and the file lands in that folder.
+6. **Replay starts before pending settings reach disk.** Check
+   `renderer-actions-replay-ask-setting`: Ask every time is set on and saved,
+   then turned off by a change whose save is delayed. The replay is clicked at
+   once and must not open the dialog.
 7. **A cancelled dialog starts the download anyway.** Check
-   `renderer-actions-replay-ask-setting`: a dialog that returns null leaves the
-   button idle, and then a second replay (dialog returns a folder) is the only
-   `downloadVideo` call recorded. Exactly one request, with the second replay's
-   folder as `outputPath`, proves the cancelled run sent none.
+   `renderer-actions-replay-ask-setting`: a dismissed dialog leaves the button
+   idle and records nothing; the next replay records exactly one download.
 
 ## Startup activity fetch (F5)
 
@@ -64,15 +55,15 @@ polls a state that the code under test sets.
 ## Preset save and delete (F10)
 
 9. **A failed save keeps the new preset in memory.** Check
-   `renderer-actions-preset-rollback`: `saveSettings` fails, the settings store
+   `renderer-actions-preset-rollback`: `updateSettings` fails, the settings store
    holds the same presets as before, the select lists no new option, and the
    status says the preset could not be saved.
 10. **A failed delete keeps the preset removed in memory.** Same check: after a
     real save, a failing delete leaves the preset in the store and in the
     select, and the status says it could not be deleted.
 11. **A double click submits twice.** Same check: two synchronous `click()`
-    calls on Save while `saveSettings` is held produce exactly one
-    `saveSettings` call, and the button is disabled during the wait and enabled
+    calls on Save while `updateSettings` is held produce exactly one
+    `updateSettings` call, and the button is disabled during the wait and enabled
     after.
 
 ## External links (F11)
@@ -101,3 +92,30 @@ polls a state that the code under test sets.
     still shows its host in the `Remove <host> from queue` label.
 15. **A removed `lastDownloadedFilePath` breaks a reader.** Typecheck covers it;
     no runtime reader exists.
+
+## Download again through submit_download (batch 6)
+
+Rust opens the folder dialog for a replay, so the checks above answer it with
+`e2e-folder-dialog.json` and read what was recorded.
+
+16. **Download Again skips the queue rule.** Check
+    `renderer-actions-replay-recheck`: while a queue item downloads, Download
+    Again starts nothing, the readiness line says why, the queue item keeps
+    downloading and its progress bar stays visible.
+17. **Download Again skips the folder rule.** Rows 5 and 7.
+
+## Starting the queue from its button
+
+18. **The Start click lands on a disabled button and nothing happens.** Start is
+    enabled only once the queue update is drawn. `startQueueFromButton` clicks
+    once, after the button is enabled.
+19. **A start that was never accepted is reported as a missing process.** The
+    helper fails within 15 s with the button's disabled state, the queue status
+    text, the toast shown since the click and the queue rows. It does not click
+    again, so a refusal fails the case.
+20. **An older status text reads as this start's success.** The status line and
+    the toasts seen so far are set aside in the same page turn as the click.
+21. **The queue start runs into the manual session cancelled just before.** A
+    gone process does not show that the session ended. Check
+    `renderer-actions-replay-recheck`: the Cancelled activity row of that
+    download, written after the session is released, is on screen first.

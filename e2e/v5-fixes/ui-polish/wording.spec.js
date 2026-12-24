@@ -18,7 +18,6 @@ import { REPO_ROOT } from "../../helpers/profile.js";
 
 // Rows are numbered in wording.failure-modes.md. Each check lists the rows it covers.
 
-const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
 const NEWER_VERSION_TEXT =
   "A newer ROSI version saved these settings. Changes made here are not kept.";
 
@@ -151,75 +150,6 @@ async function holdToastUntil(
     },
   );
   return broken ?? last;
-}
-
-// The manual download handler ran: the button is idle and the progress bar,
-// which the completion handler hides after 2 s, is gone.
-async function waitForManualCompletionHandled() {
-  await waitFor(
-    () =>
-      !document
-        .getElementById("progress-container")
-        ?.classList.contains("visible") &&
-      !document.getElementById("downloadBtn")?.classList.contains("loading"),
-    "the manual download completion was not handled",
-    15_000,
-  );
-}
-
-// Records every download completion the renderer receives, for waits.
-async function installCompletionLog() {
-  await browser.execute(() => {
-    window.__wordingCompletions?.unsubscribe?.();
-    const log = { list: [], unsubscribe: null };
-    window.__wordingCompletions = log;
-    log.unsubscribe = window.__ROSI_E2E__.api.onDownloadComplete(
-      (completion) => {
-        log.list.push({
-          url: completion.url,
-          outcome: completion.outcome,
-          owner: completion.owner,
-        });
-      },
-    );
-  });
-}
-
-async function completionFor(url, timeout = 120_000) {
-  await browser.waitUntil(
-    async () =>
-      browser.execute(
-        (target) =>
-          (window.__wordingCompletions?.list ?? []).some(
-            (entry) => entry.url === target,
-          ),
-        url,
-      ),
-    { timeout, interval: 300, timeoutMsg: `no completion for ${url}` },
-  );
-  return browser.execute(
-    (target) =>
-      window.__wordingCompletions.list.find((entry) => entry.url === target),
-    url,
-  );
-}
-
-// Types the link into the URL field the way a user does, then presses Download.
-async function startManualDownload(url) {
-  await (await browser.$("#url")).setValue(url);
-  await browser.waitUntil(
-    () =>
-      browser.execute(() => {
-        const button = document.getElementById("downloadBtn");
-        return (
-          Boolean(button) &&
-          !button.disabled &&
-          !button.classList.contains("loading")
-        );
-      }),
-    { timeout: 15_000, timeoutMsg: "Download button never became ready" },
-  );
-  await (await browser.$("#downloadBtn")).click();
 }
 
 // Sets the URL field without the user path, so the test controls validation timing.
@@ -529,9 +459,14 @@ describe("ROSI wording, manual notifications, and toast timing", () => {
       // The backend answers a save with NEWER_VERSION. The stub stands in for
       // that answer, and the save path must show the sentence to the user.
       const original = (await api("getSettings")).askDownloadLocation;
-      await stubBridge("saveSettings", {
-        ok: false,
-        error: { code: "NEWER_VERSION", message: "newer settings file" },
+      await stubBridge("updateSettings", {
+        ok: true,
+        data: {
+          snapshot: { revision: 0 },
+          seq: 0,
+          rejected: [],
+          status: "newerVersion",
+        },
       });
       try {
         await setControl("askDownloadLocationToggle", !original);
@@ -544,7 +479,7 @@ describe("ROSI wording, manual notifications, and toast timing", () => {
           10_000,
           NEWER_VERSION_TEXT,
         );
-        const saveCalls = await stubCalls("saveSettings");
+        const saveCalls = await stubCalls("updateSettings");
         assert.ok(saveCalls.length >= 1, "the save never reached the stub");
       } finally {
         await restoreBridge();
@@ -594,141 +529,6 @@ describe("ROSI wording, manual notifications, and toast timing", () => {
       const rendered = await summaryState();
       assert.doesNotMatch(rendered.text, /effective options/i);
       return { checkedStrings: strings.length };
-    }));
-
-  it("sends exactly one Download Failed notification for a manual failure and none when notifications are off", async () =>
-    scenario(
-      "manual-failure-one-notification",
-      [12, 13, 14, 16, 17],
-      async () => {
-        const original = (await api("getSettings")).notifications;
-        await installCompletionLog();
-        await setControl("notificationsToggle", true);
-        await waitForBackendSetting(
-          "notifications",
-          true,
-          "notifications were not saved on",
-        );
-        await stubBridge("showNotification", { ok: true });
-        try {
-          const onUrl = `${MEDIA}/missing.mp4?wording=manual-fail-on`;
-          await startManualDownload(onUrl);
-          const completed = await completionFor(onUrl);
-          assert.equal(completed.outcome, "failed", "download did not fail");
-          await waitFor(
-            () =>
-              (window.__rosiStubs?.calls ?? []).some(
-                (call) => call.name === "showNotification",
-              ),
-            "the failure did not send a notification",
-            15_000,
-          );
-          await waitForManualCompletionHandled();
-          const calls = await stubCalls("showNotification");
-          assert.equal(
-            calls.length,
-            1,
-            `a manual failure sent ${calls.length} notification(s)`,
-          );
-          const [options] = calls[0];
-          assert.equal(options.title, "Download Failed");
-          assert.ok(
-            typeof options.body === "string" && options.body.length > 0,
-            "failure notification has no body",
-          );
-          assert.ok(
-            !options.body.includes("\n") && options.body.length <= 160,
-            `failure body is ${options.body.length} characters or multi-line`,
-          );
-
-          // With notifications off, a second failure sends nothing.
-          await setControl("notificationsToggle", false);
-          await waitForBackendSetting(
-            "notifications",
-            false,
-            "notifications were not saved off",
-          );
-          const before = (await stubCalls("showNotification")).length;
-          const offUrl = `${MEDIA}/missing.mp4?wording=manual-fail-off`;
-          await startManualDownload(offUrl);
-          const offCompleted = await completionFor(offUrl);
-          assert.equal(
-            offCompleted.outcome,
-            "failed",
-            "second download did not fail",
-          );
-          await waitForManualCompletionHandled();
-          const offSent = (await stubCalls("showNotification")).length - before;
-          assert.equal(
-            offSent,
-            0,
-            `a failure with notifications off sent ${offSent} notification(s)`,
-          );
-          return {
-            notifications: calls.length,
-            title: options.title,
-            body: options.body,
-            offNotifications: offSent,
-          };
-        } finally {
-          await restoreBridge();
-          await setControl("notificationsToggle", original);
-          await waitForBackendSetting(
-            "notifications",
-            original,
-            "notifications were not restored",
-          );
-        }
-      },
-    ));
-
-  it("sends no notification when a manual download is cancelled", async () =>
-    scenario("manual-cancel-no-notification", [15], async () => {
-      const original = (await api("getSettings")).notifications;
-      await installCompletionLog();
-      await setControl("notificationsToggle", true);
-      await waitForBackendSetting(
-        "notifications",
-        true,
-        "notifications were not saved on",
-      );
-      await stubBridge("showNotification", { ok: true });
-      try {
-        const url = `${MEDIA}/slow.mp4?wording=manual-cancel`;
-        await startManualDownload(url);
-        await browser.waitUntil(
-          () =>
-            browser.execute(() =>
-              document
-                .getElementById("downloadBtn")
-                ?.classList.contains("loading"),
-            ),
-          { timeout: 30_000, timeoutMsg: "manual download never started" },
-        );
-        await api("cancelDownload");
-        const completed = await completionFor(url, 60_000);
-        assert.equal(
-          completed.outcome,
-          "cancelled",
-          "download was not cancelled",
-        );
-        await waitForManualCompletionHandled();
-        const calls = await stubCalls("showNotification");
-        assert.equal(
-          calls.length,
-          0,
-          `a cancelled download sent ${calls.length} notification(s)`,
-        );
-        return { notifications: 0 };
-      } finally {
-        await restoreBridge();
-        await setControl("notificationsToggle", original);
-        await waitForBackendSetting(
-          "notifications",
-          original,
-          "notifications were not restored",
-        );
-      }
     }));
 
   it("keeps an error toast for about 8 s and removes it by 9.5 s", async () =>

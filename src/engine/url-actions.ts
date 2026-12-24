@@ -1,49 +1,39 @@
 // URL field state, primary action buttons, and activity replay.
-import { applyActiveDownloadProgressPhases, batchHintUrls, isValidUrl, logError } from './core';
+import { batchHintUrls, isValidUrl } from './core';
 import { clearAdvancedFormatSelections, invalidateFormatRequest } from './formats';
-import {
-  beginManualDownloadOperation,
-  failManualDownloadStart,
-  manualDownload,
-  prepareManualDownloadStart,
-  receiveManualDownloadStart,
-  showManualDownloadRunning,
-} from './manual-download';
+import { manualDownload, submitManualDownload } from './manual-download';
 import { refreshEffectiveOptionsSummary } from './messages';
 import { resetPlaylistScope } from './playlist';
 import { hideVideoPreview } from './preview';
 import { cancelScheduledPreview, previewController, schedulePreview } from './preview-controller';
-import { downloadState, hideProgressBar } from './progress';
-import { queueController } from './queue-controller';
 import { refs } from './refs';
-import { capturePrivacyActionToken, persistSettings, settingsStore } from './settings-store';
-import { setButtonLoading, showToast } from './ui-helpers';
-import { api } from '../api';
+import { showToast } from './ui-helpers';
 
 // ── Queue ownership of the download slot ────────────────────────────────────
-const QUEUE_RUNNING_REASON =
-  'A queue download is running. Download this link after the queue finishes.';
 let queueReasonTimer: ReturnType<typeof setTimeout> | null = null;
 
-/**
- * Refuses a manual download while a queue item downloads. Returns true when
- * refused. The reason goes to #downloadReadiness only, so callers must return
- * before they touch the console or progress bar.
- */
-export function refuseDuringQueueRun(): boolean {
-  if (!queueController.currentQueue.some((item) => item.status === 'downloading')) return false;
+/** Shows why a queue run refused a download, in #downloadReadiness only. */
+export function showQueueRunningReason(reason: string) {
   const hint = document.getElementById('downloadReadiness');
-  if (hint instanceof HTMLElement) {
-    hint.textContent = QUEUE_RUNNING_REASON;
-    hint.dataset.tone = 'blocked';
-    if (queueReasonTimer !== null) clearTimeout(queueReasonTimer);
-    queueReasonTimer = setTimeout(() => {
-      queueReasonTimer = null;
-      // Rebuild the readiness hint only if the reason is still the one showing.
-      if (hint.textContent === QUEUE_RUNNING_REASON) refreshEffectiveOptionsSummary(true);
-    }, 8000);
-  }
-  return true;
+  if (!(hint instanceof HTMLElement)) return;
+  hint.textContent = reason;
+  hint.dataset.tone = 'blocked';
+  if (queueReasonTimer !== null) clearTimeout(queueReasonTimer);
+  queueReasonTimer = setTimeout(() => {
+    queueReasonTimer = null;
+    // Rebuild the readiness hint only if the reason is still the one showing.
+    if (hint.textContent === reason) refreshEffectiveOptionsSummary(true);
+  }, 8000);
+}
+
+/** Clears the URL field after its links were queued, unless it was edited since. */
+export function clearSubmittedUrl(value: string, generation: number) {
+  const input = refs.urlInput;
+  if (!input || generation !== urlActionState.inputGeneration || input.value !== value) return;
+  urlActionState.inputGeneration += 1;
+  input.value = '';
+  urlActionState.hasUrlValidationIntent = false;
+  updateUrlButtons();
 }
 
 /** True when Enter or a click may start the idle Download action. */
@@ -55,94 +45,15 @@ export function isDownloadButtonIdle(): boolean {
 }
 
 // ── Activity replay ─────────────────────────────────────────────────────────
-// True while a replay waits on the folder dialog or the settings flush.
-let replayPending = false;
-
-function replayBlocked(): boolean {
-  if (downloadState.isDownloading || manualDownload.manualDownloadStartPending) {
-    showToast('Wait for the current download to finish first.', { type: 'warning' });
-    return true;
+export function replayActivityDownload(id: string) {
+  if (manualDownload.requestId !== null) {
+    // Before the start this is a second click. After it, say why nothing happens.
+    if (manualDownload.started) {
+      showToast('Wait for the current download to finish first.', { type: 'warning' });
+    }
+    return;
   }
-  return refuseDuringQueueRun();
-}
-
-export async function replayActivityDownload(entry: RosiDownloadActivity) {
-  if (replayPending || replayBlocked()) return;
-  const privacyToken = capturePrivacyActionToken();
-  const request = { ...(entry.request || {}) } as Record<string, unknown>;
-  if (typeof request.url !== 'string' || !request.url.trim()) request.url = entry.url;
-  replayPending = true;
-  try {
-    // Same rule as the Download button: ask when the setting says so, else use
-    // the saved folder, else let the backend pick its default.
-    let outputPath: string | null = null;
-    if (settingsStore.settings.askDownloadLocation) {
-      try {
-        outputPath = (await api.selectDownloadLocation()) || null;
-      } catch (error) {
-        logError('Error opening save dialog', error);
-        showToast('Could not open the save location dialog. Please try again.', {
-          type: 'error',
-        });
-        return;
-      }
-      if (!outputPath) return;
-    } else {
-      const stored = typeof request.outputPath === 'string' ? request.outputPath.trim() : '';
-      outputPath = stored || settingsStore.settings.downloadFolder?.trim() || null;
-    }
-    if (outputPath) request.outputPath = outputPath;
-    else delete request.outputPath;
-
-    // The backend reads settings from disk when a download starts.
-    if (!(await persistSettings({ immediate: true, privacyToken }))) {
-      showToast('Could not save download settings. Please try again.', { type: 'error' });
-      return;
-    }
-    // A download may have started while the dialog or the save was open.
-    if (replayBlocked()) return;
-  } finally {
-    replayPending = false;
-  }
-
-  const operation = beginManualDownloadOperation();
-  downloadState.isDownloading = true;
-  if (refs.outputEl) refs.outputEl.textContent = '';
-  showManualDownloadRunning(operation);
-  // The Cancel control must be clickable; a stale idle-state disabled class would hide it.
-  refs.downloadBtn?.classList.remove('is-disabled');
-  applyActiveDownloadProgressPhases(settingsStore.settings, 'Starting download...');
-  try {
-    prepareManualDownloadStart(operation);
-    const result = await api.downloadVideo(request);
-    if (operation !== manualDownload.manualDownloadOperation) {
-      // A stale reply still settles its own start (see receiveManualDownloadStart).
-      if (result?.ok === true) receiveManualDownloadStart(result.data, operation);
-      else failManualDownloadStart(operation);
-      return;
-    }
-    if (!result || result.ok !== true) {
-      failManualDownloadStart(operation);
-      downloadState.isDownloading = false;
-      setButtonLoading(refs.downloadBtn, false);
-      syncPrimaryActionState();
-      hideProgressBar();
-      showToast(result?.error?.message || 'Could not start that download again.', {
-        type: 'error',
-      });
-    } else {
-      receiveManualDownloadStart(result.data, operation);
-    }
-  } catch (error) {
-    if (operation !== manualDownload.manualDownloadOperation) return;
-    failManualDownloadStart(operation);
-    logError('Failed to replay download', error);
-    downloadState.isDownloading = false;
-    setButtonLoading(refs.downloadBtn, false);
-    syncPrimaryActionState();
-    hideProgressBar();
-    showToast('Could not start that download again.', { type: 'error' });
-  }
+  void submitManualDownload({ kind: 'activity', id });
 }
 
 export function setDownloadButtonLabel(label: string) {

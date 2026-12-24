@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-look-up-formats"
+description = "Enables the look_up_formats command without any pre-configured scope."
+commands.allow = ["look_up_formats"]
+
+[[permission]]
+identifier = "deny-look-up-formats"
+description = "Denies the look_up_formats command without any pre-configured scope."
+commands.deny = ["look_up_formats"]

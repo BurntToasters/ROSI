@@ -1,5 +1,4 @@
 // DOM element lookup and the startup-time element registry.
-import type { RosiVideoInfo } from './preview';
 export const byId = <T extends HTMLElement = HTMLElement>(id: string) =>
   document.getElementById(id) as T | null;
 
@@ -64,7 +63,6 @@ export const refs = {} as {
   notificationsToggle: HTMLInputElement | null;
   outputEl: HTMLElement | null;
   pasteUrlBtn: HTMLButtonElement | null;
-  pendingManualCompletions: Map<number, RosiDownloadCompletion>;
   playlistRangeEnd: HTMLInputElement | null;
   playlistRangeFields: HTMLElement | null;
   playlistRangeStart: HTMLInputElement | null;
@@ -74,7 +72,6 @@ export const refs = {} as {
   presetPopover: HTMLElement | null;
   presetStatus: HTMLElement | null;
   previewBtn: HTMLButtonElement | null;
-  previewCache: Map<string, { info: RosiVideoInfo; storedAt: number }>;
   profileAudioFormatContainer: HTMLElement | null;
   profileAudioFormatSelect: HTMLSelectElement | null;
   profileButtons: readonly [

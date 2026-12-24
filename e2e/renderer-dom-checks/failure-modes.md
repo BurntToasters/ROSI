@@ -77,3 +77,18 @@ These cases were recorded before extending the controlled renderer diagnostic or
   must bind to the current candidate and must not bind to the superseded
   candidate 1; that comparison uses the observed install call, not two
   constants.
+
+## App info from Rust (written before the change)
+
+One `get_app_info` read replaces the separate version, channel, platform and
+Flatpak checks. `appinfo.cjs` starts the shipping renderer once per answer.
+These are guards, so the fixed check count stays.
+
+- A Store build shows the Check button, the startup-update label, the update
+  channel controls or the wizard's update toggle, or wires the updater.
+- A Flatpak build leaves the browser-cookie toggle enabled or checked, shows
+  the browser select, hides the sandbox hint or asks for Deno.
+- A rejected `getAppInfo` blocks readiness, applies a Store or Flatpak rule, or
+  leaves a version link that points nowhere.
+- An ordinary build picks up any of the Store or Flatpak rules, so the guards
+  above could pass on markup that hides these controls for everyone.

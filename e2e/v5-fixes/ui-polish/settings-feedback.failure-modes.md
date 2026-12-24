@@ -44,11 +44,11 @@ the native bridge on the built E2E binary.
     and the preset select still hold the preset.
 11. **The preset Delete confirm does not delete.** Check: Confirm removes the
     preset from the backend and from the select.
-12. **A refused delete drops the preset from memory.** Check: with `saveSettings`
+12. **A refused delete drops the preset from memory.** Check: with `updateSettings`
     refused for the preset list, the select keeps the preset selected, the
     backend still holds it, and the status reads "Could not delete the preset.".
 13. **A refused preset save keeps the unsaved preset in memory.** Check: with
-    `saveSettings` refused, the select has no option for the new name and the
+    `updateSettings` refused, the select has no option for the new name and the
     backend does not hold it.
 
 ## Update download cancel (L7c)

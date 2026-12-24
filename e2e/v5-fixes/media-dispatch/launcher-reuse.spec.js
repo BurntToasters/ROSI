@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { api, waitForAppReady } from "../../helpers/app-bridge.js";
+import { waitForAppReady } from "../../helpers/app-bridge.js";
+import { lookUpFormats } from "../../helpers/lookup.js";
 
 // R2 in failure-modes.md. Windows only: the shared launcher directory under
 // the local data folder (ROSI_E2E_DATA_DIR/local in E2E builds). Other
@@ -78,10 +79,10 @@ describe("R2 media-tool launcher location and reuse", () => {
     // Earlier specs may have made directories for other configs. The first
     // fetch may add one; later fetches with the same settings must add none.
     const before = launcherDirectories(localRoot);
-    await api("getFormats", `${MEDIA}/clip-one.mp4?launcher-reuse=1`);
+    await lookUpFormats(`${MEDIA}/clip-one.mp4?launcher-reuse=1`);
     const afterFirst = launcherDirectories(localRoot);
-    await api("getFormats", `${MEDIA}/clip-one.mp4?launcher-reuse=2`);
-    await api("getFormats", `${MEDIA}/clip-one.mp4?launcher-reuse=3`);
+    await lookUpFormats(`${MEDIA}/clip-one.mp4?launcher-reuse=2`);
+    await lookUpFormats(`${MEDIA}/clip-one.mp4?launcher-reuse=3`);
     const afterThird = launcherDirectories(localRoot);
 
     assert.ok(afterFirst.length - before.length <= 1, "first fetch added many");

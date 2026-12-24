@@ -38,6 +38,49 @@ interface MockApi {
   [key: string]: ReturnType<typeof vi.fn> | (() => unknown);
 }
 
+// The one submission a click sends.
+function submission(action: 'download' | 'queue', source: object) {
+  return {
+    requestId: expect.any(String),
+    action,
+    source: expect.objectContaining({ kind: 'fields', ...source }),
+    ticket: expect.objectContaining({ clientId: 1 }),
+  };
+}
+
+function appInfo(overrides: object = {}) {
+  return {
+    version: '4.1.0',
+    isBeta: false,
+    channel: 'github',
+    platform: 'darwin',
+    flatpak: false,
+    packaged: false,
+    ...overrides,
+  };
+}
+
+// One activity row as Rust sends it.
+function activityRow(overrides: { id: string; [key: string]: unknown }) {
+  return {
+    class: 'success',
+    title: overrides.id,
+    host: 'example.com',
+    profile: null,
+    presetName: null,
+    sizeBytes: null,
+    savedCount: 0,
+    failedCount: 0,
+    revealPath: null,
+    url: 'https://example.com/video',
+    error: null,
+    errorKind: null,
+    completedAt: Date.now(),
+    canReplay: true,
+    ...overrides,
+  };
+}
+
 function defaultSettings() {
   return {
     settingsVersion: 7,
@@ -82,25 +125,47 @@ function defaultSettings() {
 function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
   const noop = () => () => {};
   const ok = (data: unknown) => Promise.resolve({ ok: true, data });
+  // Stands in for the Rust settings authority: one client that applies what it is sent.
+  let stored: Record<string, unknown> = defaultSettings();
+  let revision = 0;
+  const snapshot = () => ({
+    settings: stored,
+    revision: ++revision,
+    privacyEpoch: 0,
+    clientId: 1,
+  });
   const api: MockApi = {
-    getChannel: () => 'github',
     getSettings: vi.fn(() => Promise.resolve(defaultSettings())),
-    saveSettings: vi.fn((s: unknown) => ok(s)),
+    openSettings: vi.fn(async () => {
+      stored = await (api.getSettings as () => Promise<typeof stored>)();
+      return snapshot();
+    }),
+    updateSettings: vi.fn(
+      (_clientId: number, seq: number, change: { patch?: object; mode?: string }) => {
+        stored = { ...stored, ...change.patch };
+        if (change.mode) stored = { ...stored, downloadMode: change.mode };
+        return ok({ snapshot: snapshot(), seq, rejected: [], status: 'saved' });
+      }
+    ),
     resetSettings: vi.fn(),
-    getAppVersion: vi.fn(() => Promise.resolve('4.1.0')),
-    getAppPlatform: vi.fn(() => Promise.resolve('darwin' as NodeJS.Platform)),
-    isPackaged: vi.fn(() => Promise.resolve(false)),
+    getAppInfo: vi.fn(() => Promise.resolve(appInfo())),
     checkDenoInstalled: vi.fn(() => Promise.resolve(true)),
     getQueue: vi.fn(() => Promise.resolve([])),
-    getFormats: vi.fn(() => ok('')),
-    getVideoInfo: vi.fn(() => ok({})),
+    lookUpFormats: vi.fn(() => ok({ formats: [] })),
+    lookUpVideo: vi.fn(() => ok(null)),
     cancelVideoInfo: vi.fn(),
     selectDownloadLocation: vi.fn(() => Promise.resolve(null)),
-    downloadVideo: vi.fn(() => ok({ started: true })),
-    resolveDownloadOptions: vi.fn(() => ok({})),
+    // Answers like submit_download for a request Rust accepts.
+    submitDownload: vi.fn(({ action }: { action: string }) =>
+      ok(
+        action === 'queue'
+          ? { status: 'queued', added: 1, skipped: 0, rejected: 0 }
+          : { status: 'started', sessionId: 1, expectMerge: false, expectConvert: false }
+      )
+    ),
+    describeSubmission: vi.fn(() => ok({ request: {}, needsFormat: false })),
     cancelDownload: vi.fn(),
     cancelFormats: vi.fn(),
-    addToQueue: vi.fn(() => ok({ added: 1, skipped: 0 })),
     // Answers like extract_queue_urls for plain http(s) tokens.
     extractQueueUrls: vi.fn((text: string) => {
       const urls: string[] = [];
@@ -118,11 +183,10 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
     getStats: vi.fn(() => Promise.resolve({})),
     resetStats: vi.fn(() => ok(undefined)),
     getDefaultSettings: vi.fn(() => ok(defaultSettings())),
-    getDownloadActivity: vi.fn(() => ok({ revision: 1, entries: [] })),
-    clearDownloadActivity: vi.fn(() => ok({ revision: 1, entries: [] })),
+    getDownloadActivity: vi.fn(() => ok({ revision: 1, rows: [] })),
+    clearDownloadActivity: vi.fn(() => ok({ revision: 1, rows: [] })),
     openExternal: vi.fn(() => ok({ opened: true })),
     openFileLocation: vi.fn(() => ok({ opened: true })),
-    showNotification: vi.fn(() => ok({ shown: true })),
     exportSettings: vi.fn(() => ok({ exported: true })),
     importSettings: vi.fn(() => ok({ imported: true })),
     checkForUpdates: vi.fn(() => Promise.resolve(null)),
@@ -131,7 +195,6 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
     logError: vi.fn(),
     notifySettingsFlushed: vi.fn(),
     installDeno: vi.fn(() => Promise.resolve({ success: true })),
-    detectGpu: vi.fn(() => Promise.resolve({ nvidia: false, amd: false, intel: false })),
     onProgress: noop,
     onJobProgress: noop,
     onMenuAction: noop,
@@ -142,6 +205,7 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
     onPrepareForClose: noop,
     onUpdaterProgress: noop,
     onSettingsImported: noop,
+    onSettingsChanged: noop,
     ...overrides,
   };
   return api;
@@ -206,7 +270,7 @@ describe('rosiEngine DOM wiring', () => {
   it('initializes and loads settings on DOMContentLoaded', async () => {
     const api = buildMockApi();
     await loadEngine(api);
-    expect(api.getSettings).toHaveBeenCalled();
+    expect(api.openSettings).toHaveBeenCalled();
     expect(document.documentElement.dataset.theme).toBe('dark');
   });
 
@@ -259,8 +323,11 @@ describe('rosiEngine DOM wiring', () => {
     const notifications = document.getElementById('notificationsToggle') as HTMLInputElement;
     notifications.checked = false;
     notifications.dispatchEvent(new Event('change', { bubbles: true }));
-    await flush(400); // persistSettings debounce is 300ms
-    expect(api.saveSettings).toHaveBeenCalled();
+    await flush();
+    expect(api.updateSettings).toHaveBeenCalledWith(1, expect.any(Number), {
+      type: 'patch',
+      patch: { notifications: false },
+    });
   });
 
   it('switches profiles and exposes Audio format choice', async () => {
@@ -281,29 +348,18 @@ describe('rosiEngine DOM wiring', () => {
     expect(
       document.getElementById('profileAudioFormatContainer')?.classList.contains('hidden')
     ).toBe(false);
-    // Saves send only the keys that differ from the backend baseline. The switch
-    // changes three keys; advancedOptions stays false and is not resent.
-    const sent = (api.saveSettings as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as Record<
-      string,
-      unknown
-    >;
-    expect(sent).toMatchObject({ downloadMode: 'audio', audioOnly: true, bestQuality: false });
-    // The stored result is the baseline plus the patch: the audio profile, with advancedOptions still false.
-    const merged = { ...defaultSettings(), downloadMode: 'best-video', bestQuality: true, ...sent };
-    expect(merged).toMatchObject({
-      downloadMode: 'audio',
-      audioOnly: true,
-      advancedOptions: false,
-      bestQuality: false,
+    // Rust derives the profile flags, so the renderer sends the chosen profile only.
+    expect(api.updateSettings).toHaveBeenLastCalledWith(1, expect.any(Number), {
+      type: 'setProfile',
+      mode: 'audio',
     });
   });
 
-  it('asks once for a destination when Ask every time is enabled', async () => {
+  it('sends a pasted batch as one submission and leaves the folder to Rust', async () => {
     const api = buildMockApi({
       getSettings: vi.fn(() =>
         Promise.resolve({ ...defaultSettings(), askDownloadLocation: true })
       ) as unknown as ReturnType<typeof vi.fn>,
-      selectDownloadLocation: vi.fn(() => Promise.resolve('/tmp/queue-target')),
     });
     await loadEngine(api);
 
@@ -312,20 +368,18 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
     await flush(30);
 
-    // One prompt for the whole batch, and the choice is sent as an override.
-    expect(api.selectDownloadLocation).toHaveBeenCalledTimes(1);
-    expect(api.addToQueue).toHaveBeenCalledWith(
-      ['https://example.com/a', 'https://example.com/b'],
-      expect.objectContaining({ outputPath: '/tmp/queue-target' })
+    expect(api.selectDownloadLocation).not.toHaveBeenCalled();
+    expect(api.submitDownload).toHaveBeenCalledOnce();
+    expect(api.submitDownload).toHaveBeenCalledWith(
+      submission('queue', { text: 'https://example.com/a\nhttps://example.com/b' })
     );
   });
 
-  it('queues nothing when the destination prompt is dismissed', async () => {
+  it('keeps the queue text when the destination prompt is dismissed', async () => {
     const api = buildMockApi({
-      getSettings: vi.fn(() =>
-        Promise.resolve({ ...defaultSettings(), askDownloadLocation: true })
-      ) as unknown as ReturnType<typeof vi.fn>,
-      selectDownloadLocation: vi.fn(() => Promise.resolve(null)),
+      submitDownload: vi.fn(() =>
+        Promise.resolve({ ok: true, data: { status: 'cancelled', reason: 'folder' } })
+      ),
     });
     await loadEngine(api);
 
@@ -334,8 +388,10 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
     await flush(30);
 
-    expect(api.addToQueue).not.toHaveBeenCalled();
     expect(queueInput.value).toBe('https://example.com/a');
+    expect(document.getElementById('queueStatusMessage')?.textContent).toBe(
+      'Nothing was queued because no folder was chosen.'
+    );
   });
 
   it('adds URLs to the queue via the queue input', async () => {
@@ -345,7 +401,9 @@ describe('rosiEngine DOM wiring', () => {
     queueInput.value = 'https://example.com/a\nhttps://example.com/b';
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
     await flush();
-    expect(api.addToQueue).toHaveBeenCalledWith(['https://example.com/a', 'https://example.com/b']);
+    expect(api.submitDownload).toHaveBeenCalledWith(
+      submission('queue', { text: 'https://example.com/a\nhttps://example.com/b' })
+    );
   });
 
   it('sends playlist current with a selected preset so All/Range presets cannot override the radios', async () => {
@@ -384,16 +442,17 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
     await flush();
 
-    expect(api.addToQueue).toHaveBeenCalledWith(
-      ['https://example.com/watch'],
-      expect.objectContaining({
+    expect(api.submitDownload).toHaveBeenCalledWith(
+      submission('queue', {
+        text: 'https://example.com/watch',
+        mainUrl: 'https://example.com/watch',
         presetId: 'p-all',
         playlist: { mode: 'current' },
       })
     );
   });
 
-  it('flushes settings and sends custom format IDs when queueing in advanced mode', async () => {
+  it('sends custom format IDs when queueing in advanced mode', async () => {
     const api = buildMockApi({
       getSettings: vi.fn(() =>
         Promise.resolve({
@@ -402,7 +461,7 @@ describe('rosiEngine DOM wiring', () => {
           advancedOptions: true,
         })
       ) as unknown as ReturnType<typeof vi.fn>,
-      getFormats: vi.fn(() =>
+      lookUpFormats: vi.fn(() =>
         Promise.resolve({
           ok: true,
           data: {
@@ -438,28 +497,29 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
     await flush();
 
-    expect(api.saveSettings).toHaveBeenCalled();
-    expect(api.addToQueue).toHaveBeenCalledWith(
-      ['https://example.com/watch'],
-      expect.objectContaining({
-        videoFormat: '137',
-        audioFormat: '140',
-      })
+    expect(api.submitDownload).toHaveBeenCalledWith(
+      submission('queue', { formats: { listed: true, video: '137', audio: '140' } })
     );
   });
 
-  it('does not queue when settings cannot be saved', async () => {
+  it('keeps the queue text when Rust refuses the settings', async () => {
     const api = buildMockApi({
-      saveSettings: vi.fn(() =>
-        Promise.resolve({ ok: false, error: { message: 'disk full' } })
-      ) as unknown as ReturnType<typeof vi.fn>,
+      submitDownload: vi.fn(() =>
+        Promise.resolve({
+          ok: true,
+          data: { status: 'refused', code: 'settings', message: 'disk full' },
+        })
+      ),
     });
     await loadEngine(api);
     const queueInput = document.getElementById('queueUrlInput') as HTMLTextAreaElement;
     queueInput.value = 'https://example.com/watch';
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
-    await flush();
-    expect(api.addToQueue).not.toHaveBeenCalled();
+    await flush(30);
+    expect(queueInput.value).toBe('https://example.com/watch');
+    expect(document.getElementById('queueStatusMessage')?.textContent).toBe(
+      'Could not save download settings. Please try again.'
+    );
   });
 
   it('saves custom format IDs on a preset', async () => {
@@ -471,7 +531,7 @@ describe('rosiEngine DOM wiring', () => {
           advancedOptions: true,
         })
       ) as unknown as ReturnType<typeof vi.fn>,
-      getFormats: vi.fn(() =>
+      lookUpFormats: vi.fn(() =>
         Promise.resolve({
           ok: true,
           data: {
@@ -506,15 +566,14 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('savePresetBtn') as HTMLButtonElement).click();
     await flush();
 
-    expect(api.saveSettings).toHaveBeenCalledWith(
+    expect(api.updateSettings).toHaveBeenCalledWith(
+      1,
+      expect.any(Number),
       expect.objectContaining({
-        downloadPresets: [
-          expect.objectContaining({
-            name: 'Custom 1080',
-            videoFormat: '137',
-            audioFormatId: '140',
-          }),
-        ],
+        type: 'savePreset',
+        name: 'Custom 1080',
+        videoFormat: '137',
+        audioFormatId: '140',
       })
     );
   });
@@ -597,10 +656,10 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('addToQueueBtn') as HTMLButtonElement).click();
     await flush();
 
-    // A selected preset that was not applied is authoritative: only its id is sent.
-    expect(api.addToQueue).toHaveBeenCalledWith(['https://example.com/watch'], {
-      presetId: 'p-all',
-    });
+    // A selected preset that was not applied is authoritative: hidden controls send nothing.
+    expect(api.submitDownload).toHaveBeenCalledWith(
+      submission('queue', { presetId: 'p-all', presetApplied: false, playlist: undefined })
+    );
   });
 
   it('detects multi-link paste into the download field using spaces', async () => {
@@ -632,11 +691,11 @@ describe('rosiEngine DOM wiring', () => {
     expect(document.querySelectorAll('.settings-section.search-hidden').length).toBeGreaterThan(0);
   });
 
-  it('replays activity using the entry url when the stored request omitted it', async () => {
-    let activityCb: ((snapshot: { revision: number; entries: unknown[] }) => void) | null = null;
+  it('replays an activity row by its id', async () => {
+    let activityCb: ((snapshot: { revision: number; rows: unknown[] }) => void) | null = null;
     const api = buildMockApi({
       onDownloadActivityUpdate: ((
-        cb: (snapshot: { revision: number; entries: unknown[] }) => void
+        cb: (snapshot: { revision: number; rows: unknown[] }) => void
       ) => {
         activityCb = cb;
         return () => {};
@@ -645,19 +704,7 @@ describe('rosiEngine DOM wiring', () => {
     await loadEngine(api);
     activityCb!({
       revision: 2,
-      entries: [
-        {
-          id: 'a-replay',
-          owner: 'manual',
-          outcome: 'success',
-          statusMessage: 'Download complete.',
-          url: 'https://example.com/again',
-          request: { outputPath: '/tmp/rosi' },
-          filename: 'again.mp4',
-          startedAt: Date.now() - 1000,
-          completedAt: Date.now(),
-        },
-      ],
+      rows: [activityRow({ id: 'a-replay', title: 'again.mp4' })],
     });
     await flush();
 
@@ -668,10 +715,10 @@ describe('rosiEngine DOM wiring', () => {
     replayBtn!.click();
     await flush();
 
-    expect(api.downloadVideo).toHaveBeenCalledWith(
+    expect(api.submitDownload).toHaveBeenCalledWith(
       expect.objectContaining({
-        url: 'https://example.com/again',
-        outputPath: '/tmp/rosi',
+        action: 'download',
+        source: { kind: 'activity', id: 'a-replay' },
       })
     );
   });
@@ -687,7 +734,9 @@ describe('rosiEngine DOM wiring', () => {
     );
     await flush();
 
-    expect(api.addToQueue).toHaveBeenCalledWith(['https://example.com/shortcut']);
+    expect(api.submitDownload).toHaveBeenCalledWith(
+      submission('queue', { text: 'https://example.com/shortcut' })
+    );
   });
 
   it('accepts dropped URLs in the queue textarea', async () => {
@@ -751,27 +800,35 @@ describe('rosiEngine DOM wiring', () => {
     await loadEngine(api);
 
     expect(typeof prepareForCloseCb).toBe('function');
+    const toggle = document.getElementById('notificationsToggle') as HTMLInputElement;
+    toggle.checked = false;
+    toggle.dispatchEvent(new Event('change'));
     await prepareForCloseCb?.(7);
 
-    expect(api.saveSettings).toHaveBeenCalled();
-    expect(api.notifySettingsFlushed).toHaveBeenCalledWith(7);
+    expect(api.updateSettings).toHaveBeenCalled();
+    expect(api.notifySettingsFlushed).toHaveBeenCalledWith(7, {
+      clientId: 1,
+      seq: expect.any(Number),
+      privacyEpoch: 0,
+    });
   });
 
   it('refreshes the visible theme when settings are imported', async () => {
-    let settingsImportedCb = null as
-      ((settings: ReturnType<typeof defaultSettings>) => void) | null;
+    let settingsChangedCb = null as ((snapshot: object) => void) | null;
     const api = buildMockApi({
-      onSettingsImported: ((cb: typeof settingsImportedCb) => {
-        settingsImportedCb = cb;
+      onSettingsChanged: ((cb: typeof settingsChangedCb) => {
+        settingsChangedCb = cb;
         return () => {};
       }) as unknown as ReturnType<typeof vi.fn>,
     });
     await loadEngine(api);
 
-    settingsImportedCb?.({
-      ...defaultSettings(),
-      theme: 'light',
-      dockTab: 'activity',
+    // An import reaches the view as the snapshot every writer emits.
+    settingsChangedCb?.({
+      settings: { ...defaultSettings(), theme: 'light', dockTab: 'activity' },
+      revision: 100,
+      privacyEpoch: 0,
+      clientId: 1,
     });
     await flush();
 
@@ -791,45 +848,17 @@ describe('rosiEngine DOM wiring', () => {
 
     expect(document.documentElement.dataset.flatUi).toBe('true');
     expect(localStorage.getItem('rosi-flat-ui')).toBe('true');
-    expect(api.saveSettings).toHaveBeenLastCalledWith(
-      expect.objectContaining({
-        flatUi: true,
-      })
-    );
+    expect(api.updateSettings).toHaveBeenLastCalledWith(1, expect.any(Number), {
+      type: 'patch',
+      patch: { flatUi: true },
+    });
   });
 
-  it('starts a direct download from a valid URL and selected folder', async () => {
-    const savePath = '/Users/test/Downloads';
-    // Ask every time keeps the folder picker path. With it off and no folder, the
-    // download saves to the Downloads folder without a picker.
+  it('sends a direct download as one submission and leaves the folder to Rust', async () => {
     const api = buildMockApi({
       getSettings: vi.fn(() =>
         Promise.resolve({ ...defaultSettings(), askDownloadLocation: true })
       ),
-      selectDownloadLocation: vi.fn(() => Promise.resolve(savePath)),
-    });
-    await loadEngine(api);
-    const url = document.getElementById('url') as HTMLInputElement;
-    url.value = 'https://example.com/video';
-    url.dispatchEvent(new Event('input', { bubbles: true }));
-    await flush();
-
-    (document.getElementById('downloadBtn') as HTMLButtonElement).click();
-    await flush(50);
-
-    expect(api.selectDownloadLocation).toHaveBeenCalled();
-    expect(api.downloadVideo).toHaveBeenCalledWith(
-      expect.objectContaining({
-        url: 'https://example.com/video',
-        outputPath: savePath,
-      })
-    );
-  });
-
-  it('uses saved folder for direct downloads unless Ask every time is enabled', async () => {
-    const savePath = '/Users/test/Downloads';
-    const api = buildMockApi({
-      getSettings: vi.fn(() => Promise.resolve({ ...defaultSettings(), downloadFolder: savePath })),
     });
     await loadEngine(api);
     const url = document.getElementById('url') as HTMLInputElement;
@@ -841,56 +870,31 @@ describe('rosiEngine DOM wiring', () => {
     await flush(50);
 
     expect(api.selectDownloadLocation).not.toHaveBeenCalled();
-    expect(api.downloadVideo).toHaveBeenCalledWith(
-      expect.objectContaining({ outputPath: savePath })
+    expect(api.submitDownload).toHaveBeenCalledOnce();
+    expect(api.submitDownload).toHaveBeenCalledWith(
+      submission('download', { text: 'https://example.com/video' })
     );
   });
 
-  it('opens folder picker when Ask every time is enabled', async () => {
-    const savedPath = '/Users/test/Downloads';
-    const selectedPath = '/Users/test/Other Downloads';
+  it('renders a video preview from lookUpVideo', async () => {
+    const info = {
+      title: 'Test Clip',
+      uploader: 'Test Channel',
+      durationSeconds: 65,
+      thumbnail:
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+cRbkAAAAASUVORK5CYII=',
+      ext: 'mp4',
+      viewCount: 2000,
+      isPlaylist: false,
+      playlistCount: null,
+      webpageUrl: null,
+    };
     const api = buildMockApi({
-      getSettings: vi.fn(() =>
-        Promise.resolve({
-          ...defaultSettings(),
-          downloadFolder: savedPath,
-          askDownloadLocation: true,
-        })
-      ),
-      selectDownloadLocation: vi.fn(() => Promise.resolve(selectedPath)),
-    });
-    await loadEngine(api);
-    const url = document.getElementById('url') as HTMLInputElement;
-    url.value = 'https://example.com/video';
-    url.dispatchEvent(new Event('input', { bubbles: true }));
-    await flush();
-
-    (document.getElementById('downloadBtn') as HTMLButtonElement).click();
-    await flush(50);
-
-    expect(api.selectDownloadLocation).toHaveBeenCalledOnce();
-    expect(api.downloadVideo).toHaveBeenCalledWith(
-      expect.objectContaining({ outputPath: selectedPath })
-    );
-  });
-
-  it('renders a video preview from getVideoInfo', async () => {
-    const api = buildMockApi({
-      getVideoInfo: vi.fn(() =>
+      // Nothing is stored, so a cache-only read answers without data.
+      lookUpVideo: vi.fn((request: { cache: string }) =>
         Promise.resolve({
           ok: true,
-          data: {
-            title: 'Test Clip',
-            uploader: 'Test Channel',
-            durationSeconds: 65,
-            thumbnail:
-              'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+cRbkAAAAASUVORK5CYII=',
-            ext: 'mp4',
-            viewCount: 2000,
-            isPlaylist: false,
-            playlistCount: null,
-            webpageUrl: null,
-          },
+          data: request.cache === 'only' ? null : { info, playlistMode: 'current', cached: false },
         })
       ),
     });
@@ -903,7 +907,13 @@ describe('rosiEngine DOM wiring', () => {
     (document.getElementById('previewBtn') as HTMLButtonElement).click();
     await flush(50);
 
-    expect(api.getVideoInfo).toHaveBeenCalledWith('https://youtube.com/watch?v=abc', 'current');
+    expect(api.lookUpVideo).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: 'https://youtube.com/watch?v=abc',
+        cache: 'refresh',
+        ticket: expect.objectContaining({ clientId: 1 }),
+      })
+    );
     const card = document.getElementById('preview-card') as HTMLElement;
     expect(card.classList.contains('visible')).toBe(true);
     expect(document.getElementById('preview-title')?.textContent).toBe('Test Clip');
@@ -942,10 +952,10 @@ describe('rosiEngine DOM wiring', () => {
   });
 
   it('renders activity from the main process instead of localStorage', async () => {
-    let activityCb: ((snapshot: { revision: number; entries: unknown[] }) => void) | null = null;
+    let activityCb: ((snapshot: { revision: number; rows: unknown[] }) => void) | null = null;
     const api = buildMockApi({
       onDownloadActivityUpdate: ((
-        cb: (snapshot: { revision: number; entries: unknown[] }) => void
+        cb: (snapshot: { revision: number; rows: unknown[] }) => void
       ) => {
         activityCb = cb;
         return () => {};
@@ -958,20 +968,7 @@ describe('rosiEngine DOM wiring', () => {
     expect(typeof activityCb).toBe('function');
     activityCb!({
       revision: 2,
-      entries: [
-        {
-          id: 'a1',
-          owner: 'manual',
-          outcome: 'success',
-          statusMessage: 'Download complete.',
-          url: 'https://example.com/video',
-          request: { url: 'https://example.com/video', outputPath: '/tmp' },
-          filename: 'video.mp4',
-          sizeBytes: 2048,
-          startedAt: Date.now() - 1000,
-          completedAt: Date.now(),
-        },
-      ],
+      rows: [activityRow({ id: 'a1', title: 'video.mp4', sizeBytes: 2048 })],
     });
     await flush();
 
@@ -987,29 +984,9 @@ describe('rosiEngine DOM wiring', () => {
           ok: true,
           data: {
             revision: 1,
-            entries: [
-              {
-                id: 'ok1',
-                owner: 'manual',
-                outcome: 'success',
-                statusMessage: 'done',
-                url: 'https://example.com/a',
-                request: { url: 'https://example.com/a', outputPath: '/tmp' },
-                filename: 'a.mp4',
-                startedAt: 1,
-                completedAt: 2,
-              },
-              {
-                id: 'bad1',
-                owner: 'queue',
-                outcome: 'failed',
-                statusMessage: 'failed',
-                url: 'https://example.com/b',
-                request: { url: 'https://example.com/b', outputPath: '/tmp' },
-                error: 'network unreachable',
-                startedAt: 1,
-                completedAt: 2,
-              },
+            rows: [
+              activityRow({ id: 'ok1', title: 'a.mp4' }),
+              activityRow({ id: 'bad1', class: 'failed', error: 'network unreachable' }),
             ],
           },
         })
@@ -1026,57 +1003,53 @@ describe('rosiEngine DOM wiring', () => {
     expect(document.querySelector('.history-error')?.textContent).toBe('network unreachable');
   });
   it('waits for the latest save before exporting settings', async () => {
-    let release!: (value: unknown) => void;
-    let defer = false;
+    let release!: () => void;
     const api = buildMockApi({
-      saveSettings: vi.fn((value) =>
-        defer
-          ? new Promise((r) => {
-              release = r;
-            })
-          : Promise.resolve({ ok: true, data: value })
+      updateSettings: vi.fn(
+        (_clientId: number, seq: number) =>
+          new Promise((resolve) => {
+            const snapshot = {
+              settings: { ...defaultSettings(), notifications: false },
+              revision: 100,
+              privacyEpoch: 0,
+              clientId: 1,
+            };
+            release = () =>
+              resolve({ ok: true, data: { snapshot, seq, rejected: [], status: 'saved' } });
+          })
       ),
     });
     await loadEngine(api);
-    await flush(350);
-    defer = true;
     const toggle = document.getElementById('notificationsToggle') as HTMLInputElement;
     toggle.checked = false;
     toggle.dispatchEvent(new Event('change'));
     document.getElementById('exportSettingsBtn')!.click();
-    await flush(350);
+    await flush(30);
     expect(api.exportSettings).not.toHaveBeenCalled();
-    release({ ok: true, data: { ...defaultSettings(), notifications: false } });
+    release();
     await flush(30);
     expect(api.exportSettings).toHaveBeenCalledOnce();
   });
 
   it('does not export after settings persistence fails', async () => {
     const api = buildMockApi({
-      saveSettings: vi.fn(() => Promise.resolve({ ok: false, error: { message: 'disk full' } })),
+      updateSettings: vi.fn(() =>
+        Promise.resolve({ ok: false, error: { code: 'INTERNAL_ERROR', message: 'disk full' } })
+      ),
     });
     await loadEngine(api);
     const toggle = document.getElementById('notificationsToggle') as HTMLInputElement;
     toggle.checked = false;
     toggle.dispatchEvent(new Event('change'));
     document.getElementById('exportSettingsBtn')!.click();
-    await flush(350);
+    await flush(30);
     expect(api.exportSettings).not.toHaveBeenCalled();
   });
 
   for (const action of ['downloadBtn', 'addToQueueBtn']) {
-    it(`keeps playlist range while ${action} awaits a save`, async () => {
-      let release!: (value: unknown) => void;
+    it(`keeps the playlist range ${action} was clicked with`, async () => {
       const api = buildMockApi({
-        getSettings: vi.fn(() =>
-          Promise.resolve({ ...defaultSettings(), downloadFolder: '/tmp/downloads' })
-        ),
-        saveSettings: vi.fn(
-          () =>
-            new Promise((r) => {
-              release = r;
-            })
-        ),
+        submitDownload: vi.fn(() => new Promise(() => {})),
       });
       await loadEngine(api);
       const input = document.getElementById('url') as HTMLInputElement;
@@ -1090,23 +1063,15 @@ describe('rosiEngine DOM wiring', () => {
       (document.getElementById('playlistRangeEnd') as HTMLInputElement).value = '5';
       (document.getElementById('queueUrlInput') as HTMLTextAreaElement).value = input.value;
       document.getElementById(action)!.click();
-      await flush(20);
       input.value = 'https://example.com/new';
       input.dispatchEvent(new Event('input'));
-      release({ ok: true, data: { ...defaultSettings(), downloadFolder: '/tmp/downloads' } });
       await flush(30);
-      if (action === 'downloadBtn')
-        expect(api.downloadVideo).toHaveBeenCalledWith(
-          expect.objectContaining({
-            url: 'https://example.com/playlist/old',
-            playlist: { mode: 'range', start: 2, end: 5 },
-          })
-        );
-      else
-        expect(api.addToQueue).toHaveBeenCalledWith(
-          ['https://example.com/playlist/old'],
-          expect.objectContaining({ playlist: { mode: 'range', start: 2, end: 5 } })
-        );
+      expect(api.submitDownload).toHaveBeenCalledWith(
+        submission(action === 'downloadBtn' ? 'download' : 'queue', {
+          text: 'https://example.com/playlist/old',
+          playlist: { mode: 'range', start: 2, end: 5 },
+        })
+      );
     });
   }
 
@@ -1117,18 +1082,12 @@ describe('rosiEngine DOM wiring', () => {
           ok: true,
           data: {
             revision: 1,
-            entries: [
-              {
+            rows: [
+              activityRow({
                 id: 'cancel-recovery',
-                owner: 'manual',
-                outcome: 'cancelled',
-                statusMessage: 'Cancelled',
-                url: 'https://example.com/video',
-                request: {},
+                class: 'cancelled',
                 error: 'Staging retained for recovery at /tmp/recovery',
-                startedAt: 1,
-                completedAt: 2,
-              },
+              }),
             ],
           },
         })
@@ -1139,14 +1098,13 @@ describe('rosiEngine DOM wiring', () => {
   });
 
   // The in-app Deno installer is only offered on Windows/macOS; Linux gets
-  // install instructions instead, and jsdom reports the host OS in its UA.
-  const pretendNonLinux = () =>
-    vi.spyOn(navigator, 'userAgent', 'get').mockReturnValue('Mozilla/5.0 (win32) jsdom');
+  // install instructions instead.
+  const notLinux = () => vi.fn(() => Promise.resolve(appInfo({ platform: 'win32' })));
 
   for (const result of [{ success: false, error: 'package manager failed' }, {}]) {
     it(`shows Deno reminder failure for ${JSON.stringify(result)}`, async () => {
-      pretendNonLinux();
       const api = buildMockApi({
+        getAppInfo: notLinux(),
         getSettings: vi.fn(() =>
           Promise.resolve({ ...defaultSettings(), denoReminderDismissed: false })
         ),
@@ -1166,8 +1124,8 @@ describe('rosiEngine DOM wiring', () => {
   }
 
   it('shows Deno setup failure instead of an installed state', async () => {
-    pretendNonLinux();
     const api = buildMockApi({
+      getAppInfo: notLinux(),
       getSettings: vi.fn(() =>
         Promise.resolve({
           ...defaultSettings(),

@@ -143,7 +143,7 @@ describe("Flatpak update notice E2E", () => {
   });
 
   it("prompts with the release page for a newer Flatpak build and never downloads or installs", async () => {
-    const current = await api("getAppVersion");
+    const { version: current } = await api("getAppInfo");
     const version = newerVersionThan(current);
     await reloadRenderer();
     await installScenario({ flatpak: true, channel: "stable", version });
@@ -200,7 +200,7 @@ describe("Flatpak update notice E2E", () => {
   });
 
   it("reads the beta feed target in a Flatpak build on the beta channel", async () => {
-    const current = await api("getAppVersion");
+    const { version: current } = await api("getAppInfo");
     const version = newerVersionThan(current);
     await reloadRenderer();
     await installScenario({ flatpak: true, channel: "beta", version });
@@ -225,7 +225,7 @@ describe("Flatpak update notice E2E", () => {
   });
 
   it("reports the normal up-to-date result in a Flatpak build with no newer version", async () => {
-    const current = await api("getAppVersion");
+    const { version: current } = await api("getAppInfo");
     await reloadRenderer();
     await installScenario({ flatpak: true, channel: "stable", version: null });
 
@@ -243,7 +243,7 @@ describe("Flatpak update notice E2E", () => {
   });
 
   it("keeps Download & Install for non-Flatpak builds", async () => {
-    const current = await api("getAppVersion");
+    const { version: current } = await api("getAppInfo");
     const version = newerVersionThan(current);
     await reloadRenderer();
     await installScenario({ flatpak: false, channel: "stable", version });

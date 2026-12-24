@@ -162,80 +162,58 @@ async function openSectionReset(section) {
   await waitForModal(true);
 }
 
-// Records every set_update_channel command the renderer sends to Rust, through
-// the E2E IPC seam (window.__ROSI_E2E_IPC_STUBS__, read by call() in
-// src/commands.ts). The entry passes each call through to the real invoke, so
-// the backend still saves the value. The seam does not depend on the Tauri
-// transport, which differs by platform (custom-protocol fetch, or the native
-// postMessage that the app CSP leaves in use on macOS).
-async function installChannelCallLog() {
-  await browser.execute(() => {
-    const log = window.__settingsResetLog ?? { channels: [] };
-    window.__settingsResetLog = log;
-    if (!window.__ROSI_E2E_IPC_STUBS__) window.__ROSI_E2E_IPC_STUBS__ = {};
-    window.__ROSI_E2E_IPC_STUBS__.set_update_channel = (args, next) => {
-      log.channels.push(args?.channel ?? null);
-      return next();
-    };
+// Records the updater's "checking" statuses. The updater starts a check each time
+// the channel it knows changes, whoever told it: the renderer for the select, or
+// Rust itself for a section reset.
+async function installCheckLog() {
+  await browser.executeAsync((done) => {
+    window.__settingsResetChecks = [];
+    window.__TAURI__.event
+      .listen("updater-status", (event) => {
+        if (event.payload.status !== "checking") return;
+        window.__settingsResetChecks.push(event.payload.status);
+      })
+      .then((unlisten) => {
+        window.__settingsResetStopChecks = unlisten;
+        done(true);
+      });
   });
 }
 
-// Reads the registry back: the entry must be a function, not just assigned.
-async function channelCallLogInstalled() {
-  return browser.execute(
-    () =>
-      typeof window.__ROSI_E2E_IPC_STUBS__?.set_update_channel === "function",
-  );
-}
-
-// Removes only this observer's key, and the registry only when it is then empty,
-// so a stub that another spec registered is left in place.
-async function uninstallChannelCallLog() {
+async function uninstallCheckLog() {
   await browser.execute(() => {
-    delete window.__settingsResetLog;
-    const registry = window.__ROSI_E2E_IPC_STUBS__;
-    if (!registry) return;
-    delete registry.set_update_channel;
-    if (Object.keys(registry).length === 0)
-      delete window.__ROSI_E2E_IPC_STUBS__;
+    window.__settingsResetStopChecks?.();
+    delete window.__settingsResetStopChecks;
+    delete window.__settingsResetChecks;
   });
 }
 
-// Runs body with the observer installed and always removes it afterwards. An
-// observer whose registry entry does not read back fails the case instead of
-// recording nothing.
-async function withChannelCallLog(body) {
+async function withCheckLog(body) {
   try {
-    await installChannelCallLog();
-    assert.equal(
-      await channelCallLogInstalled(),
-      true,
-      "the set_update_channel entry is not in the IPC stub registry",
-    );
+    await installCheckLog();
     return await body();
   } finally {
-    await uninstallChannelCallLog();
+    await uninstallCheckLog();
   }
 }
 
-// An uninstalled observer throws here instead of reporting an empty record.
-async function clearChannelCalls() {
-  await browser.execute(() => {
-    const log = window.__settingsResetLog;
-    if (!log)
-      throw new Error("the set_update_channel observer is not installed");
-    log.channels.length = 0;
+const clearChecks = () =>
+  browser.execute(() => {
+    window.__settingsResetChecks.length = 0;
   });
-}
 
-async function readChannelCalls() {
-  return browser.execute(() => {
-    const log = window.__settingsResetLog;
-    if (!log)
-      throw new Error("the set_update_channel observer is not installed");
-    return [...log.channels];
+const checkCount = () =>
+  browser.execute(() => window.__settingsResetChecks.length);
+
+const waitForCheck = (timeoutMsg) =>
+  browser.waitUntil(async () => (await checkCount()) >= 1, {
+    timeout: 10_000,
+    interval: 150,
+    timeoutMsg,
   });
-}
+
+// Long enough for a check that a channel change would have started.
+const CHECK_SETTLE_MS = 1_500;
 
 // The Windows select offers only Firefox; other platforms restore the default.
 function expectedBrowserChoice(defaults) {
@@ -453,7 +431,7 @@ describe("ROSI settings reset, playlist toasts, and settings search", () => {
 
   it("sends the reset channel to the updater after Reset Application", async () =>
     scenario("reset-application-calls-set-update-channel", [1, 2, 6, 30], () =>
-      withChannelCallLog(async () => {
+      withCheckLog(async () => {
         const defaults = (await api("getDefaultSettings")).data;
         const defaultChannel = defaults.updateChannel;
         assert.notEqual(
@@ -468,18 +446,11 @@ describe("ROSI settings reset, playlist toasts, and settings search", () => {
           "beta",
           "beta channel did not save",
         );
-        // The observer must see the known beta call before the checks below
-        // can mean anything; an empty record is a failure, not a pass.
-        await browser.waitUntil(
-          async () => (await readChannelCalls()).includes("beta"),
-          {
-            timeout: 10_000,
-            interval: 150,
-            timeoutMsg:
-              "the set_update_channel observer did not see the beta call",
-          },
-        );
-        await clearChannelCalls();
+        // The observer must see the check for beta before the checks below can
+        // mean anything; an empty record is a failure, not a pass.
+        await waitForCheck("the updater did not check the beta channel");
+        await browser.pause(CHECK_SETTLE_MS);
+        await clearChecks();
 
         // A section that does not own the channel must not send it.
         await openSectionReset("browser");
@@ -490,9 +461,10 @@ describe("ROSI settings reset, playlist toasts, and settings search", () => {
           expectedBrowserChoice(defaults),
           "Reset Browser did not save",
         );
-        assert.deepEqual(
-          await readChannelCalls(),
-          [],
+        await browser.pause(CHECK_SETTLE_MS);
+        assert.equal(
+          await checkCount(),
+          0,
           "Reset Browser sent a channel change",
         );
         assert.equal(
@@ -502,17 +474,12 @@ describe("ROSI settings reset, playlist toasts, and settings search", () => {
         );
 
         // Application owns the channel: reset sends the default and saves it.
-        await clearChannelCalls();
+        await clearChecks();
         await openSectionReset("application");
         await clickModalButton("Reset Section");
         await waitForModal(false);
-        await browser.waitUntil(
-          async () => (await readChannelCalls()).includes(defaultChannel),
-          {
-            timeout: 10_000,
-            interval: 150,
-            timeoutMsg: `Reset Application did not send ${defaultChannel} to the updater`,
-          },
+        await waitForCheck(
+          `Reset Application did not send ${defaultChannel} to the updater`,
         );
         await waitForBackendSetting(
           "updateChannel",
@@ -526,8 +493,23 @@ describe("ROSI settings reset, playlist toasts, and settings search", () => {
           defaultChannel,
           "update channel select does not show the reset value",
         );
+        // Naming the same channel again starts no check, so the updater
+        // already holds the reset one.
+        await browser.pause(CHECK_SETTLE_MS);
+        await clearChecks();
+        await browser.execute(
+          (channel) =>
+            window.__TAURI__.core.invoke("set_update_channel", { channel }),
+          defaultChannel,
+        );
+        await browser.pause(CHECK_SETTLE_MS);
+        assert.equal(
+          await checkCount(),
+          0,
+          "the updater did not already hold the reset channel",
+        );
         return {
-          updaterCalls: await readChannelCalls(),
+          checksForSameChannel: 0,
           backendChannel: defaultChannel,
         };
       }),

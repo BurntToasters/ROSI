@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "./helpers/app-bridge.js";
+import { lookUpVideo, lookUpFormats } from "./helpers/lookup.js";
 
 const directory = process.env.ROSI_REPAIRS_DIRECTORY;
 const downloads = process.env.ROSI_E2E_DOWNLOADS;
@@ -329,7 +330,18 @@ async function metadataCancellation(method, marker) {
       window.repairMetadataResults = [];
       for (let index = 0; index < 10; index += 1) {
         const url = `${baseUrl}/slow.html?${queryMarker}=1&n=${index}`;
-        window.__ROSI_E2E__.api[methodName](url).then(
+        const request = {
+          url,
+          ticket: window.__ROSI_E2E__.modules.settings.settingsTicket(),
+        };
+        const lookup =
+          methodName === "lookUpFormats"
+            ? window.__ROSI_E2E__.api.lookUpFormats(request)
+            : window.__ROSI_E2E__.api.lookUpVideo({
+                ...request,
+                cache: "refresh",
+              });
+        lookup.then(
           (result) =>
             window.repairMetadataResults.push({
               ok: result?.ok ?? null,
@@ -353,7 +365,7 @@ async function metadataCancellation(method, marker) {
     `no yt-dlp process appeared for ${method}`,
   );
   const before = processMatches(marker);
-  await api(method === "getFormats" ? "cancelFormats" : "cancelVideoInfo");
+  await api(method === "lookUpFormats" ? "cancelFormats" : "cancelVideoInfo");
   await browser.waitUntil(
     () => browser.execute(() => window.repairMetadataResults.length === 10),
     { timeout: 15_000, interval: 100 },
@@ -370,8 +382,8 @@ async function metadataCancellation(method, marker) {
         .toLowerCase()
         .includes("cancel"),
   ).length;
-  const replacement = await api(
-    method,
+  const lookUpAgain = method === "lookUpFormats" ? lookUpFormats : lookUpVideo;
+  const replacement = await lookUpAgain(
     `${authenticatedMedia}/auth.html?repair-metadata-replacement=${method}`,
   );
   record(`metadata-${method}-cancellation`, {
@@ -945,10 +957,10 @@ describe("ROSI downloader and process repairs", () => {
     try {
       await browser.execute((baseUrl) => {
         window.repairStartedSessions = [];
-        const original = window.__ROSI_E2E__.api.downloadVideo;
-        window.__ROSI_E2E__.api.downloadVideo = async (...args) => {
-          const result = await original(...args);
-          if (result?.ok === true && result.data?.sessionId) {
+        const original = window.__ROSI_E2E__.api.submitDownload;
+        window.__ROSI_E2E__.api.submitDownload = async (request) => {
+          const result = await original(request);
+          if (result?.data?.status === "started") {
             window.repairStartedSessions.push(result.data.sessionId);
           }
           return result;
@@ -1037,17 +1049,17 @@ describe("ROSI downloader and process repairs", () => {
     // F04: both tracked slots must invalidate pending starts and reap every
     // process from replaced metadata requests.
     try {
-      await metadataCancellation("getVideoInfo", "repair-preview=1");
+      await metadataCancellation("lookUpVideo", "repair-preview=1");
     } catch (error) {
-      record("metadata-getVideoInfo-cancellation", {
+      record("metadata-lookUpVideo-cancellation", {
         error: String(error),
         invariantPassed: false,
       });
     }
     try {
-      await metadataCancellation("getFormats", "repair-formats=1");
+      await metadataCancellation("lookUpFormats", "repair-formats=1");
     } catch (error) {
-      record("metadata-getFormats-cancellation", {
+      record("metadata-lookUpFormats-cancellation", {
         error: String(error),
         invariantPassed: false,
       });
@@ -1070,7 +1082,8 @@ describe("ROSI downloader and process repairs", () => {
           : [];
       await browser.execute((target) => {
         window.repairDelayedFormats = { settled: false, response: null };
-        window.__ROSI_E2E__.api.getFormats(target).then(
+        const ticket = window.__ROSI_E2E__.modules.settings.settingsTicket();
+        window.__ROSI_E2E__.api.lookUpFormats({ url: target, ticket }).then(
           (response) => {
             window.repairDelayedFormats = { settled: true, response };
           },
@@ -1105,8 +1118,7 @@ describe("ROSI downloader and process repairs", () => {
       const eventsAfterDrain = readTrace().filter(
         (event) => event.host === host,
       );
-      const replacement = await api(
-        "getFormats",
+      const replacement = await lookUpFormats(
         `${media}/a.mp4?repair-format-replacement=1`,
       );
       const invariantPassed =
@@ -1208,8 +1220,8 @@ describe("ROSI downloader and process repairs", () => {
     // Preview, format discovery, and download must all reach it with cookies.
     try {
       const url = `${authenticatedMedia}/auth.html?repair-auth=1`;
-      const preview = await api("getVideoInfo", url);
-      const formats = await api("getFormats", url);
+      const preview = await lookUpVideo(url);
+      const formats = await lookUpFormats(url);
       const completed = await download(url, {
         hookBrowser: true,
         browserChoice: "firefox",

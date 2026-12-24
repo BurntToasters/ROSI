@@ -7,9 +7,9 @@ replacement rules that cannot be exercised safely against an installed app.
 ## F02: settings revisions and save callers
 
 1. A save response for revision A arrives after the user changes a control to
-   revision B but before B's debounce fires. The live control and final disk
+   revision B while B still waits behind it. The live control and final disk
    settings must both retain B.
-2. Several control changes coalesce while a timer is pending. Every caller
+2. Several control changes coalesce while a save is in flight. Every caller
    awaiting the superseded save must settle with the final save result.
 3. Backend responses arrive out of order. An older snapshot must never become
    the last persisted state or replace newer in-memory settings.

@@ -346,3 +346,22 @@ be recorded as a pass.
 | V5 | A wizard scenario's Deno reminder mutation leaks into later scenarios through a settings helper that spreads the previous profile. | Start each affected reload from a stated Deno reminder value and verify the wizard case restores its original value before it exits. |
 | V6 | Forced-color rules are skipped because the engine omits support, or a keyboard trap is claimed when Tab did not move focus. | Parse authored forced-color declarations independently of browser feature support; record feature support separately. Use native keyboard input for the trap and classify no movement as not-proven. |
 | V7 | Hosted fallback cases use development stubs, so postprocessing fails before custom-path fallback behavior is reached. | Run the media-dispatch scenarios with verified bundled FFmpeg/ffprobe, record fallback selection, and retain a successful postprocessed output. This media-dispatch fixture is outside this UI-polish batch. |
+
+## Activity rows, queue report and app info from Rust (written before the change)
+
+The renderer draws `ActivityRow`, `queue_item_report` and `AppInfo` instead of
+deriving those facts. What the user sees must not change. Store, Flatpak and
+failed-read builds are covered by `e2e/renderer-dom-checks`, because a renderer
+reload drops any page-side `getAppInfo` stub.
+
+| Row  | Failure | Check that must fail |
+| ---- | ------- | -------------------- |
+| RR-1 | A `partial` row leaves the Failed filter. | `activity-partial-success-output-action`: under Failed, the recorded partial row is listed. |
+| RR-2 | The status element loses `failed partial`, the Partial label or the "saved of total" counts. | Same case: class, label and detail line of the partial row. |
+| RR-3 | Open Folder is offered without a file, or is lost for a saved file. | Same case: the partial row opens its saved file, a failed record without outputs has no Open Folder. |
+| RR-4 | A known error kind shows no summary, or the raw text is lost; an unknown error gains a summary. | `beta4-activity-error-summaries` on real records. |
+| RR-5 | A record arriving at the cap, a re-sent list or an empty list is judged from old fields. | `activity-unseen-at-cap` and `activity-resend-no-unseen` with rows. |
+| RR-6 | The copy action builds its own text, or the token reaches the clipboard. | `copies redacted diagnostics`: clipboard text equals `queueItemReport` and lacks the token. |
+| RR-7 | A refused or thrown report still says "Copied", or writes to the clipboard. | `copies redacted diagnostics`, refused half: warning toast, no write, no success status. |
+| RR-8 | The clipboard write starts only after the report arrived, outside the click, so WebKit refuses it. | `copies redacted diagnostics`: with the reply held, `write` has already started and holds no text. |
+| RR-9 | A refused `write` leaves the report uncopied. | Same case: with `write` rejecting, the report arrives through `writeText`. |

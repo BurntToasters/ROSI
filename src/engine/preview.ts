@@ -1,4 +1,6 @@
 // Video preview rendering and its request state.
+import type { VideoInfo } from '../generated/ipc-types';
+
 export function formatDuration(totalSeconds: number | null | undefined) {
   if (typeof totalSeconds !== 'number' || !Number.isFinite(totalSeconds) || totalSeconds <= 0) {
     return '';
@@ -17,23 +19,11 @@ export function formatViewCount(count: number | null | undefined) {
   return `${count} views`;
 }
 
-export interface RosiVideoInfo {
-  title: string;
-  uploader: string | null;
-  durationSeconds: number | null;
-  thumbnail: string | null;
-  ext: string | null;
-  viewCount: number | null;
-  isPlaylist: boolean;
-  playlistCount: number | null;
-  webpageUrl: string | null;
-}
-
 export const MAX_PREVIEW_THUMBNAIL_BYTES = 2 * 1024 * 1024;
 export const PREVIEW_THUMBNAIL_DATA_URL_PATTERN =
   /^data:image\/(?:jpeg|png|webp);base64,((?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?)$/i;
 
-export function isSafePreviewThumbnail(value: string | null): value is string {
+export function isSafePreviewThumbnail(value: string | null | undefined): value is string {
   if (!value) return false;
   const encoded = PREVIEW_THUMBNAIL_DATA_URL_PATTERN.exec(value)?.[1];
   if (!encoded) return false;
@@ -79,7 +69,7 @@ export function hideVideoPreview() {
   clearPreviewFields();
 }
 
-export function renderVideoPreview(info: RosiVideoInfo) {
+export function renderVideoPreview(info: VideoInfo) {
   const card = document.getElementById('preview-card');
   const thumb = document.getElementById('preview-thumb') as HTMLImageElement | null;
   const titleEl = document.getElementById('preview-title');

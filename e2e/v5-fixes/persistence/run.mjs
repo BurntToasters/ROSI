@@ -258,13 +258,10 @@ const seeds = {
   },
 };
 
-const observations = [];
-for (const mode of Object.keys(seeds)) {
+/** One WebdriverIO launch of `spec`; its exit result and what it observed. */
+function launch(mode, spec, profile, env) {
   const directory = path.join(artifactRoot, mode);
   fs.mkdirSync(directory, { recursive: true });
-  const profile = createE2eProfile();
-  seeds[mode](profile.dataDir, profile);
-  const before = hashProfile(profile.dataDir);
   const result = spawnSyncTree(
     process.execPath,
     [
@@ -278,9 +275,9 @@ for (const mode of Object.keys(seeds)) {
         ...process.env,
         ...profile.env,
         ROSI_E2E_BINARY: binary,
-        ROSI_E2E_SPECS: "./v5-fixes/persistence/persistence-acceptance.spec.js",
-        ROSI_PERSISTENCE_MODE: mode,
+        ROSI_E2E_SPECS: `./v5-fixes/persistence/${spec}`,
         ROSI_PERSISTENCE_ARTIFACTS: directory,
+        ...env,
       },
       encoding: "utf8",
       timeout: 180000,
@@ -299,6 +296,35 @@ for (const mode of Object.keys(seeds)) {
         invariantPassed: false,
         error: result.error?.message || "No observation produced",
       };
+  return { result, observation };
+}
+
+const observations = [];
+function addObservation(observation, result, data) {
+  observations.push({
+    ...observation,
+    runnerExitCode: result.status,
+    ...data,
+  });
+  console.log(
+    JSON.stringify({
+      mode: observation.mode,
+      invariantPassed: observation.invariantPassed,
+      exitCode: result.status,
+    }),
+  );
+}
+
+for (const mode of Object.keys(seeds)) {
+  const profile = createE2eProfile();
+  seeds[mode](profile.dataDir, profile);
+  const before = hashProfile(profile.dataDir);
+  const { result, observation } = launch(
+    mode,
+    "persistence-acceptance.spec.js",
+    profile,
+    { ROSI_PERSISTENCE_MODE: mode },
+  );
   const after = hashProfile(profile.dataDir);
   // The idle close must leave the backup as it was before the window closed.
   if (observation.backupSha256Before !== undefined) {
@@ -319,21 +345,29 @@ for (const mode of Object.keys(seeds)) {
       observation.primarySha256AfterClose ===
         observation.primarySha256BeforeClose;
   }
-  observations.push({
-    ...observation,
-    runnerExitCode: result.status,
+  addObservation(observation, result, {
     dataBefore: before,
     dataAfter: after,
   });
   cleanupProfile(profile.profileDir);
-  console.log(
-    JSON.stringify({
-      mode,
-      invariantPassed: observation.invariantPassed,
-      exitCode: result.status,
-    }),
-  );
 }
+
+// Two launches share one profile, so the second reads what the first left.
+const authorityProfile = createE2eProfile();
+for (const phase of ["live", "relaunch"]) {
+  const before = hashProfile(authorityProfile.dataDir);
+  const { result, observation } = launch(
+    `settings-authority-${phase}`,
+    "settings-authority.spec.js",
+    authorityProfile,
+    { ROSI_AUTHORITY_PHASE: phase },
+  );
+  addObservation(observation, result, {
+    dataBefore: before,
+    dataAfter: hashProfile(authorityProfile.dataDir),
+  });
+}
+cleanupProfile(authorityProfile.profileDir);
 
 const unsigned = {
   commit: gitCommit(),

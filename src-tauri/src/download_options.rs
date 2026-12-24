@@ -2,14 +2,16 @@
 //! downloads.
 
 use crate::ipc::{
-    self, DownloadRequestInput, FalliblePayload, IpcError, IpcResult, VALIDATION_ERROR,
+    self, FalliblePayload, Field, IpcError, IpcResult, JsonObject, RawDownloadRequest, RawPlaylist,
+    VALIDATION_ERROR,
 };
+use crate::settings::preset_to_request_options;
 use crate::types::{
     DownloadPreset, DownloadProfile, DownloadRequestOptions, GpuType, PlaylistSelection,
     PresetOptionsInput, Settings,
 };
 use crate::validation::{validate_download_path, validate_download_request};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 #[derive(Clone, Debug)]
 pub struct ResolvedDownloadOptions {
@@ -26,13 +28,6 @@ pub fn browser_choice_for_platform(browser: &str) -> String {
         "firefox".to_string()
     } else {
         browser.to_string()
-    }
-}
-
-fn to_map(value: &impl serde::Serialize) -> Map<String, Value> {
-    match serde_json::to_value(value) {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
     }
 }
 
@@ -173,85 +168,146 @@ pub fn resolve_validated(
     finish_resolution(options, effective)
 }
 
-/// Preset fields that describe the preset's own profile: its mode flags and
-/// the format IDs it chose for that mode. They stop applying when a request
-/// overrides the profile, so the new profile decides the mode and an audio
-/// format cannot leak into a video profile (or the reverse).
-const PROFILE_BOUND_KEYS: [&str; 5] = [
-    "advancedOptions",
-    "audioOnly",
-    "bestQuality",
-    "videoFormat",
-    "audioFormat",
-];
+/// Gives every field the request left out the preset's value, if it has one.
+fn fill_missing(request: &mut RawDownloadRequest, preset: DownloadRequestOptions) {
+    fn fill<T>(field: &mut Field<T>, value: Option<T>) {
+        if field.is_none() {
+            *field = value.map(FalliblePayload::Typed);
+        }
+    }
+    // Destructured in full so a new field cannot be left out of the preset layer.
+    let DownloadRequestOptions {
+        url: _,
+        output_path: _,
+        ffmpeg_path,
+        convert_enabled,
+        convert_format,
+        keep_original,
+        video_format,
+        audio_format,
+        playlist,
+        profile,
+        preset_id,
+        preset_name,
+        best_quality,
+        advanced_options,
+        audio_only,
+        audio_output_format,
+        hook_browser,
+        browser_choice,
+        gpu_acceleration,
+        gpu_type,
+        write_subtitles,
+        subtitle_langs,
+        embed_thumbnail,
+        embed_metadata,
+        sponsorblock_remove,
+    } = preset;
+    let playlist = playlist.map(|playlist| JsonObject(RawPlaylist::from(playlist)));
+    fill(&mut request.ffmpeg_path, ffmpeg_path);
+    fill(&mut request.convert_enabled, convert_enabled);
+    fill(&mut request.convert_format, convert_format);
+    fill(&mut request.keep_original, keep_original);
+    fill(&mut request.video_format, video_format);
+    fill(&mut request.audio_format, audio_format);
+    fill(&mut request.playlist, playlist);
+    fill(&mut request.profile, profile);
+    fill(&mut request.preset_id, preset_id);
+    fill(&mut request.preset_name, preset_name);
+    fill(&mut request.best_quality, best_quality);
+    fill(&mut request.advanced_options, advanced_options);
+    fill(&mut request.audio_only, audio_only);
+    fill(&mut request.audio_output_format, audio_output_format);
+    fill(&mut request.hook_browser, hook_browser);
+    fill(&mut request.browser_choice, browser_choice);
+    fill(&mut request.gpu_acceleration, gpu_acceleration);
+    fill(&mut request.gpu_type, gpu_type);
+    fill(&mut request.write_subtitles, write_subtitles);
+    fill(&mut request.subtitle_langs, subtitle_langs);
+    fill(&mut request.embed_thumbnail, embed_thumbnail);
+    fill(&mut request.embed_metadata, embed_metadata);
+    fill(&mut request.sponsorblock_remove, sponsorblock_remove);
+}
 
 /// The one precedence chain: settings defaults < preset < explicit overrides
-/// (nulls skipped) < forced URL. Validated requests and the URL-less preview
-/// both build their candidate here.
+/// (absent and null skipped) < forced URL.
 fn layer_candidate(
     settings: &Settings,
-    url_hint: &str,
     preset: Option<&DownloadPreset>,
-    overrides: &Map<String, Value>,
+    mut request: RawDownloadRequest,
     forced_url: Option<&str>,
-) -> Map<String, Value> {
-    let mut candidate = to_map(&request_from_settings(url_hint, settings));
+) -> RawDownloadRequest {
     if let Some(preset) = preset {
-        let mut preset_values = crate::settings::preset_to_request_options(preset);
-        let overrides_profile = overrides
-            .get("profile")
-            .and_then(Value::as_str)
-            .is_some_and(|profile| profile != preset.profile);
+        let overrides_profile = request
+            .profile
+            .as_ref()
+            .and_then(FalliblePayload::typed)
+            .is_some_and(|profile| *profile != preset.profile);
+        let mut values = preset_to_request_options(preset);
+        // The preset's mode flags and format IDs belong to its own profile.
+        // Under another profile the new one decides the mode, and an audio
+        // format cannot leak into a video profile (or the reverse).
         if overrides_profile {
-            for key in PROFILE_BOUND_KEYS {
-                preset_values.remove(key);
-            }
+            values.advanced_options = None;
+            values.audio_only = None;
+            values.best_quality = None;
+            values.video_format = None;
+            values.audio_format = None;
         }
-        candidate.extend(preset_values);
-    }
-    for (key, value) in overrides {
-        if !value.is_null() {
-            candidate.insert(key.clone(), value.clone());
-        }
+        fill_missing(&mut request, values);
     }
     if let Some(url) = forced_url {
-        candidate.insert("url".into(), Value::String(url.to_string()));
+        request.url = Some(FalliblePayload::Typed(url.to_string()));
     }
-    candidate
+    if request.output_path.is_none() {
+        request.output_path = Some(FalliblePayload::Typed(resolve_output_path(settings)));
+    }
+    request
 }
 
 /// Build a settings-default < preset < explicit-override request and validate
 /// it. The returned snapshot is what the download runner and queue store.
-pub fn resolve_value(
+fn resolve_layers(
     settings: &Settings,
-    value: &Value,
+    overrides: RawDownloadRequest,
     forced_url: Option<&str>,
 ) -> Result<ResolvedDownloadOptions, IpcError> {
-    let Some(overrides) = value.as_object() else {
-        return validate_download_request(value)
-            .map(|request| resolve_validated(settings, request));
-    };
-    let url_hint = forced_url
-        .or_else(|| overrides.get("url").and_then(Value::as_str))
-        .unwrap_or_default();
     let preset = overrides
-        .get("presetId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .and_then(|id| find_preset(settings, id));
-    let candidate = layer_candidate(settings, url_hint, preset, overrides, forced_url);
-    let request = validate_download_request(&Value::Object(candidate))?;
-    let effective = apply_request_to_settings(settings, &request);
-    Ok(finish_resolution(request, effective))
+        .preset_id
+        .as_ref()
+        .and_then(FalliblePayload::typed)
+        .and_then(|id| find_preset(settings, id.trim()));
+    resolve_over(settings, preset, overrides, forced_url)
 }
 
-fn find_preset<'a>(settings: &'a Settings, id: &str) -> Option<&'a DownloadPreset> {
+/// `resolve_layers` with the preset layer chosen by the caller. With none, a
+/// `presetId` in `overrides` is only a label and the preset sets nothing.
+pub(crate) fn resolve_over(
+    settings: &Settings,
+    preset: Option<&DownloadPreset>,
+    overrides: RawDownloadRequest,
+    forced_url: Option<&str>,
+) -> Result<ResolvedDownloadOptions, IpcError> {
+    let candidate = layer_candidate(settings, preset, overrides, forced_url);
+    let request = validate_download_request(&candidate)?;
+    Ok(resolve_validated(settings, request))
+}
+
+/// `resolve_layers` for a command payload.
+pub fn resolve_value(
+    settings: &Settings,
+    value: Value,
+) -> Result<ResolvedDownloadOptions, IpcError> {
+    resolve_layers(settings, RawDownloadRequest::from_json(value)?, None)
+}
+
+pub(crate) fn find_preset<'a>(settings: &'a Settings, id: &str) -> Option<&'a DownloadPreset> {
     settings.download_presets.iter().find(|p| p.id == id)
 }
 
 /// Resolve the values a preset sets over the saved settings, with no URL. Only
 /// this path skips URL validation. Stored presets and settings were already
-/// sanitized on load, so the candidate is read straight into the request type.
+/// sanitized on load, so the preset's values go straight into the request.
 pub fn resolve_preset_preview(
     settings: &Settings,
     preset_id: &str,
@@ -259,11 +315,11 @@ pub fn resolve_preset_preview(
     let preset = find_preset(settings, preset_id.trim()).ok_or_else(|| {
         IpcError::new(VALIDATION_ERROR, "presetId does not match a saved preset.")
     })?;
-    let candidate = layer_candidate(settings, "", Some(preset), &Map::new(), None);
-    let request: DownloadRequestOptions = serde_json::from_value(Value::Object(candidate))
-        .map_err(|_| IpcError::new(VALIDATION_ERROR, "Preset values could not be resolved."))?;
-    let effective = apply_request_to_settings(settings, &request);
-    Ok(finish_resolution(request, effective))
+    let request = DownloadRequestOptions {
+        output_path: resolve_output_path(settings),
+        ..preset_to_request_options(preset)
+    };
+    Ok(resolve_validated(settings, request))
 }
 
 fn resolve_output_path(settings: &Settings) -> String {
@@ -293,32 +349,10 @@ pub fn request_from_settings(url: &str, settings: &Settings) -> DownloadRequestO
 pub fn resolve_queue_request(
     settings: &Settings,
     url: &str,
-    overrides: Option<&Map<String, Value>>,
+    overrides: Option<&RawDownloadRequest>,
 ) -> Result<DownloadRequestOptions, IpcError> {
-    let value = Value::Object(overrides.cloned().unwrap_or_default());
-    resolve_value(settings, &value, Some(url)).map(|resolved| resolved.request)
-}
-
-#[tauri::command]
-pub async fn resolve_download_options(
-    options: FalliblePayload<DownloadRequestInput>,
-) -> IpcResult<DownloadRequestOptions> {
-    crate::queue::run_blocking(move || resolve_download_options_blocking(options)).await
-}
-
-fn resolve_download_options_blocking(
-    options: FalliblePayload<DownloadRequestInput>,
-) -> IpcResult<DownloadRequestOptions> {
-    // Reads the settings file, so it runs off the async runtime. A failed
-    // read must not resolve a request from defaults the user never saved.
-    let settings = match crate::settings::load_for_network() {
-        Ok(settings) => settings,
-        Err(error) => return ipc::err(crate::ipc::INTERNAL_ERROR, error),
-    };
-    match resolve_value(&settings, &options.into_value(), None) {
-        Ok(resolved) => ipc::ok(resolved.request),
-        Err(error) => ipc::from_error(error),
-    }
+    resolve_layers(settings, overrides.cloned().unwrap_or_default(), Some(url))
+        .map(|resolved| resolved.request)
 }
 
 #[tauri::command]

@@ -1099,8 +1099,11 @@ test("each outer runner timeout exceeds the inner budgets it wraps", () => {
     /^  "[^"]+": \(/gm,
   );
   assert.equal(seedModes, 22);
+  // settings-authority.spec.js is launched twice beside the seed modes.
+  const persistenceLaunches = seedModes + 2;
   assert.ok(
-    PERSISTENCE_RUNNER_TIMEOUT_MS > seedModes * LAUNCH_MS + TREE_KILL_GRACE_MS,
+    PERSISTENCE_RUNNER_TIMEOUT_MS >
+      persistenceLaunches * LAUNCH_MS + TREE_KILL_GRACE_MS,
   );
   assert.ok(NATIVE_RUNNER_TIMEOUT_MS >= 900_000);
   assert.ok(TREE_KILL_GRACE_MS > 0);

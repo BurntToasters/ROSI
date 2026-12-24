@@ -1,5 +1,5 @@
 // Queue rendering, actions, and status messages.
-import { RosiJobProgressEvent, logError } from './core';
+import { RosiJobProgressEvent } from './core';
 import { copyText } from '../modules/clipboard';
 import { selectTab as selectDockTab } from '../modules/dock';
 import {
@@ -7,147 +7,67 @@ import {
   setQueueItemError,
   updateQueueItemProgress,
 } from '../modules/queue';
-import { isPlaylistScopeVisible, resolvePlaylistSelection } from './playlist';
-import { buildRequestOverrides, readAdvancedFormatSelections } from './presets';
+import { refusalNotice } from './messages';
+import { capturePlaylistScope, markRefusedRange } from './playlist';
+import { readSubmissionSource } from './presets';
 import { refs } from './refs';
-import { capturePrivacyActionToken, persistSettings, settingsStore } from './settings-store';
+import { settingsTicket } from './settings-store';
 import { ToastType, showToast } from './ui-helpers';
-import { redactUrl, redactUrlsInText } from '../modules/format';
 import { api } from '../api';
 
-/**
- * Per-job overrides sent with queue additions, built by the same builder as
- * manual downloads. Returns `{ ok: false }` when the visible playlist range is
- * invalid so nothing is queued. Playlist is omitted while its radios are hidden,
- * so a preset saved as All/Range can apply. The visible range belongs to the main
- * URL only, so it is read only when `usesMainPlaylist` is true.
- */
-export function buildQueueRequestOverrides(
-  outputPath?: string,
-  formatSelections?: { videoFormat?: string; audioFormat?: string },
-  usesMainPlaylist = false
-): { ok: false } | { ok: true; overrides?: Record<string, unknown> } {
-  const scopeVisible = usesMainPlaylist && isPlaylistScopeVisible();
-  const playlist = usesMainPlaylist ? resolvePlaylistSelection() : null;
-  if (scopeVisible && !playlist) return { ok: false };
-
-  const overrides: Record<string, unknown> = {
-    ...buildRequestOverrides({
-      formats: formatSelections ?? readAdvancedFormatSelections(),
-      playlist: scopeVisible ? (playlist ?? undefined) : undefined,
-    }),
-  };
-  if (outputPath) overrides.outputPath = outputPath;
-  return {
-    ok: true,
-    overrides: Object.keys(overrides).length > 0 ? overrides : undefined,
-  };
+/** Draws what a queue add did. */
+export function showQueuedReply(reply: { added: number; skipped: number; rejected: number }) {
+  const parts = [
+    queueMessageForCount(
+      reply.added,
+      'Added 1 link to the queue.',
+      'Added {count} links to the queue.'
+    ),
+  ];
+  if (reply.skipped > 0) parts.push(`${reply.skipped} already queued.`);
+  if (reply.rejected > 0) parts.push(`${reply.rejected} ignored as invalid.`);
+  announceQueueAction(parts.join(' '));
+  selectDockTab('queue');
 }
 
-/**
- * The queue URL the backend will store: parsed and without its fragment.
- * `add_to_queue` and `extract_queue_urls` normalize every link this way, so the
- * renderer must compare the same form when deciding whether a queued link is
- * the main URL the visible range and formats belong to.
- */
-function canonicalQueueUrl(value: string): string | null {
-  const trimmed = value.trim();
-  if (!trimmed) return null;
-  try {
-    const url = new URL(trimmed);
-    url.hash = '';
-    return url.href;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * With "Ask every time" enabled, prompt once for the whole batch rather than
- * per item, so a queue run is never interrupted by folder pickers.
- */
-export async function resolveQueueDestination(): Promise<{
-  outputPath?: string;
-  cancelled: boolean;
-}> {
-  if (!settingsStore.settings.askDownloadLocation) return { cancelled: false };
-  try {
-    const chosen = await api.selectDownloadLocation();
-    if (!chosen) return { cancelled: true };
-    return { outputPath: chosen, cancelled: false };
-  } catch (error) {
-    logError('Could not open the folder picker for the queue', error);
-    return { cancelled: true };
-  }
-}
-
-export async function addUrlsToQueue(urls: string[], rejected = 0, privacyToken?: number) {
-  // Guard here as well as in the button handler: the folder prompt below is
-  // awaited, and without the lock a second click could queue the batch twice.
+/** Sends one queue add and draws the reply. True when the links were queued. */
+export async function submitQueueAdd(text: string): Promise<boolean> {
+  // The lock also stops a second click while this add is open.
   if (queueController.queueActionLocks > 0) return false;
-  const token = privacyToken ?? capturePrivacyActionToken();
+  const source = readSubmissionSource(text);
+  const scope = capturePlaylistScope();
+  const ticket = settingsTicket();
   const endQueueAction = beginQueueAction();
-  const currentUrl =
-    (document.getElementById('url') as HTMLInputElement | null)?.value.trim() ?? '';
-  // Format and playlist settings belong to the main URL, so they apply only when
-  // the queue holds that one link and nothing else. The backend strips the
-  // fragment before storing the queued link, so compare canonical forms; the raw
-  // typed value still keys the format picker state.
-  const currentCanonical = canonicalQueueUrl(currentUrl);
-  const isMainUrl =
-    urls.length === 1 &&
-    currentCanonical !== null &&
-    canonicalQueueUrl(urls[0] ?? '') === currentCanonical;
-  const formatSelections = isMainUrl ? readAdvancedFormatSelections(currentUrl) : {};
+  const report = (message: string, type: ToastType) => {
+    setQueueStatusMessage(message);
+    showToast(message, { type });
+  };
   try {
-    const built = buildQueueRequestOverrides(undefined, formatSelections, isMainUrl);
-    if (!built.ok) {
-      setQueueStatusMessage('Fix the playlist range before adding to the queue.');
+    const result = await api.submitDownload({
+      requestId: crypto.randomUUID(),
+      source,
+      action: 'queue',
+      ticket,
+    });
+    if (!result?.ok) {
+      report(result?.error?.message || 'Could not add links to the queue.', 'error');
       return false;
     }
-    const destination = await resolveQueueDestination();
-    if (destination.cancelled) {
-      setQueueStatusMessage('Nothing was queued because no folder was chosen.');
-      return false;
-    }
-    // Main snapshots from disk. Flush the 300ms settings debounce so convert,
-    // GPU, and profile toggles made just before Queue are what get stored.
-    const saved = await persistSettings({ immediate: true, privacyToken: token });
-    if (!saved) {
-      const message = 'Could not save download settings. Please try again.';
-      setQueueStatusMessage(message);
-      showToast(message, { type: 'error' });
-      return false;
-    }
-    if (destination.outputPath) {
-      built.overrides = { ...built.overrides, outputPath: destination.outputPath };
-    }
-    // Omit the second argument entirely when there is nothing to override.
-    const result = built.overrides
-      ? await api.addToQueue(urls, built.overrides)
-      : await api.addToQueue(urls);
-    if (result && result.ok) {
-      const parts = [
-        queueMessageForCount(
-          result.data.added,
-          'Added 1 link to the queue.',
-          'Added {count} links to the queue.'
-        ),
-      ];
-      if (result.data.skipped > 0) parts.push(`${result.data.skipped} already queued.`);
-      if (rejected > 0) parts.push(`${rejected} ignored as invalid.`);
-      announceQueueAction(parts.join(' '));
-      selectDockTab('queue');
+    const reply = result.data;
+    if (reply.status === 'queued') {
+      showQueuedReply(reply);
       return true;
     }
-    const message = result?.error?.message || 'Could not add links to the queue.';
-    setQueueStatusMessage(message);
-    showToast(message, { type: 'error' });
+    if (reply.status === 'refused') {
+      if (reply.code === 'playlist') markRefusedRange(scope, reply.message);
+      const notice = refusalNotice(reply.code, reply.message);
+      report(notice.message, notice.type);
+    } else if (reply.status === 'cancelled' && reply.reason === 'folder') {
+      setQueueStatusMessage('Nothing was queued because no folder was chosen.');
+    }
     return false;
   } catch {
-    const message = 'Could not add links to the queue.';
-    setQueueStatusMessage(message);
-    showToast(message, { type: 'error' });
+    report('Could not add links to the queue.', 'error');
     return false;
   } finally {
     endQueueAction();
@@ -209,71 +129,8 @@ function clearQueueRowError(id: string) {
   if (refs.queueList) setQueueItemError(refs.queueList, id, null);
 }
 
-/**
- * Called by the queue controls when the user confirms Cancel queue or Clear.
- * Only a run that is still active is marked, so the drain that follows stays
- * silent. The marker is dropped when the run ends, so it cannot leak into
- * the next run.
- */
-export function noteQueueStoppedByUser() {
-  if (queueController.queueRun.phase === 'running') queueController.queueRun.phase = 'stopping';
-}
-
-/** A stop the backend refused leaves the run going, so its drain must notify as usual. */
-export function undoQueueStoppedByUser() {
-  if (queueController.queueRun.phase === 'stopping') queueController.queueRun.phase = 'running';
-}
-
-/**
- * Tracks a queue run from the snapshots alone and sends one notification when
- * it drains on its own: a downloading item was seen, then nothing is
- * downloading and nothing is pending. Runs the user stopped end silently.
- */
-function observeQueueRun(queue: RosiQueueItem[]) {
-  const run = queueController.queueRun;
-  const isDownloading = queue.some((item) => item.status === 'downloading');
-  const hasPending = queue.some((item) => item.status === 'pending');
-  if (isDownloading && run.phase === 'idle') {
-    run.phase = 'running';
-    run.outcomes.clear();
-  }
-
-  // Outcomes count only items whose status changed to completed or failed
-  // while a run is in progress, so items finished by earlier runs are not counted.
-  const previous = run.lastStatus;
-  if (run.phase !== 'idle') {
-    for (const item of queue) {
-      if (
-        (item.status === 'completed' || item.status === 'failed') &&
-        previous.get(item.id) !== item.status
-      ) {
-        run.outcomes.set(item.id, item.status);
-      }
-    }
-  }
-  run.lastStatus = new Map(queue.map((item) => [item.id, item.status]));
-
-  if (run.phase === 'idle' || isDownloading) return;
-  // Between two items of a running queue nothing downloads for a moment.
-  if (run.phase === 'running' && hasPending) return;
-
-  const notify = run.phase === 'running';
-  run.phase = 'idle';
-  const outcomes = Array.from(run.outcomes.values());
-  run.outcomes.clear();
-  // A run that finished nothing (for example, it was cleared) has no counts to report.
-  if (!notify || outcomes.length === 0 || !settingsStore.settings.notifications) return;
-  const completed = outcomes.filter((status) => status === 'completed').length;
-  const failed = outcomes.length - completed;
-  void api.showNotification({
-    title: 'Queue Complete',
-    body: `${completed} completed, ${failed} failed.`,
-  });
-}
-
 export function renderQueue(queue: RosiQueueItem[]) {
   queueController.currentQueue = queue;
-  observeQueueRun(queue);
   // Forget errors for items that have left the queue.
   for (const id of queueController.rowErrors.keys()) {
     if (!queue.some((item) => item.id === id)) queueController.rowErrors.delete(id);
@@ -350,15 +207,13 @@ export function renderQueue(queue: RosiQueueItem[]) {
         }
       },
       copyDiagnostics: async (item: RosiQueueItem) => {
-        const diagnostics = [
-          `URL: ${redactUrl(item.url)}`,
-          `Status: ${item.status}`,
-          item.filename ? `File: ${item.filename}` : '',
-          item.error ? `Error: ${redactUrlsInText(item.error)}` : '',
-        ]
-          .filter(Boolean)
-          .join('\n');
-        if (await copyText(diagnostics)) {
+        // Not awaited here: copyText has to start its write inside the click.
+        const report = (async () => {
+          const reply = await api.queueItemReport(item.id);
+          if (!reply?.ok) throw new Error('No queue report.');
+          return reply.data;
+        })();
+        if (await copyText(report)) {
           setQueueStatusMessage('Copied diagnostics to the clipboard.');
         } else {
           showToast('Could not copy diagnostics to the clipboard.', { type: 'warning' });
@@ -548,12 +403,6 @@ export const queueController: {
   queueStatusTimer: ReturnType<typeof setTimeout> | null;
   queueActionLocks: number;
   rowErrors: Map<string, QueueRowError>;
-  // Run tracking for the drain notification. See observeQueueRun.
-  queueRun: {
-    phase: 'idle' | 'running' | 'stopping';
-    outcomes: Map<string, 'completed' | 'failed'>;
-    lastStatus: Map<string, RosiQueueItem['status']>;
-  };
 } = {
   focusQueueItemId: null,
   focusQueueAction: null,
@@ -563,5 +412,4 @@ export const queueController: {
   queueStatusTimer: null,
   queueActionLocks: 0,
   rowErrors: new Map(),
-  queueRun: { phase: 'idle', outcomes: new Map(), lastStatus: new Map() },
 };

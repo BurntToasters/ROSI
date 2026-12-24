@@ -2,13 +2,9 @@
 import { isValidUrl, logError } from './core';
 import { showModal } from './overlays';
 import { refs } from './refs';
-import {
-  capturePrivacyActionToken,
-  confirmPrivacySettings,
-  isPrivacyActionTokenCurrent,
-} from './settings-store';
+import { settingsTicket } from './settings-store';
 import { setButtonLoading, showToast } from './ui-helpers';
-import { api, type RosiCookieChoice } from '../api';
+import { api } from '../api';
 
 export let isFetchingFormats = false;
 export let fetchFormatsAbort: (() => void) | null = null;
@@ -22,39 +18,11 @@ let discoveredFormatUrl: string | null = null;
 const INCLUDED_AUDIO_MESSAGE = 'Audio is included in the selected video format';
 
 /**
- * The browser-cookie choice the next download would use. Rust resolves it from
- * the same preset the download sends (the selected preset id), so listings and
- * previews match the download. `ok: false` reports a failed resolve; callers
- * must fail closed for a selected preset instead of silently sending no choice,
- * because the saved settings may re-enable cookies the preset turns off.
+ * True when Rust refused a lookup for its settings or preset; its message is shown
+ * as it is. Read before the code: a refusal can also carry NOT_AVAILABLE.
  */
-export type NextDownloadCookieResolution =
-  { ok: true; choice: RosiCookieChoice | null } | { ok: false; presetSelected: boolean };
-
-export async function resolveNextDownloadCookieChoice(
-  url: string
-): Promise<NextDownloadCookieResolution> {
-  const presetId = refs.downloadPresetSelect?.value || undefined;
-  try {
-    const resolved = await api.resolveDownloadOptions({
-      url,
-      ...(presetId ? { presetId } : {}),
-    });
-    if (!resolved || resolved.ok !== true) {
-      return { ok: false, presetSelected: Boolean(presetId) };
-    }
-    const choice: RosiCookieChoice = {
-      hookBrowser: resolved.data.hookBrowser ?? undefined,
-      browserChoice: resolved.data.browserChoice ?? undefined,
-    };
-    return {
-      ok: true,
-      choice:
-        choice.hookBrowser === undefined && choice.browserChoice === undefined ? null : choice,
-    };
-  } catch {
-    return { ok: false, presetSelected: Boolean(presetId) };
-  }
+export function isLookupRefusal(details: string | null | undefined): boolean {
+  return details === 'settings' || details === 'preset';
 }
 
 function setSelectMessage(select: HTMLSelectElement | null, message: string) {
@@ -145,7 +113,6 @@ export function invalidateFormatRequest() {
 }
 
 export async function fetchFormats() {
-  const privacyToken = capturePrivacyActionToken();
   const btn = document.getElementById('fetchFormatsBtn') as HTMLButtonElement | null;
   const urlInput = document.getElementById('url') as HTMLInputElement | null;
   const videoSelect = document.getElementById('videoFormat') as HTMLSelectElement | null;
@@ -203,35 +170,20 @@ export async function fetchFormats() {
     setSelectMessage(audioSelect, 'Loading...');
 
     try {
-      // Formats resolve the same cookie choice as a download. Do not start the
-      // lookup with an unconfirmed or refused privacy setting.
-      const privacyConfirmed = await confirmPrivacySettings({ privacyToken });
-      if (wasCancelled || !isCurrentRequest()) return;
-      if (!privacyConfirmed || !isPrivacyActionTokenCurrent(privacyToken)) {
-        setPickerMessage('Could not save settings before loading formats');
-        showToast('Could not save settings before loading formats.', { type: 'error' });
-        return;
-      }
-      const cookieResolution = await resolveNextDownloadCookieChoice(videoUrl);
-      if (wasCancelled || !isCurrentRequest()) return;
-      if (!cookieResolution.ok && cookieResolution.presetSelected) {
-        setPickerMessage('Could not resolve the preset settings');
-        showToast('Could not resolve the selected preset settings. Please try again.', {
-          type: 'error',
-        });
-        return;
-      }
-      const cookies = cookieResolution.ok ? cookieResolution.choice : null;
-      if (!isPrivacyActionTokenCurrent(privacyToken)) {
-        setPickerMessage('Could not confirm the privacy settings');
-        showToast('Could not confirm the privacy settings. Please try again.', { type: 'error' });
-        return;
-      }
-      const formatResult = cookies
-        ? await api.getFormats(videoUrl, cookies)
-        : await api.getFormats(videoUrl);
+      // Rust reads the cookies, proxy and preset behind the ticket, or refuses.
+      const formatResult = await api.lookUpFormats({
+        url: videoUrl,
+        presetId: refs.downloadPresetSelect?.value || undefined,
+        ticket: settingsTicket(),
+      });
       if (wasCancelled || !isCurrentRequest()) return;
       if (!formatResult || formatResult.ok !== true) {
+        const refusal = formatResult?.error;
+        if (refusal && isLookupRefusal(refusal.details)) {
+          setPickerMessage(refusal.message);
+          showToast(refusal.message, { type: 'error' });
+          return;
+        }
         if (formatResult?.error?.code === 'NOT_AVAILABLE') {
           formatState.formatSelectionsUrl = null;
           setPickerMessage('Format check cancelled');

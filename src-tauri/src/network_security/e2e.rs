@@ -28,6 +28,10 @@ pub(super) fn synthetic_dns_lookup(
         return Some(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]);
     }
 
+    if host.starts_with("rosi-dns-reply-") {
+        return Some(vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)]);
+    }
+
     if host.starts_with("rosi-dns-delay-") {
         record_proxy_decision("dns-resolving", host, &[], false);
         {
@@ -64,6 +68,8 @@ pub(super) fn add_test_ca(builder: reqwest::ClientBuilder) -> Option<reqwest::Cl
 }
 
 const E2E_DNS_DELAY: Duration = Duration::from_secs(2);
+/// Even, so the median is the mean of the two middle times.
+const E2E_DNS_REPLY_LOOKUPS: usize = 20;
 /// Fail-safe for lookups the capacity probe holds at its gate. The probe
 /// reopens the gate itself; this bound only keeps a failed probe from leaving
 /// workers blocked for the rest of the process.
@@ -251,6 +257,25 @@ fn wait_for_resolver_state(
     }
 }
 
+/// Caller time of sequential lookups that a worker answers at once, so it shows
+/// how late a blocking caller sees its reply. Run it after the capacity counters
+/// are read, because each lookup counts as a request.
+fn measure_e2e_dns_replies() -> (usize, Duration, Duration) {
+    let mut answered = 0;
+    let mut times = [Duration::ZERO; E2E_DNS_REPLY_LOOKUPS];
+    for (index, time) in times.iter_mut().enumerate() {
+        let host = format!("rosi-dns-reply-{index}.invalid");
+        let started = Instant::now();
+        let result = resolve_system_dns_with_cancel(&host, 443, None);
+        *time = started.elapsed();
+        answered += usize::from(result.is_some());
+    }
+    times.sort_unstable();
+    let middle = E2E_DNS_REPLY_LOOKUPS / 2;
+    let median = (times[middle - 1] + times[middle]) / 2;
+    (answered, median, times[E2E_DNS_REPLY_LOOKUPS - 1])
+}
+
 fn e2e_dns_cancellation_probe() -> Result<serde_json::Value, String> {
     const BATCHES: usize = 3;
     const CALLERS_PER_BATCH: usize = 24;
@@ -376,6 +401,9 @@ fn e2e_dns_cancellation_probe() -> Result<serde_json::Value, String> {
         for cancellation in &cancellations {
             cancellation.store(true, Ordering::Release);
         }
+        for caller in &callers {
+            caller.thread().unpark();
+        }
         for caller in callers.drain(..) {
             let _ = caller.join();
         }
@@ -415,6 +443,7 @@ fn e2e_dns_cancellation_probe() -> Result<serde_json::Value, String> {
     }
 
     let after = resolver.snapshot();
+    let (replies_answered, reply_median, reply_max) = measure_e2e_dns_replies();
     Ok(serde_json::json!({
         "batches": BATCHES,
         "batchesAtQueueLimit": batches_at_queue_limit,
@@ -435,6 +464,10 @@ fn e2e_dns_cancellation_probe() -> Result<serde_json::Value, String> {
         "callersReturnedWithoutAnswer": callers_returned_without_answer,
         "pendingAfterDrain": after.queue_len,
         "activeAfterDrain": after.active_workers,
+        "replyLookups": E2E_DNS_REPLY_LOOKUPS,
+        "replyLookupsAnswered": replies_answered,
+        "replyMedianUs": reply_median.as_micros(),
+        "replyMaxUs": reply_max.as_micros(),
         "totalElapsedMs": probe_started.elapsed().as_millis(),
     }))
 }

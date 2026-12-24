@@ -6,17 +6,17 @@ and the native bridge on the built E2E binary.
 
 ## Section reset and the update channel (B6)
 
-1. **Application reset changes the channel without telling the backend.** The
-   renderer shows `stable` while Rust still holds `beta`, so a candidate from the
-   old channel stays installable. Check: switch to beta, reset Application, and
-   observe the backend channel is `stable` (the `set_update_channel` call reached
-   Rust).
-2. **Channel notification fires when the channel did not change.** Resetting a
-   section that keeps the channel (Download, Browser) must not call
-   `set_update_channel`. Check: reset Browser while on beta and confirm the
-   backend channel stays `beta`.
+1. **Application reset changes the channel without telling the updater.** The
+   renderer shows `stable` while the updater still holds `beta`, so a candidate
+   from the old channel stays installable. Check: switch to beta, reset
+   Application, see the updater start a check, and see that naming the default
+   channel again starts none.
+2. **The updater hears of a channel that did not change.** Resetting a section
+   that keeps the channel (Download, Browser) must start no check. Check: reset
+   Browser while on beta, see no check, and confirm the backend channel stays
+   `beta`.
 3. **Channel notification fires in Microsoft Store builds.** The change handler
-   skips `msstore`; the reset path must skip it too. Check by code path only
+   skips `msstore`; Rust's reset path must skip it too. Check by code path only
    (the Store build is not E2E-able on this machine); the report records it as
    unverified on Windows x64.
 4. **Reset Browser on Windows leaves the select blank.** Resetting to a default
@@ -119,42 +119,16 @@ and the native bridge on the built E2E binary.
 
 ## Harness
 
-30. **The IPC observer is never installed.** Tauri defines
-    `window.__TAURI_INTERNALS__.invoke` as non-writable, so assigning to it does
-    nothing and the recorded `set_update_channel` calls stay empty. Checks that
-    read that record (rows 1 and 2) would then pass on an empty record. The
-    observer now registers a `set_update_channel` entry in the E2E seam
-    (`window.__ROSI_E2E_IPC_STUBS__`, read by `call()` in `src/commands.ts`),
-    which does not depend on the Tauri transport. Each check that depends on the
-    observer first asserts that it saw at least one known call (`set_update_channel`
-    with `beta`), so an uninstalled observer fails.
-31. **The observer is transport-blind and its install check is vacuous.** The
-    old observer hooked `window.fetch` and `window.ipc.postMessage`. The app CSP
-    (`connect-src 'self'`) keeps Tauri's `ipc://` fetch from running, and
-    `window.ipc` is non-writable on macOS, so the hooks saw no calls. The install
-    check (`hooks.length > 0`) passed anyway, because the fetch wrap installed.
-    Check: the observer is confirmed by reading back the registry entry
-    (`window.__ROSI_E2E_IPC_STUBS__.set_update_channel` is a function), not by a
-    hook count, and the beta-call wait in the reset scenario fails if the entry
-    never fires.
-32. **Pass-through does not reach the backend.** The observer's entry calls
-    `next()`, which must perform the real `invoke` with the same payload. If it
-    returned without calling `next()`, or with a different payload, the setting
-    would not save. Check: after Reset Application, `waitForBackendSetting`
-    confirms the backend channel is the default (`getSettings`), and the beta
-    save in the same scenario confirms `beta` reached the backend before the
-    reset check runs.
-33. **The observer entry outlives the case or deletes another stub's entry.**
-    `uninstallChannelCallLog` must remove only the `set_update_channel` key and
-    delete the registry object only when it is empty, so a dialogs-spec stub or
-    a later observer is not wiped. Check: after uninstall, the registry entry is
-    absent; `readChannelCalls` throws for a stale observer; the next case's
-    install starts from an empty `set_update_channel` record.
+30. **The updater observer records nothing.** Rows 1 and 2 would then pass or
+    fail on an empty record. The observer listens for `updater-status` and first
+    asserts that it saw the check for `beta`.
+31. **The observer outlives the case.** Its listener and record are removed in a
+    `finally` block.
 
 ## Coverage
 
 `settings-reset.spec.js` checks rows 1, 2, 4, 5, 6, 8, 9, 10, 11, 17, 18,
-19, 20, 21, 22, 24, 25, 28, 30, 31, 32, and 33. Each case lists its rows in `failureModes`.
+19, 20, 21, 22, 24, 25, 28, 30, and 31. Each case lists its rows in `failureModes`.
 
 Not checked in E2E on this machine:
 

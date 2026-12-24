@@ -26,7 +26,16 @@
             "allow-e2e-configure-updater",
             "allow-e2e-updater-probe",
             "allow-e2e-cancel-close-request",
-            "allow-e2e-native-notices"
+            "allow-e2e-native-notices",
+            "allow-e2e-notifications",
+            "allow-e2e-record-activity",
+            "allow-e2e-startup-check",
+            "allow-e2e-get-settings",
+            "allow-e2e-save-settings",
+            "allow-e2e-download-video",
+            "allow-e2e-add-to-queue",
+            "allow-e2e-resolve-download-options",
+            "allow-e2e-detect-gpu"
           ]
         }
       ]

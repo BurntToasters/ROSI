@@ -467,7 +467,7 @@ describe("Updater engine failure modes", () => {
       await invoke("clear_queue");
       fs.rmSync(backupPath, { recursive: true, force: true });
       fs.mkdirSync(backupPath);
-      const queued = await invoke("add_to_queue", {
+      const queued = await invoke("e2e_add_to_queue", {
         urls: ["https://93.184.216.34/updater-pre-install-flush-fault"],
         options: null,
       });

@@ -17,12 +17,13 @@ import {
   reloadRenderer,
   waitFor,
   waitForAppReady,
+  waitForBackendSetting,
   waitForModal,
 } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
 
 const STUB_KEYS = [
-  "save_settings",
+  "update_settings",
   "notify_settings_flushed",
   "log_error",
   "get_default_settings",
@@ -144,7 +145,7 @@ async function installStubs() {
     window.__closeAudit = state;
     if (!window.__ROSI_E2E_IPC_STUBS__) window.__ROSI_E2E_IPC_STUBS__ = {};
     const stubs = window.__ROSI_E2E_IPC_STUBS__;
-    stubs.save_settings = (args, next) => {
+    stubs.update_settings = (args, next) => {
       state.saveCalls += 1;
       if (state.saveMode === "throw") {
         return Promise.reject(new Error("E2E save threw"));
@@ -155,10 +156,17 @@ async function installStubs() {
           error: { code: "IO_ERROR", message: "E2E disk full" },
         });
       }
+      // Rust writes nothing into a newer file and says so. Revision 0 is never
+      // newer than the renderer's, so the stub's snapshot is ignored.
       if (state.saveMode === "newer") {
         return Promise.resolve({
-          ok: false,
-          error: { code: "NEWER_VERSION", message: "E2E newer file" },
+          ok: true,
+          data: {
+            snapshot: { revision: 0 },
+            seq: args.seq,
+            rejected: [],
+            status: "newerVersion",
+          },
         });
       }
       if (state.saveMode === "hold") {
@@ -266,12 +274,47 @@ async function auditValue(field) {
   return browser.execute((name) => window.__closeAudit[name], field);
 }
 
-// Runs persistSettings({ immediate: true }) in the page and reports the result,
+// Saves go out only for edits, so a check that needs one makes one.
+async function editASetting() {
+  await browser.execute(() => {
+    const { settings } = window.__ROSI_E2E__.modules;
+    void settings.patchSettings({
+      notifications: !settings.settingsStore.settings.notifications,
+    });
+  });
+}
+
+// Waits until the edit in flight has been answered.
+async function waitForSaveAnswer() {
+  await waitFor(
+    () => window.__ROSI_E2E__.modules.settings.settingsSaveState() !== "saving",
+    "the edit was never answered",
+    5_000,
+  );
+}
+
+// Sends what a case left unsaved and puts the edited setting back.
+async function putSettingBack(value) {
+  await browser.executeAsync((original, done) => {
+    const { settings } = window.__ROSI_E2E__.modules;
+    settings
+      .patchSettings({ notifications: original })
+      .then(() => settings.flushSettings())
+      .then(done, () => done(false));
+  }, value);
+  await waitForBackendSetting(
+    "notifications",
+    value,
+    "notifications were not restored",
+  );
+}
+
+// Runs flushSettings() in the page and reports the result,
 // the stored error code, and the settings panel feedback state.
 async function persistNow() {
   return browser.executeAsync((done) => {
     const { settings } = window.__ROSI_E2E__.modules;
-    settings.persistSettings({ immediate: true }).then((saved) =>
+    settings.flushSettings().then((saved) =>
       done({
         saved,
         code: settings.settingsStore.lastSettingsSaveErrorCode,
@@ -495,8 +538,10 @@ describe("ROSI settings drain, close save error, and wizard skip", () => {
     scenario("drain-ignores-stale-error-code", [1, 2, 3, 4, 5, 17], async () =>
       withStubs(async () => {
         // A thrown save with a stale NEWER_VERSION code must still fail.
+        const original = (await api("getSettings")).notifications;
         await setErrorCode("NEWER_VERSION");
         await setAuditMode("saveMode", "throw");
+        await editASetting();
         const thrown = await persistNow();
         assert.equal(thrown.saved, false, "a thrown save reported success");
         assert.equal(thrown.code, null, "a thrown save kept a stale code");
@@ -532,6 +577,7 @@ describe("ROSI settings drain, close save error, and wizard skip", () => {
         const passed = await persistNow();
         assert.equal(passed.saved, true);
         assert.equal(passed.code, null);
+        await putSettingBack(original);
         return {
           thrown,
           refused,
@@ -551,7 +597,10 @@ describe("ROSI settings drain, close save error, and wizard skip", () => {
           await watchClose();
 
           // Failed final save: a toast, no acknowledgement.
+          const original = (await api("getSettings")).notifications;
           await setAuditMode("saveMode", "ioError");
+          await editASetting();
+          await waitForSaveAnswer();
           await requestClose();
           await browser.waitUntil(
             async () => (await auditValue("cancelResults")).length === 1,
@@ -612,6 +661,8 @@ describe("ROSI settings drain, close save error, and wizard skip", () => {
           // A newer ROSI settings file keeps closing, with no failure toast.
           await resetCloseRecord();
           await setAuditMode("saveMode", "newer");
+          await editASetting();
+          await waitForSaveAnswer();
           await requestClose();
           await browser.waitUntil(
             async () => (await auditValue("notifyResults")).length === 1,
@@ -633,6 +684,8 @@ describe("ROSI settings drain, close save error, and wizard skip", () => {
             "a newer-version file showed a close failure toast",
           );
           await stopWatchingClose();
+          await setAuditMode("saveMode", "pass");
+          await putSettingBack(original);
           return {
             failedToasts: failed.toasts,
             failedGenerations: failed.generations,

@@ -16,13 +16,12 @@ use crate::logging;
 use crate::platform;
 use crate::settings;
 use crate::types::{
-    CheckOrigin, CheckRefusal, CheckRefusalReason, DownloadOutcome, UpdateChannel,
-    UpdaterErrorKind, UpdaterProgressEvent, UpdaterStatusEvent,
+    CheckOrigin, CheckRefusal, CheckRefusalReason, DownloadOutcome, SettingsChanges,
+    SettingsTicket, UpdateChannel, UpdaterErrorKind, UpdaterProgressEvent, UpdaterStatusEvent,
 };
-use serde_json::{json, Map};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
@@ -52,6 +51,47 @@ static CHANNEL_TICKETS: AtomicU64 = AtomicU64::new(0);
 /// The newest channel ticket that was saved and handed to the state thread.
 /// Held across the save, so an older call can never write after a newer one.
 static CHANNEL_COMMITTED: Mutex<u64> = Mutex::new(0);
+
+/// Takes the next channel ticket. Call it when the request arrives, not when it runs.
+pub fn next_channel_ticket() -> u64 {
+    CHANNEL_TICKETS.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// One channel write's turn. Holding it keeps later writes waiting, so an older
+/// request never writes after a newer one. Dropping it records nothing.
+pub struct ChannelTurn {
+    ticket: u64,
+    committed: MutexGuard<'static, u64>,
+}
+
+impl ChannelTurn {
+    /// `None` when a newer change already landed.
+    pub fn claim(ticket: u64) -> Option<Self> {
+        let committed = CHANNEL_COMMITTED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        (ticket > *committed).then_some(Self { ticket, committed })
+    }
+
+    fn commit(mut self, channel: UpdateChannel, saved: Result<(), String>) {
+        *self.committed = self.ticket;
+        submit(Command::ChannelChanged { channel, saved });
+    }
+
+    /// Records a settings save that wrote `channel` over `previous`. The updater
+    /// hears of it only when that changes something, so an Application reset that
+    /// leaves the channel alone starts no check.
+    pub fn saved(mut self, channel: UpdateChannel, previous: UpdateChannel) {
+        let unsaved =
+            request(|reply| Command::ChannelReady { reply }).is_some_and(|ready| ready.is_err());
+        // Microsoft Store builds have no channel setting.
+        if (channel != previous || unsaved) && platform::distribution_channel() != "msstore" {
+            self.commit(channel, Ok(()));
+        } else {
+            *self.committed = self.ticket;
+        }
+    }
+}
 
 /// A feed answer the user may install. `bytes` is set once the download
 /// completed and its target was confirmed; install consumes them.
@@ -258,6 +298,80 @@ fn submit(command: Command) {
 
 fn is_current(generation: u64) -> bool {
     request(|reply| Command::CheckCurrent { generation, reply }).unwrap_or(false)
+}
+
+const STARTUP_CHECK_DELAY: Duration = Duration::from_secs(2);
+
+/// Set by the first readiness report of this process.
+static STARTUP_ARMED: AtomicBool = AtomicBool::new(false);
+/// Set while the startup check waits for first-launch setup to finish.
+static AWAITING_SETUP: AtomicBool = AtomicBool::new(false);
+
+/// The renderer is ready. Schedules the one startup check; later reports, such
+/// as after a page reload, do nothing.
+pub fn renderer_ready() {
+    if !STARTUP_ARMED.swap(true, Ordering::SeqCst) {
+        schedule_startup_check();
+    }
+}
+
+/// Settings were saved with setup completed or skipped. Cheap, and safe to call
+/// while the settings lock is held.
+pub fn setup_finished() {
+    if AWAITING_SETUP.swap(false, Ordering::SeqCst) {
+        schedule_startup_check();
+    }
+}
+
+fn schedule_startup_check() {
+    std::thread::spawn(|| {
+        std::thread::sleep(STARTUP_CHECK_DELAY);
+        startup_check();
+    });
+}
+
+/// Checks once, from the settings as they are now.
+fn startup_check() {
+    if window_is_leaving() {
+        return record_startup("shutdown");
+    }
+    if platform::distribution_channel() == "msstore" {
+        return record_startup("store");
+    }
+    // Marked before the read, so a setup that finishes meanwhile is not missed.
+    AWAITING_SETUP.store(true, Ordering::SeqCst);
+    let settings = settings::load();
+    if settings.first_launch {
+        return record_startup("firstLaunch");
+    }
+    if !AWAITING_SETUP.swap(false, Ordering::SeqCst) {
+        // A save in between took the check over.
+        return;
+    }
+    if !settings.check_updates_on_startup {
+        return record_startup("disabled");
+    }
+    if !is_packaged_build() {
+        return record_startup("unpackaged");
+    }
+    record_startup("checked");
+    let _ = start_check(CheckOrigin::Background);
+}
+
+fn window_is_leaving() -> bool {
+    crate::window::shutdown_started()
+        || crate::window::APP_QUITTING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+fn is_packaged_build() -> bool {
+    e2e_override(|config| config.is_packaged).unwrap_or_else(platform::is_packaged)
+}
+
+fn record_startup(decision: &'static str) {
+    #[cfg(feature = "e2e")]
+    e2e_probe::record_startup(decision);
+    #[cfg(not(feature = "e2e"))]
+    let _ = decision;
 }
 
 /// Checks the feed without a caller: startup, channel changes, and rechecks.
@@ -1121,7 +1235,7 @@ fn check_once(generation: u64) -> Step {
             message: MSSTORE_MESSAGE.into(),
         }));
     }
-    let packaged = e2e_override(|config| config.is_packaged).unwrap_or_else(platform::is_packaged);
+    let packaged = is_packaged_build();
     if !is_current(generation) {
         return Step::Finished(None);
     }
@@ -1131,7 +1245,7 @@ fn check_once(generation: u64) -> Step {
             message: DEV_MODE_MESSAGE.into(),
         }));
     }
-    let flatpak = e2e_override(|config| config.is_flatpak).unwrap_or_else(platform::is_flatpak);
+    let flatpak = e2e_override(|config| config.is_flatpak).unwrap_or_else(platform::flatpak);
     submit(Command::SetFlatpak(flatpak));
     if !is_current(generation) {
         return Step::Finished(None);
@@ -1441,7 +1555,7 @@ pub async fn download_update(candidate_id: FalliblePayload<u64>) -> DownloadOutc
 }
 
 #[tauri::command]
-pub async fn install_update(candidate_id: FalliblePayload<u64>) {
+pub async fn install_update(candidate_id: FalliblePayload<u64>, ticket: Option<SettingsTicket>) {
     let Ok(candidate_id) = candidate_id.into_result() else {
         emit_status(UpdaterStatusEvent::Error {
             message: "The update candidate id is invalid.".into(),
@@ -1450,9 +1564,19 @@ pub async fn install_update(candidate_id: FalliblePayload<u64>) {
         });
         return;
     };
-    if let Err(error) =
-        tauri::async_runtime::spawn_blocking(move || install_flow(candidate_id)).await
-    {
+    let install = move || {
+        // The install restarts ROSI, so pending settings edits must be on disk first.
+        if let Some(Err(error)) = ticket.as_ref().map(settings::barrier_for_lifecycle) {
+            emit_status(UpdaterStatusEvent::Error {
+                message: error.message,
+                kind: UpdaterErrorKind::Install,
+                origin: None,
+            });
+            return;
+        }
+        install_flow(candidate_id);
+    };
+    if let Err(error) = tauri::async_runtime::spawn_blocking(install).await {
         logging::error(&format!("Update install stopped: {error}"));
     }
 }
@@ -1472,7 +1596,7 @@ pub async fn set_update_channel(channel: FalliblePayload<UpdateChannel>) {
         logging::warn("updater: ignored an update channel outside the closed set");
         return;
     };
-    let ticket = CHANNEL_TICKETS.fetch_add(1, Ordering::SeqCst) + 1;
+    let ticket = next_channel_ticket();
     if let Err(error) =
         tauri::async_runtime::spawn_blocking(move || commit_channel(ticket, channel)).await
     {
@@ -1483,17 +1607,15 @@ pub async fn set_update_channel(channel: FalliblePayload<UpdateChannel>) {
 /// Saves one channel change and hands it to the state thread. A call whose
 /// ticket is older than the newest committed one is superseded and writes nothing.
 fn commit_channel(ticket: u64, channel: UpdateChannel) {
-    let mut committed = CHANNEL_COMMITTED
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if ticket <= *committed {
+    let Some(turn) = ChannelTurn::claim(ticket) else {
         return;
-    }
-    let mut patch = Map::new();
-    patch.insert("updateChannel".into(), json!(channel.as_str()));
-    let saved = settings::save_patch(&patch).map(|_| ());
-    *committed = ticket;
-    submit(Command::ChannelChanged { channel, saved });
+    };
+    let saved = settings::save_patch(SettingsChanges {
+        update_channel: Some(channel),
+        ..SettingsChanges::default()
+    })
+    .map(|_| ());
+    turn.commit(channel, saved);
 }
 
 // E2E-only hooks. The production build never sets them: `e2e_override` returns
@@ -1546,6 +1668,17 @@ mod e2e_probe {
     static INSTALL_STARTS: AtomicU64 = AtomicU64::new(0);
     static RESTARTS: AtomicU64 = AtomicU64::new(0);
     static REFUSED: AtomicU64 = AtomicU64::new(0);
+    static STARTUP: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+    pub fn record_startup(decision: &'static str) {
+        startup().push(decision);
+    }
+
+    pub fn startup() -> std::sync::MutexGuard<'static, Vec<&'static str>> {
+        STARTUP
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[derive(Debug, serde::Serialize)]
     #[serde(rename_all = "camelCase")]
@@ -1677,4 +1810,24 @@ pub fn e2e_updater_probe(window: tauri::WebviewWindow) -> Result<e2e_probe::Prob
         return Err("Only the main window may read the E2E updater probe.".into());
     }
     Ok(e2e_probe::snapshot())
+}
+
+/// What each startup check of this process decided, oldest first. `rearm` first
+/// forgets them and the once-per-process mark, so the next readiness report runs
+/// the check again: a spec cannot relaunch the app for every skip rule.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_startup_check(
+    window: tauri::WebviewWindow,
+    rearm: bool,
+) -> Result<Vec<&'static str>, String> {
+    if window.label() != app_state::MAIN_WINDOW {
+        return Err("Only the main window may read the E2E startup check.".into());
+    }
+    if rearm {
+        e2e_probe::startup().clear();
+        AWAITING_SETUP.store(false, Ordering::SeqCst);
+        STARTUP_ARMED.store(false, Ordering::SeqCst);
+    }
+    Ok(e2e_probe::startup().clone())
 }

@@ -47,26 +47,28 @@ w.eval(defaults);
 const s = w.defaultSettings();
 s.downloadFolder = "/tmp/downloads";
 s.advancedOptions = true;
-let downloadArgs;
 const ok = (data) => Promise.resolve({ ok: true, data });
 const api = new Proxy(
   {
-    getChannel: () => "github",
     getSettings: () => Promise.resolve(s),
     saveSettings: (v) => ok(v),
-    getAppVersion: () => Promise.resolve("5.0.0-beta.2"),
-    getAppPlatform: () => Promise.resolve("darwin"),
+    getAppInfo: () =>
+      Promise.resolve({
+        version: "5.0.0-beta.2",
+        isBeta: true,
+        channel: "github",
+        platform: "darwin",
+        flatpak: false,
+        packaged: false,
+      }),
     checkDenoInstalled: () => Promise.resolve(true),
     getQueue: () => Promise.resolve([]),
-    getFormats: () =>
+    lookUpFormats: () =>
       ok(formatList([videoFormat("137", "1920x1080"), audioFormat("140")])),
-    getVideoInfo: () => ok({}),
-    downloadVideo: (a) => {
-      downloadArgs = a;
-      return ok({ started: true, sessionId: 1 });
-    },
-    isPackaged: () => Promise.resolve(false),
-    getDownloadActivity: () => ok({ revision: 1, entries: [] }),
+    lookUpVideo: () => ok(null),
+    describeSubmission: () =>
+      ok({ request: { profile: "compatible" }, needsFormat: false }),
+    getDownloadActivity: () => ok({ revision: 1, rows: [] }),
   },
   {
     get: (o, k) =>
@@ -114,8 +116,10 @@ const clickModalButton = (label) => {
   // Restart Now's settings flush can be held so a manual check can start while
   // the ready prompt's install is still pending.
   let heldRestartFlush = null;
+  // A flush that may install answers with the settings ticket.
+  const ticket = { clientId: 1, seq: 0, privacyEpoch: 0 };
   const flushSettingsBeforeRestart = () => {
-    if (!heldRestartFlush) return Promise.resolve(true);
+    if (!heldRestartFlush) return Promise.resolve(ticket);
     return heldRestartFlush.promise;
   };
   const holdRestartFlush = () => {
@@ -126,7 +130,7 @@ const clickModalButton = (label) => {
     heldRestartFlush = { promise };
     return (value) => {
       heldRestartFlush = null;
-      release(value);
+      release(value ? ticket : null);
     };
   };
   updater.setupAutoUpdater(flushSettingsBeforeRestart);

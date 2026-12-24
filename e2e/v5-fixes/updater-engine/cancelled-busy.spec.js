@@ -375,7 +375,7 @@ describe("Updater engine: cancelled download releases the engine", () => {
 
   it("answers the options commands through the async command path with the same envelope", async () => {
     await recordRow("A5-1", async () => {
-      const resolved = await invoke("resolve_download_options", {
+      const resolved = await invoke("e2e_resolve_download_options", {
         options: { url: "https://example.com/cancelled-busy-options" },
       });
       assert.equal(resolved.ok, true, JSON.stringify(resolved));

@@ -1,14 +1,13 @@
 // Settings controls: rendering from settings, search, and section collapse.
-import { RosiSettings, renderFolderSummary } from './core';
+import { isFlatpakBuild, isStoreBuild, renderFolderSummary } from './core';
 import { initDock } from '../modules/dock';
 import { bindExternalLink as bindExternalLinkTo } from '../modules/settings';
 import { refreshEffectiveOptionsSummary, UI_MESSAGES } from './messages';
 import { isModalActive, modalQueue, showModal } from './overlays';
 import { refs } from './refs';
-import { applyDerivedSetting, persistSettings, settingsStore } from './settings-store';
+import { patchSettings, settingsStore } from './settings-store';
 import { applyFlatUi, applyTheme, updateBackgroundAnimation } from './theme';
 import { openExternalLink, toggleAdvancedUI, updateConsoleVisibility } from './ui-helpers';
-import { api } from '../api';
 
 // update UI from settings
 export const updateUIFromSettings = () => {
@@ -25,7 +24,7 @@ export const updateUIFromSettings = () => {
   )
     return;
   // Flatpak: the sandbox cannot read browser profiles, so cookies never apply.
-  const isFlatpak = settingsStore.isFlatpakBuild === true;
+  const isFlatpak = isFlatpakBuild();
   refs.consoleToggle.checked = settingsStore.settings.showConsoleOutput ?? false;
   refs.keepOriginalToggle.checked = settingsStore.settings.keepOriginalAfterConvert ?? true;
   refs.hookBrowserToggle.checked = isFlatpak
@@ -96,8 +95,6 @@ export const updateUIFromSettings = () => {
       typeof settingsStore.settings.flatUi === 'boolean'
         ? settingsStore.settings.flatUi
         : localStorage.getItem('rosi-flat-ui') === 'true';
-    // A derived value is not a user edit, so it must not make the settings unsaved.
-    applyDerivedSetting('flatUi', isFlat);
     refs.flatUiToggle.checked = isFlat;
     applyFlatUi(isFlat);
   }
@@ -133,9 +130,9 @@ export const updateUIFromSettings = () => {
   if (refs.downloadFolderSummary) {
     renderFolderSummary(refs.downloadFolderSummary, settingsStore.settings.downloadFolder);
   }
-  // disable convert when audio-only is enabled
+  // disable convert under the Audio only profile
   if (refs.convertToggle) {
-    const conversionUnavailable = settingsStore.settings.audioOnly ?? false;
+    const conversionUnavailable = settingsStore.settings.downloadMode === 'audio';
     refs.convertToggle.disabled = conversionUnavailable;
     const conversionHint = document.getElementById('convertDisabledHint');
     if (conversionUnavailable) {
@@ -178,30 +175,22 @@ export const updateUIFromSettings = () => {
     );
   }
 
-  const channel = api.getChannel();
+  const isStore = isStoreBuild();
   if (refs.checkUpdatesOnStartupToggle) {
     refs.checkUpdatesOnStartupToggle.checked = settingsStore.settings.checkUpdatesOnStartup ?? true;
-    if (channel === 'msstore' && refs.checkUpdatesOnStartupLabel) {
+    if (isStore && refs.checkUpdatesOnStartupLabel) {
       refs.checkUpdatesOnStartupLabel.classList.add('hidden');
     }
   }
 
   if (refs.updateChannelSelect) {
     refs.updateChannelSelect.value = settingsStore.settings.updateChannel ?? 'auto';
-    if (channel === 'msstore') {
+    if (isStore) {
       if (refs.updateChannelContainer) refs.updateChannelContainer.classList.add('hidden');
       if (refs.showUpdateChannelBtn) refs.showUpdateChannelBtn.classList.add('hidden');
     }
   }
   refreshEffectiveOptionsSummary();
-};
-
-export const applyDownloadProfile = (mode: RosiSettings['downloadMode']) => {
-  settingsStore.settings.downloadMode = mode;
-  settingsStore.settings.bestQuality = mode === 'best-video';
-  settingsStore.settings.audioOnly = mode === 'audio';
-  settingsStore.settings.advancedOptions = mode === 'custom';
-  if (mode === 'audio') settingsStore.settings.convertEnabled = false;
 };
 
 // Runs after a settings pass, so the Console tab is already offered or not.
@@ -210,9 +199,7 @@ export function syncDockFromSettings() {
     initialTab: settingsStore.settings.dockTab,
     collapsed: settingsStore.settings.dockCollapsed,
     onChange: ({ tab, collapsed }) => {
-      settingsStore.settings.dockTab = tab;
-      settingsStore.settings.dockCollapsed = collapsed;
-      void persistSettings();
+      void patchSettings({ dockTab: tab, dockCollapsed: collapsed });
     },
   });
 }
@@ -234,15 +221,13 @@ export function maybeShowSupportModal() {
         primary: true,
         action: () => {
           void openExternalLink('https://rosie.run/support', 'the support page');
-          settingsStore.settings.hideSupportModal = true;
-          void persistSettings();
+          void patchSettings({ hideSupportModal: true });
         },
       },
       {
         label: 'No Thanks',
         action: () => {
-          settingsStore.settings.hideSupportModal = true;
-          void persistSettings();
+          void patchSettings({ hideSupportModal: true });
         },
       },
     ],

@@ -6,32 +6,35 @@ name in the Check column. Rows marked "not automated" name the reason.
 
 ## U3: queue links use the main URL's playlist scope only for the main URL
 
+Rust decides which link the main URL's controls belong to, so these checks add
+through the real `submit_download` and read the queued rows.
+
 1. **A queue link that is not the main URL is blocked by an invalid main-URL
    range.** Check `queue-other-links-ignore-invalid-range`: with the playlist
-   range set to 5-2 (invalid), a textarea holding a different URL reaches
-   `addToQueue`, and the status does not say "Fix the playlist range".
+   range set to 5-2 (invalid), a textarea holding a different URL queues it, and
+   the status does not mention the playlist range.
 2. **A queue link that is not the main URL inherits the visible range.** Check
    `queue-other-links-no-playlist-override`: with a valid range 2-4 visible, the
-   overrides sent for a different URL have no `playlist` key.
+   queued row for a different URL has no playlist scope.
 3. **The guard is too wide: the main URL with an invalid range is no longer
    blocked.** Check `main-url-invalid-range-blocks-queue`: the textarea holds only
-   the main URL with range 5-2; `addToQueue` is not called and the status reads
-   "Fix the playlist range before adding to the queue."
+   the main URL with range 5-2; nothing is queued and the status asks for a valid
+   playlist range.
 4. **The guard is too narrow: the main URL loses its valid range.** Check
    `main-url-range-sent-to-queue`: the textarea holds only the main URL with range
-   2-4; the overrides carry `playlist` equal to `{ mode: "range", start: 2, end: 4 }`.
+   2-4; the queued row carries `{ mode: "range", start: 2, end: 4 }`.
 5. **Whitespace around the main URL line drops its range.** Check
    `main-url-range-sent-to-queue`: the same case with the line padded by spaces
-   still sends the range.
+   still carries the range.
 6. **A batch that includes the main URL takes the main range or is blocked.**
    Check `multi-link-batch-ignores-main-range`: two lines, one of them the main URL,
-   with range 5-2; the add is not blocked and no `playlist` key is sent.
+   with range 5-2; both are queued and neither has a playlist scope.
 7. **A hidden playlist scope starts sending a playlist.** Check
    `hidden-scope-sends-no-playlist`: with the scope hidden, the main URL alone is
-   queued with no `playlist` key.
+   queued with no playlist scope.
 8. **Format selections for other links start leaking or stop applying.** Not
    automated for other links: the test profile has no format selections set, so
-   a leak would not show in the overrides. The existing ui-polish and presets
+   a leak would not show in the queued row. The existing ui-polish and presets
    specs cover the format path. The main URL's format is covered by row 32.
 
 ## U5: focus stays on a failed or cancelled row's details summary
@@ -127,9 +130,9 @@ name in the Check column. Rows marked "not automated" name the reason.
 
 32. **The backend strips a fragment, so the typed main URL stops matching the
     queued link.** The main URL carries `#t=5`, the queue text holds the same
-    link, and extraction returns it without the fragment. The comparison must
+    link, and the queued link drops the fragment. The comparison must
     ignore the fragment before deciding the link is the main URL. Check
-    `main-url-fragment-keeps-range-and-formats`: `addToQueue` receives the
+    `main-url-fragment-keeps-range-and-formats`: the queued row carries the
     visible range `{ mode: "range", start: 2, end: 4 }` and the selected video
     format ID for that one link. Before the fix both keys are absent because the
     raw values differ by the fragment.

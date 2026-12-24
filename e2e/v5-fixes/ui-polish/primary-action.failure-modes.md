@@ -15,7 +15,7 @@ Enter through WebDriver, and records a hashed `report.json` under
    activity entry appears in that window. The test then stops the run through
    the same Cancel control, and the one activity entry must be `cancelled`.
    The check holds for the full 4 s. It polls every 250 ms, and each poll must
-   still show no `cancelDownload` call, no `downloadVideo` call, and the loading
+   still show no `cancelDownload` call, no `submitDownload` call, and the loading
    state. A change at any poll fails the row at once.
    Completion is not proven by this check. `slow.mp4` is 32 MB served at 16 KB
    per 250 ms (about 8.5 minutes), so a completion wait would not fit the gate.
@@ -29,9 +29,9 @@ Enter through WebDriver, and records a hashed `report.json` under
    button offers "Open File Location", Enter in the URL field records no
    `openFileLocation` call (the stub's call list stays empty).
 3. **Enter during a queue run starts a manual download.** Enter goes through the
-   same click path as the button, so the queue gate in row 6 must also apply to
+   same click path as the button, so the queue rule in row 6 must also apply to
    Enter. Check `primary-action-queue-refusal`: Enter with a single link during a
-   queue run sends no `downloadVideo` request.
+   queue run starts nothing and shows the reason.
 4. **Enter stops validating invalid input.** In the idle disabled state Enter
    must still show the invalid-URL message. The existing `ui-polish.spec.js`
    invalid-URL checks cover this path; this change must not alter it.
@@ -41,8 +41,8 @@ Enter through WebDriver, and records a hashed `report.json` under
 5. **Click clears the console or progress bar before refusing.** The refusal
    must happen before `outputEl` is cleared, before `setButtonLoading`, and
    before `hideProgressBar`. Check `primary-action-queue-refusal`: a console
-   sentinel survives the click, the queue progress bar is still visible, and no
-   `downloadVideo` request is sent.
+   sentinel survives the click, the queue progress bar is still visible, and
+   nothing starts for the link.
 6. **Refusal has no reason.** The reason must appear in `#downloadReadiness`
    with a `blocked` tone. Check `primary-action-queue-refusal`: the hint is
    visible and names the queue.
@@ -52,7 +52,7 @@ Enter through WebDriver, and records a hashed `report.json` under
    the queue.
 8. **Gate sticks after the queue ends.** Once no item is downloading, Download
    must start normally. Check `primary-action-queue-refusal`: after the queue is
-   cancelled, a click sends a `downloadVideo` request.
+   cancelled, a click downloads the link.
 9. **Stale refusal reason stays visible.** The refusal reason must clear after
    its timeout, unless the readiness summary has rewritten the hint. Check
    `primary-action-queue-refusal`: the reason is gone after the timeout.
@@ -60,10 +60,9 @@ Enter through WebDriver, and records a hashed `report.json` under
     must be refused before the console is cleared and before the output
     location is requested. Check `primary-action-queue-refusal`: the reason
     appears, the console sentinel survives, and no new activity entry is made.
-    Before the replay click, the hint-write counter and the download-request
-    counter are reset, so the wait for a refusal write sees this click's write
-    only. The absence checks run after a 1 s flush window, so a late request
-    would still be seen.
+    Before the replay click, the hint-write counter is reset, so the wait for a
+    refusal write sees this click's write only. The absence checks run after a
+    1 s flush window, so a late start would still be seen.
 
 ## Result state of the Download button (B9)
 
@@ -150,12 +149,12 @@ Enter through WebDriver, and records a hashed `report.json` under
     fragment variants of one link show "Add 2 to Queue", but extraction
     normalizes the fragment away and returns one URL. Check
     `primary-action-batch-typed-intent`: the one normalized URL is queued, no
-    `downloadVideo` request is sent, no activity entry is written, and the
+    download is submitted, no activity entry is written, and the
     field clears after the add.
-25. **Extraction failure falls through to the single-download path.** With the
-    button showing "Add 2 to Queue" and `extractQueueUrls` refusing, the click
+25. **A failed queue add falls through to the single-download path.** With the
+    button showing "Add 2 to Queue" and the queue submission refused, the click
     must report the backend reason, leave the queue empty, keep the typed text
-    in the field, and send no `downloadVideo` request. Check
+    in the field, and submit no download. Check
     `primary-action-batch-typed-intent`.
 26. **All links rejected falls through to the single-download path.** Two
     fragment variants on private hosts still show "Add 2 to Queue". Check
@@ -258,3 +257,18 @@ Enter through WebDriver, and records a hashed `report.json` under
     async paste or drop could later replace the new batch. Check
     `primary-action-url-input-races`: a held Paste-button extraction resolves
     after the native paste and the field keeps the batch.
+
+## One submit_download per click (batch 6)
+
+Extraction, the checks and the folder dialog moved into `submit_download`, so
+rows 24 to 26 and 37 to 39 drive that call in place of `extractQueueUrls` and
+`downloadVideo`. Paste and drop still use `extractQueueUrls`.
+
+45. **The screen is read after the click.** An edit made while the submission is
+    held must not change its URL, range or format. Check
+    `primary-action-url-input-races`: the recorded source holds A's URL, range
+    and video format after B was typed.
+46. **An edit of the URL field during a batch add is cleared.** The field is
+    cleared only when it still holds what was submitted. Check
+    `primary-action-url-input-races`: B is typed while the batch add is held, the
+    queue receives both links, and the field keeps B.

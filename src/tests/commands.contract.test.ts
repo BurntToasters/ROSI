@@ -42,6 +42,11 @@ describe('typed command map', () => {
   it('is the only place renderer code calls invoke() (mode 4)', () => {
     const direct = rendererSources()
       .filter(([name]) => name !== 'commands.ts')
+      // The E2E hook calls its adapters, which no production build registers.
+      .map(([name, text]): [string, string] => [
+        name,
+        name === 'e2e-hook.ts' ? text.replace(/\binvoke\('e2e_[a-z0-9_]+'/g, '') : text,
+      ])
       .filter(([, text]) => /\binvoke\s*[<(]/.test(text.replace(/\.invoke\b/g, '')))
       .map(([name]) => name);
     expect(direct).toEqual([]);

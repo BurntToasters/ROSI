@@ -6,6 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
+import { lookUpFormats } from "../../helpers/lookup.js";
 
 const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
 const DOWNLOADS = process.env.ROSI_E2E_DOWNLOADS;
@@ -333,7 +334,7 @@ describe("typed format discovery", () => {
     await browser.execute(() => {
       const original = window.__typedFormatsOriginalApi;
       if (!original) return;
-      window.__ROSI_E2E__.api.getFormats = original.getFormats;
+      window.__ROSI_E2E__.api.lookUpFormats = original.lookUpFormats;
       window.__ROSI_E2E__.api.cancelFormats = original.cancelFormats;
       delete window.__typedFormatsOriginalApi;
       delete window.__typedFormatsPending;
@@ -344,7 +345,7 @@ describe("typed format discovery", () => {
     const url = HAS_FFMPEG
       ? `${MEDIA}/dash/manifest.mpd`
       : `${MEDIA}/clip-one.mp4`;
-    const result = await api("getFormats", url);
+    const result = await lookUpFormats(url);
     assert.equal(result.ok, true, result.error?.message);
     assert.ok(Array.isArray(result.data.formats));
     assert.ok(
@@ -363,7 +364,7 @@ describe("typed format discovery", () => {
     const wrappedUrl = HAS_FFMPEG
       ? `${MEDIA}/dash/manifest.mpd?list=local-wrapper`
       : `${MEDIA}/clip-one.mp4?list=local-wrapper`;
-    const wrapped = await api("getFormats", wrappedUrl);
+    const wrapped = await lookUpFormats(wrappedUrl);
     assert.equal(wrapped.ok, true, wrapped.error?.message);
     assert.ok(Array.isArray(wrapped.data.formats));
     if (HAS_FFMPEG) {
@@ -399,7 +400,7 @@ describe("typed format discovery", () => {
     const server = await startManifestServer();
     try {
       const url = `${server.baseUrl}/master.m3u8`;
-      const result = await api("getFormats", url);
+      const result = await lookUpFormats(url);
       assert.equal(result.ok, true, result.error?.message);
       const formats = result.data.formats;
       const byId = new Map(formats.map((format) => [format.formatId, format]));
@@ -431,7 +432,7 @@ describe("typed format discovery", () => {
         );
       }
 
-      const clip = await api("getFormats", `${MEDIA}/clip-one.mp4`);
+      const clip = await lookUpFormats(`${MEDIA}/clip-one.mp4`);
       assert.equal(clip.ok, true, clip.error?.message);
       const mp4 = clip.data.formats.find((format) => format.formatId === "mp4");
       assert.ok(mp4, "direct MP4 fixture was not listed");
@@ -466,7 +467,7 @@ describe("typed format discovery", () => {
 
   it("filters unsupported transports and prevents ambiguous muxed selections", async () => {
     const url = `${MEDIA}/clip-one.mp4?rosi-e2e-protocol-fixture=1`;
-    const result = await api("getFormats", url);
+    const result = await lookUpFormats(url);
     assert.equal(result.ok, true, result.error?.message);
     const ids = result.data.formats.map((format) => format.formatId);
     assert.deepEqual(ids, ["137", "140", "18"]);
@@ -671,11 +672,11 @@ describe("typed format discovery", () => {
   it("clears cancelled and stale replies before they can restore selections", async () => {
     await browser.execute(() => {
       window.__typedFormatsOriginalApi = {
-        getFormats: window.__ROSI_E2E__.api.getFormats,
+        lookUpFormats: window.__ROSI_E2E__.api.lookUpFormats,
         cancelFormats: window.__ROSI_E2E__.api.cancelFormats,
       };
       window.__typedFormatsPending = [];
-      window.__ROSI_E2E__.api.getFormats = () =>
+      window.__ROSI_E2E__.api.lookUpFormats = () =>
         new Promise((resolve) => window.__typedFormatsPending.push(resolve));
     });
 
@@ -762,7 +763,7 @@ describe("typed format discovery", () => {
 
   it("shows explicit empty and failure states without usable selections", async () => {
     await browser.execute(() => {
-      window.__ROSI_E2E__.api.getFormats = async () => ({
+      window.__ROSI_E2E__.api.lookUpFormats = async () => ({
         ok: true,
         data: { formats: [] },
       });
@@ -783,7 +784,7 @@ describe("typed format discovery", () => {
     assert.equal(pickers.audio[0].text, "No audio formats found");
 
     await browser.execute(() => {
-      window.__ROSI_E2E__.api.getFormats = async () => ({
+      window.__ROSI_E2E__.api.lookUpFormats = async () => ({
         ok: false,
         error: { code: "INTERNAL_ERROR", message: "fixture failure" },
       });

@@ -1,7 +1,9 @@
 //! Persisted download activity (`download-activity.json`, newest first).
 
+mod rows;
+
 use crate::constants::{MAX_DOWNLOAD_ACTIVITY, MAX_PLAYLIST_ITEM_INDEX};
-use crate::ipc::{self, IpcResult, INTERNAL_ERROR};
+use crate::ipc::{self, FalliblePayload, IpcResult, RawDownloadRequest, INTERNAL_ERROR};
 use crate::types::{
     DownloadActivitySnapshot, DownloadCompletion, DownloadRequestOptions, Outcome, Owner,
 };
@@ -38,16 +40,15 @@ pub fn normalize_stored_request(
     value: Option<&Value>,
     authoritative_url: Option<&str>,
 ) -> Option<DownloadRequestOptions> {
-    let mut candidate = value?.as_object()?.clone();
+    let mut candidate = RawDownloadRequest::from_json(value?.clone()).ok()?;
     if let Some(url) = authoritative_url {
-        candidate.insert("url".into(), Value::String(url.to_string()));
+        candidate.url = Some(FalliblePayload::Typed(url.to_string()));
     }
-    let had_ffmpeg = candidate.get("ffmpegPath").is_some_and(|v| !v.is_null());
-    match validate_download_request(&Value::Object(candidate.clone())) {
+    match validate_download_request(&candidate) {
         Ok(request) => Some(request),
-        Err(_) if had_ffmpeg => {
-            candidate.remove("ffmpegPath");
-            validate_download_request(&Value::Object(candidate)).ok()
+        Err(_) if candidate.ffmpeg_path.is_some() => {
+            candidate.ffmpeg_path = None;
+            validate_download_request(&candidate).ok()
         }
         Err(_) => None,
     }
@@ -169,7 +170,29 @@ pub fn normalize_record(value: &Value) -> Option<DownloadCompletion> {
         error,
         started_at,
         completed_at,
+        request_id: None,
     })
+}
+
+/// E2E only: records completions the way a finished session does, for row
+/// shapes a real download cannot produce on demand. Returns how many are valid.
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub async fn e2e_record_activity(
+    window: tauri::WebviewWindow,
+    records: Vec<Value>,
+) -> Result<usize, String> {
+    if window.label() != crate::app_state::MAIN_WINDOW {
+        return Err("Only the main window may record E2E activity.".into());
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        let completions: Vec<DownloadCompletion> =
+            records.iter().filter_map(normalize_record).collect();
+        record_batch(&completions);
+        completions.len()
+    })
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Reads the activity list. The bool is true when the file could not be read
@@ -280,7 +303,9 @@ fn bump_revision() -> u64 {
 fn activity_snapshot(entries: &[DownloadCompletion]) -> DownloadActivitySnapshot {
     DownloadActivitySnapshot {
         revision: REVISION.load(Ordering::SeqCst),
+        #[cfg(feature = "e2e")]
         entries: entries.to_vec(),
+        rows: rows::rows(entries),
     }
 }
 
@@ -539,6 +564,15 @@ pub fn recorded_output_folders() -> Vec<std::path::PathBuf> {
         }
     }
     folders
+}
+
+/// The stored record with this completion ID.
+pub fn find(id: &str) -> Option<DownloadCompletion> {
+    let mut entries = state().lock().unwrap_or_else(|p| p.into_inner());
+    if merge_unread_activity(&mut entries) {
+        bump_revision();
+    }
+    entries.iter().find(|entry| entry.id == id).cloned()
 }
 
 #[tauri::command]

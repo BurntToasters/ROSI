@@ -5,8 +5,10 @@ import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
 import {
+  activityFor,
   api,
   clickById,
+  recordActivity,
   reloadRenderer,
   setControl,
   waitFor,
@@ -174,7 +176,7 @@ async function reloadApp() {
   await waitFor(
     () =>
       document.readyState === "complete" &&
-      typeof window.__ROSI_E2E__?.api?.resolveDownloadOptions === "function" &&
+      typeof window.__ROSI_E2E__?.api?.describeSubmission === "function" &&
       typeof window.__ROSI_E2E__?.api?.addToQueue === "function" &&
       Boolean(document.getElementById("profileCustomBtn")) &&
       Boolean(document.getElementById("downloadBtn")),
@@ -241,16 +243,13 @@ async function waitForSummaryState(state, timeout = 10_000) {
   }
 }
 
-/** Record calls to the download bridge and refuse to start a real download. */
-async function stubDownloadVideo() {
+/** Record submissions and refuse to start a real download. */
+async function stubSubmitDownload() {
   await browser.execute(() => {
-    window.__uiReadinessDownloadCalls = [];
-    window.__uiReadinessOriginalDownloadVideo =
-      window.__ROSI_E2E__.api.downloadVideo;
-    window.__ROSI_E2E__.api.downloadVideo = async (options) => {
-      window.__uiReadinessDownloadCalls.push(
-        JSON.parse(JSON.stringify(options)),
-      );
+    window.__uiReadinessSubmits = [];
+    window.__uiReadinessOriginalSubmit = window.__ROSI_E2E__.api.submitDownload;
+    window.__ROSI_E2E__.api.submitDownload = async (submission) => {
+      window.__uiReadinessSubmits.push(JSON.parse(JSON.stringify(submission)));
       return {
         ok: false,
         error: {
@@ -262,18 +261,27 @@ async function stubDownloadVideo() {
   });
 }
 
-async function downloadCalls() {
-  return browser.execute(() => window.__uiReadinessDownloadCalls?.length ?? 0);
+async function restoreSubmitDownload() {
+  await browser.execute(() => {
+    if (window.__uiReadinessOriginalSubmit) {
+      window.__ROSI_E2E__.api.submitDownload =
+        window.__uiReadinessOriginalSubmit;
+    }
+    delete window.__uiReadinessOriginalSubmit;
+  });
 }
 
-async function restoreDownloadVideo() {
-  await browser.execute(() => {
-    if (window.__uiReadinessOriginalDownloadVideo) {
-      window.__ROSI_E2E__.api.downloadVideo =
-        window.__uiReadinessOriginalDownloadVideo;
-    }
-    delete window.__uiReadinessOriginalDownloadVideo;
-  });
+// The answer file for the next folder dialog Rust opens. Only that dialog
+// removes it, so a file still there proves none opened.
+const folderSeam = () =>
+  path.join(process.env.ROSI_E2E_DATA_DIR, "e2e-folder-dialog.json");
+const armFolderDialog = () =>
+  fs.writeFileSync(folderSeam(), JSON.stringify({ cancel: true }));
+
+function folderDialogUnopened() {
+  const unopened = fs.existsSync(folderSeam());
+  fs.rmSync(folderSeam(), { force: true });
+  return unopened;
 }
 
 /** Replace the folder picker. Mode "cancel" returns null, "fail" throws, "path" returns the fixture. */
@@ -465,25 +473,25 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
       assert.equal(before.tone, "info");
       assert.match(before.describedBy ?? "", /downloadReadiness/);
 
-      await stubDownloadVideo();
+      await stubSubmitDownload();
       try {
         await clickById("downloadBtn");
         await waitFor(
-          () => (window.__uiReadinessDownloadCalls?.length ?? 0) === 1,
+          () => (window.__uiReadinessSubmits?.length ?? 0) === 1,
           "download request was not sent",
           10_000,
         );
-        const request = await browser.execute(
-          () => window.__uiReadinessDownloadCalls[0],
+        const submission = await browser.execute(
+          () => window.__uiReadinessSubmits[0],
         );
         assert.equal(
-          Object.prototype.hasOwnProperty.call(request, "outputPath"),
+          JSON.stringify(submission).includes("outputPath"),
           false,
           "an empty folder must not send an outputPath from the renderer",
         );
         assert.equal(await pickerCalls(), 0, "Download opened a folder picker");
       } finally {
-        await restoreDownloadVideo();
+        await restoreSubmitDownload();
       }
       return { hintTone: before.tone, sentOutputPath: false };
     }));
@@ -495,39 +503,33 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         downloadFolder: "",
       });
       await setControl("askDownloadLocationToggle", true);
-      await setUrl(`${CLIP_BASE}/readiness-ask-each-time.mp4`);
+      const url = `${CLIP_BASE}/readiness-ask-each-time.mp4`;
+      await setUrl(url);
       await waitForSummaryState("destination");
       const hint = await readHint();
       assert.match(hint.text, /ROSI will ask where to save this download/);
       assert.equal(hint.hidden, false);
       assert.equal(hint.tone, "info");
 
-      await setPicker("cancel");
-      await stubDownloadVideo();
-      try {
-        await clickById("downloadBtn");
-        await waitFor(
-          () => window.__uiReadinessPicker?.calls >= 1,
-          "ask-each-time did not open the folder picker",
-          10_000,
-        );
-        await waitFor(
-          () =>
-            document
-              .getElementById("output")
-              ?.textContent.includes("No save location selected"),
-          "cancelled per-download picker did not report the cancel",
-          10_000,
-        );
-        assert.equal(
-          await downloadCalls(),
-          0,
-          "download started without a folder",
-        );
-      } finally {
-        await restoreDownloadVideo();
-        await restorePicker();
-      }
+      armFolderDialog();
+      await clickById("downloadBtn");
+      await browser.waitUntil(async () => !fs.existsSync(folderSeam()), {
+        timeout: 10_000,
+        timeoutMsg: "ask-each-time did not open the folder picker",
+      });
+      await waitFor(
+        () =>
+          document
+            .getElementById("output")
+            ?.textContent.includes("No save location selected"),
+        "cancelled per-download picker did not report the cancel",
+        10_000,
+      );
+      assert.equal(
+        (await activityFor(url)).length,
+        0,
+        "download started without a folder",
+      );
       return { hintTone: hint.tone };
     }));
 
@@ -559,34 +561,22 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
       assert.equal(hint.tone, "blocked");
       assert.match(hint.text, /Check available formats/);
 
-      await setPicker("cancel");
-      await stubDownloadVideo();
-      try {
-        await clickById("downloadBtn");
-        // The refusal ends with this warning toast, after the point where a
-        // request would have been sent.
-        await waitFor(
-          () =>
-            [...document.querySelectorAll(".toast .toast-message")].some(
-              (node) => node.textContent.includes("Check Available Formats"),
-            ),
-          "the blocked download showed no refusal toast",
-          10_000,
-        );
-        assert.equal(
-          await downloadCalls(),
-          0,
-          "a blocked download reached the bridge",
-        );
-        assert.equal(
-          await pickerCalls(),
-          0,
-          "format blocker opened the picker",
-        );
-      } finally {
-        await restorePicker();
-        await restoreDownloadVideo();
-      }
+      armFolderDialog();
+      await clickById("downloadBtn");
+      await waitFor(
+        () =>
+          [...document.querySelectorAll(".toast .toast-message")].some((node) =>
+            node.textContent.includes("Check Available Formats"),
+          ),
+        "the blocked download showed no refusal toast",
+        10_000,
+      );
+      assert.equal(
+        (await activityFor(`${CLIP_BASE}/readiness-formats.mp4`)).length,
+        0,
+        "a blocked download started",
+      );
+      assert.ok(folderDialogUnopened(), "format blocker opened the picker");
       await clickById("profileCompatibleBtn");
       return { blocker: "formats", tone: hint.tone };
     }));
@@ -625,21 +615,17 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         "the folder hint masked the playlist error",
         10_000,
       );
-      await setPicker("cancel");
-      try {
-        await clickById("downloadBtn");
-        await waitFor(
-          () =>
-            [...document.querySelectorAll(".toast-message")].some((node) =>
-              node.textContent.includes("Enter a playlist range"),
-            ),
-          "Download did not refuse the invalid range",
-          10_000,
-        );
-        assert.equal(await pickerCalls(), 0);
-      } finally {
-        await restorePicker();
-      }
+      armFolderDialog();
+      await clickById("downloadBtn");
+      await waitFor(
+        () =>
+          [...document.querySelectorAll(".toast-message")].some((node) =>
+            node.textContent.includes("Enter a playlist range"),
+          ),
+        "Download did not refuse the invalid range",
+        10_000,
+      );
+      assert.ok(folderDialogUnopened(), "the range blocker opened the picker");
       return { blocker: "playlist" };
     }));
 
@@ -651,8 +637,8 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
       });
       await browser.execute(() => {
         window.__uiReadinessResolveOriginal =
-          window.__ROSI_E2E__.api.resolveDownloadOptions;
-        window.__ROSI_E2E__.api.resolveDownloadOptions = async () => ({
+          window.__ROSI_E2E__.api.describeSubmission;
+        window.__ROSI_E2E__.api.describeSubmission = async () => ({
           ok: false,
           error: {
             code: "INTERNAL_ERROR",
@@ -669,7 +655,7 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         assert.match(failed.text, /still checks these options/);
       } finally {
         await browser.execute(() => {
-          window.__ROSI_E2E__.api.resolveDownloadOptions =
+          window.__ROSI_E2E__.api.describeSubmission =
             window.__uiReadinessResolveOriginal;
           delete window.__uiReadinessResolveOriginal;
         });
@@ -912,35 +898,28 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         "activity panel did not open",
         5_000,
       );
-      const activityReply = await api("getDownloadActivity");
-      await browser.execute(
-        (outputPath, longTitle, longError, revision) => {
-          window.__TAURI__.event.emit("download-activity-update", {
-            revision,
-            entries: [
-              {
-                id: "ui-readiness-long-content",
-                owner: "manual",
-                outcome: "failed",
-                statusMessage: longError,
-                url: longTitle,
-                request: { url: longTitle, outputPath },
-                filename: longTitle,
-                outputPath,
-                outputPaths: [outputPath],
-                error: longError,
-                startedAt: Date.now() - 2000,
-                completedAt: Date.now(),
-              },
-            ],
-          });
-          window.__TAURI__.event.emit("progress", `${"c".repeat(400)}`);
+      const longTitle = `https://example.test/${"t".repeat(380)}`;
+      const longError = "E".repeat(400);
+      const longOutput = path.join(longFolder, `${"o".repeat(200)}.mkv`);
+      await recordActivity([
+        {
+          id: "ui-readiness-long-content",
+          owner: "manual",
+          outcome: "failed",
+          statusMessage: longError,
+          url: longTitle,
+          request: { outputPath: DOWNLOADS },
+          filename: longTitle,
+          outputPath: longOutput,
+          outputPaths: [longOutput],
+          error: longError,
+          startedAt: Date.now() - 2000,
+          completedAt: Date.now(),
         },
-        path.join(longFolder, `${"o".repeat(200)}.mkv`),
-        `https://example.test/${"t".repeat(380)}`,
-        "E".repeat(400),
-        activityReply.data.revision,
-      );
+      ]);
+      await browser.execute(() => {
+        window.__TAURI__.event.emit("progress", `${"c".repeat(400)}`);
+      });
       await waitFor(
         () =>
           [...document.querySelectorAll("#history-list .history-item")].some(
@@ -961,8 +940,8 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
 
       await browser.execute((longError) => {
         window.__uiReadinessResolveOriginal =
-          window.__ROSI_E2E__.api.resolveDownloadOptions;
-        window.__ROSI_E2E__.api.resolveDownloadOptions = async () => ({
+          window.__ROSI_E2E__.api.describeSubmission;
+        window.__ROSI_E2E__.api.describeSubmission = async () => ({
           ok: false,
           error: { code: "INTERNAL_ERROR", message: longError },
         });
@@ -972,7 +951,7 @@ describe("ROSI UI readiness, folder feedback, and long content", () => {
         await waitForSummaryState("error");
       } finally {
         await browser.execute(() => {
-          window.__ROSI_E2E__.api.resolveDownloadOptions =
+          window.__ROSI_E2E__.api.describeSubmission =
             window.__uiReadinessResolveOriginal;
           delete window.__uiReadinessResolveOriginal;
         });
