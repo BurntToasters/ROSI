@@ -813,22 +813,25 @@ async function main() {
           assert(requiredDraftInstallerNames().includes(name));
           assert(requiredDraftSidecarNames([name]).includes(`${name}.asc`));
         }
-        assertDraftReleaseShape({
-          release: { draft: true, prerelease: true },
-          assetNames: required,
-          version: pkg.version,
-        });
-        expectFailure(
-          () =>
-            assertDraftReleaseShape({
-              release: { draft: true, prerelease: true },
-              assetNames: required.filter(
-                (name) => name !== "ROSI-MacOS-arm64.zip",
-              ),
-              version: pkg.version,
-            }),
-          /ROSI-MacOS-arm64\.zip/,
-        );
+        // Cover both channels so the result does not depend on package.json.
+        for (const { version, prerelease } of [
+          { version: "5.1.0-beta.1", prerelease: true },
+          { version: "5.1.0", prerelease: false },
+        ]) {
+          const release = { draft: true, prerelease };
+          assertDraftReleaseShape({ release, assetNames: required, version });
+          expectFailure(
+            () =>
+              assertDraftReleaseShape({
+                release,
+                assetNames: required.filter(
+                  (name) => name !== "ROSI-MacOS-arm64.zip",
+                ),
+                version,
+              }),
+            /ROSI-MacOS-arm64\.zip/,
+          );
+        }
         return {
           requiredAssetCount: required.length,
           missingAssetRejected: "ROSI-MacOS-arm64.zip",
