@@ -6,7 +6,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
-import { api, reloadRenderer, waitForAppReady } from "../../helpers/ui.js";
+import {
+  api,
+  executeClosing,
+  reloadRenderer,
+  waitForAppReady,
+} from "../../helpers/ui.js";
 
 const phase = process.env.ROSI_AUTHORITY_PHASE;
 const directory = process.env.ROSI_PERSISTENCE_ARTIFACTS;
@@ -173,7 +178,7 @@ async function closeWithTicket(ticket) {
     bridge.notifySettingsFlushed = (generation) => original(generation, held);
   }, ticket);
   const offset = readLog().length;
-  await browser.execute(() => {
+  await executeClosing(() => {
     void window.__TAURI__.window.getCurrentWindow().close();
   });
   return (line) =>

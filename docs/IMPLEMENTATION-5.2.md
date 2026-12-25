@@ -12,6 +12,17 @@
   `f09565891b4f0ed96d235d51383db6197ba3aeb5e17780d1f4d707f0b681795c`. The static
   checks, frontend tests, script tests, and Rust tests passed on the same source.
   This gate bullet was written after the run.
+- Native E2E covered all 135 scenarios on Linux arm64 on 2026-12-24, on commit
+  `74339e0` in an Ubuntu 24.04 container. The gate ran as five parallel group
+  runs, so there is no single full-gate report. No app defect was found. Three
+  groups passed. The other two failed on:
+  - two test races in `main.spec.js`, in the close and preset tests. Both are
+    fixed, and the fixed spec passed 3 of 3 on Linux and once on macOS.
+  - `ffmpeg-path-fallback.spec.js` and the downloader area, because a build
+    without the FFmpeg distribution holds placeholder files. Both passed with
+    Ubuntu's FFmpeg in place of the placeholders.
+- Native E2E passed on Windows in a VM, as the maintainer reported on 2026-12-24.
+  The commit, scenario counts and report hash are not recorded here.
 - A review of the whole 5.2 diff (`90ac237..96177df`) found two defects in
   `settings-store.ts`, both fixed in the source of that gate. A refused preset
   save hid an earlier failed save, which left downloads and window close refused.
@@ -22,7 +33,7 @@
   `e2e` feature, with placeholder FFmpeg files. It checks that the Windows code
   compiles and lints. It runs nothing.
 
-The report marks the worktree as dirty because of those edits. A release still
+The macOS report marks the worktree as dirty because of those edits. A release still
 needs its own gate on the commit it ships.
 
 ## Scope
@@ -149,7 +160,8 @@ the click.
 
 ## Not proven yet
 
-- Native E2E on Windows and Linux.
+- Native E2E on Linux x64, with the FFmpeg that ROSI ships on Linux, and in the
+  AppImage and Flatpak packages.
 - A real clipboard write by Copy Details on Windows and Linux, because specs
   replace the clipboard.
 - Why one Start Queue click in `renderer-actions-audit.spec.js` started nothing on

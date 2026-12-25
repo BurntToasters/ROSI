@@ -3,7 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
-import { api, waitForAppReady } from "../../helpers/ui.js";
+import { api, executeClosing, waitForAppReady } from "../../helpers/ui.js";
 
 const mode = process.env.ROSI_PERSISTENCE_MODE;
 const directory = process.env.ROSI_PERSISTENCE_ARTIFACTS;
@@ -106,7 +106,7 @@ async function waitForNativeNotice(title) {
 /** Close the main window and wait for the backend's close handshake to finish. */
 async function closeMainWindow() {
   globalThis.rosiMainWindowClosed = true;
-  await browser.execute(() => {
+  await executeClosing(() => {
     void window.__TAURI__.window.getCurrentWindow().close();
   });
   return waitForCondition(
@@ -636,7 +636,7 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
       // The close exits ROSI on Windows/Linux, so the teardown must not try to
       // request a graceful shutdown from an app that is already gone.
       globalThis.rosiMainWindowClosed = true;
-      await browser.execute(() => {
+      await executeClosing(() => {
         void window.__TAURI__.window.getCurrentWindow().close();
       });
       observation.closeLogged = await waitForCondition(

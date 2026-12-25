@@ -24,6 +24,7 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 ## Changes in `v5.2.0-beta.1:`
 
 - **Beta:** This beta moves most of ROSI's app logic from the window into its Rust backend. It is meant for testing, so please report anything that behaves differently from 5.1.0.
+- **Testing:** These areas changed the most, so please try them: changing settings and presets, video previews and format lists, cancelling a download right after you start it, Download Again, the queue, and the notifications for finished downloads.
 - **Downloads:** The Download button turns into Cancel as soon as you click Download or Download Again, while ROSI is still preparing the download. Cancelling at that point starts nothing.
 
 ## Changes in `v5.1.0:`

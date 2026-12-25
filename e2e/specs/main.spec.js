@@ -15,6 +15,7 @@ import {
   api,
   clickById,
   clickModalButton,
+  executeClosing,
   reloadRenderer,
   restoreBridge,
   setControl,
@@ -4426,6 +4427,17 @@ describe("ROSI main window", () => {
       browser.execute(
         () => document.getElementById("presetStatus").textContent,
       );
+    // The file changes before the save reply reaches the page and sets the status.
+    const waitForPresetStatus = (text) =>
+      waitFor(
+        (expected) =>
+          document
+            .getElementById("presetStatus")
+            .textContent.includes(expected),
+        `the preset status never showed "${text}"`,
+        5_000,
+        text,
+      );
     const setName = (name) =>
       browser.execute((value) => {
         const input = document.getElementById("presetNameInput");
@@ -4446,13 +4458,7 @@ describe("ROSI main window", () => {
     );
     await setName("E2E Audio");
     await clickById("savePresetBtn");
-    await browser.waitUntil(
-      async () => /Saved E2E Audio/.test(await presetStatus()),
-      {
-        timeout: 5_000,
-        timeoutMsg: "preset was not saved",
-      },
-    );
+    await waitForPresetStatus("Saved E2E Audio");
     const saved = settingsOnDisk().downloadPresets.find(
       (preset) => preset.name === "E2E Audio",
     );
@@ -4474,7 +4480,7 @@ describe("ROSI main window", () => {
       "preset did not apply its profile",
     );
     assert.equal(settingsOnDisk().audioFormat, "flac");
-    assert.match(await presetStatus(), /Applied E2E Audio/);
+    await waitForPresetStatus("Applied E2E Audio");
 
     await clickById("deletePresetBtn");
     await waitForModal("Delete Preset?", {
@@ -4488,7 +4494,7 @@ describe("ROSI main window", () => {
         ),
       { timeout: 5_000, timeoutMsg: "preset was not deleted" },
     );
-    assert.match(await presetStatus(), /Deleted E2E Audio/);
+    await waitForPresetStatus("Deleted E2E Audio");
     await pressKey("#presetNameInput", { key: "Escape" });
     await setControl("profileAudioFormatSelect", original.audioFormat);
     await waitForSavedSetting(
@@ -5585,7 +5591,7 @@ describe("ROSI main window", () => {
     // Flip a toggle and close in the same turn, while its save is in flight:
     // the close flow must flush it before the window goes away.
     const closeAt = Date.now();
-    await browser.execute((checked) => {
+    await executeClosing((checked) => {
       const toggle = document.getElementById("notificationsToggle");
       toggle.checked = checked;
       toggle.dispatchEvent(new Event("change", { bubbles: true }));

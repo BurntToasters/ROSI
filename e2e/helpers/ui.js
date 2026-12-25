@@ -86,6 +86,20 @@ export async function waitForAutoPreview() {
   );
 }
 
+/**
+ * Run `script` in the page when it closes the main window. On Windows and Linux
+ * ROSI exits with that window, sometimes before WebDriver has answered, so a lost
+ * connection is not a failure there. The caller must prove the close from the log.
+ */
+export async function executeClosing(script, argument) {
+  try {
+    await browser.execute(script, argument);
+  } catch (error) {
+    const lost = /ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET/.test(String(error));
+    if (process.platform === "darwin" || !lost) throw error;
+  }
+}
+
 /** Reload the webview and wait for the renderer to come back. */
 export async function reloadRenderer() {
   // Defer the reload: WebView2 tears down the script context before the
