@@ -12,6 +12,7 @@ import {
   stubBridge,
   waitFor,
   waitForAppReady,
+  waitForAutoPreview,
 } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
 
@@ -121,12 +122,6 @@ async function scenario(name, failureModes, body) {
   }
 }
 
-// The auto preview starts 450 ms after the URL changes (PREVIEW_DEBOUNCE_MS)
-// and then runs the real lookup. The preview controller state is not exposed to
-// the page, so this stays a sleep. A hook counter for the pending preview timer
-// or the fetch in flight would replace it.
-const AUTO_PREVIEW_SETTLE_MS = 1_200;
-
 async function readSettings() {
   const read = await api("getSettings");
   return read?.data ?? read;
@@ -233,8 +228,8 @@ async function applyPlaylistScope(scope) {
 // The main URL, range, and textarea text are set first, the way a user would.
 async function runQueueAdd({ mainUrl, queueText, scope }) {
   await setUrlField(mainUrl);
-  // Let the URL preview settle before the scope is set, so it cannot reset it.
-  await browser.pause(AUTO_PREVIEW_SETTLE_MS);
+  // A late preview reply hides the scope, so it must be over before the scope is set.
+  await waitForAutoPreview();
   await applyPlaylistScope(scope);
   await api("clearQueue");
   await browser.execute((text) => {
@@ -501,7 +496,7 @@ describe("ROSI full audit B renderer fixes", () => {
         try {
           await setDownloadProfile("custom");
           await setUrlField(mainUrl);
-          await browser.pause(AUTO_PREVIEW_SETTLE_MS);
+          await waitForAutoPreview();
           await applyPlaylistScope({ start: 2, end: 4 });
           await restoreBridge();
           // Seed format picker state through the real fetchFormats path.

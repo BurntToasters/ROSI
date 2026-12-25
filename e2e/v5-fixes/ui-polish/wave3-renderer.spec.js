@@ -2837,7 +2837,12 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         await waitForButtonReady(
           "Download was not ready under the global Custom profile",
         );
-        await waitForAutoPreview(needle);
+        // The preview's yt-dlp has the link in its command line too.
+        await waitForAutoPreview();
+        await waitForNoProcess(
+          needle,
+          "the automatic preview is still running",
+        );
         await clickById("downloadBtn");
         await waitForToast(
           "Choose a video or audio quality first",

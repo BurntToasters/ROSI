@@ -1,7 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { browser } from "@wdio/globals";
 import { api, clickById, waitForAppReady } from "./app-bridge.js";
-import { waitForNoProcess } from "./host.js";
 
 // One implementation each: the bridge call, the strict click and the ready wait.
 export { api, clickById, waitForAppReady };
@@ -66,19 +65,25 @@ export async function waitFor(
 }
 
 /**
- * Waits until the automatic preview of the link in the URL field has finished
- * and its yt-dlp has exited. Typing a link starts that lookup, and its command
- * line holds the link. Call this before a check that no process mentions it.
+ * Waits until the automatic preview of the link in the URL field is over. It
+ * starts 450 ms after the link changes (PREVIEW_DEBOUNCE_MS) and then runs the
+ * real lookup. A new link sets the button to "Preview" at once, and only a
+ * finished lookup changes that. A cancelled lookup leaves "Preview", so this
+ * times out for one.
  */
-export async function waitForAutoPreview(needle) {
+export async function waitForAutoPreview() {
   await waitFor(
-    () =>
-      document.getElementById("previewBtn")?.textContent.includes("Refresh") ===
-      true,
-    `the automatic preview for ${needle} never finished`,
+    () => {
+      const button = document.getElementById("previewBtn");
+      const label = button.querySelector(".btn-label")?.textContent.trim();
+      return (
+        !button.classList.contains("loading") &&
+        (label === "Refresh" || label === "Retry Preview")
+      );
+    },
+    "the automatic preview did not finish",
     30_000,
   );
-  await waitForNoProcess(needle, "the automatic preview is still running");
 }
 
 /** Reload the webview and wait for the renderer to come back. */

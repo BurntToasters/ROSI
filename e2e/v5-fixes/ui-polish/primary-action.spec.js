@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
-import { processesMatching } from "../../helpers/host.js";
+import { processesMatching, waitForNoProcess } from "../../helpers/host.js";
 import { activityFor, waitFor, waitForAutoPreview } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
 
@@ -858,7 +858,12 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           );
         };
         await setUrl(single);
-        await waitForAutoPreview("primary-action=queue-single");
+        // The preview's yt-dlp has the link in its command line too.
+        await waitForAutoPreview();
+        await waitForNoProcess(
+          "primary-action=queue-single",
+          "the automatic preview is still running",
+        );
         await browser.execute((text) => {
           document.getElementById("output").textContent = text;
         }, sentinel);

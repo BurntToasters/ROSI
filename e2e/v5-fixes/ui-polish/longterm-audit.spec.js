@@ -10,6 +10,7 @@ import {
   clickById,
   setControl,
   waitForAppReady,
+  waitForAutoPreview,
   waitForBackendSetting,
 } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
@@ -1020,6 +1021,10 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
             (button) => !button.disabled,
             "Download button never became ready",
           );
+          // The automatic preview must be over before the held stub below
+          // replaces this one. Otherwise it is the held call, and the click
+          // cancels it.
+          await waitForAutoPreview();
           await clickById("downloadBtn");
           await waitForState(
             readDownloadButton,
