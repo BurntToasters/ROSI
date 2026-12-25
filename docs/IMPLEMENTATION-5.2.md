@@ -5,12 +5,17 @@
 - Source baseline: `90ac237` (5.1.0 and the version bump) on branch
   `next-5.2.0`.
 - Version: `5.2.0-beta.1`, a beta for testing.
-- Full native E2E passed on macOS arm64 on 2026-12-24, on commit `a939e54` plus
-  uncommitted edits to this file and three generated schemas: 135 expected
-  scenarios, 134 passed, 1 skipped (`xdg-download-dir`, Linux only). Report
-  SHA-256 `9ee2dbb0f4852c4a5332a5ab4c31962649fae68117a878d58792a1bacba8fd14`.
-  The static checks, frontend tests, script tests, and Rust tests passed on the
-  same source.
+- Full native E2E passed on macOS arm64 on 2026-12-24, on commit `96177df` plus
+  uncommitted edits to `src/engine/settings-store.ts`, `settings-view.spec.js`,
+  `settings-view.failure-modes.md` and this file: 135 expected scenarios, 134
+  passed, 1 skipped (`xdg-download-dir`, Linux only). Report SHA-256
+  `f09565891b4f0ed96d235d51383db6197ba3aeb5e17780d1f4d707f0b681795c`. The static
+  checks, frontend tests, script tests, and Rust tests passed on the same source.
+  This gate bullet was written after the run.
+- A review of the whole 5.2 diff (`90ac237..96177df`) found two defects in
+  `settings-store.ts`, both fixed in the source of that gate. A refused preset
+  save hid an earlier failed save, which left downloads and window close refused.
+  Turning Convert off and on quickly skipped the reset that keeps originals.
 - `npm run test:e2e:core -- --repeat 3` passed 3 of 3 with no flaky scenario, on
   the tree before `a939e54`.
 - `cargo xwin clippy` for `x86_64-pc-windows-msvc` passed with and without the
@@ -152,7 +157,9 @@ the click.
   exact failed sequence. The run kept nothing that shows the reason.
   `startQueueFromButton` now reports the button state, status text, toast, and
   queue rows if it happens again.
-- Hosted CI. It runs on `main` and `beta`, so it skips `next-*` branches.
+- Hosted CI. Pushes and pull requests start a run only for `main` and `beta`. A
+  manual `workflow_dispatch` run works on any branch, and it is the only run that
+  includes the native E2E matrix. No such run has been made for 5.2.
 
 ## Generated schemas
 

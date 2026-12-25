@@ -202,11 +202,16 @@ export function receiveSettingsSnapshot(snapshot: SettingsSnapshot) {
   if (confirmed) commit(() => adopt(snapshot), sending);
 }
 
-// One patch for two neighbouring ones, or null. A "convert off" after a "keep original"
-// choice stays its own edit, so Rust applies both in order.
+// One patch for two neighbouring ones, or null when Rust must apply both in order. Rust
+// turns "keep original" back on when Convert goes off, unless the same patch sets it. So
+// a change to Convert stays its own edit after a "keep original" choice, which would
+// cancel that reset, and after another change to Convert, as "off" then "on" would merge
+// into no change and skip it.
 function mergedPatch(older: SettingsChange, newer: SettingsChange): SettingsChange | null {
   if (older.type !== 'patch' || newer.type !== 'patch') return null;
-  if ('convertEnabled' in newer.patch && 'keepOriginalAfterConvert' in older.patch) return null;
+  const olderHoldsConvert =
+    'convertEnabled' in older.patch || 'keepOriginalAfterConvert' in older.patch;
+  if ('convertEnabled' in newer.patch && olderHoldsConvert) return null;
   return { type: 'patch', patch: { ...older.patch, ...newer.patch } };
 }
 
@@ -291,7 +296,10 @@ function accept(edit: Edit, outcome: SaveSettingsOutcome) {
   const refusedPrivacy = PRIVACY_SETTING_KEYS.filter((key) =>
     rejected.some((item) => item.key === key)
   );
-  lastSaveFailed = false;
+  // A refused preset is reported beside the preset controls, not as a setting.
+  const presetRefused = edit.change.type === 'savePreset' && rejected.length > 0;
+  // It also wrote nothing, so Rust still holds an earlier failed save against us.
+  if (!presetRefused) lastSaveFailed = false;
   commit(
     () => {
       pending.shift();
@@ -307,8 +315,6 @@ function accept(edit: Edit, outcome: SaveSettingsOutcome) {
       .filter((next) => !namesPrivacy(next.change, refusedPrivacy))
       .forEach((next) => settle(next, NOT_SAVED));
   }
-  // A refused preset is reported beside the preset controls, not as a setting.
-  const presetRefused = edit.change.type === 'savePreset' && rejected.length > 0;
   if (rejected.length > 0 && !presetRefused) {
     const reasons = rejected.map((item) => item.message).join(' ');
     showSettingsSaveError(

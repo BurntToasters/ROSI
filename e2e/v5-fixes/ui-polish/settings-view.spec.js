@@ -175,6 +175,57 @@ const presetNames = () =>
     ),
   );
 
+/** Fills the preset list to its limit and waits for the menu to show it. */
+async function seedFullPresetList() {
+  const full = Array.from({ length: MAX_PRESETS }, (_, index) => ({
+    id: `e2e-full-${index}`,
+    name: `E2E Full ${index}`,
+    profile: "best-video",
+  }));
+  await writeElsewhere({ downloadPresets: full });
+  await waitFor(
+    (name) =>
+      [...document.getElementById("downloadPresetSelect").options].some(
+        (option) => option.textContent.trim() === name,
+      ),
+    "the seeded presets never reached the list",
+    10_000,
+    full.at(-1).name,
+  );
+  return full;
+}
+
+/** Convert on and deleting originals, which turning Convert off must reset. */
+async function seedDeletingOriginals() {
+  await writeElsewhere({
+    convertEnabled: true,
+    keepOriginalAfterConvert: false,
+    downloadMode: "compatible",
+  });
+  await waitFor(
+    () =>
+      document.getElementById("convertToggle").checked &&
+      !document.getElementById("keepOriginalToggle").checked,
+    "the seeded conversion settings never reached the controls",
+  );
+  assert.equal(readStored().keepOriginalAfterConvert, false);
+}
+
+async function assertOriginalsKept() {
+  const stored = readStored();
+  assert.equal(stored.convertEnabled, true, "Convert did not end up on");
+  assert.equal(
+    stored.keepOriginalAfterConvert,
+    true,
+    "Rust never saw Convert go off, so originals would still be deleted",
+  );
+  assert.equal(
+    await controlValue("keepOriginalToggle"),
+    true,
+    "Keep original is not checked on screen",
+  );
+}
+
 const wizard = () =>
   browser.execute(() => {
     const error = document.getElementById("wizard-error");
@@ -495,25 +546,11 @@ describe("ROSI settings view over the Rust authority", () => {
   });
 
   it("drops a failed preset and shows the refusal for a full list", async () => {
-    const full = Array.from({ length: MAX_PRESETS }, (_, index) => ({
-      id: `e2e-full-${index}`,
-      name: `E2E Full ${index}`,
-      profile: "best-video",
-    }));
     const status = () =>
       browser.execute(() =>
         document.getElementById("presetStatus").textContent.trim(),
       );
-    await writeElsewhere({ downloadPresets: full });
-    await waitFor(
-      (name) =>
-        [...document.getElementById("downloadPresetSelect").options].some(
-          (option) => option.textContent.trim() === name,
-        ),
-      "the seeded presets never reached the list",
-      10_000,
-      full.at(-1).name,
-    );
+    await seedFullPresetList();
     await savePreset("E2E One Too Many");
     await waitFor(
       () =>
@@ -547,6 +584,73 @@ describe("ROSI settings view over the Rust authority", () => {
       [],
       "a failed preset save was sent again",
     );
+  });
+
+  it("still repairs a failed save after a refused preset save", async () => {
+    const full = await seedFullPresetList();
+    const waitForPresetStatus = (text) =>
+      waitFor(
+        (wanted) =>
+          document.getElementById("presetStatus").textContent.trim() === wanted,
+        `the preset status never read "${text}"`,
+        10_000,
+        text,
+      );
+    // A failed overwrite, then a refusal, which writes nothing.
+    const failThenRefuse = async () => {
+      await waitForSaveState("saved");
+      armSave({ fail: true });
+      await savePreset(full[0].name);
+      await waitForPresetStatus("Could not save the preset.");
+      await savePreset("E2E One Too Many");
+      await waitForPresetStatus("Preset limit reached (20). Delete one first.");
+    };
+
+    await failThenRefuse();
+    assert.equal(
+      await ticketAccepted(await takeTicket()),
+      true,
+      "downloads stayed refused after a refused preset save hid a failed one",
+    );
+
+    // Again, so the close check does not lean on the repair made just above.
+    await failThenRefuse();
+    const flushed = await browser.executeAsync((done) => {
+      window.__ROSI_E2E__.modules.settings.flushSettings().then(done, done);
+    });
+    assert.equal(flushed, true, "the flush before a close did not succeed");
+    const close = await api("updateSettings", 0, 0, {
+      type: "e2eBarrier",
+      ticket: await takeTicket(),
+      lifecycle: true,
+    });
+    assert.equal(
+      close.ok,
+      true,
+      `a window close would be refused after the flush: ${JSON.stringify(close)}`,
+    );
+  });
+
+  it("keeps originals when Convert goes off and on during a slow save", async () => {
+    await seedDeletingOriginals();
+    armSave({ delayMs: 1_500 });
+    await edit({ notificationsToggle: !original.notifications });
+    await saveStarted();
+    // Both wait behind the first save, so they could travel as one change.
+    await edit({ convertToggle: false });
+    await edit({ convertToggle: true });
+    await waitForSaveState("saved");
+    await assertOriginalsKept();
+  });
+
+  it("keeps originals when Convert goes back on after a failed off", async () => {
+    await seedDeletingOriginals();
+    armSave({ fail: true });
+    await edit({ convertToggle: false });
+    await waitForSaveState("unsaved");
+    await edit({ convertToggle: true });
+    await waitForSaveState("saved");
+    await assertOriginalsKept();
   });
 
   it("keeps values when setup cannot be saved", async () => {
