@@ -230,7 +230,9 @@ that ID at once, whether or not the reply has arrived.
     is submitted with the preset id, and Add to Queue stores the same preset id.
     The same case keeps the block where it belongs: with the global profile
     Custom, empty format controls, and the preset supplying no formats, Download
-    shows "Choose a video or audio quality first" and starts nothing.
+    shows "Choose a video or audio quality first" and starts nothing. The case
+    lets the automatic preview of the typed link finish before the click, so the
+    process check cannot count that lookup.
 40. **An applied older preset with a muxed video ID and an audio ID sends the
     audio ID.** Apply runs `syncFormatSelectionConstraints()`, which clears the
     audio select when the video format already has audio. The preset then

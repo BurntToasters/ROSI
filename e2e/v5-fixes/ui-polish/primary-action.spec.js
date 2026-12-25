@@ -6,7 +6,7 @@ import path from "node:path";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 import { processesMatching } from "../../helpers/host.js";
-import { activityFor, waitFor } from "../../helpers/ui.js";
+import { activityFor, waitFor, waitForAutoPreview } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
 
 // Failure modes are numbered in primary-action.failure-modes.md. Each check
@@ -858,6 +858,7 @@ describe("ROSI primary action: Enter, queue refusal, result state, copy source",
           );
         };
         await setUrl(single);
+        await waitForAutoPreview("primary-action=queue-single");
         await browser.execute((text) => {
           document.getElementById("output").textContent = text;
         }, sentinel);

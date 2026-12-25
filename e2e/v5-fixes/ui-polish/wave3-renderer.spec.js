@@ -14,6 +14,7 @@ import {
   setControl,
   waitFor,
   waitForAppReady,
+  waitForAutoPreview,
   waitForBackendSetting,
   waitForModal,
 } from "../../helpers/ui.js";
@@ -2836,6 +2837,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         await waitForButtonReady(
           "Download was not ready under the global Custom profile",
         );
+        await waitForAutoPreview(needle);
         await clickById("downloadBtn");
         await waitForToast(
           "Choose a video or audio quality first",

@@ -42,7 +42,9 @@ Enter through WebDriver, and records a hashed `report.json` under
    must happen before `outputEl` is cleared, before `setButtonLoading`, and
    before `hideProgressBar`. Check `primary-action-queue-refusal`: a console
    sentinel survives the click, the queue progress bar is still visible, and
-   nothing starts for the link.
+   nothing starts for the link. The check first lets the automatic preview of
+   the typed link finish, because that lookup is also a yt-dlp process with the
+   link in its command line.
 6. **Refusal has no reason.** The reason must appear in `#downloadReadiness`
    with a `blocked` tone. Check `primary-action-queue-refusal`: the hint is
    visible and names the queue.
