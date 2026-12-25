@@ -295,9 +295,9 @@ should move it to the same `fetch` interception.
     evals it in jsdom, so the `import.meta.env` in `commands.ts` is a syntax error
     and `run.cjs` fails. A loader that fixes this by reporting `VITE_ROSI_E2E` as
     `"1"` would switch the stub seam on in the DOM checks. Check: the loader
-    replaces `import.meta.env.KEY` only for the known keys, with the non-E2E
-    values (`VITE_ROSI_E2E` is `""`, `VITE_ROSI_CHANNEL` is `""`). An unknown KEY,
-    or any `import.meta` left after that replacement, throws and names the file.
+    replaces `import.meta.env.KEY` only for the known key, with the non-E2E
+    value (`VITE_ROSI_E2E` is `""`). An unknown KEY, or any `import.meta` left
+    after that replacement, throws and names the file.
     `node e2e/renderer-dom-checks/run.cjs` passes.
 
 ## What WebDriver cannot prove (stated, not checked)

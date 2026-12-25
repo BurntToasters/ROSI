@@ -1,28 +1,20 @@
 // Startup bindings for backend events.
 import { noteActivityUpdate } from './activity';
 import { acceptActivityRevision } from '../../modules/activity';
-import { logError } from '../core';
 import {
   handleManualDownloadCompletion,
-  isManualDownloadCancelled,
   manualDownload,
+  markSubmissionStarted,
   progressIsIdle,
 } from '../manual-download';
 import { currentModalData, showLicenses } from '../overlays';
-import { renderPresetOptions } from '../presets';
-import {
-  applyJobProgress,
-  downloadState,
-  scheduleProgressHide,
-  showProgressBar,
-} from '../progress';
+import { applyJobProgress, scheduleProgressHide, showProgressBar } from '../progress';
 import { applyQueueItemProgress, renderQueue } from '../queue-controller';
 import { refs } from '../refs';
-import { reconcileSettingsInPlace, settingsStore } from '../settings-store';
-import { syncDockFromSettings, updateUIFromSettings } from '../settings-view';
-import { applyTheme } from '../theme';
+import { expectImportedSettings, receiveSettingsSnapshot } from '../settings-store';
 import { appendConsoleOutput, toggleSidebar } from '../ui-helpers';
 import { checkForUpdates, notifyUpdateChannelChanged } from '../updater-ui';
+import { isStoreBuild } from '../core';
 import { api } from '../../api';
 
 // A visible prompt or the setup wizard must stay on top: menu actions cannot open
@@ -51,24 +43,13 @@ export function bindBackendEvents() {
 
   ipcCleanupFunctions.push(
     api.onJobProgress((event) => {
-      // Manual events count only for the live session the user has not cancelled.
-      if (
-        !event.queueItemId &&
-        (isManualDownloadCancelled() ||
-          manualDownload.manualDownloadStartPending ||
-          !manualDownload.manualSessionIdentityReceived ||
-          manualDownload.manualDownloadSessionId === null ||
-          (event.sessionId ?? null) !== manualDownload.manualDownloadSessionId)
-      ) {
-        return;
-      }
-      if (
-        event.queueItemId &&
-        downloadState.isDownloading &&
-        manualDownload.manualDownloadSessionId !== null &&
-        event.sessionId !== manualDownload.manualDownloadSessionId
-      ) {
-        return;
+      if (event.queueItemId) {
+        // A manual download holds the slot, so a queue event now is a stale one.
+        if (manualDownload.started) return;
+      } else {
+        const open = manualDownload.requestId;
+        if (open === null || event.requestId !== open || event.phase === 'idle') return;
+        markSubmissionStarted();
       }
       const container = document.getElementById('progress-container');
       if (container && !container.classList.contains('visible') && event.phase !== 'idle') {
@@ -127,7 +108,7 @@ export function bindBackendEvents() {
     api.onDownloadActivityUpdate((snapshot) => {
       noteActivityUpdate();
       if (!acceptActivityRevision(snapshot.revision)) return;
-      activityPanel?.setEntries(snapshot.entries);
+      activityPanel?.setRows(snapshot.rows);
     })
   );
 
@@ -141,23 +122,16 @@ export function bindBackendEvents() {
     })
   );
 
+  ipcCleanupFunctions.push(api.onSettingsChanged(receiveSettingsSnapshot));
+
+  // Rust saves an imported channel without telling the updater. Only an import is
+  // announced here: notifying on every snapshot could echo the updater's own writes.
   ipcCleanupFunctions.push(
-    api.onSettingsImported((importedSettings) => {
-      settingsStore.settingsRevision += 1;
-      reconcileSettingsInPlace(importedSettings);
-      // The backend saved the imported settings itself, so they are the saved state.
-      settingsStore.settingsSavedRevision = settingsStore.settingsRevision;
-      if (api.getChannel() !== 'msstore') {
-        notifyUpdateChannelChanged(settingsStore.settings.updateChannel ?? 'auto');
-      }
-      try {
-        updateUIFromSettings();
-        syncDockFromSettings();
-        renderPresetOptions();
-        applyTheme(settingsStore.settings.theme ?? 'system');
-        localStorage.setItem('rosi-flat-ui', settingsStore.settings.flatUi ? 'true' : 'false');
-      } catch (e) {
-        logError('Failed to refresh UI after settings import', e);
+    api.onSettingsImported((imported) => {
+      // Rust sends the imported snapshot before this event.
+      expectImportedSettings(false);
+      if (!isStoreBuild()) {
+        notifyUpdateChannelChanged(imported.updateChannel ?? 'auto');
       }
     })
   );

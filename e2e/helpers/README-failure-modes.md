@@ -168,3 +168,18 @@ the files that defined a local copy when the helpers were created.
   `data.entries` (the snapshot shape `{ revision, entries }`).
 - An empty `url` filters nothing and returns every entry. The helper rejects a
   non-string or empty url.
+
+## ui.js forwarding stubs
+
+- A forwarding stub that answers with its `value` would hide the real reply, and
+  a check on refusals would pass without Rust. `forward` ignores `value`.
+- A held forwarding stub that calls the real method at once would not leave the
+  edit unapplied. The method is called only on release.
+- A reply read before it arrives looks like no reply. Checks wait for the reply
+  count, or compare it with the call count.
+
+## Recorded activity (`recordActivity`)
+
+- Rust drops a record it cannot normalize and reports a smaller count, so a
+  caller would wait for a row that never comes. The helper must throw, naming
+  the reply, when the count differs from the number of records sent.

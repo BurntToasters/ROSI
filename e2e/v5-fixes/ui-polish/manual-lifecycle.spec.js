@@ -6,7 +6,11 @@ import path from "node:path";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 import { processesMatching, waitForNoProcess } from "../../helpers/host.js";
-import { activityFor, waitFor } from "../../helpers/ui.js";
+import {
+  activityFor,
+  startQueueFromButton,
+  waitFor,
+} from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
 
 // Failure modes are numbered in manual-lifecycle.failure-modes.md. Each check
@@ -157,20 +161,20 @@ async function startUiDownload(url) {
   await (await browser.$("#downloadBtn")).click();
 }
 
-// Wraps api.downloadVideo so the start waits on a gate before the backend sees
-// it, and counts each cancel with the number of replies seen so far. The
-// original methods are kept so restoreApi() can put them back.
-async function installStartGate() {
-  await browser.execute(() => {
+// Wraps api.submitDownload so a submission waits on a gate, either before the
+// backend sees it ("request") or with its reply held ("reply"), and records each
+// cancel. The original methods are kept so restoreApi() can put them back.
+async function installStartGate(order = "request") {
+  await browser.execute((when) => {
     const api = window.__ROSI_E2E__.api;
     if (!window.__manualLifecycle) {
       window.__manualLifecycle = {
-        originalDownload: api.downloadVideo,
+        originalSubmit: api.submitDownload,
         originalCancel: api.cancelDownload,
       };
     }
     const state = window.__manualLifecycle;
-    state.starts = 0;
+    state.requests = [];
     state.replies = 0;
     state.cancels = [];
     let openGate = () => {};
@@ -178,38 +182,43 @@ async function installStartGate() {
       openGate = resolve;
     });
     state.gate = { open: () => openGate() };
-    api.downloadVideo = async (...args) => {
-      state.starts += 1;
-      await promise;
-      const result = await state.originalDownload.apply(api, args);
+    api.submitDownload = async (submission) => {
+      state.requests.push(submission.requestId);
+      if (when === "request") await promise;
+      const operation = state.originalSubmit.call(api, submission);
+      if (when === "reply") {
+        operation.catch(() => {});
+        await promise;
+      }
+      const result = await operation;
       state.replies += 1;
       return result;
     };
     api.cancelDownload = (...args) => {
-      state.cancels.push({ repliesBefore: state.replies });
+      state.cancels.push({
+        session: args[0] ?? null,
+        request: args[1] ?? null,
+        repliesBefore: state.replies,
+      });
       return state.originalCancel.apply(api, args);
     };
+  }, order);
+}
+
+// Records submissions and cancels without holding anything.
+async function installCancelCounter() {
+  await installStartGate("none");
+}
+
+async function gateState() {
+  return browser.execute(() => {
+    const { requests, replies, cancels } = window.__manualLifecycle;
+    return { requests, replies, cancels };
   });
 }
 
-// Counts cancels without holding the start. Used by the cancel-after-reply case.
-async function installCancelCounter() {
-  await browser.execute(() => {
-    const api = window.__ROSI_E2E__.api;
-    if (!window.__manualLifecycle) {
-      window.__manualLifecycle = {
-        originalDownload: api.downloadVideo,
-        originalCancel: api.cancelDownload,
-      };
-    }
-    const state = window.__manualLifecycle;
-    state.cancels = [];
-    state.replies = 0;
-    api.cancelDownload = (...args) => {
-      state.cancels.push({ repliesBefore: state.replies });
-      return state.originalCancel.apply(api, args);
-    };
-  });
+async function openGate() {
+  await browser.execute(() => window.__manualLifecycle.gate.open());
 }
 
 // Records every transition of #progress-container into the visible state. A
@@ -257,7 +266,7 @@ async function restoreApi() {
     if (!state) return;
     state.gate?.open();
     const api = window.__ROSI_E2E__.api;
-    api.downloadVideo = state.originalDownload;
+    api.submitDownload = state.originalSubmit;
     api.cancelDownload = state.originalCancel;
     delete window.__manualLifecycle;
   });
@@ -358,103 +367,112 @@ describe("ROSI manual download lifecycle: cancel timing and progress", () => {
       "manual-lifecycle-cancel-before-reply",
       [1, 2, 3, 4, 5, 6, 7],
       async () => {
-        const needle = "manual-lifecycle=cancel-before-reply";
-        const url = `${MEDIA}/slow.mp4?${needle}`;
-        await installStartGate();
+        const orders = {};
+        for (const order of ["request", "reply"]) {
+          const needle = `manual-lifecycle=cancel-before-reply-${order}`;
+          const url = `${MEDIA}/slow.mp4?${needle}`;
+          await installStartGate(order);
 
-        await startUiDownload(url);
-        await waitFor(
-          () => (window.__manualLifecycle?.starts ?? 0) === 1,
-          "download start never reached the gate",
-          15_000,
-        );
-        await waitFor(
-          () =>
-            document
-              .getElementById("downloadBtn")
-              ?.classList.contains("loading") === true,
-          "Download did not enter its running state",
-          15_000,
-        );
+          await startUiDownload(url);
+          await waitFor(
+            () => window.__manualLifecycle?.requests.length === 1,
+            "the download was never submitted",
+            15_000,
+          );
+          await waitFor(
+            () =>
+              document
+                .getElementById("downloadBtn")
+                ?.classList.contains("loading") === true,
+            "Download did not enter its running state",
+            15_000,
+          );
+          if (order === "reply") {
+            await browser.waitUntil(
+              async () => processesMatching(needle).length > 0,
+              {
+                timeout: 30_000,
+                interval: 250,
+                timeoutMsg: "the session never started behind its held reply",
+              },
+            );
+          }
 
-        // Cancel while the start reply is still pending (the gate is closed).
-        await (await browser.$("#downloadBtn")).click();
-        await waitFor(
-          () =>
-            !document
-              .getElementById("downloadBtn")
-              ?.classList.contains("loading"),
-          "Cancel before the reply left the Download button loading",
-          5_000,
-        );
-        assert.equal(
-          await progressBarVisible(),
-          false,
-          "Cancel before the reply left the progress bar visible",
-        );
-        assert.equal(
-          await cancelCount(),
-          0,
-          "Cancel reached the backend before the start reply",
-        );
+          // Cancel while the start reply is still pending (the gate is closed).
+          await (await browser.$("#downloadBtn")).click();
+          await waitFor(
+            () =>
+              !document
+                .getElementById("downloadBtn")
+                ?.classList.contains("loading"),
+            "Cancel before the reply left the Download button loading",
+            5_000,
+          );
+          assert.equal(
+            await progressBarVisible(),
+            false,
+            "Cancel before the reply left the progress bar visible",
+          );
+          const stopped = await gateState();
+          assert.deepEqual(
+            stopped.cancels,
+            [
+              {
+                session: null,
+                request: stopped.requests[0],
+                repliesBefore: 0,
+              },
+            ],
+            "Cancel did not name the submission once, at the click",
+          );
 
-        // Opening the gate starts the session and lets the reply land. The
-        // renderer must stop that session exactly once, after the reply.
-        await browser.execute(() => window.__manualLifecycle.gate.open());
-        await waitFor(
-          () => (window.__manualLifecycle?.cancels.length ?? 0) === 1,
-          "cancel was never sent after the start reply",
-          10_000,
-        );
-        const cancels = await browser.execute(
-          () => window.__manualLifecycle.cancels,
-        );
-        assert.equal(
-          cancels[0].repliesBefore,
-          1,
-          "cancel was sent before the start reply",
-        );
+          await openGate();
+          await waitFor(
+            () => window.__manualLifecycle.replies === 1,
+            "the held reply never arrived",
+            30_000,
+          );
+          // Hold for two seconds: the late reply and any progress must not
+          // flip the button or re-open the bar.
+          await browser.pause(2000);
+          assert.equal(
+            (await readDownloadButton()).loading,
+            false,
+            "the late start reply turned the Download button back to loading",
+          );
+          assert.equal(
+            await progressBarVisible(),
+            false,
+            "the late start reply or its progress re-opened the progress bar",
+          );
+          assert.equal(
+            await cancelCount(),
+            1,
+            "cancel was sent more than once",
+          );
+          await waitForNoProcess(needle, "yt-dlp survived the cancel", {
+            timeout: 30_000,
+            interval: 250,
+          });
 
-        // Hold for two seconds: the late reply and any progress must not
-        // flip the button or re-open the bar.
-        await browser.pause(2000);
-        const after = await readDownloadButton();
-        assert.equal(
-          after.loading,
-          false,
-          "the late start reply turned the Download button back to loading",
-        );
-        assert.equal(
-          await progressBarVisible(),
-          false,
-          "the late start reply or its progress re-opened the progress bar",
-        );
-        assert.equal(await cancelCount(), 1, "cancel was sent more than once");
-
-        const entries = await waitForFinishedActivity(
-          url,
-          "cancelled download never reached the activity log",
-          90_000,
-        );
-        assert.ok(
-          entries.some((entry) => entry.outcome === "cancelled"),
-          `cancelled start ended as ${entries.map((entry) => entry.outcome).join(", ")}`,
-        );
-        assert.equal(
-          entries.filter((entry) => entry.outcome === "success").length,
-          0,
-          "a cancelled start completed as a success",
-        );
-        await waitForNoProcess(
-          needle,
-          "yt-dlp survived the cancel sent after the start reply",
-          { timeout: 30_000, interval: 250 },
-        );
-        return {
-          repliesBeforeCancel: cancels[0].repliesBefore,
-          cancelsSent: cancels.length,
-          outcome: "cancelled",
-        };
+          // A session that was running records its cancel. One that never
+          // started records nothing.
+          const entries =
+            order === "reply"
+              ? await waitForFinishedActivity(
+                  url,
+                  "cancelled download never reached the activity log",
+                  90_000,
+                )
+              : await activityFor(url);
+          assert.deepEqual(
+            entries.map((entry) => entry.outcome),
+            order === "reply" ? ["cancelled"] : [],
+          );
+          orders[order] = entries.length;
+          await restoreApi();
+        }
+        return { cancelledRecords: orders };
       },
     );
   });
@@ -463,7 +481,7 @@ describe("ROSI manual download lifecycle: cancel timing and progress", () => {
     this.timeout(240_000);
     await scenario("manual-lifecycle-cancel-then-restart", [8], async () => {
       // Distinct URLs: the first session's process must be told apart from the
-      // second download, which may start once the stale stop frees the slot.
+      // second download.
       const firstNeedle = "manual-lifecycle=cancel-then-restart-first";
       const secondNeedle = "manual-lifecycle=cancel-then-restart-second";
       const firstUrl = `${MEDIA}/slow.mp4?${firstNeedle}`;
@@ -471,19 +489,11 @@ describe("ROSI manual download lifecycle: cancel timing and progress", () => {
       try {
         await installStartGate();
 
-        // Operation N: start, then cancel while its reply is still pending.
+        // Submission N: cancelled while the backend has not seen it.
         await startUiDownload(firstUrl);
         await waitFor(
-          () => (window.__manualLifecycle?.starts ?? 0) === 1,
-          "first download start never reached the gate",
-          15_000,
-        );
-        await waitFor(
-          () =>
-            document
-              .getElementById("downloadBtn")
-              ?.classList.contains("loading") === true,
-          "first download did not enter its running state",
+          () => window.__manualLifecycle?.requests.length === 1,
+          "the first download was never submitted",
           15_000,
         );
         await (await browser.$("#downloadBtn")).click();
@@ -495,13 +505,8 @@ describe("ROSI manual download lifecycle: cancel timing and progress", () => {
           "Cancel before the reply left the Download button loading",
           5_000,
         );
-        assert.equal(
-          await cancelCount(),
-          0,
-          "Cancel was sent before the reply",
-        );
 
-        // Operation N+1: a different URL, pressed while N's reply is pending.
+        // Submission N+1: a different URL, pressed while N's reply is pending.
         await waitForButtonReady("Download button not ready after Cancel");
         await (await browser.$("#url")).setValue(secondUrl);
         await waitForButtonReady(
@@ -509,65 +514,39 @@ describe("ROSI manual download lifecycle: cancel timing and progress", () => {
         );
         await (await browser.$("#downloadBtn")).click();
         await waitFor(
-          () => (window.__manualLifecycle?.starts ?? 0) === 2,
-          "the second download never reached the start gate",
+          () => window.__manualLifecycle?.requests.length === 2,
+          "the second download was never submitted",
           15_000,
         );
-        // Both starts were issued in order behind the gate. Opening it lets N's
-        // start reach the backend first, then N+1's, and both replies land.
-        await browser.execute(() => window.__manualLifecycle.gate.open());
-        await waitFor(
-          () => (window.__manualLifecycle?.cancels.length ?? 0) === 1,
-          "the stale start reply never stopped its session",
-          15_000,
-        );
-        assert.equal(
-          await cancelCount(),
-          1,
-          "the stale session was stopped more than once",
-        );
-
-        // N's session must end as cancelled and its process must be gone.
-        // Without the stop it runs for minutes.
-        const firstEntries = await waitForFinishedActivity(
-          firstUrl,
-          "the cancelled first session never ended, so its stale start was not stopped",
-          90_000,
-        );
-        assert.ok(
-          firstEntries.some((entry) => entry.outcome === "cancelled"),
-          `stale session ended as ${firstEntries.map((entry) => entry.outcome).join(", ")}`,
-        );
-        await waitForNoProcess(
-          firstNeedle,
-          "the stale first session survived the stop",
-          { timeout: 30_000, interval: 250 },
-        );
-
-        // N+1 may start now that the slot is free, or be refused as already in
-        // progress if its reply came first. Either outcome is accepted and recorded.
-        let secondOutcome = null;
+        // Opening the gate lets N reach the backend first, then N+1.
+        await openGate();
         await browser.waitUntil(
-          async () => {
-            const loading = (await readDownloadButton()).loading;
-            if (processesMatching(secondNeedle).length > 0) {
-              secondOutcome = "started";
-            } else if (!loading) {
-              secondOutcome = "refused";
-            }
-            return secondOutcome !== null;
-          },
+          async () => processesMatching(secondNeedle).length > 0,
           {
             timeout: 30_000,
             interval: 250,
-            timeoutMsg: "the second download neither started nor was refused",
+            timeoutMsg: "the second download never started",
           },
         );
-        return {
-          stopsSent: 1,
-          firstOutcome: "cancelled",
-          secondOutcome,
-        };
+        const { requests, cancels } = await gateState();
+        assert.deepEqual(
+          cancels.map((cancel) => cancel.request),
+          [requests[0]],
+          "only the first submission may be stopped",
+        );
+        assert.equal(processesMatching(firstNeedle).length, 0);
+        assert.equal(
+          (await readDownloadButton()).loading,
+          true,
+          "the second download lost its Cancel button",
+        );
+        const firstEntries = await activityFor(firstUrl);
+        assert.ok(
+          firstEntries.length <= 1 &&
+            firstEntries.every((entry) => entry.outcome === "cancelled"),
+          `the cancelled submission recorded ${JSON.stringify(firstEntries.map((entry) => entry.outcome))}`,
+        );
+        return { stopsSent: cancels.length, secondOutcome: "started" };
       } finally {
         // Every case leaves a clean state: open the gate if it is still closed,
         // stop the second download if it runs, and wait until it is gone.
@@ -664,6 +643,222 @@ describe("ROSI manual download lifecycle: cancel timing and progress", () => {
         return { reopens: 0, outcome: "cancelled" };
       },
     );
+  });
+
+  it("sends one submission while one is open", async function () {
+    this.timeout(180_000);
+    await scenario("manual-lifecycle-submit-one-open", [19], async () => {
+      const needle = "manual-lifecycle=submit-one-open";
+      const url = `${MEDIA}/slow.mp4?${needle}`;
+      const seed = `${MEDIA}/clip-one.mp4?manual-lifecycle=replay-seed`;
+      await startUiDownload(seed);
+      const [entry] = await waitForFinishedActivity(
+        seed,
+        "the seed download did not finish",
+      );
+      await installStartGate();
+      await startUiDownload(url);
+      await waitFor(
+        () => window.__manualLifecycle?.requests.length === 1,
+        "the download was never submitted",
+        15_000,
+      );
+      await browser.execute(() =>
+        window.__ROSI_E2E__.modules.dock.selectTab("activity"),
+      );
+      await waitFor(
+        (id) =>
+          Boolean(
+            document.querySelector(
+              `.history-item[data-activity-id="${id}"] [data-activity-action="replay"]`,
+            ),
+          ),
+        "the seed row has no Download again action",
+        15_000,
+        entry.id,
+      );
+      await browser.execute((id) => {
+        document
+          .querySelector(
+            `.history-item[data-activity-id="${id}"] [data-activity-action="replay"]`,
+          )
+          .click();
+        document
+          .getElementById("url")
+          .dispatchEvent(
+            new KeyboardEvent("keydown", { key: "Enter", bubbles: true }),
+          );
+      }, entry.id);
+      await openGate();
+      await browser.waitUntil(
+        async () => processesMatching(needle).length > 0,
+        {
+          timeout: 30_000,
+          interval: 250,
+          timeoutMsg: "the one submission never started",
+        },
+      );
+      const { requests } = await gateState();
+      assert.equal(requests.length, 1, "a second submission was sent");
+      await restoreApi();
+      await stopRunningManualDownload(needle);
+      return { submissions: requests.length };
+    });
+  });
+
+  it("finishes a download whose completion arrives before the reply", async function () {
+    this.timeout(180_000);
+    await scenario(
+      "manual-lifecycle-submit-completion-first",
+      [20],
+      async () => {
+        const url = `${MEDIA}/clip-one.mp4?manual-lifecycle=completion-first`;
+        await installStartGate("reply");
+        await watchProgressReopens();
+        await startUiDownload(url);
+        await waitFor(
+          () => {
+            const button = document.getElementById("downloadBtn");
+            return button?.textContent.trim() === "Open File Location";
+          },
+          "the completion did not finish the button before the reply",
+          120_000,
+        );
+        assert.equal((await gateState()).replies, 0);
+        assert.ok((await progressReopens()) >= 1, "the bar never showed");
+        const before = await readDownloadButton();
+        await openGate();
+        await waitFor(
+          () => window.__manualLifecycle.replies === 1,
+          "the held reply never arrived",
+          30_000,
+        );
+        const after = await readDownloadButton();
+        assert.equal(after.loading, false);
+        assert.ok(
+          after.text === before.text || after.text === "Download",
+          `the late reply changed the button to ${after.text}`,
+        );
+        return { result: before.text };
+      },
+    );
+  });
+
+  it("leaves the console and a queue's progress alone when refused", async function () {
+    this.timeout(180_000);
+    await scenario(
+      "manual-lifecycle-submit-refused-queue-running",
+      [21],
+      async () => {
+        const needle = "manual-lifecycle=refused-queued";
+        const queued = `${MEDIA}/slow.mp4?${needle}`;
+        const url = `${MEDIA}/clip-one.mp4?manual-lifecycle=refused-manual`;
+        assert.equal((await api("addToQueue", [queued])).data.added, 1);
+        try {
+          await startQueueFromButton(queued);
+          await browser.waitUntil(
+            async () => processesMatching(needle).length > 0,
+            {
+              timeout: 30_000,
+              interval: 250,
+              timeoutMsg: "the queued download never started",
+            },
+          );
+          await (await browser.$("#url")).setValue(url);
+          await waitForButtonReady();
+          await browser.execute(() => {
+            const marker = document.createElement("div");
+            marker.textContent = "lifecycle-earlier-line";
+            document.getElementById("output").appendChild(marker);
+            document.getElementById("downloadBtn").click();
+          });
+          await waitFor(
+            () =>
+              document
+                .getElementById("downloadReadiness")
+                ?.textContent.includes("A queue download is running"),
+            "the refusal did not say why",
+            15_000,
+          );
+          await waitForButtonReady("the refused button did not settle");
+          assert.equal(await progressBarVisible(), true);
+          assert.equal(
+            await browser.execute(() =>
+              document
+                .getElementById("output")
+                .textContent.includes("lifecycle-earlier-line"),
+            ),
+            true,
+            "the refused submission cleared the console",
+          );
+          assert.equal((await activityFor(url)).length, 0);
+          return { queueStillRunning: processesMatching(needle).length > 0 };
+        } finally {
+          await resetQueue();
+          await waitForNoProcess(needle, "the queued download survived", {
+            timeout: 60_000,
+            interval: 250,
+          });
+        }
+      },
+    );
+  });
+
+  it("keeps this run's first console lines and drops the older ones", async function () {
+    this.timeout(180_000);
+    await scenario("manual-lifecycle-submit-console", [22], async () => {
+      const url = `${MEDIA}/clip-one.mp4?manual-lifecycle=console`;
+      await (await browser.$("#url")).setValue(url);
+      await waitForButtonReady();
+      await browser.execute(() => {
+        const marker = document.createElement("div");
+        marker.textContent = "lifecycle-older-line";
+        document.getElementById("output").appendChild(marker);
+        document.getElementById("downloadBtn").click();
+      });
+      await waitForFinishedActivity(url, "the download did not finish");
+      const lines = await browser.execute(() => {
+        const text = document.getElementById("output").textContent;
+        return {
+          started: text.includes("Starting download:"),
+          older: text.includes("lifecycle-older-line"),
+        };
+      });
+      assert.deepEqual(lines, { started: true, older: false });
+      return lines;
+    });
+  });
+
+  it("starts nothing when a proxy edit is refused just before Download", async function () {
+    this.timeout(180_000);
+    await scenario("manual-lifecycle-submit-refused-proxy", [23], async () => {
+      const needle = "manual-lifecycle=refused-proxy";
+      const url = `${MEDIA}/clip-one.mp4?${needle}`;
+      const proxy = (await api("getSettings")).upstreamProxy ?? "";
+      await (await browser.$("#url")).setValue(url);
+      await waitForButtonReady();
+      await watchProgressReopens();
+      await browser.execute(() => {
+        const input = document.getElementById("upstreamProxyInput");
+        input.value = "http://user:pass@127.0.0.1:8080";
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        document.getElementById("downloadBtn").click();
+      });
+      await waitForButtonReady("the refused button did not settle");
+      // The negative holds for a window: nothing may start late.
+      await browser.pause(2000);
+      assert.equal(processesMatching(needle).length, 0, "yt-dlp started");
+      assert.equal((await activityFor(url)).length, 0, "a record was written");
+      assert.equal(await progressReopens(), 0, "the progress bar opened");
+      await waitFor(
+        (saved) =>
+          document.getElementById("upstreamProxyInput").value === saved,
+        "the refused proxy stayed in the field",
+        15_000,
+        proxy,
+      );
+      return { started: false };
+    });
   });
 
   it("keeps queue progress visible past the preceding manual completion timer", async function () {

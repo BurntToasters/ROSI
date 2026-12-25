@@ -33,6 +33,7 @@ function runDiagnostic(name) {
 const renderer = runDiagnostic("renderer");
 const updater = runDiagnostic("updater");
 const preview = runDiagnostic("preview");
+const appinfo = runDiagnostic("appinfo");
 const checks = [];
 const guards = [];
 
@@ -127,9 +128,9 @@ verify(
 );
 verify(
   "queue-format-snapshot-survives-url-switch-during-save",
-  renderer.queuedSubmission?.urls?.[0] === "https://example.com/e" &&
-    renderer.queuedSubmission.options.videoFormat === "277" &&
-    renderer.queuedSubmission.options.audioFormat === "278",
+  renderer.queuedSubmission?.text === "https://example.com/e" &&
+    renderer.queuedSubmission.formats.video === "277" &&
+    renderer.queuedSubmission.formats.audio === "278",
   renderer.queuedSubmission,
 );
 verify(
@@ -234,6 +235,61 @@ guards.push({
   details: updater.installSupersede,
 });
 
+// App info: what a Store, a Flatpak and an unanswered read change. The ordinary
+// build is the control, so a control hidden for everyone cannot pass.
+const storeRules = (state) =>
+  state.checkButtonDisplay === "none" &&
+  state.startupCheckDisplay === "none" &&
+  state.startupCheckHidden &&
+  state.channelHidden &&
+  state.channelButtonHidden &&
+  !state.updaterWired;
+const noStoreRules = (state) =>
+  state.checkButtonDisplay === "" &&
+  state.startupCheckDisplay === "" &&
+  !state.startupCheckHidden &&
+  !state.channelHidden &&
+  !state.channelButtonHidden &&
+  state.updaterWired;
+const noFlatpakRules = (state) =>
+  state.cookiesChecked &&
+  !state.cookiesDisabled &&
+  !state.browserChoiceHidden &&
+  state.flatpakHintHidden &&
+  state.denoChecks === 1;
+function guard(name, condition, details) {
+  guards.push({ name, status: condition ? "passed" : "failed", details });
+}
+guard(
+  "app-info-store-build-hides-updates",
+  storeRules(appinfo.store) &&
+    appinfo.storeWizard.wizardUpdateToggleHidden &&
+    !appinfo.ordinaryWizard.wizardUpdateToggleHidden &&
+    noStoreRules(appinfo.ordinary) &&
+    noStoreRules(appinfo.flatpak),
+  { store: appinfo.store, ordinary: appinfo.ordinary },
+);
+guard(
+  "app-info-flatpak-build-has-no-browser-cookies",
+  !appinfo.flatpak.cookiesChecked &&
+    appinfo.flatpak.cookiesDisabled &&
+    appinfo.flatpak.browserChoiceHidden &&
+    !appinfo.flatpak.flatpakHintHidden &&
+    appinfo.flatpak.denoChecks === 0 &&
+    noFlatpakRules(appinfo.ordinary) &&
+    appinfo.ordinary.version === "v5.0.0",
+  appinfo.flatpak,
+);
+guard(
+  "app-info-failure-keeps-a-usable-window",
+  noStoreRules(appinfo.failed) &&
+    noFlatpakRules(appinfo.failed) &&
+    appinfo.failed.version === "Version Unknown" &&
+    appinfo.failed.versionHref === null &&
+    appinfo.failed.logged.some((line) => line.includes("app info unavailable")),
+  appinfo.failed,
+);
+
 // Changing the URL cancels A's lookup (cancelVideoInfo) and previews B without
 // parking it behind A. A's late reply must not overwrite B's preview.
 verify(
@@ -251,7 +307,7 @@ verify(
 const report = {
   schemaVersion: 1,
   generatedAt: new Date().toISOString(),
-  diagnostics: { renderer, updater, preview },
+  diagnostics: { renderer, updater, preview, appinfo },
   checks,
   guards,
 };

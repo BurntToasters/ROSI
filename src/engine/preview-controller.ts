@@ -1,41 +1,19 @@
-// Preview scheduling, caching, and request lifecycle.
-import { PREVIEW_CACHE_MAX, PREVIEW_CACHE_TTL_MS, PREVIEW_DEBOUNCE_MS } from './constants';
+// Preview scheduling and request lifecycle. Rust picks the cookies, proxy, preset,
+// playlist mode and cache use from the settings behind each lookup's ticket.
+import { PREVIEW_DEBOUNCE_MS } from './constants';
 import { batchHintUrls, isValidUrl, logError } from './core';
-import { invalidateFormatRequest, resolveNextDownloadCookieChoice } from './formats';
-import { looksLikePlaylistUrl, resetPlaylistScope, showPlaylistScope } from './playlist';
-import {
-  RosiVideoInfo,
-  hideVideoPreview,
-  previewState,
-  renderVideoPreview,
-  showPreviewLoading,
-} from './preview';
+import { invalidateFormatRequest, isLookupRefusal } from './formats';
+import { resetPlaylistScope, showPlaylistScope } from './playlist';
+import { hideVideoPreview, previewState, renderVideoPreview, showPreviewLoading } from './preview';
 import { refs } from './refs';
-import {
-  capturePrivacyActionToken,
-  confirmPrivacySettings,
-  isPrivacyActionTokenCurrent,
-} from './settings-store';
+import { settingsTicket } from './settings-store';
 import { setButtonLoading, showToast } from './ui-helpers';
 import { api } from '../api';
+import type { SettingsTicket, VideoInfo } from '../generated/ipc-types';
 
-export function readPreviewCache(url: string): RosiVideoInfo | null {
-  const cached = refs.previewCache.get(url);
-  if (!cached) return null;
-  if (Date.now() - cached.storedAt > PREVIEW_CACHE_TTL_MS) {
-    refs.previewCache.delete(url);
-    return null;
-  }
-  return cached.info;
-}
-
-export function writePreviewCache(url: string, info: RosiVideoInfo) {
-  refs.previewCache.set(url, { info, storedAt: Date.now() });
-  while (refs.previewCache.size > PREVIEW_CACHE_MAX) {
-    const oldestKey = refs.previewCache.keys().next().value;
-    if (typeof oldestKey !== 'string') break;
-    refs.previewCache.delete(oldestKey);
-  }
+function lookUpVideo(url: string, ticket: SettingsTicket, cache: 'only' | 'prefer' | 'refresh') {
+  const presetId = refs.downloadPresetSelect?.value || undefined;
+  return api.lookUpVideo({ url, presetId, ticket, cache });
 }
 
 export function setPreviewButtonLabel(label: string) {
@@ -57,7 +35,7 @@ export function cancelScheduledPreview() {
   previewController.previewTargetUrl = null;
   previewController.previewTargetContextGeneration = -1;
   previewController.pendingPreviewUrl = null;
-  previewController.pendingPreviewPrivacyToken = null;
+  previewController.pendingPreviewTicket = null;
   previewController.previewRequestToken += 1;
   if (previewState.isFetchingPreview) {
     // The lookup belongs to the URL being replaced. Stop it now, so Preview does not
@@ -76,7 +54,6 @@ export function cancelScheduledPreview() {
  */
 export function invalidatePreviewCookieContext(options: { reschedule?: boolean } = {}) {
   previewController.cookieContextGeneration += 1;
-  refs.previewCache.clear();
   cancelScheduledPreview();
   hideVideoPreview();
   invalidateFormatRequest();
@@ -92,88 +69,104 @@ export function invalidatePreviewCookieContext(options: { reschedule?: boolean }
 }
 
 /**
- * Finish a confirmed cookie-context change. The change handler already
- * invalidated the old metadata, so do not invalidate again: that could cancel a
- * preview or format lookup the user started after the change. Only a fresh
- * automatic preview is scheduled when nothing newer already targets the URL.
+ * Call right after a cookie or proxy change was sent, and run the result once it
+ * is confirmed. The change handler already dropped the old preview, so this only
+ * schedules a fresh one. The ticket is from now: Rust refuses it if a cookie or
+ * proxy change fails before the lookup runs.
  */
-export function reschedulePreviewAfterConfirmedCookieContext(
-  privacyToken: number = capturePrivacyActionToken()
-) {
-  refs.previewCache.clear();
-  previewController.lastPreviewUrl = null;
-  if (previewState.isFetchingPreview) return;
-  const url = refs.urlInput?.value.trim() ?? '';
-  if (!url || !isValidUrl(url)) return;
-  const targetIsForThisContext =
-    previewController.previewTargetUrl === url &&
-    previewController.previewTargetContextGeneration === previewController.cookieContextGeneration;
-  if (targetIsForThisContext) return;
-  schedulePreview(url, privacyToken);
+export function prepareCookieContextPreview(): () => void {
+  const ticket = settingsTicket();
+  const generation = previewController.cookieContextGeneration;
+  return () => {
+    // A newer change owns the next preview.
+    if (generation !== previewController.cookieContextGeneration) return;
+    previewController.lastPreviewUrl = null;
+    if (previewState.isFetchingPreview) return;
+    const url = refs.urlInput?.value.trim() ?? '';
+    if (!url || !isValidUrl(url)) return;
+    const targetIsForThisContext =
+      previewController.previewTargetUrl === url &&
+      previewController.previewTargetContextGeneration === generation;
+    if (targetIsForThisContext) return;
+    schedulePreview(url, ticket);
+  };
 }
 
-export function applyPreviewResult(url: string, info: RosiVideoInfo) {
+export function applyPreviewResult(url: string, info: VideoInfo) {
   previewController.lastPreviewUrl = url;
   renderVideoPreview(info);
   if (info.isPlaylist) {
-    showPlaylistScope(info.playlistCount);
+    showPlaylistScope(info.playlistCount ?? null);
   } else {
     resetPlaylistScope();
   }
   setPreviewButtonLabel('Refresh');
 }
 
+/** Shows a stored preview before the typing delay is over. */
+async function showStoredPreview(url: string, ticket: SettingsTicket) {
+  const requestToken = previewController.previewRequestToken;
+  const result = await lookUpVideo(url, ticket, 'only');
+  // A lookup, cancel or newer URL since then wins.
+  if (
+    requestToken !== previewController.previewRequestToken ||
+    previewController.previewTargetUrl !== url ||
+    refs.urlInput?.value.trim() !== url
+  ) {
+    return;
+  }
+  const stored = result?.ok ? result.data : null;
+  const refused = result?.ok === false && isLookupRefusal(result.error.details);
+  if (!stored && !refused) return;
+  if (previewController.previewDebounceTimer) clearTimeout(previewController.previewDebounceTimer);
+  previewController.previewDebounceTimer = null;
+  if (stored) {
+    previewController.previewRequestToken += 1;
+    applyPreviewResult(url, stored.info);
+  } else {
+    // The same ticket would be refused again, and a newer one is the user's to take.
+    setPreviewButtonLabel('Retry Preview');
+  }
+}
+
 /** Auto-preview is best effort: failures stay silent until asked manually. */
-export function schedulePreview(url: string, privacyToken = capturePrivacyActionToken()) {
-  // The deferred lookup belongs to the turn that scheduled it. A refusal after
-  // that turn must not let it run with the restored (stored) private context.
-  if (!isPrivacyActionTokenCurrent(privacyToken) || batchHintUrls(url).length > 1) return;
+export function schedulePreview(url: string, ticket?: SettingsTicket) {
+  if (batchHintUrls(url).length > 1) return;
   if (previewController.previewDebounceTimer) clearTimeout(previewController.previewDebounceTimer);
   previewController.previewTargetUrl = url;
   previewController.previewTargetContextGeneration = previewController.cookieContextGeneration;
-  const cached = readPreviewCache(url);
-  if (cached) {
-    // Cache hits still bump the token so an older in-flight fetch cannot repaint.
-    previewController.previewRequestToken += 1;
-    applyPreviewResult(url, cached);
-    return;
-  }
+  // Taken now: the deferred lookup belongs to the turn that scheduled it.
+  const scheduled = ticket ?? settingsTicket();
   previewController.previewDebounceTimer = setTimeout(() => {
     previewController.previewDebounceTimer = null;
-    void runVideoPreview(true, privacyToken);
+    void runVideoPreview(true, scheduled);
   }, PREVIEW_DEBOUNCE_MS);
+  showStoredPreview(url, scheduled).catch((e: unknown) => logError('Video preview failed', e));
 }
 
-export async function runVideoPreview(auto = false, privacyToken = capturePrivacyActionToken()) {
-  if (!isPrivacyActionTokenCurrent(privacyToken)) {
-    // A privacy save was refused after this lookup was scheduled or queued.
-    // Leave a newer manual lookup alone and mark the old target for retry.
-    if (auto) setPreviewButtonLabel('Retry Preview');
-    return;
-  }
+export async function runVideoPreview(auto = false, scheduled?: SettingsTicket) {
   if (!refs.urlInput || !refs.previewBtn) return;
   const url = refs.urlInput.value.trim();
   if (!url || !isValidUrl(url)) {
     if (!auto) showToast('Enter a valid URL first.', { type: 'warning' });
     return;
   }
-  const cached = readPreviewCache(url);
-  if (cached && auto) {
-    applyPreviewResult(url, cached);
-    return;
-  }
   if (previewState.isFetchingPreview) {
     if (auto) {
       previewController.pendingPreviewUrl = url;
-      previewController.pendingPreviewPrivacyToken = privacyToken;
+      previewController.pendingPreviewTicket = scheduled ?? null;
       return;
     }
     // Supersede the in-flight lookup so its cleanup cannot clear the loading
-    // state we are about to set.
+    // state we are about to set. Rust ends it when the new one starts; a separate
+    // cancel could arrive after that and stop the new one.
     previewController.pendingPreviewUrl = null;
-    previewController.pendingPreviewPrivacyToken = null;
-    api.cancelVideoInfo();
+    previewController.pendingPreviewTicket = null;
     previewState.previewAbort?.();
+  }
+  if (!auto && previewController.previewDebounceTimer) {
+    clearTimeout(previewController.previewDebounceTimer);
+    previewController.previewDebounceTimer = null;
   }
   // Stale in-flight replies are ignored via this generation token.
   previewController.previewRequestToken += 1;
@@ -198,7 +191,7 @@ export async function runVideoPreview(auto = false, privacyToken = capturePrivac
     () => {
       if (api.cancelVideoInfo) api.cancelVideoInfo();
       previewController.pendingPreviewUrl = null;
-      previewController.pendingPreviewPrivacyToken = null;
+      previewController.pendingPreviewTicket = null;
       previewState.previewAbort?.();
       hideVideoPreview();
     },
@@ -207,64 +200,26 @@ export async function runVideoPreview(auto = false, privacyToken = capturePrivac
   );
 
   try {
-    // Preview reads the cookie choice from the saved settings. Wait for a
-    // pending privacy edit, and never look up with the stored context if that
-    // save fails or refuses the edit.
-    const privacyConfirmed = await confirmPrivacySettings({ privacyToken });
-    if (wasCancelled || requestToken !== previewController.previewRequestToken) return;
-    if (!privacyConfirmed || !isPrivacyActionTokenCurrent(privacyToken)) {
-      hideVideoPreview();
-      if (auto) {
-        setPreviewButtonLabel('Retry Preview');
-      } else {
-        showToast('Could not save settings before loading the preview.', { type: 'error' });
-      }
-      return;
-    }
-    const playlistMode = looksLikePlaylistUrl(url) ? 'all' : 'current';
-    const cookieResolution = await resolveNextDownloadCookieChoice(url);
-    if (wasCancelled || requestToken !== previewController.previewRequestToken) return;
-    if (!cookieResolution.ok && cookieResolution.presetSelected) {
-      hideVideoPreview();
-      if (auto) {
-        setPreviewButtonLabel('Retry Preview');
-      } else {
-        showToast('Could not resolve the selected preset settings. Please try again.', {
-          type: 'error',
-        });
-      }
-      return;
-    }
-    const cookies = cookieResolution.ok ? cookieResolution.choice : null;
-    if (!isPrivacyActionTokenCurrent(privacyToken)) {
-      hideVideoPreview();
-      if (auto) {
-        setPreviewButtonLabel('Retry Preview');
-      } else {
-        showToast('Could not confirm the privacy settings. Please try again.', { type: 'error' });
-      }
-      return;
-    }
-    const result = cookies
-      ? await api.getVideoInfo(url, playlistMode, cookies)
-      : await api.getVideoInfo(url, playlistMode);
+    // Before the first await, so a click names the edits made before it.
+    const ticket = scheduled ?? settingsTicket();
+    const result = await lookUpVideo(url, ticket, auto ? 'prefer' : 'refresh');
     if (wasCancelled || requestToken !== previewController.previewRequestToken) return;
     if (!result || result.ok !== true) {
       const message = result?.error?.message || 'Could not load preview.';
+      const refused = isLookupRefusal(result?.error?.details);
       // Only the backend's NOT_AVAILABLE marks a cancel. Matching the message text
       // would also hide real failures whose message happens to contain "cancel".
-      if (result?.error?.code === 'NOT_AVAILABLE') return;
+      if (!refused && result?.error?.code === 'NOT_AVAILABLE') return;
       hideVideoPreview();
       if (auto) {
         setPreviewButtonLabel('Retry Preview');
       } else {
-        showToast(`Could not load preview. ${message}`, { type: 'error' });
+        showToast(refused ? message : `Could not load preview. ${message}`, { type: 'error' });
       }
       return;
     }
-    const info = result.data as RosiVideoInfo;
-    writePreviewCache(url, info);
-    applyPreviewResult(url, info);
+    // Only a cache-only lookup answers without data.
+    if (result.data) applyPreviewResult(url, result.data.info);
   } catch (e) {
     if (!wasCancelled && requestToken === previewController.previewRequestToken) {
       hideVideoPreview();
@@ -283,13 +238,13 @@ export async function runVideoPreview(auto = false, privacyToken = capturePrivac
       setButtonLoading(refs.previewBtn, false);
       restorePreviewButtonLabel();
       const queuedUrl = previewController.pendingPreviewUrl;
-      const queuedPrivacyToken = previewController.pendingPreviewPrivacyToken;
+      const queuedTicket = previewController.pendingPreviewTicket;
       previewController.pendingPreviewUrl = null;
-      previewController.pendingPreviewPrivacyToken = null;
-      if (queuedUrl && refs.urlInput.value.trim() === queuedUrl) {
-        // The queued lookup keeps the epoch from when it was scheduled, so a
+      previewController.pendingPreviewTicket = null;
+      if (queuedUrl && queuedTicket && refs.urlInput.value.trim() === queuedUrl) {
+        // The queued lookup keeps the ticket from when it was scheduled, so a
         // refusal while the first lookup ran still blocks it.
-        void runVideoPreview(true, queuedPrivacyToken ?? capturePrivacyActionToken());
+        void runVideoPreview(true, queuedTicket);
       }
     }
   }
@@ -311,8 +266,8 @@ export const previewController: {
   previewRequestToken: number;
   activePreviewRequestToken: number | null;
   pendingPreviewUrl: string | null;
-  // Refusal epoch captured when the queued URL was first scheduled.
-  pendingPreviewPrivacyToken: number | null;
+  // Ticket taken when the queued URL was first scheduled.
+  pendingPreviewTicket: SettingsTicket | null;
   previewButtonLabel: string;
   lastPreviewUrl: string | null;
 } = {
@@ -323,7 +278,7 @@ export const previewController: {
   previewRequestToken: 0,
   activePreviewRequestToken: null,
   pendingPreviewUrl: null,
-  pendingPreviewPrivacyToken: null,
+  pendingPreviewTicket: null,
   previewButtonLabel: 'Preview',
   lastPreviewUrl: null,
 };

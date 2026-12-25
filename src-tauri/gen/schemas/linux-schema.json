@@ -345,12 +345,6 @@
       "description": "Permission identifier",
       "oneOf": [
         {
-          "description": "Enables the add_to_queue command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-add-to-queue",
-          "markdownDescription": "Enables the add_to_queue command without any pre-configured scope."
-        },
-        {
           "description": "Enables the cancel_download command without any pre-configured scope.",
           "type": "string",
           "const": "allow-cancel-download",
@@ -411,10 +405,10 @@
           "markdownDescription": "Enables the clear_queue command without any pre-configured scope."
         },
         {
-          "description": "Enables the detect_gpu command without any pre-configured scope.",
+          "description": "Enables the describe_submission command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-detect-gpu",
-          "markdownDescription": "Enables the detect_gpu command without any pre-configured scope."
+          "const": "allow-describe-submission",
+          "markdownDescription": "Enables the describe_submission command without any pre-configured scope."
         },
         {
           "description": "Enables the download_update command without any pre-configured scope.",
@@ -423,10 +417,10 @@
           "markdownDescription": "Enables the download_update command without any pre-configured scope."
         },
         {
-          "description": "Enables the download_video command without any pre-configured scope.",
+          "description": "Enables the e2e_add_to_queue command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-download-video",
-          "markdownDescription": "Enables the download_video command without any pre-configured scope."
+          "const": "allow-e2e-add-to-queue",
+          "markdownDescription": "Enables the e2e_add_to_queue command without any pre-configured scope."
         },
         {
           "description": "Enables the e2e_cancel_close_request command without any pre-configured scope.",
@@ -441,10 +435,28 @@
           "markdownDescription": "Enables the e2e_configure_updater command without any pre-configured scope."
         },
         {
+          "description": "Enables the e2e_detect_gpu command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-detect-gpu",
+          "markdownDescription": "Enables the e2e_detect_gpu command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_download_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-download-video",
+          "markdownDescription": "Enables the e2e_download_video command without any pre-configured scope."
+        },
+        {
           "description": "Enables the e2e_emit_stale_download_events command without any pre-configured scope.",
           "type": "string",
           "const": "allow-e2e-emit-stale-download-events",
           "markdownDescription": "Enables the e2e_emit_stale_download_events command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_get_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-get-settings",
+          "markdownDescription": "Enables the e2e_get_settings command without any pre-configured scope."
         },
         {
           "description": "Enables the e2e_native_notices command without any pre-configured scope.",
@@ -457,6 +469,36 @@
           "type": "string",
           "const": "allow-e2e-network-pipelining-probe",
           "markdownDescription": "Enables the e2e_network_pipelining_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_notifications command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-notifications",
+          "markdownDescription": "Enables the e2e_notifications command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_record_activity command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-record-activity",
+          "markdownDescription": "Enables the e2e_record_activity command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_resolve_download_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-resolve-download-options",
+          "markdownDescription": "Enables the e2e_resolve_download_options command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_save_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-save-settings",
+          "markdownDescription": "Enables the e2e_save_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the e2e_startup_check command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-startup-check",
+          "markdownDescription": "Enables the e2e_startup_check command without any pre-configured scope."
         },
         {
           "description": "Enables the e2e_updater_install_probe command without any pre-configured scope.",
@@ -483,10 +525,10 @@
           "markdownDescription": "Enables the extract_queue_urls command without any pre-configured scope."
         },
         {
-          "description": "Enables the get_app_platform command without any pre-configured scope.",
+          "description": "Enables the get_app_info command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-get-app-platform",
-          "markdownDescription": "Enables the get_app_platform command without any pre-configured scope."
+          "const": "allow-get-app-info",
+          "markdownDescription": "Enables the get_app_info command without any pre-configured scope."
         },
         {
           "description": "Enables the get_default_settings command without any pre-configured scope.",
@@ -501,34 +543,16 @@
           "markdownDescription": "Enables the get_download_activity command without any pre-configured scope."
         },
         {
-          "description": "Enables the get_formats command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-get-formats",
-          "markdownDescription": "Enables the get_formats command without any pre-configured scope."
-        },
-        {
           "description": "Enables the get_queue command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-queue",
           "markdownDescription": "Enables the get_queue command without any pre-configured scope."
         },
         {
-          "description": "Enables the get_settings command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-get-settings",
-          "markdownDescription": "Enables the get_settings command without any pre-configured scope."
-        },
-        {
           "description": "Enables the get_stats command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-stats",
           "markdownDescription": "Enables the get_stats command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the get_video_info command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-get-video-info",
-          "markdownDescription": "Enables the get_video_info command without any pre-configured scope."
         },
         {
           "description": "Enables the import_settings command without any pre-configured scope.",
@@ -549,22 +573,22 @@
           "markdownDescription": "Enables the install_update command without any pre-configured scope."
         },
         {
-          "description": "Enables the is_flatpak command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-is-flatpak",
-          "markdownDescription": "Enables the is_flatpak command without any pre-configured scope."
-        },
-        {
-          "description": "Enables the is_packaged command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-is-packaged",
-          "markdownDescription": "Enables the is_packaged command without any pre-configured scope."
-        },
-        {
           "description": "Enables the log_error command without any pre-configured scope.",
           "type": "string",
           "const": "allow-log-error",
           "markdownDescription": "Enables the log_error command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the look_up_formats command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-look-up-formats",
+          "markdownDescription": "Enables the look_up_formats command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the look_up_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-look-up-video",
+          "markdownDescription": "Enables the look_up_video command without any pre-configured scope."
         },
         {
           "description": "Enables the mark_main_window_ready command without any pre-configured scope.",
@@ -591,6 +615,18 @@
           "markdownDescription": "Enables the open_file_location command without any pre-configured scope."
         },
         {
+          "description": "Enables the open_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-open-settings",
+          "markdownDescription": "Enables the open_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the queue_item_report command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-queue-item-report",
+          "markdownDescription": "Enables the queue_item_report command without any pre-configured scope."
+        },
+        {
           "description": "Enables the remove_from_queue command without any pre-configured scope.",
           "type": "string",
           "const": "allow-remove-from-queue",
@@ -615,12 +651,6 @@
           "markdownDescription": "Enables the reset_stats command without any pre-configured scope."
         },
         {
-          "description": "Enables the resolve_download_options command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-resolve-download-options",
-          "markdownDescription": "Enables the resolve_download_options command without any pre-configured scope."
-        },
-        {
           "description": "Enables the resolve_preset_options command without any pre-configured scope.",
           "type": "string",
           "const": "allow-resolve-preset-options",
@@ -639,12 +669,6 @@
           "markdownDescription": "Enables the retry_queue_item command without any pre-configured scope."
         },
         {
-          "description": "Enables the save_settings command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-save-settings",
-          "markdownDescription": "Enables the save_settings command without any pre-configured scope."
-        },
-        {
           "description": "Enables the select_download_location command without any pre-configured scope.",
           "type": "string",
           "const": "allow-select-download-location",
@@ -657,22 +681,22 @@
           "markdownDescription": "Enables the set_update_channel command without any pre-configured scope."
         },
         {
-          "description": "Enables the show_notification command without any pre-configured scope.",
-          "type": "string",
-          "const": "allow-show-notification",
-          "markdownDescription": "Enables the show_notification command without any pre-configured scope."
-        },
-        {
           "description": "Enables the start_queue command without any pre-configured scope.",
           "type": "string",
           "const": "allow-start-queue",
           "markdownDescription": "Enables the start_queue command without any pre-configured scope."
         },
         {
-          "description": "Denies the add_to_queue command without any pre-configured scope.",
+          "description": "Enables the submit_download command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-add-to-queue",
-          "markdownDescription": "Denies the add_to_queue command without any pre-configured scope."
+          "const": "allow-submit-download",
+          "markdownDescription": "Enables the submit_download command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the update_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-update-settings",
+          "markdownDescription": "Enables the update_settings command without any pre-configured scope."
         },
         {
           "description": "Denies the cancel_download command without any pre-configured scope.",
@@ -735,10 +759,10 @@
           "markdownDescription": "Denies the clear_queue command without any pre-configured scope."
         },
         {
-          "description": "Denies the detect_gpu command without any pre-configured scope.",
+          "description": "Denies the describe_submission command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-detect-gpu",
-          "markdownDescription": "Denies the detect_gpu command without any pre-configured scope."
+          "const": "deny-describe-submission",
+          "markdownDescription": "Denies the describe_submission command without any pre-configured scope."
         },
         {
           "description": "Denies the download_update command without any pre-configured scope.",
@@ -747,10 +771,10 @@
           "markdownDescription": "Denies the download_update command without any pre-configured scope."
         },
         {
-          "description": "Denies the download_video command without any pre-configured scope.",
+          "description": "Denies the e2e_add_to_queue command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-download-video",
-          "markdownDescription": "Denies the download_video command without any pre-configured scope."
+          "const": "deny-e2e-add-to-queue",
+          "markdownDescription": "Denies the e2e_add_to_queue command without any pre-configured scope."
         },
         {
           "description": "Denies the e2e_cancel_close_request command without any pre-configured scope.",
@@ -765,10 +789,28 @@
           "markdownDescription": "Denies the e2e_configure_updater command without any pre-configured scope."
         },
         {
+          "description": "Denies the e2e_detect_gpu command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-detect-gpu",
+          "markdownDescription": "Denies the e2e_detect_gpu command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_download_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-download-video",
+          "markdownDescription": "Denies the e2e_download_video command without any pre-configured scope."
+        },
+        {
           "description": "Denies the e2e_emit_stale_download_events command without any pre-configured scope.",
           "type": "string",
           "const": "deny-e2e-emit-stale-download-events",
           "markdownDescription": "Denies the e2e_emit_stale_download_events command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_get_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-get-settings",
+          "markdownDescription": "Denies the e2e_get_settings command without any pre-configured scope."
         },
         {
           "description": "Denies the e2e_native_notices command without any pre-configured scope.",
@@ -781,6 +823,36 @@
           "type": "string",
           "const": "deny-e2e-network-pipelining-probe",
           "markdownDescription": "Denies the e2e_network_pipelining_probe command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_notifications command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-notifications",
+          "markdownDescription": "Denies the e2e_notifications command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_record_activity command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-record-activity",
+          "markdownDescription": "Denies the e2e_record_activity command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_resolve_download_options command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-resolve-download-options",
+          "markdownDescription": "Denies the e2e_resolve_download_options command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_save_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-save-settings",
+          "markdownDescription": "Denies the e2e_save_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the e2e_startup_check command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-startup-check",
+          "markdownDescription": "Denies the e2e_startup_check command without any pre-configured scope."
         },
         {
           "description": "Denies the e2e_updater_install_probe command without any pre-configured scope.",
@@ -807,10 +879,10 @@
           "markdownDescription": "Denies the extract_queue_urls command without any pre-configured scope."
         },
         {
-          "description": "Denies the get_app_platform command without any pre-configured scope.",
+          "description": "Denies the get_app_info command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-get-app-platform",
-          "markdownDescription": "Denies the get_app_platform command without any pre-configured scope."
+          "const": "deny-get-app-info",
+          "markdownDescription": "Denies the get_app_info command without any pre-configured scope."
         },
         {
           "description": "Denies the get_default_settings command without any pre-configured scope.",
@@ -825,34 +897,16 @@
           "markdownDescription": "Denies the get_download_activity command without any pre-configured scope."
         },
         {
-          "description": "Denies the get_formats command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-get-formats",
-          "markdownDescription": "Denies the get_formats command without any pre-configured scope."
-        },
-        {
           "description": "Denies the get_queue command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-queue",
           "markdownDescription": "Denies the get_queue command without any pre-configured scope."
         },
         {
-          "description": "Denies the get_settings command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-get-settings",
-          "markdownDescription": "Denies the get_settings command without any pre-configured scope."
-        },
-        {
           "description": "Denies the get_stats command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-stats",
           "markdownDescription": "Denies the get_stats command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the get_video_info command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-get-video-info",
-          "markdownDescription": "Denies the get_video_info command without any pre-configured scope."
         },
         {
           "description": "Denies the import_settings command without any pre-configured scope.",
@@ -873,22 +927,22 @@
           "markdownDescription": "Denies the install_update command without any pre-configured scope."
         },
         {
-          "description": "Denies the is_flatpak command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-is-flatpak",
-          "markdownDescription": "Denies the is_flatpak command without any pre-configured scope."
-        },
-        {
-          "description": "Denies the is_packaged command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-is-packaged",
-          "markdownDescription": "Denies the is_packaged command without any pre-configured scope."
-        },
-        {
           "description": "Denies the log_error command without any pre-configured scope.",
           "type": "string",
           "const": "deny-log-error",
           "markdownDescription": "Denies the log_error command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the look_up_formats command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-look-up-formats",
+          "markdownDescription": "Denies the look_up_formats command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the look_up_video command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-look-up-video",
+          "markdownDescription": "Denies the look_up_video command without any pre-configured scope."
         },
         {
           "description": "Denies the mark_main_window_ready command without any pre-configured scope.",
@@ -915,6 +969,18 @@
           "markdownDescription": "Denies the open_file_location command without any pre-configured scope."
         },
         {
+          "description": "Denies the open_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-open-settings",
+          "markdownDescription": "Denies the open_settings command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the queue_item_report command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-queue-item-report",
+          "markdownDescription": "Denies the queue_item_report command without any pre-configured scope."
+        },
+        {
           "description": "Denies the remove_from_queue command without any pre-configured scope.",
           "type": "string",
           "const": "deny-remove-from-queue",
@@ -939,12 +1005,6 @@
           "markdownDescription": "Denies the reset_stats command without any pre-configured scope."
         },
         {
-          "description": "Denies the resolve_download_options command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-resolve-download-options",
-          "markdownDescription": "Denies the resolve_download_options command without any pre-configured scope."
-        },
-        {
           "description": "Denies the resolve_preset_options command without any pre-configured scope.",
           "type": "string",
           "const": "deny-resolve-preset-options",
@@ -963,12 +1023,6 @@
           "markdownDescription": "Denies the retry_queue_item command without any pre-configured scope."
         },
         {
-          "description": "Denies the save_settings command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-save-settings",
-          "markdownDescription": "Denies the save_settings command without any pre-configured scope."
-        },
-        {
           "description": "Denies the select_download_location command without any pre-configured scope.",
           "type": "string",
           "const": "deny-select-download-location",
@@ -981,16 +1035,22 @@
           "markdownDescription": "Denies the set_update_channel command without any pre-configured scope."
         },
         {
-          "description": "Denies the show_notification command without any pre-configured scope.",
-          "type": "string",
-          "const": "deny-show-notification",
-          "markdownDescription": "Denies the show_notification command without any pre-configured scope."
-        },
-        {
           "description": "Denies the start_queue command without any pre-configured scope.",
           "type": "string",
           "const": "deny-start-queue",
           "markdownDescription": "Denies the start_queue command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the submit_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-submit-download",
+          "markdownDescription": "Denies the submit_download command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the update_settings command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-update-settings",
+          "markdownDescription": "Denies the update_settings command without any pre-configured scope."
         },
         {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",

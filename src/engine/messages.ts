@@ -1,4 +1,9 @@
-import type { DownloadProfile, DownloadRequestOptions } from '../generated/ipc-types';
+import type {
+  DownloadProfile,
+  DownloadRequestOptions,
+  SubmissionRefusal,
+  SubmissionSource,
+} from '../generated/ipc-types';
 import { api } from '../api';
 
 export const UI_MESSAGES = {
@@ -34,8 +39,6 @@ export const UI_MESSAGES = {
     settingsSaving: 'Saving settings before checking what this download will use…',
     settingsUnsaved:
       'Settings are not saved. Retry the settings save before trusting this preview.',
-    unavailable:
-      'What this download will use is unavailable. ROSI will check it when the download starts.',
     failed: (reason: string) => `Could not check what this download will use. ${reason}`,
     result: (details: string) => `This download will use: ${details}`,
     profiles: {
@@ -57,7 +60,6 @@ export const UI_MESSAGES = {
       `${section} settings will return to their defaults. You can cancel without changing them.`,
     resetConfirm: 'Reset Section',
     resetCancel: 'Cancel',
-    defaultsFailed: 'Could not load default settings. Nothing was reset.',
     resetSaved: 'Section restored to defaults.',
     resetFailed: 'Could not save the restored settings. Retry the save from Settings.',
   },
@@ -135,7 +137,9 @@ export type EffectiveOptionsReadiness =
   | { state: 'playlist' }
   | { state: 'settings-saving' }
   | { state: 'settings-unsaved' }
-  | { state: 'ready'; request: Partial<DownloadRequestOptions>; usesDefaultFolder: boolean };
+  | { state: 'ready'; source: SubmissionSource; usesDefaultFolder: boolean }
+  // "Ask every time" is on, but only Rust knows whether a format is still needed.
+  | { state: 'ready'; source: SubmissionSource; askLocation: true };
 
 type EffectiveOptionsRequestBuilder = () => EffectiveOptionsReadiness;
 
@@ -174,7 +178,7 @@ function currentReadinessHint(): ReadinessHint | null {
   if (runtimeCheckFailed)
     return { text: UI_MESSAGES.readiness.runtimeCheckFailed, tone: 'warning' };
   if (state === 'destination') return { text: UI_MESSAGES.readiness.askEachTime, tone: 'info' };
-  if (state === 'ready' && lastReadiness?.usesDefaultFolder) {
+  if (lastReadiness && 'usesDefaultFolder' in lastReadiness && lastReadiness.usesDefaultFolder) {
     return { text: UI_MESSAGES.readiness.defaultFolder, tone: 'info' };
   }
   return null;
@@ -285,6 +289,11 @@ export function refreshEffectiveOptionsSummary(force = false) {
   }
 
   setSummaryState(summary, 'resolving', UI_MESSAGES.options.resolving, true);
+  const fail = (reason: string) => {
+    lastResolveError = reason;
+    renderReadinessHint();
+    setSummaryState(summary, 'error', UI_MESSAGES.options.failed(reason));
+  };
   requestTimer = setTimeout(() => {
     requestTimer = null;
     if (JSON.stringify(requestBuilder()) !== key) {
@@ -292,29 +301,49 @@ export function refreshEffectiveOptionsSummary(force = false) {
       refreshEffectiveOptionsSummary();
       return;
     }
-    void api.resolveDownloadOptions(readiness.request).then(
+    void api.describeSubmission(readiness.source).then(
       (result) => {
         if (generation !== requestGeneration || !summary.isConnected) return;
         if (!result || result.ok !== true) {
-          const reason = result?.error?.message ?? 'Try again before downloading.';
-          lastResolveError = reason;
-          renderReadinessHint();
-          setSummaryState(summary, 'error', UI_MESSAGES.options.failed(reason));
+          fail(result?.error?.message ?? 'Try again before downloading.');
           return;
         }
-        const resolved = formatResolvedOptions(result.data);
+        const { request, needsFormat } = result.data;
+        const formats = readiness.source.kind === 'fields' ? readiness.source.formats : null;
+        const chosen = !!formats?.listed && !!(formats.video || formats.audio);
+        const waiting = needsFormat && !chosen;
+        if (waiting || 'askLocation' in readiness) {
+          const state = waiting ? 'formats' : 'destination';
+          lastReadiness = { state };
+          renderReadinessHint();
+          setSummaryState(summary, state, UI_MESSAGES.options[state]);
+          return;
+        }
+        const resolved = formatResolvedOptions(request);
         summary.dataset.profile = resolved.profile;
         setSummaryState(summary, 'resolved', resolved.text);
       },
       (error: unknown) => {
         if (generation !== requestGeneration || !summary.isConnected) return;
-        const reason = error instanceof Error ? error.message : 'Try again before downloading.';
-        lastResolveError = reason;
-        renderReadinessHint();
-        setSummaryState(summary, 'error', UI_MESSAGES.options.failed(reason));
+        fail(error instanceof Error ? error.message : 'Try again before downloading.');
       }
     );
   }, 180);
+}
+
+/**
+ * The toast for a refused submission: Rust's message, except that a settings
+ * refusal keeps the save-error wording.
+ */
+export function refusalNotice(
+  code: SubmissionRefusal,
+  message: string
+): { message: string; type: 'warning' | 'error' } {
+  if (code === 'settings') {
+    return { message: 'Could not save download settings. Please try again.', type: 'error' };
+  }
+  const fixable = ['empty', 'url', 'links', 'format', 'playlist', 'downloadRunning'];
+  return { message, type: fixable.includes(code) ? 'warning' : 'error' };
 }
 
 // Modules are import-free IIFEs, so they read the same strings through this handle.

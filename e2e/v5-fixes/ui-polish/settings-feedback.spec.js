@@ -6,6 +6,7 @@ import path from "node:path";
 import { browser } from "@wdio/globals";
 import {
   api,
+  activityFor,
   clickById,
   clickModalButton,
   releaseHeldStubs,
@@ -14,6 +15,7 @@ import {
   stubBridge,
   stubBridges,
   stubCalls,
+  stubReplies,
   waitFor,
   waitForAppReady,
   waitForBackendSetting,
@@ -52,16 +54,6 @@ const FAIL_SAVE = {
   },
 };
 
-// The backend refuses only upstreamProxy and stores every other field.
-const FAIL_PROXY_SAVE = {
-  ok: false,
-  error: {
-    code: "VALIDATION_ERROR",
-    message:
-      "upstreamProxy must be empty or http://HOST:PORT, with no credentials, path, query, or fragment.",
-    details: JSON.stringify(["upstreamProxy"]),
-  },
-};
 const INVALID_PROXY = "http://user:pass@127.0.0.1:8080";
 const PROXY_TEST_URL = "https://rosi-e2e.invalid/watch?v=privacy-gate";
 const PROFILE_BUTTON_BY_MODE = {
@@ -70,37 +62,43 @@ const PROFILE_BUTTON_BY_MODE = {
   audio: "profileAudioBtn",
   custom: "profileCustomBtn",
 };
-const BLOCKED_MEDIA_CALL = {
-  ok: false,
-  error: {
-    code: "NOT_AVAILABLE",
-    message: "settings feedback blocked this call",
-  },
-};
-
 const countCalls = async (name) => (await stubCalls(name)).length;
+
+const PRIVACY_REFUSAL =
+  "Your saved cookie or proxy settings changed. Review them before retrying.";
+
+// What the check keeps of a lookup reply. Rust refused it for the settings
+// behind its ticket when `details` is "settings".
+const outcomes = async (name) =>
+  (await stubReplies(name)).map((reply) => ({
+    ok: reply.ok,
+    details: reply.error?.details ?? null,
+    message: reply.error?.message ?? null,
+  }));
+const refusedForSettings = (reply) =>
+  reply.ok === false && reply.details === "settings";
+
+// Every lookup asked for so far, once each has its reply.
+async function settledLookups(name) {
+  await browser.waitUntil(
+    async () => (await stubReplies(name)).length === (await countCalls(name)),
+    { timeout: 15_000, interval: 100, timeoutMsg: `${name} was not answered` },
+  );
+  return outcomes(name);
+}
 
 // Wait for the renderer's serialized save queue to drain before replacing the
 // save bridge, so a held call cannot be confused with the setup save.
 async function waitForSettingsSettled(message) {
   await waitFor(
-    () => {
-      const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-      return (
-        !store.settingsSaveInFlight &&
-        !store.privacySaveInFlight &&
-        store.settingsSaveWaiters.length === 0 &&
-        !store.persistDebounceTimer &&
-        store.settingsSavedRevision === store.settingsRevision
-      );
-    },
+    () => window.__ROSI_E2E__.modules.settings.settingsSaveState() === "saved",
     message,
     15_000,
   );
 }
 
 // Change the proxy and drive one action in the same page turn, so the action
-// sees the edit before the 300 ms save can settle.
+// sees the edit before its save can be answered.
 async function editProxyAndClick(controlId) {
   await browser.execute(
     (target, proxy) => {
@@ -129,9 +127,9 @@ async function nextFrames() {
 }
 
 // Change the proxy, drive one action, and hold its save until the action has
-// queued behind it. Releasing the held save with the validation failure proves
-// the action saw the refusal rather than the stored value.
-async function runHeldProxyAction(controlId, restoreMessage) {
+// queued behind it. Releasing the held save, which is then refused, proves the
+// action saw the refusal rather than the stored value.
+async function runHeldProxyAction(controlId, restoreMessage, beforeRelease) {
   const enabled = await browser.execute((target) => {
     const control = document.getElementById(target);
     return (
@@ -145,10 +143,10 @@ async function runHeldProxyAction(controlId, restoreMessage) {
     true,
     `${controlId} is disabled before the privacy gate`,
   );
-  const savesBefore = await countCalls("saveSettings");
+  const savesBefore = await countCalls("updateSettings");
   await editProxyAndClick(controlId);
   await browser.waitUntil(
-    async () => (await countCalls("saveSettings")) > savesBefore,
+    async () => (await countCalls("updateSettings")) > savesBefore,
     {
       timeout: 15_000,
       interval: 100,
@@ -158,6 +156,7 @@ async function runHeldProxyAction(controlId, restoreMessage) {
   // Download reads the link list before it persists; give every action time to
   // enqueue its waiter behind the held save.
   await browser.pause(500);
+  await beforeRelease?.();
   assert.ok(
     (await releaseHeldStubs()) >= 1,
     `${controlId} had no held proxy save to release`,
@@ -624,7 +623,7 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
   it("asks before deleting a preset and keeps the preset on failure", async () =>
     scenario("preset-confirm-and-rollback", [9, 10, 11, 12, 13], async () => {
       // A save the backend refuses must not leave the unsaved preset in memory.
-      await stubBridge("saveSettings", FAIL_SAVE);
+      await stubBridge("updateSettings", FAIL_SAVE);
       try {
         await savePreset(PRESET_NAME);
         await browser.waitUntil(
@@ -693,7 +692,7 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
       );
 
       // A refused delete keeps the preset and its selection.
-      await stubBridge("saveSettings", FAIL_SAVE);
+      await stubBridge("updateSettings", FAIL_SAVE);
       try {
         await clickById("deletePresetBtn");
         await waitForModal("Delete Preset?");
@@ -778,13 +777,12 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             "",
             "the proxy did not clear before the privacy gate case",
           );
-          // Keep the download path off the native folder dialog. This is only
-          // the renderer's current value; the real saved value is left alone.
+          // Keep the download path off the native folder dialog. The finally
+          // block puts the starting value back.
           await browser.execute(() => {
-            window.__ROSI_E2E__.modules.settings.applyDerivedSetting(
-              "askDownloadLocation",
-              false,
-            );
+            void window.__ROSI_E2E__.modules.settings.patchSettings({
+              askDownloadLocation: false,
+            });
           });
           await waitForSettingsSettled(
             "the setup saves were still in flight before the privacy gate case",
@@ -823,24 +821,23 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
           );
 
           const stored = await api("getSettings");
-          await stubBridges({
-            getSettings: stored,
-            extractQueueUrls: {
-              ok: true,
-              data: { urls: [PROXY_TEST_URL], rejectedCount: 0 },
-            },
-            downloadVideo: BLOCKED_MEDIA_CALL,
-            getVideoInfo: BLOCKED_MEDIA_CALL,
-            getFormats: BLOCKED_MEDIA_CALL,
-            startQueue: BLOCKED_MEDIA_CALL,
+          await stubBridges({ getSettings: stored });
+          await stubBridge("submitDownload", null, { forward: true });
+          await stubBridge("lookUpVideo", null, { forward: true });
+          await stubBridge("updateSettings", null, {
+            hold: true,
+            forward: true,
           });
-          await stubBridge("saveSettings", FAIL_PROXY_SAVE, { hold: true });
-          const downloadBaseline = await countCalls("downloadVideo");
-          const previewBaseline = await countCalls("getVideoInfo");
 
           await runHeldProxyAction(
             "downloadBtn",
             "the rejected proxy was not restored before Download",
+            async () =>
+              assert.deepEqual(
+                await stubReplies("submitDownload"),
+                [],
+                "Download was answered while the proxy edit was unconfirmed",
+              ),
           );
           await waitFor(
             () =>
@@ -851,15 +848,30 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             15_000,
           );
           await nextFrames();
+          await settledLookups("submitDownload");
+          const downloadReplies = (await stubReplies("submitDownload")).map(
+            (reply) => [reply.data?.status, reply.data?.code],
+          );
+          assert.deepEqual(
+            downloadReplies,
+            [["refused", "settings"]],
+            "Download was not refused for the rejected proxy edit",
+          );
           assert.equal(
-            await countCalls("downloadVideo"),
-            downloadBaseline,
-            "Download dispatched after the rejected proxy edit",
+            (await activityFor(PROXY_TEST_URL)).length,
+            0,
+            "Download started after the rejected proxy edit",
           );
 
           await runHeldProxyAction(
             "previewBtn",
             "the rejected proxy was not restored before Preview",
+            async () =>
+              assert.deepEqual(
+                await outcomes("lookUpVideo"),
+                [],
+                "Preview was answered while the proxy edit was unconfirmed",
+              ),
           );
           await waitFor(
             () =>
@@ -870,10 +882,27 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             15_000,
           );
           await nextFrames();
+          const previewReplies = await settledLookups("lookUpVideo");
+          assert.ok(
+            previewReplies.length > 0 &&
+              previewReplies.every(refusedForSettings),
+            `Preview looked up after the rejected proxy edit: ${JSON.stringify(previewReplies)}`,
+          );
+          const refused = await browser.execute(() => ({
+            errorToasts: document.getElementById("toast-container-assertive")
+              .textContent,
+            cardVisible: document
+              .getElementById("preview-card")
+              .classList.contains("visible"),
+          }));
+          assert.ok(
+            refused.errorToasts.includes(PRIVACY_REFUSAL),
+            `the refused Preview did not show the reason: ${JSON.stringify(refused.errorToasts)}`,
+          );
           assert.equal(
-            await countCalls("getVideoInfo"),
-            previewBaseline,
-            "Preview looked up with the stored cookies after the rejected proxy edit",
+            refused.cardVisible,
+            false,
+            "the refused Preview kept a preview card",
           );
 
           // Formats live in the Custom profile's advanced area. Switch through
@@ -898,21 +927,24 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
           );
 
           const customStored = await api("getSettings");
-          await stubBridges({
-            getSettings: customStored,
-            downloadVideo: BLOCKED_MEDIA_CALL,
-            getVideoInfo: BLOCKED_MEDIA_CALL,
-            getFormats: BLOCKED_MEDIA_CALL,
-            startQueue: BLOCKED_MEDIA_CALL,
+          await stubBridges({ getSettings: customStored });
+          await stubBridge("startQueue", null, { forward: true });
+          await stubBridge("lookUpFormats", null, { forward: true });
+          await stubBridge("updateSettings", null, {
+            hold: true,
+            forward: true,
           });
-          await stubBridge("saveSettings", FAIL_PROXY_SAVE, { hold: true });
-          const formatsBaseline = await countCalls("getFormats");
-          const queueBaseline = await countCalls("startQueue");
-          const savesBaseline = await countCalls("saveSettings");
+          const savesBaseline = await countCalls("updateSettings");
 
           await runHeldProxyAction(
             "fetchFormatsBtn",
             "the rejected proxy was not restored before Formats",
+            async () =>
+              assert.deepEqual(
+                await outcomes("lookUpFormats"),
+                [],
+                "Formats was answered while the proxy edit was unconfirmed",
+              ),
           );
           await waitFor(
             () =>
@@ -923,10 +955,17 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             15_000,
           );
           await nextFrames();
+          const formatReplies = await settledLookups("lookUpFormats");
+          assert.ok(
+            formatReplies.length > 0 && formatReplies.every(refusedForSettings),
+            `Formats looked up after the rejected proxy edit: ${JSON.stringify(formatReplies)}`,
+          );
           assert.equal(
-            await countCalls("getFormats"),
-            formatsBaseline,
-            "Formats looked up with the stored proxy after the rejected edit",
+            await browser.execute(
+              () => document.getElementById("videoFormat").value,
+            ),
+            "",
+            "the refused format check left a selectable format",
           );
 
           await runHeldProxyAction(
@@ -942,23 +981,29 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             15_000,
           );
           await nextFrames();
+          const queueReplies = await settledLookups("startQueue");
+          assert.ok(
+            queueReplies.length > 0 && queueReplies.every(refusedForSettings),
+            `Queue start was not refused: ${JSON.stringify(queueReplies)}`,
+          );
           assert.equal(
-            await countCalls("startQueue"),
-            queueBaseline,
-            "Start Queue dispatched after the rejected proxy edit",
+            (await api("getQueue")).find((item) => item.url === queueUrl)
+              ?.status,
+            "pending",
+            "the queue started after the rejected proxy edit",
           );
           assert.ok(
-            (await countCalls("saveSettings")) > savesBaseline,
+            (await countCalls("updateSettings")) > savesBaseline,
             "the proxy edit never reached a settings save",
           );
 
           return {
             rejectedProxyRestored: true,
             formatsVisible: true,
-            downloadCalls: 0,
-            previewCalls: 0,
-            formatCalls: 0,
-            queueStartCalls: 0,
+            downloadReplies,
+            previewReplies,
+            formatReplies,
+            queueReplies,
           };
         } finally {
           await restoreBridge();
@@ -983,17 +1028,21 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             "the download profile was not restored after the privacy gate case",
           );
           await browser.execute((askDownloadLocation) => {
-            window.__ROSI_E2E__.modules.settings.applyDerivedSetting(
-              "askDownloadLocation",
+            void window.__ROSI_E2E__.modules.settings.patchSettings({
               askDownloadLocation,
-            );
+            });
           }, originalAskLocation);
+          await waitForBackendSetting(
+            "askDownloadLocation",
+            originalAskLocation,
+            "Ask every time was not restored after the privacy gate case",
+          );
         }
       },
     ));
 
-  // H3.14/H3.15 rows: the refusal must mark the waiter that asked for the
-  // refused value, not the waiter holding a different, corrected value.
+  // H3.14/H3.15 rows: the refusal holds for the action taken with the refused
+  // value, and not for the next one.
   it("settles waiters from the refused proxy value", async () =>
     scenario(
       "proxy-refusal-settles-tokenless-save",
@@ -1006,63 +1055,55 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
           await waitForBackendSetting(
             "upstreamProxy",
             "",
-            "the proxy did not clear before the tokenless refusal case",
+            "the proxy did not clear before the refusal case",
           );
           await waitForSettingsSettled(
-            "the setup saves were still in flight before the tokenless refusal case",
+            "the setup saves were still in flight before the refusal case",
           );
-          await stubBridge("saveSettings", FAIL_PROXY_SAVE, { hold: true });
-          await browser.execute((proxy) => {
-            const settings = window.__ROSI_E2E__.modules.settings;
-            const input = document.getElementById("upstreamProxyInput");
-            input.value = proxy;
-            input.dispatchEvent(new Event("change", { bubbles: true }));
-            // Both waiters are tokenless and start while the refused save is
-            // held. Only the captured privacy value tells them apart.
-            const refused = settings.persistSettings({ immediate: true });
-            settings.applyDerivedSetting("upstreamProxy", "");
-            const corrected = settings.persistSettings({ immediate: true });
-            window.__settingsFeedbackRefusalWaits = Promise.all([
-              refused,
-              corrected,
-            ]);
-          }, INVALID_PROXY);
-          assert.ok(
-            (await releaseHeldStubs()) >= 1,
-            "the refused proxy save was never held",
+          const queued = `${PROXY_TEST_URL}&corrected=${Date.now()}`;
+          await browser.execute(
+            (url, proxy) => {
+              document.getElementById("queueUrlInput").value = url;
+              const input = document.getElementById("upstreamProxyInput");
+              input.value = proxy;
+              input.dispatchEvent(new Event("change", { bubbles: true }));
+              document.getElementById("addToQueueBtn").click();
+            },
+            queued,
+            INVALID_PROXY,
           );
-          const [refused, corrected] = await browser.executeAsync((done) => {
-            window.__settingsFeedbackRefusalWaits.then((values) =>
-              done(values),
-            );
-          });
+          await waitFor(
+            () =>
+              document
+                .getElementById("queueStatusMessage")
+                .textContent.includes("Could not save download settings."),
+            "the add taken with the refused proxy was not refused",
+            15_000,
+          );
+          const rowsFor = async () =>
+            (await api("getQueue")).filter((item) => item.url === queued)
+              .length;
+          assert.equal(await rowsFor(), 0, "the refused add queued the link");
           await waitForProxyRestore(
-            "the rejected proxy was not restored after the tokenless save",
+            "the rejected proxy was not restored after the refused add",
           );
-          assert.equal(
-            refused,
-            false,
-            "a tokenless waiter holding the refused proxy resolved true",
-          );
-          assert.equal(
-            corrected,
-            true,
-            "a waiter holding the corrected proxy resolved false",
-          );
-          return {
-            refusedProxyWaiter: refused,
-            correctedValueWaiter: corrected,
-          };
-        } finally {
-          await browser.execute(() => {
-            delete window.__settingsFeedbackRefusalWaits;
+          await waitForSettingsSettled("the restore did not settle");
+          await clickById("addToQueueBtn");
+          await browser.waitUntil(async () => (await rowsFor()) === 1, {
+            timeout: 15_000,
+            timeoutMsg: "the earlier refusal blocked the next add",
           });
-          await restoreBridge();
+          return { refusedRows: 0, correctedRows: 1 };
+        } finally {
+          await api("clearQueue");
+          await browser.execute(() => {
+            document.getElementById("queueUrlInput").value = "";
+          });
           await setControl("upstreamProxyInput", originalProxy);
           await waitForBackendSetting(
             "upstreamProxy",
             originalProxy,
-            "the proxy was not restored after the tokenless refusal case",
+            "the proxy was not restored after the refusal case",
           );
         }
       },
@@ -1077,7 +1118,8 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
       async () => {
         const original = await api("getSettings");
         const originalProxy = original.upstreamProxy ?? "";
-        const previewUrl = `${PROXY_TEST_URL}&scheduled=${Date.now()}`;
+        // Answered by the metadata fixture hook, so no lookup reaches yt-dlp.
+        const previewUrl = `${PROXY_TEST_URL}&scheduled=${Date.now()}&rosi-e2e-metadata-fixture=1`;
         try {
           await setControl("upstreamProxyInput", "");
           await waitForBackendSetting(
@@ -1101,13 +1143,10 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             "clearing the preset was still saving before the scheduled preview case",
           );
           const stored = await api("getSettings");
-          await stubBridges({
-            getSettings: stored,
-            getVideoInfo: BLOCKED_MEDIA_CALL,
-          });
-          await stubBridge("saveSettings", FAIL_PROXY_SAVE);
-          const previewBaseline = await countCalls("getVideoInfo");
-          const savesBaseline = await countCalls("saveSettings");
+          await stubBridges({ getSettings: stored });
+          await stubBridge("lookUpVideo", null, { forward: true });
+          await stubBridge("updateSettings", null, { forward: true });
+          const savesBaseline = await countCalls("updateSettings");
 
           await browser.execute(
             (proxy, url) => {
@@ -1127,24 +1166,32 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             "the refused proxy was not restored before the scheduled preview ran",
           );
           assert.ok(
-            (await countCalls("saveSettings")) > savesBaseline,
+            (await countCalls("updateSettings")) > savesBaseline,
             "the proxy edit never reached a settings save",
           );
           // Measured from after the refusal settled, which is already past the
           // scheduling turn; 1.2 s is well beyond the 450 ms debounce.
           await browser.pause(1_200);
-          assert.equal(
-            await countCalls("getVideoInfo"),
-            previewBaseline,
-            "a scheduled preview dispatched after the proxy edit was refused",
+          const scheduled = await settledLookups("lookUpVideo");
+          assert.ok(
+            scheduled.length > 0 && scheduled.every(refusedForSettings),
+            `a scheduled preview ran after the proxy edit was refused: ${JSON.stringify(scheduled)}`,
           );
+          const shown = await browser.execute(() => ({
+            card: document
+              .getElementById("preview-card")
+              .classList.contains("visible"),
+            button: document.querySelector("#previewBtn .btn-label")
+              ?.textContent,
+          }));
+          assert.deepEqual(shown, { card: false, button: "Retry Preview" });
 
           // The refusal is not permanent: a new manual action confirms the
           // restored settings and issues exactly one lookup.
           await clickById("previewBtn");
           await browser.waitUntil(
             async () =>
-              (await countCalls("getVideoInfo")) === previewBaseline + 1,
+              (await countCalls("lookUpVideo")) === scheduled.length + 1,
             {
               timeout: 15_000,
               interval: 150,
@@ -1159,7 +1206,13 @@ describe("ROSI settings feedback: channel disclosure, Interface reset, confirms"
             "Preview did not settle after the manual retry",
             15_000,
           );
-          return { automaticPreviewCalls: 0, manualPreviewCalls: 1 };
+          const manual = (await settledLookups("lookUpVideo")).at(-1);
+          assert.equal(
+            refusedForSettings(manual),
+            false,
+            `the manual Preview was still refused: ${JSON.stringify(manual)}`,
+          );
+          return { scheduledReplies: scheduled, manualPreviewCalls: 1 };
         } finally {
           await restoreBridge();
           await browser.execute(() => {

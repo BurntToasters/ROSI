@@ -96,13 +96,6 @@ fn probe_all(ffmpeg: &Path) -> GpuDetectionResult {
     }
 }
 
-/// Detection for the effective FFmpeg from the saved settings.
-pub fn detect() -> GpuDetectionResult {
-    let settings = crate::settings::load();
-    let ffmpeg = crate::sidecars::effective_ffmpeg(Some(&settings.ffmpeg_path));
-    detect_for(&ffmpeg)
-}
-
 /// Detection for one FFmpeg path, such as the path a request will run. The
 /// result is cached per resolved path, and one probe runs per path at a time.
 pub fn detect_for(ffmpeg: &Path) -> GpuDetectionResult {
@@ -169,11 +162,4 @@ pub fn video_encoder_for(settings: &Settings, ffmpeg: &Path) -> &'static str {
             }
         }
     }
-}
-
-#[tauri::command]
-pub async fn detect_gpu() -> GpuDetectionResult {
-    tauri::async_runtime::spawn_blocking(detect)
-        .await
-        .unwrap_or_default()
 }

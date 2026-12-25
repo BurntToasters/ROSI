@@ -2,20 +2,18 @@
 import { isMac } from '../core';
 import { showModal } from '../overlays';
 import {
-  addUrlsToQueue,
   announceQueueAction,
   beginQueueAction,
   extractQueueLinks,
-  noteQueueStoppedByUser,
   queueController,
-  undoQueueStoppedByUser,
   queueMessageForCount,
   setQueueStatusMessage,
+  submitQueueAdd,
   syncQueueActionBusyState,
 } from '../queue-controller';
 import { configureProgressPhases, showProgressBar } from '../progress';
 import { refs } from '../refs';
-import { capturePrivacyActionToken, persistSettings } from '../settings-store';
+import { settingsTicket } from '../settings-store';
 import { showToast } from '../ui-helpers';
 import { api } from '../../api';
 
@@ -89,56 +87,26 @@ export function bindQueueControls() {
 
     addToQueueBtn.addEventListener('click', async () => {
       if (queueController.queueActionLocks > 0) return;
-      const privacyToken = capturePrivacyActionToken();
-      const raw = queueUrlInput.value.trim();
-      if (!raw) {
+      const submitted = queueUrlInput.value;
+      if (!submitted.trim()) {
         const message = 'Enter one or more URLs, one per line.';
         setQueueStatusMessage(message);
         showToast(message, { type: 'warning' });
         return;
       }
-      // Hold the queue lock while the backend splits the text, so a second click waits.
-      const endQueueAction = beginQueueAction();
-      let extracted: Awaited<ReturnType<typeof extractQueueLinks>>;
-      try {
-        extracted = await extractQueueLinks(raw);
-      } finally {
-        endQueueAction();
-      }
-      if (!extracted.ok) {
-        const message = extracted.error.message;
-        setQueueStatusMessage(message);
-        showToast(message, { type: 'warning' });
-        return;
-      }
-      const { urls, rejectedCount } = extracted.data;
-      if (urls.length === 0) {
-        const message = 'No valid http or https links were found.';
-        setQueueStatusMessage(message);
-        showToast(message, { type: 'warning' });
-        return;
-      }
-      const added = await addUrlsToQueue(urls, rejectedCount, privacyToken);
-      if (added) queueUrlInput.value = '';
+      const added = await submitQueueAdd(submitted);
+      if (added && queueUrlInput.value === submitted) queueUrlInput.value = '';
     });
   }
 
   if (startQueueBtn) {
     startQueueBtn.addEventListener('click', async () => {
       if (queueController.queueActionLocks > 0) return;
-      const privacyToken = capturePrivacyActionToken();
+      // Rust starts only once every edit made up to this click is on disk.
+      const ticket = settingsTicket();
       const endQueueAction = beginQueueAction();
       try {
-        // A queued run reads proxy, cookie, and download settings from disk.
-        // Flush first and do not start when a privacy value was refused.
-        const saved = await persistSettings({ immediate: true, privacyToken });
-        if (!saved) {
-          const message = 'Could not save download settings. Please try again.';
-          setQueueStatusMessage(message);
-          showToast(message, { type: 'error' });
-          return;
-        }
-        const result = await api.startQueue();
+        const result = await api.startQueue(ticket);
         if (result && result.ok) {
           // The queue start reply carries no phase flags, and global settings may not
           // match the queued items. Show only the download phase until a job event
@@ -180,12 +148,9 @@ export function bindQueueControls() {
             danger: true,
             action: async () => {
               const endQueueAction = beginQueueAction();
-              noteQueueStoppedByUser();
-              let stopped = false;
               try {
                 const result = await api.clearQueue();
                 if (result && result.ok) {
-                  stopped = true;
                   announceQueueAction('Queue cleared.');
                 } else {
                   const message = result?.error?.message || 'Could not clear the queue.';
@@ -197,7 +162,6 @@ export function bindQueueControls() {
                 setQueueStatusMessage(message);
                 showToast(message, { type: 'error' });
               } finally {
-                if (!stopped) undoQueueStoppedByUser();
                 endQueueAction();
               }
             },
@@ -249,12 +213,9 @@ export function bindQueueControls() {
             danger: true,
             action: async () => {
               const endQueueAction = beginQueueAction();
-              noteQueueStoppedByUser();
-              let stopped = false;
               try {
                 const result = await api.cancelQueue();
                 if (result && result.ok) {
-                  stopped = true;
                   announceQueueAction('Queue cancelled.');
                 } else {
                   const message = result?.error?.message || 'Could not cancel the queue.';
@@ -266,7 +227,6 @@ export function bindQueueControls() {
                 setQueueStatusMessage(message);
                 showToast(message, { type: 'error' });
               } finally {
-                if (!stopped) undoQueueStoppedByUser();
                 endQueueAction();
               }
             },

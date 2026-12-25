@@ -39,19 +39,15 @@
     formats a request was built with (round-3 checks
     `download-uses-current-url-formats` and
     `manual-format-snapshot-survives-url-switch-during-save`).
-11. **An on-screen change after selection loses to the preset.** A control the
-    user changed after Apply must win. Related controls move as one group: the
-    profile group (`profile`, `bestQuality`, `audioOnly`, `advancedOptions`) and
-    the convert group (`convertEnabled`, `convertFormat`, `keepOriginal`), so a
-    preset's derived flag cannot override a changed profile or convert choice.
-12. **Preset deleted or edited after selection.** A deleted preset id is ignored
-    by Rust, so the summary shows no preset label, and the renderer drops its
-    selection and copied baseline once its cache loses the preset. An edited
-    preset resolves to its stored value at the next summary refresh and start.
-13. **Summary, manual Download, and queue add disagree.** All three build the
-    request through one renderer builder, and the started request must equal
-    `resolve_download_options` for that same request. Applying a preset must not
-    change what the summary reports for the same settings.
+11. **An on-screen change after Apply loses to the preset.** Apply copies the preset
+    into the settings, so for an applied preset the settings decide every option
+    they hold.
+12. **Preset deleted or edited after selection.** A deleted preset id is refused or
+    dropped by Rust. An edit of an applied preset changes no option the settings
+    hold until Apply runs again; the preset still supplies its label.
+13. **Summary, manual Download, and queue add disagree.** All three send the same
+    screen source, and Rust resolves it once. The queued request must equal what
+    `describe_submission` answers for the summary's source.
 
 ## E2E acceptance
 
@@ -62,10 +58,11 @@ envelope, then changes settings before replaying a queued item and verifies
 its completion still carries the enqueue-time snapshot. The existing E2E
 runner report under `e2e/artifacts/` is the repeatable evidence.
 
-The WebdriverIO scenario `applied preset follows the stored value in Rust`
-applies a preset, changes its stored value through the backend, and checks
-that the effective-options summary and a queued request both match
-`resolve_download_options` for the same request, with no copied values sent.
+The WebdriverIO scenario `lets the settings decide for an applied preset`
+applies a preset, changes its stored value through the backend, and checks that
+the effective-options summary and a queued request both keep the applied value
+and carry the preset's name, with no copied values sent. After a second Apply
+both take the new value.
 
 ## Preset preview without a URL
 
@@ -91,39 +88,38 @@ queue item was added.
 
 Round 5.1 renderer findings F4 to F5 (`src/engine/bind/download.ts`).
 
-| #   | Failure mode                                                                                                  | Required behavior                                                                                                                                                                          |
-| --- | ------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 1   | The manual Download request sends the stored `ffmpegPath` after that file was removed. Rust refuses it with `ffmpegPath does not exist.` and nothing starts. | The manual request omits `ffmpegPath`. Rust falls back to the stored setting, then to the bundled FFmpeg, and the download starts.                                                    |
-| 2   | Removing `ffmpegPath` from the request drops other request fields (`outputPath`, resolved overrides).         | The request still carries `url`, `outputPath` when a folder is set, and the same resolved overrides as before.                                                                              |
-| 3   | The fix clears the stored `ffmpegPath` to make the request pass.                                              | The stored value is untouched. The settings loader keeps a stale path on purpose (`settings.rs`), so the value on disk is unchanged after a start.                                          |
-| 4   | With "Ask where to save" off and no folder, a toggle changed just before Download is still in the 300 ms debounce when `download_video` reads settings from disk. | Settings are flushed to disk before `api.downloadVideo`, even when no save folder was chosen. The started request uses the changed value.                                 |
-| 5   | The flush runs only inside `if (savePath)`, or a failed flush is ignored and the download starts anyway.      | The flush runs on every path. A failed flush calls `failManualDownloadStart`, clears `isDownloading`, calls `syncPrimaryActionState`, and shows the existing error toast. No download starts. |
-| 6   | The flush moves ahead of the folder dialog, so a cancelled dialog still persists settings.                    | The folder dialog and its cancel path run first, as before. Only the flush before `downloadVideo` is unconditional.                                                                         |
-| 7   | `downloadFolder` is assigned, or `updateUIFromSettings` runs, when no folder was chosen.                      | `downloadFolder` assignment and `updateUIFromSettings` run only when `savePath` is set.                                                                                                    |
+| #   | Failure mode                                                                                                                                                 | Required behavior                                                                                                                                  |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1   | The manual Download request sends the stored `ffmpegPath` after that file was removed. Rust refuses it with `ffmpegPath does not exist.` and nothing starts. | The manual request omits `ffmpegPath`. Rust falls back to the stored setting, then to the bundled FFmpeg, and the download starts.                 |
+| 2   | Removing `ffmpegPath` from the request drops other request fields (`outputPath`, resolved overrides).                                                        | The request still carries `url`, `outputPath` when a folder is set, and the same resolved overrides as before.                                     |
+| 3   | The fix clears the stored `ffmpegPath` to make the request pass.                                                                                             | The stored value is untouched. The settings loader keeps a stale path on purpose (`settings.rs`), so the value on disk is unchanged after a start. |
+| 4   | With "Ask where to save" off and no folder, a toggle changed just before Download is not yet saved when `submit_download` reads settings.                    | The submission carries a settings ticket and Rust waits for that edit. The started download uses the changed value.                                |
+| 5   | A failed save is ignored and the download starts anyway.                                                                                                     | Rust refuses the submission. The button returns to idle with the save error and nothing starts.                                                    |
+| 6   | A cancelled folder dialog loses the pending edit.                                                                                                            | The edit is saved on its own, whatever the dialog answers.                                                                                         |
+| 7   | `downloadFolder` is assigned, or `updateUIFromSettings` runs, when no folder was chosen.                                                                     | `downloadFolder` assignment and `updateUIFromSettings` run only when `savePath` is set.                                                            |
 
 E2E acceptance:
 
 - `manual download starts with a stored FFmpeg path that no longer exists`
   saves a real FFmpeg-named file as `ffmpegPath`, reloads so the renderer holds
   it, deletes the file, and starts a manual download. The recorded
-  `downloadVideo` request has no `ffmpegPath` key, the start result is `ok`, and
+  `submitDownload` request has no `ffmpegPath` key, the reply is `started`, and
   the saved `ffmpegPath` is still the stored value.
 - `manual download flushes a pending toggle with no save folder` sets
   `askDownloadLocation` off and `downloadFolder` empty, turns `convertEnabled`
-  on and clicks Download in the same script turn. The recorded
-  `downloadVideo` call sees `convertEnabled: true` through `getSettings` before
-  it is forwarded, so the debounced save had reached the backend.
+  on and clicks Download in the same script turn. The reply is `started` with
+  `expectConvert: true`, so the started download used the edit.
 
 ## Update Ready modal copy
 
 Round 5.1 renderer finding F6 (`src/engine/updater-ui.ts`).
 
-| #   | Failure mode                                                                                              | Required behavior                                                                                                                                                         |
-| --- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1   | The modal says the update installs on restart. Only Restart Now installs it, so quitting discards the bytes. | The message says that Restart Now installs the version, and that quitting makes ROSI download it again next time.                                                         |
-| 2   | The version is missing or wrong in the message.                                                           | The message names `data.version`.                                                                                                                                          |
-| 3   | The title or the button labels change.                                                                    | `Update Ready!`, `Restart Now`, and `Later` stay as they are. E2E and `renderer-dom-checks` match them.                                                                     |
-| 4   | The modal key or the candidate guard changes.                                                             | `key: 'updater-downloaded'` and the `candidateId` check in Restart Now stay as they are.                                                                                  |
+| #   | Failure mode                                                                                                 | Required behavior                                                                                                 |
+| --- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------- |
+| 1   | The modal says the update installs on restart. Only Restart Now installs it, so quitting discards the bytes. | The message says that Restart Now installs the version, and that quitting makes ROSI download it again next time. |
+| 2   | The version is missing or wrong in the message.                                                              | The message names `data.version`.                                                                                 |
+| 3   | The title or the button labels change.                                                                       | `Update Ready!`, `Restart Now`, and `Later` stay as they are. E2E and `renderer-dom-checks` match them.           |
+| 4   | The modal key or the candidate guard changes.                                                                | `key: 'updater-downloaded'` and the `candidateId` check in Restart Now stay as they are.                          |
 
 E2E acceptance: no scenario in this spec covers F6. It is a copy change in
 `updater-ui.ts`, and `e2e/renderer-dom-checks/updater.cjs` is outside this

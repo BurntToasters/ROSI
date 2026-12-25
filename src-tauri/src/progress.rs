@@ -295,6 +295,7 @@ pub fn build_event(
     JobProgressEvent {
         phase,
         session_id: None,
+        request_id: None,
         phase_percent: phase_percent.is_finite().then_some(phase_percent),
         item_overall_percent,
         overall_percent,
@@ -315,6 +316,7 @@ pub fn idle_event(plan: Plan, queue: Option<&QueueProgress>) -> JobProgressEvent
     JobProgressEvent {
         phase: Phase::Idle,
         session_id: None,
+        request_id: None,
         phase_percent: Some(0.0),
         item_overall_percent: 0.0,
         overall_percent: 0.0,

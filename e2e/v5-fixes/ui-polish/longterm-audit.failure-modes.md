@@ -10,7 +10,7 @@ Test seams used, and what they do not prove:
 
 - `window.__ROSI_E2E__.modules.ui.showToast` and `.modules.dock.selectTab` are the
   real renderer functions. Toast geometry and the dock state are read from the DOM.
-- `window.__ROSI_E2E__.api.getVideoInfo`, `downloadVideo` are replaced on the
+- `window.__ROSI_E2E__.api.lookUpVideo`, `submitDownload` are replaced on the
   bridge object for the preview and busy-button rows only. The renderer reads them at
   call time. Every other check runs through the real backend.
 - U5 and U6 use a real download of `${ROSI_E2E_MEDIA_URL}/missing-longterm.mp4`. The
@@ -60,7 +60,7 @@ Test seams used, and what they do not prove:
 13. **The cancel `aria-label` is lost or changed.** Same check: the Download button
     must keep `Cancel download`, and the Preview button must keep `Cancel preview`.
 14. **The busy Preview button has no label.** Same check: it runs the same
-    assertions with its held `getVideoInfo` call.
+    assertions with its held `lookUpVideo` call.
 15. **The label stays `Cancel` after the busy state ends.** Same check: after the held
     call is released, the Download button text must be `Download` and the `loading`
     class must be gone.
@@ -153,8 +153,8 @@ Test seams used, and what they do not prove:
 42. **A theme, Flat UI, download profile, Convert toggle, or URL stays changed.** Check
     `shared-state-restored`: each value must equal its starting value, and the backend
     must agree.
-43. **A stub or held call stays installed.** Same check: `getVideoInfo` and
-    `downloadVideo` must be the original functions, with no held promise.
+43. **A stub or held call stays installed.** Same check: `lookUpVideo` and
+    `submitDownload` must be the original functions, with no held promise.
 44. **The real failed download stays in Activity history.** Same check: before the
     cleanup, the failed entry for the missing file must be in Activity (asserted,
     so the cleanup has something to remove). The spec then clears Activity history
@@ -185,9 +185,9 @@ Test seams used, and what they do not prove:
     stays visible after Hide Preview, but the next sync treats the unchanged URL as new
     and resets the scope to "Current video". Check
     `hidden-preview-keeps-playlist-scope`: hide the card, choose "Entire playlist", click
-    Download, and require the one `downloadVideo` request to carry `mode: "all"`.
+    Download, and require the one `submitDownload` request to carry `mode: "all"`.
 48. **A hidden preview comes back without a request.** Same check: after Hide Preview and
-    a blur of the URL field, the card stays hidden and `getVideoInfo` gains no call.
+    a blur of the URL field, the card stays hidden and `lookUpVideo` gains no call.
 49. **Hiding the preview blocks the next URL's preview.** Same check: a different URL
     typed afterwards requests its own preview and resets the scope to "Current video".
 
@@ -195,7 +195,7 @@ Test seams used, and what they do not prove:
 
 50. **The format lists stay on "Loading...".** A proxy change cancels the running format
     check and frees its button, but both lists keep the loading text. Check
-    `interrupted-format-check-resets-lists`: hold `getFormats`, change the proxy field,
+    `interrupted-format-check-resets-lists`: hold `lookUpFormats`, change the proxy field,
     and require both lists to show their "Select ..." text and the button to be idle.
 51. **The late reply of the cancelled check fills the lists.** Same check: release the held
     reply and require both lists to keep only their placeholder option.

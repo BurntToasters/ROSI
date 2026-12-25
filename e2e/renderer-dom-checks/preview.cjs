@@ -44,24 +44,45 @@ const defaults = testSource.slice(
 w.eval(defaults);
 const s = w.defaultSettings();
 s.downloadFolder = "/tmp/downloads";
+s.downloadMode = "custom";
 s.advancedOptions = true;
-let downloadArgs;
 const previewCalls = [];
 let cancelVideoInfoCalls = 0;
 const ok = (data) => Promise.resolve({ ok: true, data });
 const previewResolutions = new Map();
+// Stands in for the Rust settings authority: one client that applies patches.
+let revision = 0;
+const snapshot = () => ({
+  settings: JSON.parse(JSON.stringify(s)),
+  revision: ++revision,
+  privacyEpoch: 0,
+  clientId: 1,
+});
 const api = new Proxy(
   {
-    getChannel: () => "github",
     getSettings: () => Promise.resolve(s),
+    openSettings: () => Promise.resolve(snapshot()),
+    updateSettings: (_clientId, seq, change) => {
+      Object.assign(s, change.patch);
+      return ok({ snapshot: snapshot(), seq, rejected: [], status: "saved" });
+    },
     saveSettings: (v) => ok(v),
-    getAppVersion: () => Promise.resolve("5.0.0-beta.2"),
-    getAppPlatform: () => Promise.resolve("darwin"),
+    getAppInfo: () =>
+      Promise.resolve({
+        version: "5.0.0-beta.2",
+        isBeta: true,
+        channel: "github",
+        platform: "darwin",
+        flatpak: false,
+        packaged: false,
+      }),
     checkDenoInstalled: () => Promise.resolve(true),
     getQueue: () => Promise.resolve([]),
-    getFormats: () =>
+    lookUpFormats: () =>
       ok(formatList([videoFormat("137", "1920x1080"), audioFormat("140")])),
-    getVideoInfo: (url) => {
+    lookUpVideo: ({ url, cache }) => {
+      // Nothing is stored, so the cache-only read answers at once without data.
+      if (cache === "only") return ok(null);
       previewCalls.push(url);
       return new Promise((r) => {
         previewResolutions.set(url, r);
@@ -70,12 +91,9 @@ const api = new Proxy(
     cancelVideoInfo: () => {
       cancelVideoInfoCalls += 1;
     },
-    downloadVideo: (a) => {
-      downloadArgs = a;
-      return ok({ started: true, sessionId: 1 });
-    },
-    isPackaged: () => Promise.resolve(false),
-    getDownloadActivity: () => ok({ revision: 1, entries: [] }),
+    describeSubmission: () =>
+      ok({ request: { profile: "compatible" }, needsFormat: false }),
+    getDownloadActivity: () => ok({ revision: 1, rows: [] }),
   },
   {
     get: (o, k) =>
@@ -124,7 +142,7 @@ const { until, within } = require("./wait.cjs");
   const parkedBehindA = previewController.pendingPreviewUrl;
   previewResolutions.get("https://example.com/b")?.({
     ok: true,
-    data: { title: "B", url: "https://example.com/b" },
+    data: { info: { title: "B", isPlaylist: false }, cached: false },
   });
   await until(
     () =>
@@ -136,7 +154,7 @@ const { until, within } = require("./wait.cjs");
   // clear B's loading state.
   previewResolutions.get("https://example.com/a")?.({
     ok: true,
-    data: { title: "A", url: "https://example.com/a" },
+    data: { info: { title: "A", isPlaylist: false }, cached: false },
   });
   // A stale reply has no state to poll for, so one turn lets it run.
   await new Promise((resolve) => setImmediate(resolve));

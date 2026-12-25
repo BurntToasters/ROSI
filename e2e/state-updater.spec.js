@@ -99,17 +99,12 @@ async function dismissModal(titleText, buttonText) {
   await clickModalButton(buttonText);
 }
 
-// The renderer saves settings after a 300 ms debounce. The store is idle when
-// no timer, request or waiter is left.
+// The settings store is idle when no edit is waiting for Rust's answer.
 async function waitForSettingsSaved(message) {
-  await waitFor(() => {
-    const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-    return (
-      store.persistDebounceTimer === null &&
-      store.settingsSaveInFlight === false &&
-      store.settingsSaveWaiters.length === 0
-    );
-  }, message);
+  await waitFor(
+    () => window.__ROSI_E2E__.modules.settings.settingsSaveState() !== "saving",
+    message,
+  );
 }
 
 // A channel change rechecks in the background, before the feed is configured.
@@ -147,14 +142,17 @@ describe("state and updater repair E2E", () => {
     const desiredTheme = initial.theme === "dark" ? "light" : "dark";
 
     await browser.execute(() => {
-      window.auditOriginalSave = window.__ROSI_E2E__.api.saveSettings;
+      window.auditOriginalSave = window.__ROSI_E2E__.api.updateSettings;
       window.auditSaveCalls = [];
       window.auditSaveHeld = false;
       let heldFirstResponse = false;
-      window.__ROSI_E2E__.api.saveSettings = async (snapshot) => {
-        const copy = JSON.parse(JSON.stringify(snapshot));
-        const response = await window.auditOriginalSave(copy);
-        window.auditSaveCalls.push(copy);
+      window.__ROSI_E2E__.api.updateSettings = async (
+        clientId,
+        seq,
+        change,
+      ) => {
+        const response = await window.auditOriginalSave(clientId, seq, change);
+        window.auditSaveCalls.push(JSON.parse(JSON.stringify(change.patch)));
         if (!heldFirstResponse) {
           heldFirstResponse = true;
           window.auditSaveHeld = true;
@@ -213,7 +211,7 @@ describe("state and updater repair E2E", () => {
       await browser.execute((settings) => {
         if (window.auditReleaseSave) window.auditReleaseSave();
         if (window.auditOriginalSave)
-          window.__ROSI_E2E__.api.saveSettings = window.auditOriginalSave;
+          window.__ROSI_E2E__.api.updateSettings = window.auditOriginalSave;
         const theme = document.getElementById("themeSelect");
         theme.value = settings.theme;
         theme.dispatchEvent(new Event("change", { bubbles: true }));
@@ -249,16 +247,22 @@ describe("state and updater repair E2E", () => {
 
     await browser.execute(
       (invalidFfmpegPath, theme) => {
-        window.auditOriginalSettingsSave = window.__ROSI_E2E__.api.saveSettings;
-        window.auditOriginalSettingsRead = window.__ROSI_E2E__.api.getSettings;
+        window.auditOriginalSettingsSave =
+          window.__ROSI_E2E__.api.updateSettings;
         window.auditInvalidSettingsSaveHeld = false;
-        window.auditSettingsReadHeld = false;
-        window.auditHoldSettingsRead = false;
         window.auditSettingsSaveSnapshot = null;
         window.auditSettingsSaveResponse = null;
-        window.__ROSI_E2E__.api.saveSettings = async (settings) => {
-          const snapshot = JSON.parse(JSON.stringify(settings));
-          const response = await window.auditOriginalSettingsSave(snapshot);
+        window.__ROSI_E2E__.api.updateSettings = async (
+          clientId,
+          seq,
+          change,
+        ) => {
+          const snapshot = JSON.parse(JSON.stringify(change.patch ?? {}));
+          const response = await window.auditOriginalSettingsSave(
+            clientId,
+            seq,
+            change,
+          );
           if (snapshot.ffmpegPath === invalidFfmpegPath) {
             window.auditSettingsSaveSnapshot = snapshot;
             window.auditSettingsSaveResponse = response;
@@ -268,16 +272,6 @@ describe("state and updater repair E2E", () => {
             });
           }
           return response;
-        };
-        window.__ROSI_E2E__.api.getSettings = async (...args) => {
-          const settings = await window.auditOriginalSettingsRead(...args);
-          if (window.auditHoldSettingsRead) {
-            window.auditSettingsReadHeld = true;
-            await new Promise((resolve) => {
-              window.auditReleaseSettingsRead = resolve;
-            });
-          }
-          return settings;
         };
 
         const ffmpegInput = document.getElementById("ffmpegPathInput");
@@ -305,25 +299,14 @@ describe("state and updater repair E2E", () => {
         ffmpegInput.value = nextPath;
         ffmpegInput.dispatchEvent(new Event("input", { bubbles: true }));
       }, editedDuringSave);
-      await browser.execute(() => {
-        window.auditHoldSettingsRead = true;
-        window.auditReleaseInvalidSettingsSave();
-      });
-      await browser.waitUntil(
-        () => browser.execute(() => window.auditSettingsReadHeld),
-        {
-          timeout: 10_000,
-          timeoutMsg: "rejection handler did not wait for getSettings",
-        },
-      );
-
+      // The refusal arrives in the reply itself, so the newer committed edit is
+      // made while that reply is held.
       await browser.execute(() => {
         const ffmpegInput = document.getElementById("ffmpegPathInput");
         ffmpegInput.value = "ffmpeg";
         ffmpegInput.dispatchEvent(new Event("input", { bubbles: true }));
         ffmpegInput.dispatchEvent(new Event("change", { bubbles: true }));
-        window.auditHoldSettingsRead = false;
-        window.auditReleaseSettingsRead();
+        window.auditReleaseInvalidSettingsSave();
       });
 
       await browser.waitUntil(
@@ -353,10 +336,11 @@ describe("state and updater repair E2E", () => {
       const stored = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
       result.storedPath = stored.ffmpegPath;
       result.storedTheme = stored.theme;
-      assert.equal(result.response.error.code, "VALIDATION_ERROR");
-      assert.deepEqual(JSON.parse(result.response.error.details), [
-        "ffmpegPath",
-      ]);
+      assert.equal(result.response.ok, true);
+      const rejectedFields = result.response.data.rejected.map(
+        (item) => item.key,
+      );
+      assert.deepEqual(rejectedFields, ["ffmpegPath"]);
       assert.equal(result.submittedPath, invalidPath);
       assert.equal(result.visiblePath, "ffmpeg");
       assert.equal(result.storedPath, "ffmpeg");
@@ -369,19 +353,14 @@ describe("state and updater repair E2E", () => {
         storedPath: result.storedPath,
         visibleTheme: result.visibleTheme,
         storedTheme: result.storedTheme,
-        rejectedFields: JSON.parse(result.response.error.details),
+        rejectedFields,
       });
     } finally {
       await browser.execute(() => {
         window.auditReleaseInvalidSettingsSave?.();
-        window.auditReleaseSettingsRead?.();
         if (window.auditOriginalSettingsSave) {
-          window.__ROSI_E2E__.api.saveSettings =
+          window.__ROSI_E2E__.api.updateSettings =
             window.auditOriginalSettingsSave;
-        }
-        if (window.auditOriginalSettingsRead) {
-          window.__ROSI_E2E__.api.getSettings =
-            window.auditOriginalSettingsRead;
         }
       });
       const restored = await api("saveSettings", original);
@@ -396,19 +375,29 @@ describe("state and updater repair E2E", () => {
     const desiredTheme = original.theme === "dark" ? "light" : "dark";
     const settingsFile = path.join(DATA_DIR, "settings.json");
 
-    await browser.execute(() => {
-      window.auditOriginalSaveSettings = window.__ROSI_E2E__.api.saveSettings;
+    await browser.executeAsync((done) => {
+      window.auditOriginalSaveSettings = window.__ROSI_E2E__.api.updateSettings;
       window.auditOriginalNotifySettingsFlushed =
         window.__ROSI_E2E__.api.notifySettingsFlushed;
       window.auditLifecycleSaveCalls = [];
       window.auditLifecycleAckGenerations = [];
       window.auditSaveAStarted = false;
       window.auditSaveBStarted = false;
-      window.__ROSI_E2E__.api.saveSettings = async (settings) => {
-        const snapshot = JSON.parse(JSON.stringify(settings));
-        window.auditLifecycleSaveCalls.push(snapshot);
+      window.auditCloseRequested = false;
+      window.__ROSI_E2E__.api.updateSettings = async (
+        clientId,
+        seq,
+        change,
+      ) => {
+        window.auditLifecycleSaveCalls.push(
+          JSON.parse(JSON.stringify(change.patch ?? {})),
+        );
         if (window.auditLifecycleSaveCalls.length === 1) {
-          const result = await window.auditOriginalSaveSettings(snapshot);
+          const result = await window.auditOriginalSaveSettings(
+            clientId,
+            seq,
+            change,
+          );
           window.auditSaveAStarted = true;
           await new Promise((resolve) => {
             window.auditReleaseSaveA = resolve;
@@ -421,7 +410,7 @@ describe("state and updater repair E2E", () => {
             window.auditReleaseSaveB = resolve;
           });
         }
-        return window.auditOriginalSaveSettings(snapshot);
+        return window.auditOriginalSaveSettings(clientId, seq, change);
       };
       window.__ROSI_E2E__.api.notifySettingsFlushed = async (generation) => {
         window.auditLifecycleAckGenerations.push(generation);
@@ -429,12 +418,26 @@ describe("state and updater repair E2E", () => {
           generation,
         });
       };
+      window.__TAURI__.event
+        .listen("prepare-for-close", () => {
+          window.auditCloseRequested = true;
+        })
+        .then(() => done(true));
+    });
+    // Save A is an edit still in flight when the window is asked to close.
+    await browser.execute(() => {
+      const toggle = document.getElementById("notificationsToggle");
+      toggle.checked = !toggle.checked;
+      toggle.dispatchEvent(new Event("change", { bubbles: true }));
       void window.__TAURI__.window.getCurrentWindow().close();
     });
 
     try {
       await browser.waitUntil(
-        () => browser.execute(() => window.auditSaveAStarted),
+        () =>
+          browser.execute(
+            () => window.auditSaveAStarted && window.auditCloseRequested,
+          ),
         { timeout: 10_000, timeoutMsg: "immediate close save A did not start" },
       );
       await browser.execute((theme) => {
@@ -442,15 +445,13 @@ describe("state and updater repair E2E", () => {
         control.value = theme;
         control.dispatchEvent(new Event("change", { bubbles: true }));
       }, desiredTheme);
-      // The debounce has fired and save B waits behind save A. Without this,
-      // "no second save yet" would also hold before the edit was queued.
-      await waitFor(() => {
-        const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-        return (
-          store.persistDebounceTimer === null &&
-          store.settingsSaveWaiters.some((waiter) => !waiter.immediate)
-        );
-      }, "save B did not reach the queue behind the held save A");
+      assert.equal(
+        await browser.execute(() =>
+          window.__ROSI_E2E__.modules.settings.settingsSaveState(),
+        ),
+        "saving",
+        "save B did not reach the queue behind the held save A",
+      );
       assert.equal(
         await browser.execute(() => window.auditLifecycleSaveCalls.length),
         1,
@@ -505,7 +506,8 @@ describe("state and updater repair E2E", () => {
       await browser.execute(() => {
         window.auditReleaseSaveA?.();
         window.auditReleaseSaveB?.();
-        window.__ROSI_E2E__.api.saveSettings = window.auditOriginalSaveSettings;
+        window.__ROSI_E2E__.api.updateSettings =
+          window.auditOriginalSaveSettings;
         window.__ROSI_E2E__.api.notifySettingsFlushed =
           window.auditOriginalNotifySettingsFlushed;
       });
@@ -640,9 +642,10 @@ describe("state and updater repair E2E", () => {
 
     await browser.execute(
       (responses) => {
-        window.auditOriginalGetVideoInfo = window.__ROSI_E2E__.api.getVideoInfo;
+        window.auditOriginalLookUpVideo = window.__ROSI_E2E__.api.lookUpVideo;
         window.auditPreviewCalls = [];
-        window.__ROSI_E2E__.api.getVideoInfo = async (url) => {
+        window.__ROSI_E2E__.api.lookUpVideo = async ({ url, cache }) => {
+          if (cache === "only") return { ok: true, data: null };
           window.auditPreviewCalls.push(url);
           const data = url.endsWith("remote-thumb")
             ? responses.remote
@@ -652,7 +655,10 @@ describe("state and updater repair E2E", () => {
                   ...responses.oversized,
                   thumbnail: `data:image/png;base64,${"A".repeat(2_796_208)}`,
                 };
-          return { ok: true, data };
+          return {
+            ok: true,
+            data: { info: data, playlistMode: "current", cached: false },
+          };
         };
         const url = document.getElementById("url");
         url.value = "https://video.invalid/remote-thumb";
@@ -736,9 +742,8 @@ describe("state and updater repair E2E", () => {
       record("guarded-preview-thumbnail", { remoteSrc, safeSrc, oversizedSrc });
     } finally {
       await browser.execute(() => {
-        if (window.auditOriginalGetVideoInfo) {
-          window.__ROSI_E2E__.api.getVideoInfo =
-            window.auditOriginalGetVideoInfo;
+        if (window.auditOriginalLookUpVideo) {
+          window.__ROSI_E2E__.api.lookUpVideo = window.auditOriginalLookUpVideo;
         }
         document.getElementById("url").value = "";
         document
@@ -803,14 +808,14 @@ describe("state and updater repair E2E", () => {
     const slowUrl = `${MEDIA_URL}/slow.mp4?state-session=second`;
 
     await browser.execute(() => {
-      window.auditOriginalDownloadVideo = window.__ROSI_E2E__.api.downloadVideo;
+      window.auditOriginalSubmit = window.__ROSI_E2E__.api.submitDownload;
       window.auditOriginalOpenFileLocation =
         window.__ROSI_E2E__.api.openFileLocation;
       window.auditStartedSessionIds = [];
       window.auditStaleEventsDuringPendingStart = false;
-      window.__ROSI_E2E__.api.downloadVideo = async (options) => {
-        const result = await window.auditOriginalDownloadVideo(options);
-        if (result?.ok === true) {
+      window.__ROSI_E2E__.api.submitDownload = async (request) => {
+        const result = await window.auditOriginalSubmit(request);
+        if (result?.data?.status === "started") {
           window.auditStartedSessionIds.push(result.data.sessionId ?? null);
           if (window.auditStartedSessionIds.length === 2) {
             await window.__TAURI__.core.invoke(
@@ -991,9 +996,8 @@ describe("state and updater repair E2E", () => {
     } finally {
       await api("cancelDownload");
       await browser.execute(() => {
-        if (window.auditOriginalDownloadVideo) {
-          window.__ROSI_E2E__.api.downloadVideo =
-            window.auditOriginalDownloadVideo;
+        if (window.auditOriginalSubmit) {
+          window.__ROSI_E2E__.api.submitDownload = window.auditOriginalSubmit;
         }
         if (window.auditOriginalOpenFileLocation) {
           window.__ROSI_E2E__.api.openFileLocation =
@@ -1207,11 +1211,11 @@ describe("state and updater repair E2E", () => {
       await engineInvoke("clear_queue");
       fs.rmSync(backupPath, { recursive: true, force: true });
       fs.mkdirSync(backupPath);
-      const queued = await engineInvoke("add_to_queue", {
+      const queued = await engineInvoke("e2e_add_to_queue", {
         urls: ["https://93.184.216.34/updater-install-backup-fault"],
         options: null,
       });
-      // add_to_queue answers with the IpcResult wrapper ({ ok, data }).
+      // e2e_add_to_queue answers with the IpcResult wrapper ({ ok, data }).
       assert.equal(queued.data?.data?.added, 1, JSON.stringify(queued));
       const queue = await engineInvoke("get_queue");
       const latestQueueId = queue.data.at(-1)?.id;
@@ -1744,29 +1748,34 @@ describe("state and updater repair E2E", () => {
     // The shared log outlives app launches, and the launcher may have restarted
     // the app. Only lines appended from here on belong to this scenario.
     const logOffset = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
+    const originalNotifications = (await api("getSettings")).notifications;
     await browser.execute(() => {
-      window.auditOriginalSaveSettings = window.__ROSI_E2E__.api.saveSettings;
+      window.auditOriginalSaveSettings = window.__ROSI_E2E__.api.updateSettings;
       window.auditOriginalNotifySettingsFlushed =
         window.__ROSI_E2E__.api.notifySettingsFlushed;
       window.auditSaveRelease = null;
       // The expired acknowledgement is rejected by Rust. Record the rejection
       // here: the renderer's close handler must swallow it without a modal.
       window.auditStaleAckRejection = null;
-      window.__ROSI_E2E__.api.saveSettings = async (settings) => {
+      window.__ROSI_E2E__.api.updateSettings = async (...args) => {
         await new Promise((resolve) => {
           window.auditSaveRelease = resolve;
         });
-        return window.auditOriginalSaveSettings(settings);
+        return window.auditOriginalSaveSettings(...args);
       };
-      window.__ROSI_E2E__.api.notifySettingsFlushed = async (generation) => {
+      window.__ROSI_E2E__.api.notifySettingsFlushed = async (...args) => {
         try {
-          return await window.auditOriginalNotifySettingsFlushed(generation);
+          return await window.auditOriginalNotifySettingsFlushed(...args);
         } catch (error) {
           window.auditStaleAckRejection =
             error instanceof Error ? error.message : String(error);
           throw error;
         }
       };
+      // The held edit is what the close flush waits for.
+      const toggle = document.getElementById("notificationsToggle");
+      toggle.checked = !toggle.checked;
+      toggle.dispatchEvent(new Event("change", { bubbles: true }));
       void window.__TAURI__.window.getCurrentWindow().close();
     });
 
@@ -1846,7 +1855,9 @@ describe("state and updater repair E2E", () => {
       });
     } finally {
       await browser.execute(() => {
-        window.__ROSI_E2E__.api.saveSettings = window.auditOriginalSaveSettings;
+        window.auditSaveRelease?.();
+        window.__ROSI_E2E__.api.updateSettings =
+          window.auditOriginalSaveSettings;
         window.__ROSI_E2E__.api.notifySettingsFlushed =
           window.auditOriginalNotifySettingsFlushed;
         // Only a regression leaves a modal open; dismiss it so later cases start clean.
@@ -1855,6 +1866,17 @@ describe("state and updater repair E2E", () => {
         );
         ok?.click();
       });
+      await waitForSettingsSaved("the held edit was still saving");
+      await browser.execute((checked) => {
+        const toggle = document.getElementById("notificationsToggle");
+        toggle.checked = checked;
+        toggle.dispatchEvent(new Event("change", { bubbles: true }));
+      }, originalNotifications);
+      await waitForBackendSetting(
+        "notifications",
+        originalNotifications,
+        "notifications were not restored after the close timeout",
+      );
     }
   });
 
@@ -1869,22 +1891,22 @@ describe("state and updater repair E2E", () => {
       const damaged = '{"theme":"purple","B3_DAMAGED_SETTINGS":';
       fs.writeFileSync(settingsFile, damaged);
       const mediaFlush = await browser.executeAsync((done) => {
-        const settings = window.__ROSI_E2E__.modules.settings;
-        settings
-          .persistSettings({
-            immediate: true,
-            privacyToken: settings.capturePrivacyActionToken(),
+        const { api, modules } = window.__ROSI_E2E__;
+        // A text with no link starts nothing, whatever Rust answers.
+        api
+          .submitDownload({
+            requestId: `e2e-damaged-${Date.now()}`,
+            source: { kind: "fields", text: "no link" },
+            action: "queue",
+            ticket: modules.settings.settingsTicket(),
           })
-          .then((saved) =>
-            done({
-              saved,
-              code: settings.settingsStore.lastSettingsSaveErrorCode,
-            }),
-          );
+          .then((reply) => done(reply.data ?? reply));
       });
-      assert.deepEqual(mediaFlush, { saved: false, code: "INTERNAL_ERROR" });
+      assert.equal(mediaFlush.status, "refused", JSON.stringify(mediaFlush));
+      assert.equal(mediaFlush.code, "settings", JSON.stringify(mediaFlush));
+      assert.match(mediaFlush.message, /damaged/);
       assert.equal(fs.readFileSync(settingsFile, "utf8"), damaged);
-      // A renderer reload runs startup again: get_settings reads the damaged
+      // A renderer reload runs startup again: open_settings reads the damaged
       // file from disk and answers with the Rust defaults.
       await reloadRenderer();
 
@@ -1928,12 +1950,12 @@ describe("state and updater repair E2E", () => {
         assert.equal(
           expectedFor(control, loaded),
           expected,
-          `get_settings ${control.key} differs from get_default_settings`,
+          `e2e_get_settings ${control.key} differs from get_default_settings`,
         );
       }
 
       // The recovery notice is recorded, not shown: WebDriver cannot dismiss a
-      // native alert (e2e/native-notices.failure-modes.md). get_settings reports
+      // native alert (e2e/native-notices.failure-modes.md). the settings read reports
       // it once per process, so it is found anywhere in the record.
       const notices = await engineInvoke("e2e_native_notices");
       assert.ok(notices.ok, JSON.stringify(notices));
@@ -1979,24 +2001,33 @@ describe("state and updater repair E2E", () => {
       fs.writeFileSync(settingsFile, JSON.stringify(stored, null, 2));
 
       await browser.execute(() => {
-        window.auditPatchOriginalSave = window.__ROSI_E2E__.api.saveSettings;
+        window.auditPatchOriginalSave = window.__ROSI_E2E__.api.updateSettings;
         window.auditPatchKeys = [];
-        window.__ROSI_E2E__.api.saveSettings = async (patch) => {
-          const copy = JSON.parse(JSON.stringify(patch));
-          window.auditPatchKeys.push(Object.keys(copy));
-          return window.auditPatchOriginalSave(copy);
+        window.__ROSI_E2E__.api.updateSettings = async (
+          clientId,
+          seq,
+          change,
+        ) => {
+          window.auditPatchKeys.push(Object.keys(change.patch ?? {}));
+          return window.auditPatchOriginalSave(clientId, seq, change);
         };
       });
       const flushes = await browser.executeAsync((value, done) => {
         const toggle = document.getElementById("notificationsToggle");
         toggle.checked = value;
         toggle.dispatchEvent(new Event("change", { bubbles: true }));
-        const settings = window.__ROSI_E2E__.modules.settings;
-        const edit = settings.persistSettings({ immediate: true });
-        const media = settings.persistSettings({
-          immediate: true,
-          privacyToken: settings.capturePrivacyActionToken(),
-        });
+        const { api, modules } = window.__ROSI_E2E__;
+        const edit = modules.settings.flushSettings();
+        // Media work on the ticket of this click. A text with no link starts
+        // nothing, so a ticket that passes is refused for the link instead.
+        const media = api
+          .submitDownload({
+            requestId: `e2e-external-${Date.now()}`,
+            source: { kind: "fields", text: "no link" },
+            action: "queue",
+            ticket: modules.settings.settingsTicket(),
+          })
+          .then((reply) => reply.data?.code !== "settings");
         Promise.all([edit, media]).then(([saved, mayStart]) =>
           done({
             saved,
@@ -2044,7 +2075,8 @@ describe("state and updater repair E2E", () => {
     } finally {
       await browser.execute(() => {
         if (window.auditPatchOriginalSave) {
-          window.__ROSI_E2E__.api.saveSettings = window.auditPatchOriginalSave;
+          window.__ROSI_E2E__.api.updateSettings =
+            window.auditPatchOriginalSave;
         }
       });
       fs.writeFileSync(settingsFile, original);

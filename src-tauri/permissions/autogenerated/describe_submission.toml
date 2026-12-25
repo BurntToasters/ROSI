@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-describe-submission"
+description = "Enables the describe_submission command without any pre-configured scope."
+commands.allow = ["describe_submission"]
+
+[[permission]]
+identifier = "deny-describe-submission"
+description = "Denies the describe_submission command without any pre-configured scope."
+commands.deny = ["describe_submission"]

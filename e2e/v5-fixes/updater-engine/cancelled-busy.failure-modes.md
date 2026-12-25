@@ -37,7 +37,7 @@ contract must not change.
 
 | ID   | Failure mode                                                                                  | Guard                                            | Proof                                                                                                                                                             |
 | ---- | --------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| A5-1 | The async change breaks argument decoding or the envelope the renderer reads                  | Signatures unchanged; only the attribute changes | `resolve_download_options` with a URL returns `{ok: true, data: {url, ...}}`; `resolve_preset_options` with an unknown preset returns `{ok: false, error: {...}}` |
+| A5-1 | The async change breaks argument decoding or the envelope the renderer reads                  | Signatures unchanged; only the attribute changes | `e2e_resolve_download_options` with a URL returns `{ok: true, data: {url, ...}}`; `resolve_preset_options` with an unknown preset returns `{ok: false, error: {...}}` |
 | A5-2 | The command still runs on the main thread, so a slow download folder still freezes the window | `async` attribute on both commands               | Not observable from the renderer. Checked by reading the attribute and `cargo check`/`cargo clippy`.                                                              |
 
 ## Wave 2 additions (checked by the same spec)

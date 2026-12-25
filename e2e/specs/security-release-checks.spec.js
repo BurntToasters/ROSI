@@ -7,6 +7,7 @@ import path from "node:path";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../helpers/ui.js";
 import { deterministicBytes, sha256 } from "../helpers/media-server.js";
+import { lookUpVideo, lookUpFormats } from "../helpers/lookup.js";
 
 const directory = process.env.ROSI_SECURITY_REPAIR_DIRECTORY;
 const resultsPath = process.env.ROSI_SECURITY_REPAIR_RESULTS;
@@ -510,7 +511,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
   it("rejects credential-bearing URLs before queueing or external handoff", async () => {
     const target = "http://user:secret@93.184.216.34/video.mp4";
     const [formats, queued, external] = await Promise.all([
-      api("getFormats", target),
+      lookUpFormats(target),
       api("addToQueue", [target]),
       api("openExternal", target),
     ]);
@@ -588,8 +589,8 @@ describe("ROSI URL boundary and release proof repairs", () => {
   });
 
   it("routes direct loopback preview and formats through the opted-in E2E exception", async () => {
-    const preview = await api("getVideoInfo", `${baseUrl}/metadata-safe`);
-    const formats = await api("getFormats", `${baseUrl}/video.mp4`);
+    const preview = await lookUpVideo(`${baseUrl}/metadata-safe`);
+    const formats = await lookUpFormats(`${baseUrl}/video.mp4`);
     const thumbnail = preview.data?.thumbnail;
     const passed =
       preview.ok === true &&
@@ -813,7 +814,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
 
   it("verifies a real HTTPS response through the pinned CONNECT proxy", async () => {
     const url = `${tlsBaseUrl}/video.mp4`;
-    const formats = await api("getFormats", url);
+    const formats = await lookUpFormats(url);
     assert.equal(formats.ok, true, JSON.stringify(formats));
     const started = await api("downloadVideo", {
       url,
@@ -876,7 +877,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
       .readFileSync(tracePath, "utf8")
       .split(/\r?\n/)
       .filter(Boolean).length;
-    const formats = await api("getFormats", url);
+    const formats = await lookUpFormats(url);
     const traceAfter = fs
       .readFileSync(tracePath, "utf8")
       .split(/\r?\n/)
@@ -930,8 +931,8 @@ describe("ROSI URL boundary and release proof repairs", () => {
       ? fs.readFileSync(tracePath, "utf8").split(/\r?\n/).filter(Boolean).length
       : 0;
     const [preview, formats, external] = await Promise.all([
-      api("getVideoInfo", target),
-      api("getFormats", target),
+      lookUpVideo(target),
+      lookUpFormats(target),
       api("openExternal", target),
     ]);
     const download = await api("downloadVideo", {
@@ -1036,13 +1037,10 @@ describe("ROSI URL boundary and release proof repairs", () => {
     assert.ok(tracePath, "ROSI_E2E_PROXY_TRACE is required");
 
     const [preview, formats] = await Promise.all([
-      api("getVideoInfo", target),
-      api("getFormats", target),
+      lookUpVideo(target),
+      lookUpFormats(target),
     ]);
-    const thumbnailPreview = await api(
-      "getVideoInfo",
-      `${baseUrl}/metadata-rebinding`,
-    );
+    const thumbnailPreview = await lookUpVideo(`${baseUrl}/metadata-rebinding`);
     const started = await api("downloadVideo", {
       url: target,
       outputPath: downloads,
@@ -1116,16 +1114,10 @@ describe("ROSI URL boundary and release proof repairs", () => {
   });
 
   it("rechecks redirects and extractor thumbnails at each destination", async () => {
-    const redirect = await api("getVideoInfo", `${baseUrl}/redirect-private`);
-    const privateThumbnail = await api(
-      "getVideoInfo",
-      `${baseUrl}/metadata-private`,
-    );
-    const svgThumbnail = await api("getVideoInfo", `${baseUrl}/metadata-svg`);
-    const largeThumbnail = await api(
-      "getVideoInfo",
-      `${baseUrl}/metadata-large`,
-    );
+    const redirect = await lookUpVideo(`${baseUrl}/redirect-private`);
+    const privateThumbnail = await lookUpVideo(`${baseUrl}/metadata-private`);
+    const svgThumbnail = await lookUpVideo(`${baseUrl}/metadata-svg`);
+    const largeThumbnail = await lookUpVideo(`${baseUrl}/metadata-large`);
     const privateThumbnailValue = privateThumbnail.data?.thumbnail;
     const svgThumbnailValue = svgThumbnail.data?.thumbnail;
     const largeThumbnailValue = largeThumbnail.data?.thumbnail;
@@ -1284,8 +1276,15 @@ describe("ROSI URL boundary and release proof repairs", () => {
       await browser.execute(
         (methodName, target, resultName) => {
           window[resultName] = { done: false, value: null };
+          const ticket = window.__ROSI_E2E__.modules.settings.settingsTicket();
           Promise.resolve()
-            .then(() => window.__ROSI_E2E__.api[methodName](target))
+            .then(() =>
+              window.__ROSI_E2E__.api[methodName]({
+                url: target,
+                ticket,
+                ...(methodName === "lookUpVideo" ? { cache: "refresh" } : {}),
+              }),
+            )
             .then(
               (value) => {
                 window[resultName].value = value;
@@ -1315,8 +1314,8 @@ describe("ROSI URL boundary and release proof repairs", () => {
         timeoutMsg: "cancelled operation left its fixture connection open",
       });
     for (const [method, cancel, flag] of [
-      ["getVideoInfo", "cancelVideoInfo", "__slowVideoInfo"],
-      ["getFormats", "cancelFormats", "__slowFormats"],
+      ["lookUpVideo", "cancelVideoInfo", "__slowVideoInfo"],
+      ["lookUpFormats", "cancelFormats", "__slowFormats"],
     ]) {
       const priorHits = stalledConnections.hits;
       const priorClosed = stalledConnections.closed;
@@ -1355,7 +1354,13 @@ describe("ROSI URL boundary and release proof repairs", () => {
       (target, name) => {
         window[name] = { settled: false, ok: null, error: null, data: null };
         Promise.resolve()
-          .then(() => window.__ROSI_E2E__.api.getVideoInfo(target))
+          .then(() =>
+            window.__ROSI_E2E__.api.lookUpVideo({
+              url: target,
+              ticket: window.__ROSI_E2E__.modules.settings.settingsTicket(),
+              cache: "refresh",
+            }),
+          )
           .then(
             (value) => {
               window[name] = {
@@ -1406,7 +1411,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
         resultName,
       ),
     );
-    const replacement = await api("getVideoInfo", `${baseUrl}/metadata-safe`);
+    const replacement = await lookUpVideo(`${baseUrl}/metadata-safe`);
     const passed =
       cancellationLatencyMs < 1_000 &&
       staleResult?.ok === false &&
@@ -1461,8 +1466,20 @@ describe("ROSI URL boundary and release proof repairs", () => {
       browser.execute(
         (methodName, parameters, name) => {
           window[name] = { settled: false, ok: null, error: null };
+          // A lookup takes one request object, with the renderer's ticket.
+          const call =
+            methodName === "lookUpVideo"
+              ? [
+                  {
+                    url: parameters[0],
+                    ticket:
+                      window.__ROSI_E2E__.modules.settings.settingsTicket(),
+                    cache: "refresh",
+                  },
+                ]
+              : parameters;
           Promise.resolve()
-            .then(() => window.__ROSI_E2E__.api[methodName](...parameters))
+            .then(() => window.__ROSI_E2E__.api[methodName](...call))
             .then(
               (value) => {
                 window[name] = {
@@ -1494,7 +1511,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
 
     const metadataHost = "rosi-dns-delay-metadata.invalid";
     const metadataUrl = `https://${metadataHost}/watch`;
-    await startPending("getVideoInfo", [metadataUrl], "__delayedMetadata");
+    await startPending("lookUpVideo", [metadataUrl], "__delayedMetadata");
     await waitForDnsStart(metadataHost);
     const metadataCancelStartedAt = Date.now();
     await api("cancelVideoInfo");
@@ -1511,10 +1528,7 @@ describe("ROSI URL boundary and release proof repairs", () => {
       (event) => event.host === metadataHost,
     );
     const metadataResult = await readPending("__delayedMetadata");
-    const replacementMetadata = await api(
-      "getVideoInfo",
-      `${baseUrl}/metadata-safe`,
-    );
+    const replacementMetadata = await lookUpVideo(`${baseUrl}/metadata-safe`);
     const metadataCancelled =
       metadataResult?.settled === true &&
       metadataResult?.ok === false &&
@@ -1652,13 +1666,22 @@ describe("ROSI URL boundary and release proof repairs", () => {
       dns?.maxCallerReturnMs < 1000 &&
       dns?.pendingAfterDrain === 0 &&
       dns?.activeAfterDrain === 0;
+    // A blocking caller must see its reply when it arrives, not on a timer.
+    const repliesPassed =
+      dns?.replyLookups === 20 &&
+      dns?.replyLookupsAnswered === 20 &&
+      dns?.replyMedianUs < 20_000;
     record("bounded-dns-cancellation", {
       dnsResolution: dns ?? null,
-      invariantPassed: dnsPassed,
+      invariantPassed: dnsPassed && repliesPassed,
     });
     assert.ok(
       dnsPassed,
       `DNS resolver bounds were not proven: ${JSON.stringify(dns)}`,
+    );
+    assert.ok(
+      repliesPassed,
+      `Blocking DNS replies were delayed: ${JSON.stringify(dns)}`,
     );
   });
 });

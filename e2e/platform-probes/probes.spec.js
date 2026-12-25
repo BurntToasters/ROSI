@@ -79,14 +79,7 @@ async function processesDuringHold(list) {
 /** Wait until the renderer has no settings save queued or in flight. */
 function waitForSettingsSavesIdle(message) {
   return waitFor(
-    () => {
-      const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-      return (
-        !store.settingsSaveInFlight &&
-        store.settingsSaveWaiters.length === 0 &&
-        !store.persistDebounceTimer
-      );
-    },
+    () => window.__ROSI_E2E__.modules.settings.settingsSaveState() !== "saving",
     message,
     15_000,
   );
@@ -259,13 +252,17 @@ function renderedUiInvariants(samples, focus) {
     it("records a stale settings response erasing a later UI choice", async () => {
       const initial = await api("getSettings");
       await browser.execute(() => {
-        const original = window.__ROSI_E2E__.api.saveSettings;
+        const original = window.__ROSI_E2E__.api.updateSettings;
         window.auditOriginalSave = original;
         window.auditSaveCalls = [];
         let held = false;
-        window.__ROSI_E2E__.api.saveSettings = async (settings) => {
-          window.auditSaveCalls.push(JSON.parse(JSON.stringify(settings)));
-          const response = await original(settings);
+        window.__ROSI_E2E__.api.updateSettings = async (
+          clientId,
+          seq,
+          change,
+        ) => {
+          window.auditSaveCalls.push(JSON.parse(JSON.stringify(change.patch)));
+          const response = await original(clientId, seq, change);
           if (!held) {
             held = true;
             window.auditSaveHeld = true;
@@ -310,7 +307,7 @@ function renderedUiInvariants(samples, focus) {
         invariantPassed: saved.theme === desired,
       });
       await browser.execute(() => {
-        window.__ROSI_E2E__.api.saveSettings = window.auditOriginalSave;
+        window.__ROSI_E2E__.api.updateSettings = window.auditOriginalSave;
       });
     });
 
@@ -535,7 +532,11 @@ function renderedUiInvariants(samples, focus) {
         window.auditPreviewResults = [];
         for (let index = 0; index < 10; index += 1) {
           window.__ROSI_E2E__.api
-            .getVideoInfo(`${baseUrl}/slow.html?audit-preview=1&n=${index}`)
+            .lookUpVideo({
+              url: `${baseUrl}/slow.html?audit-preview=1&n=${index}`,
+              ticket: window.__ROSI_E2E__.modules.settings.settingsTicket(),
+              cache: "refresh",
+            })
             .then(
               (result) => window.auditPreviewResults.push(result),
               (error) =>

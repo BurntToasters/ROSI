@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import http from "node:http";
-import { api, waitForAppReady } from "../../helpers/app-bridge.js";
+import { waitForAppReady } from "../../helpers/app-bridge.js";
+import { lookUpVideo, lookUpFormats } from "../../helpers/lookup.js";
 
 // Wave 2 A11(c): yt-dlp stdout past the 10 MB cap is reported as truncated, and
 // the format listing and video info return an error instead of parsing a cut
@@ -67,7 +68,7 @@ describe("V5 Wave 2 A11c: a truncated format listing is refused", () => {
   });
 
   it("refuses a format listing larger than the cap instead of parsing it", async () => {
-    const response = await api("getFormats", `${server.baseUrl}/large.m3u8`);
+    const response = await lookUpFormats(`${server.baseUrl}/large.m3u8`);
     assert.equal(response.ok, false, JSON.stringify(response).slice(0, 300));
     assert.match(
       String(response.error?.message ?? ""),
@@ -77,11 +78,7 @@ describe("V5 Wave 2 A11c: a truncated format listing is refused", () => {
   });
 
   it("refuses video information larger than the cap", async () => {
-    const response = await api(
-      "getVideoInfo",
-      `${server.baseUrl}/large.m3u8`,
-      "current",
-    );
+    const response = await lookUpVideo(`${server.baseUrl}/large.m3u8`);
     assert.equal(response.ok, false, JSON.stringify(response).slice(0, 300));
     assert.match(
       String(response.error?.message ?? ""),
@@ -91,7 +88,7 @@ describe("V5 Wave 2 A11c: a truncated format listing is refused", () => {
   });
 
   it("still lists a small format listing (control)", async () => {
-    const response = await api("getFormats", `${server.baseUrl}/small.m3u8`);
+    const response = await lookUpFormats(`${server.baseUrl}/small.m3u8`);
     assert.equal(response.ok, true, JSON.stringify(response).slice(0, 300));
     assert.ok(
       Array.isArray(response.data?.formats) && response.data.formats.length > 0,

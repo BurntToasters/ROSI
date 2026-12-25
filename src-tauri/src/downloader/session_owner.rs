@@ -17,13 +17,17 @@
 
 use super::Session;
 use crate::types::{DownloadCompletion, Owner};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::OnceLock;
 
 const NO_OWNER: u8 = 0;
+
+/// Cancelled request IDs kept for a submission that has not installed yet.
+const MAX_CANCELLED_REQUESTS: usize = 64;
 
 /// Owner of the slot, as read by `can_start` and `is_busy`. Written only by
 /// the owner thread after each task.
@@ -33,6 +37,27 @@ type Task = Box<dyn FnOnce(&mut Option<Session>) + Send>;
 
 thread_local! {
     static ON_OWNER: Cell<bool> = const { Cell::new(false) };
+    /// Owner state, oldest first. Only the owner thread's copy is ever used.
+    static CANCELLED_REQUESTS: RefCell<VecDeque<String>> =
+        const { RefCell::new(VecDeque::new()) };
+}
+
+/// Remember a cancel that found no session. Call it from an owner task.
+pub(super) fn remember_cancelled(request_id: String) {
+    CANCELLED_REQUESTS.with_borrow_mut(|requests| {
+        if requests.contains(&request_id) {
+            return;
+        }
+        if requests.len() == MAX_CANCELLED_REQUESTS {
+            requests.pop_front();
+        }
+        requests.push_back(request_id);
+    });
+}
+
+/// Whether the request was cancelled. Call it from an owner task.
+pub(super) fn was_cancelled(request_id: &str) -> bool {
+    CANCELLED_REQUESTS.with_borrow(|requests| requests.iter().any(|id| id == request_id))
 }
 
 fn owner_code(owner: Owner) -> u8 {
@@ -90,6 +115,12 @@ pub(super) fn run<R: Send + 'static>(
 /// Result of asking the owner to install a session.
 pub(super) enum Installed {
     Accepted,
+    /// The session's request was cancelled before this install.
+    RequestCancelled,
+    /// A submission never replaces a running manual download.
+    Busy {
+        session_id: u64,
+    },
     /// Another owner holds the slot.
     Conflict {
         session_id: u64,
@@ -111,12 +142,21 @@ pub(super) fn install(
     completion: Sender<DownloadCompletion>,
 ) -> Option<Installed> {
     run(move |slot| {
-        let existing = slot.as_ref().map(|current| (current.id, current.owner));
+        // A session with a request ID is a submission: a cancel that beat it
+        // here stops it, and it never replaces a running session.
+        let submitted = session.request_id.is_some();
+        if session.request_id.as_deref().is_some_and(was_cancelled) {
+            return Installed::RequestCancelled;
+        }
+        let existing = slot
+            .as_ref()
+            .map(|current| (current.id, current.owner, current.cancelled));
         match existing {
-            Some((session_id, owner)) if owner != session.owner => {
+            Some((session_id, owner, _)) if owner != session.owner => {
                 Installed::Conflict { session_id }
             }
-            Some((session_id, _)) => Installed::Occupied {
+            Some((session_id, _, false)) if submitted => Installed::Busy { session_id },
+            Some((session_id, _, _)) => Installed::Occupied {
                 session_id,
                 session,
                 completion,

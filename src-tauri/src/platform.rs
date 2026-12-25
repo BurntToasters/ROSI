@@ -1,22 +1,34 @@
 //! Platform queries, updater target selection, and OS handoffs (external
-//! URLs, reveal in file manager, notifications, folder picker).
+//! URLs, reveal in file manager, folder picker).
 
-use crate::ipc::{
-    self, FalliblePayload, IpcResult, JsonObject, INTERNAL_ERROR, INVALID_PATH, INVALID_URL,
-};
-use crate::types::NotificationInput;
+use crate::ipc::{self, FalliblePayload, IpcResult, INTERNAL_ERROR, INVALID_PATH, INVALID_URL};
+use crate::types::{AppInfo, DistributionChannel};
 use serde::Serialize;
 use tauri_plugin_dialog::DialogExt;
-use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_opener::OpenerExt;
 
 /// Node-style platform name (`darwin` / `win32` / `linux`) for the frontend.
-#[tauri::command]
-pub fn get_app_platform() -> &'static str {
+fn get_app_platform() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
         "windows" => "win32",
         _ => "linux",
+    }
+}
+
+#[tauri::command]
+pub fn get_app_info(app: tauri::AppHandle) -> AppInfo {
+    let version = app.package_info().version.to_string();
+    AppInfo {
+        is_beta: crate::updater::is_beta_version(&version),
+        version,
+        channel: match distribution_channel() {
+            "msstore" => DistributionChannel::Msstore,
+            _ => DistributionChannel::Github,
+        },
+        platform: get_app_platform(),
+        flatpak: flatpak(),
+        packaged: is_packaged(),
     }
 }
 
@@ -132,13 +144,7 @@ pub fn flatpak() -> bool {
         || std::path::Path::new("/.flatpak-info").exists()
 }
 
-#[tauri::command]
-pub fn is_flatpak() -> bool {
-    flatpak()
-}
-
-#[tauri::command]
-pub fn is_packaged() -> bool {
+pub(crate) fn is_packaged() -> bool {
     let exe = match std::env::current_exe() {
         Ok(path) => path.to_string_lossy().to_string(),
         Err(_) => return false,
@@ -165,12 +171,6 @@ pub fn is_packaged() -> bool {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Opened {
     opened: bool,
-}
-
-#[derive(Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-pub struct Shown {
-    shown: bool,
 }
 
 #[tauri::command]
@@ -300,86 +300,155 @@ fn open_file_location_blocking(
     }
 }
 
-#[tauri::command]
-pub async fn show_notification(
-    app: tauri::AppHandle,
-    options: FalliblePayload<JsonObject<NotificationInput>>,
-) -> IpcResult<Shown> {
-    // The OS notification IPC is a blocking call.
-    tauri::async_runtime::spawn_blocking(move || show_notification_blocking(&app, options))
-        .await
-        .unwrap_or_else(|error| ipc::err(INTERNAL_ERROR, error.to_string()))
+/// An E2E answer to a native dialog, which WebDriver cannot drive.
+#[cfg(feature = "e2e")]
+pub(crate) enum E2eDialogAnswer {
+    Path(std::path::PathBuf),
+    Cancel,
+    /// The dialog could not open.
+    Fail,
 }
 
-fn show_notification_blocking(
-    app: &tauri::AppHandle,
-    options: FalliblePayload<JsonObject<NotificationInput>>,
-) -> IpcResult<Shown> {
-    let request = match crate::validation::validate_notification(options) {
-        Ok(request) => request,
-        Err(error) => return ipc::from_error(error),
+/// E2E-only answer to a native dialog, read from `file_name` in the data
+/// directory. The spec writes `{"path": "<absolute path>"}`, `{"cancel": true}`
+/// or `{"fail": true}`, optionally with `delayMs` to keep the dialog open. The
+/// file is removed before it is parsed and before the delay, so one answer
+/// serves one dialog and a spec can see that the dialog is open. `None` when no
+/// answer is queued, so the real dialog opens.
+#[cfg(feature = "e2e")]
+pub(crate) fn take_e2e_dialog_answer(file_name: &str) -> Result<Option<E2eDialogAnswer>, String> {
+    let file = crate::app_state::data_dir().join(file_name);
+    let raw = match std::fs::read_to_string(&file) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Could not read the E2E dialog answer: {error}")),
     };
-    let title = request
-        .title
-        .filter(|title| !title.is_empty())
-        .unwrap_or_else(|| "ROSI".to_string());
-    let body = request.body.unwrap_or_default();
-    match app.notification().builder().title(title).body(body).show() {
-        Ok(()) => ipc::ok(Shown { shown: true }),
+    std::fs::remove_file(&file)
+        .map_err(|error| format!("Could not consume the E2E dialog answer: {error}"))?;
+    let invalid = || {
+        "Invalid E2E dialog answer: expected {\"cancel\": true}, {\"fail\": true} or {\"path\": \"...\"}."
+            .to_string()
+    };
+    let mut answer: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&raw)
+        .map_err(|error| format!("Invalid E2E dialog answer: {error}"))?;
+    let delay = answer.remove("delayMs").and_then(|value| value.as_u64());
+    if answer.len() != 1 {
+        return Err(invalid());
+    }
+    let parsed = match answer.into_iter().next() {
+        Some((key, serde_json::Value::Bool(true))) if key == "cancel" => E2eDialogAnswer::Cancel,
+        Some((key, serde_json::Value::Bool(true))) if key == "fail" => E2eDialogAnswer::Fail,
+        Some((key, serde_json::Value::String(path))) if key == "path" && !path.is_empty() => {
+            E2eDialogAnswer::Path(path.into())
+        }
+        _ => return Err(invalid()),
+    };
+    if let Some(delay) = delay {
+        std::thread::sleep(std::time::Duration::from_millis(delay));
+    }
+    Ok(Some(parsed))
+}
+
+/// Name of the E2E-only folder dialog answer file. Only E2E builds read it.
+#[cfg(feature = "e2e")]
+const E2E_FOLDER_DIALOG_FILE: &str = "e2e-folder-dialog.json";
+
+/// How the download folder dialog ended.
+pub enum FolderPick {
+    Picked(String),
+    Dismissed,
+    /// The download path rules reject the folder. The user was told.
+    Refused,
+    /// The dialog could not open, or gave nothing usable.
+    Failed(String),
+}
+
+/// Ask for a download folder. Blocks, so call it on the blocking pool only.
+pub fn pick_download_folder(app: &tauri::AppHandle) -> FolderPick {
+    #[cfg(feature = "e2e")]
+    match take_e2e_dialog_answer(E2E_FOLDER_DIALOG_FILE) {
+        Ok(Some(E2eDialogAnswer::Path(path))) => {
+            // A message box would block the spec, so E2E records it instead.
+            return check_picked_folder(&path.to_string_lossy(), |message| {
+                crate::notices::show(
+                    "Folder Not Allowed",
+                    &message,
+                    crate::notices::NoticeKind::Warning,
+                    false,
+                );
+            });
+        }
+        Ok(Some(E2eDialogAnswer::Cancel)) => return FolderPick::Dismissed,
+        Ok(Some(E2eDialogAnswer::Fail)) => {
+            return FolderPick::Failed("E2E forced folder dialog failure.".into())
+        }
+        Ok(None) => {}
+        Err(error) => return FolderPick::Failed(error),
+    }
+    // Prefer the user's last-chosen folder over the generic Downloads dir.
+    let saved = crate::settings::load().download_folder;
+    let default = if !saved.trim().is_empty() && std::path::Path::new(&saved).exists() {
+        std::path::PathBuf::from(saved)
+    } else {
+        crate::app_state::downloads_dir()
+    };
+    let mut dialog = app
+        .dialog()
+        .file()
+        .set_title("Select Download Folder")
+        .set_directory(default)
+        .set_can_create_directories(true);
+    if let Some(window) = crate::app_state::main_window() {
+        dialog = dialog.set_parent(&window);
+    }
+    let Some(folder) = dialog.blocking_pick_folder() else {
+        return FolderPick::Dismissed;
+    };
+    let picked = match folder.into_path() {
+        Ok(path) => path.to_string_lossy().into_owned(),
+        Err(error) => return FolderPick::Failed(error.to_string()),
+    };
+    check_picked_folder(&picked, |text| {
+        let mut message = app
+            .dialog()
+            .message(text)
+            .title("Folder Not Allowed")
+            .kind(tauri_plugin_dialog::MessageDialogKind::Warning);
+        if let Some(window) = crate::app_state::main_window() {
+            message = message.parent(&window);
+        }
+        message.blocking_show();
+    })
+}
+
+/// Refuse a folder the download path rules reject here, so the renderer never
+/// stores a value that every later settings save would refuse.
+fn check_picked_folder(picked: &str, tell_user: impl FnOnce(String)) -> FolderPick {
+    match crate::validation::validate_download_path(picked) {
+        Ok(valid) if !valid.is_empty() => FolderPick::Picked(valid),
+        Ok(_) => FolderPick::Dismissed,
         Err(error) => {
-            crate::logging::error(&format!("Error showing notification: {error}"));
-            ipc::err(INTERNAL_ERROR, "Failed to show notification.")
+            crate::logging::warn(&format!(
+                "Refused download folder {picked}: {}",
+                error.message
+            ));
+            tell_user(format!(
+                "ROSI cannot save downloads to this folder:\n{picked}\n\n{}",
+                error.message
+            ));
+            FolderPick::Refused
         }
     }
 }
 
 #[tauri::command]
 pub async fn select_download_location(app: tauri::AppHandle) -> Option<String> {
-    tauri::async_runtime::spawn_blocking(move || {
-        // Prefer the user's last-chosen folder over the generic Downloads dir.
-        let saved = crate::settings::load().download_folder;
-        let default = if !saved.trim().is_empty() && std::path::Path::new(&saved).exists() {
-            std::path::PathBuf::from(saved)
-        } else {
-            crate::app_state::downloads_dir()
-        };
-        let mut dialog = app
-            .dialog()
-            .file()
-            .set_title("Select Download Folder")
-            .set_directory(default)
-            .set_can_create_directories(true);
-        if let Some(window) = crate::app_state::main_window() {
-            dialog = dialog.set_parent(&window);
-        }
-        let picked = dialog
-            .blocking_pick_folder()
-            .and_then(|folder| folder.into_path().ok())
-            .map(|path| path.to_string_lossy().into_owned())?;
-        // Refuse a folder the download path rules reject here, so the renderer
-        // never stores a value that every later settings save would refuse.
-        match crate::validation::validate_download_path(&picked) {
-            Ok(valid) if !valid.is_empty() => Some(valid),
-            Ok(_) => None,
-            Err(error) => {
-                crate::logging::warn(&format!(
-                    "Refused download folder {picked}: {}",
-                    error.message
-                ));
-                let mut message = app
-                    .dialog()
-                    .message(format!(
-                        "ROSI cannot save downloads to this folder:\n{picked}\n\n{}",
-                        error.message
-                    ))
-                    .title("Folder Not Allowed")
-                    .kind(tauri_plugin_dialog::MessageDialogKind::Warning);
-                if let Some(window) = crate::app_state::main_window() {
-                    message = message.parent(&window);
-                }
-                message.blocking_show();
-                None
-            }
+    tauri::async_runtime::spawn_blocking(move || match pick_download_folder(&app) {
+        FolderPick::Picked(folder) => Some(folder),
+        FolderPick::Dismissed | FolderPick::Refused => None,
+        FolderPick::Failed(error) => {
+            crate::logging::warn(&format!("The folder dialog failed: {error}"));
+            None
         }
     })
     .await

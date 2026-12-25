@@ -7,19 +7,18 @@ use crate::constants::{
 use crate::coordinator::{self, Command, QueueCommand, RunTicket};
 use crate::downloader;
 use crate::ipc::{
-    self, DownloadRequestOverrides, FalliblePayload, IpcError, IpcResult, JsonObject,
-    QueueUrlInput, QueueUrlsInput, VALIDATION_ERROR,
+    self, FalliblePayload, IpcError, IpcResult, JsonObject, RawDownloadRequest, VALIDATION_ERROR,
 };
 use crate::types::{
     DownloadCompletion, DownloadRequestOptions, ExtractedQueueUrls, Outcome, Owner, QueueItem,
-    QueueProgress, QueueReorderInput, QueueStatus, QueueTextInput, Settings,
+    QueueProgress, QueueReorderInput, QueueStatus, QueueTextInput, Settings, SettingsTicket,
 };
 use crate::validation::{
     normalize_queue_url, redact_url_for_diagnostics, redact_urls_in_text, validate_file_location,
     validate_queue_item_id, validate_queue_reorder,
 };
-use serde_json::{Map, Value};
-use std::collections::HashSet;
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -52,6 +51,38 @@ pub(crate) struct QueueState {
     /// are paused so the unread file is never replaced; a successful retry
     /// reconciles its items before any change.
     pub(crate) load_unavailable: Option<String>,
+    /// How each item of the live run ended, the latest outcome per item.
+    pub(crate) run_outcomes: HashMap<String, Outcome>,
+    /// Set when a run drains by itself, until the coordinator announces it.
+    pub(crate) drained: Option<RunSummary>,
+}
+
+pub(crate) struct RunSummary {
+    pub(crate) completed: usize,
+    pub(crate) failed: usize,
+}
+
+impl QueueState {
+    /// Drops the run's outcomes. A run the user stopped is not announced.
+    pub(crate) fn forget_run(&mut self) {
+        self.run_outcomes.clear();
+    }
+
+    /// Ends the outcome collection of a run that drained by itself.
+    fn summarize_run(&mut self) {
+        let count = |wanted: Outcome| {
+            self.run_outcomes
+                .values()
+                .filter(|outcome| **outcome == wanted)
+                .count()
+        };
+        let completed = count(Outcome::Success);
+        let failed = count(Outcome::Failed);
+        self.forget_run();
+        if completed + failed > 0 {
+            self.drained = Some(RunSummary { completed, failed });
+        }
+    }
 }
 
 const MAX_QUEUE_FILE_BYTES: usize = 32 * 1024 * 1024;
@@ -475,7 +506,7 @@ fn notify_load_unavailable_once(reason: &str) {
 /// the file the fallback hid, so only an append is safe without the user
 /// seeing it first.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum QueueAccess {
+pub(crate) enum QueueAccess {
     Ready,
     Reconciled,
 }
@@ -483,7 +514,7 @@ enum QueueAccess {
 /// Re-read the queue files after a failed startup read, on the caller's thread
 /// (the coordinator never reads disk). `Ok` means the coordinator owns the
 /// file's items and may apply and save the requested change.
-fn ensure_queue_writable() -> Result<QueueAccess, IpcError> {
+pub(crate) fn ensure_queue_writable() -> Result<QueueAccess, IpcError> {
     let startup_reason = match coordinator::load_status() {
         Ok(None) => return Ok(QueueAccess::Ready),
         Ok(Some(reason)) => reason,
@@ -669,10 +700,10 @@ pub fn init() {
     coordinator::init();
 }
 
-fn build_request(
+pub(crate) fn build_request(
     url: &str,
     settings: &Settings,
-    overrides: Option<&Map<String, Value>>,
+    overrides: Option<&RawDownloadRequest>,
 ) -> Result<DownloadRequestOptions, crate::ipc::IpcError> {
     crate::download_options::resolve_queue_request(settings, url, overrides)
 }
@@ -745,6 +776,7 @@ fn synthetic_completion(
         error: (outcome == Outcome::Failed).then(|| message.to_string()),
         started_at: item.started_at.unwrap_or(now),
         completed_at: now,
+        request_id: None,
     }
 }
 
@@ -779,6 +811,11 @@ pub(crate) fn apply_completion_in_state(
     if let Some(item) = queue.items.iter_mut().find(|item| item.id == item_id) {
         apply_completion(item, completion);
     }
+    if queue.running {
+        queue
+            .run_outcomes
+            .insert(item_id.to_string(), completion.outcome);
+    }
     if queue.active_item_id.as_deref() == Some(item_id) {
         queue.active_item_id = None;
     }
@@ -799,6 +836,7 @@ pub(crate) fn end_run_if_drained(queue: &mut QueueState) -> bool {
     }
     queue.running = false;
     queue.active_item_id = None;
+    queue.summarize_run();
     true
 }
 
@@ -820,6 +858,12 @@ pub(crate) fn claim_next_in_state(queue: &mut QueueState) -> Option<QueueItem> {
             Some(item)
         }
         _ => {
+            // Still running here means the last pending rows were removed.
+            if queue.running && !queue.cancelled {
+                queue.summarize_run();
+            } else {
+                queue.forget_run();
+            }
             queue.running = false;
             queue.cancelled = false;
             queue.active_item_id = None;
@@ -968,6 +1012,7 @@ pub(crate) fn run_queue() {
             match downloader::start_download(
                 resolved.clone(),
                 Owner::Queue,
+                None,
                 Some(progress.clone()),
                 completion_sink.clone(),
                 after_install,
@@ -1434,7 +1479,6 @@ pub fn stop() {
 }
 
 #[derive(serde::Serialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct AddResult {
     pub(crate) added: usize,
     pub(crate) skipped: usize,
@@ -1446,22 +1490,28 @@ fn looks_like_link(token: &str) -> bool {
     token.contains("://") || token.to_ascii_lowercase().starts_with("www.")
 }
 
-/// Splits pasted text into queue links with the same rules `add_to_queue`
+/// Splits pasted text into queue links with the same rules a queue add
 /// applies. Blank and `#` comment lines are skipped.
 #[tauri::command]
 pub fn extract_queue_urls(input: FalliblePayload<QueueTextInput>) -> IpcResult<ExtractedQueueUrls> {
-    let input = match input.into_typed(VALIDATION_ERROR, "Text must be a string.") {
-        Ok(input) => input,
-        Err(error) => return ipc::from_error(error),
-    };
-    if input.text.len() > MAX_EXTRACT_TEXT_BYTES {
-        return ipc::err(VALIDATION_ERROR, "Pasted links must not exceed 256 KiB.");
+    input
+        .into_typed(VALIDATION_ERROR, "Text must be a string.")
+        .and_then(|input| split_links(&input.text))
+        .into()
+}
+
+pub(crate) fn split_links(text: &str) -> Result<ExtractedQueueUrls, IpcError> {
+    if text.len() > MAX_EXTRACT_TEXT_BYTES {
+        return Err(IpcError::new(
+            VALIDATION_ERROR,
+            "Pasted links must not exceed 256 KiB.",
+        ));
     }
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
     let mut rejected = Vec::new();
     let mut rejected_count = 0;
-    for line in input.text.lines() {
+    for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
@@ -1488,7 +1538,7 @@ pub fn extract_queue_urls(input: FalliblePayload<QueueTextInput>) -> IpcResult<E
             }
         }
     }
-    ipc::ok(ExtractedQueueUrls {
+    Ok(ExtractedQueueUrls {
         urls,
         rejected,
         rejected_count,
@@ -1508,50 +1558,37 @@ where
         .unwrap_or_else(|error| ipc::err(crate::ipc::INTERNAL_ERROR, error.to_string()))
 }
 
-#[tauri::command]
-pub async fn add_to_queue(
-    urls: FalliblePayload<QueueUrlsInput>,
-    options: Option<FalliblePayload<DownloadRequestOverrides>>,
-) -> IpcResult<AddResult> {
-    run_blocking(move || add_to_queue_blocking(urls, options)).await
-}
-
-fn add_to_queue_blocking(
-    urls: FalliblePayload<QueueUrlsInput>,
-    options: Option<FalliblePayload<DownloadRequestOverrides>>,
-) -> IpcResult<AddResult> {
-    let urls = match urls {
-        FalliblePayload::Typed(urls) => urls.0,
-        FalliblePayload::Invalid(_) => return ipc::err(VALIDATION_ERROR, "URLs must be an array."),
-    };
-    if urls.len() > MAX_QUEUE_SIZE {
-        return ipc::err(
+pub(crate) fn check_batch_size(count: usize) -> Result<(), IpcError> {
+    if count > MAX_QUEUE_SIZE {
+        return Err(IpcError::new(
             VALIDATION_ERROR,
             format!("Queue limit reached (max {MAX_QUEUE_SIZE} items)."),
-        );
+        ));
     }
-    let options = options
-        .map(FalliblePayload::into_value)
-        .unwrap_or(Value::Null);
-    let overrides = match &options {
-        Value::Null => None,
-        Value::Object(map) => Some(map),
-        _ => return ipc::err(VALIDATION_ERROR, "Queue request options must be an object."),
-    };
-    if let Err(error) = ensure_queue_writable() {
+    Ok(())
+}
+
+/// Queue links a submission resolved itself. `strict` as in `add_rows`.
+pub(crate) fn add_links(
+    urls: Vec<String>,
+    strict: bool,
+    resolve: impl Fn(&str) -> Result<DownloadRequestOptions, IpcError>,
+) -> IpcResult<AddResult> {
+    if let Err(error) = check_batch_size(urls.len()).and_then(|()| ensure_queue_writable()) {
         return ipc::from_error(error);
     }
-    // The row's request snapshot comes from these settings. Defaults here
-    // would make a later run use a proxy or destination the user never saved.
-    let settings = match crate::settings::load_for_network() {
-        Ok(settings) => settings,
-        Err(error) => {
-            crate::logging::error(&format!(
-                "Refused to queue a download because settings could not be read: {error}"
-            ));
-            return ipc::err(crate::ipc::INTERNAL_ERROR, error);
-        }
-    };
+    add_rows(urls, strict, resolve)
+}
+
+/// Build a row per new link and admit them. `strict` means the caller chose
+/// options of its own, so one that cannot be resolved refuses the whole add.
+/// Otherwise the row is stored without a snapshot. Call it only once the queue
+/// is known to be writable.
+pub(crate) fn add_rows(
+    urls: Vec<String>,
+    strict: bool,
+    resolve: impl Fn(&str) -> Result<DownloadRequestOptions, IpcError>,
+) -> IpcResult<AddResult> {
     let nonterminal = nonterminal_urls();
     let mut batch = HashSet::new();
     let mut pending = Vec::new();
@@ -1559,30 +1596,21 @@ fn add_to_queue_blocking(
     let mut valid = 0;
     let mut skipped = 0;
     for raw in urls {
-        let url = match raw {
-            QueueUrlInput::Text(raw) if raw.len() > MAX_QUEUE_URL_BYTES => {
-                return ipc::err(VALIDATION_ERROR, "Queue URLs must not exceed 64 KiB.");
-            }
-            QueueUrlInput::Text(raw) => match normalize_queue_url(&raw) {
-                Some(url) => url,
-                None => {
-                    skipped += 1;
-                    continue;
-                }
-            },
-            QueueUrlInput::Other(_) => {
-                skipped += 1;
-                continue;
-            }
+        if raw.len() > MAX_QUEUE_URL_BYTES {
+            return ipc::err(VALIDATION_ERROR, "Queue URLs must not exceed 64 KiB.");
+        }
+        let Some(url) = normalize_queue_url(&raw) else {
+            skipped += 1;
+            continue;
         };
         valid += 1;
         if nonterminal.contains(&url) || batch.contains(&url) {
             skipped += 1;
             continue;
         }
-        let request = match build_request(&url, &settings, overrides) {
+        let request = match resolve(&url) {
             Ok(request) => Some(request),
-            Err(error) if overrides.is_some() => return ipc::from_error(error),
+            Err(error) if strict => return ipc::from_error(error),
             Err(error) => {
                 crate::logging::warn(&format!(
                     "Queued {} without a request snapshot: {}",
@@ -1736,12 +1764,18 @@ pub async fn get_queue() -> Vec<QueueItem> {
     }
 }
 
+/// With a ticket, the run starts only once the settings edits it names are on
+/// disk. A refusal's `details` is `settings`.
 #[tauri::command]
-pub async fn start_queue() -> IpcResult<Started> {
-    run_blocking(start_queue_blocking).await
+pub async fn start_queue(ticket: Option<SettingsTicket>) -> IpcResult<Started> {
+    run_blocking(move || start_queue_blocking(ticket)).await
 }
 
-fn start_queue_blocking() -> IpcResult<Started> {
+fn start_queue_blocking(ticket: Option<SettingsTicket>) -> IpcResult<Started> {
+    if let Some(Err(mut error)) = ticket.as_ref().map(crate::settings::barrier_for_media) {
+        error.details = Some("settings".into());
+        return ipc::from_error(error);
+    }
     if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
         return ipc::from_error(error);
     }
@@ -1760,6 +1794,45 @@ pub struct Started {
     pub(crate) started: bool,
 }
 
+/// The diagnostics text the queue row's copy action uses, with links redacted.
+#[tauri::command]
+pub async fn queue_item_report(id: FalliblePayload<String>) -> IpcResult<String> {
+    run_blocking(move || {
+        let id = match typed_queue_item_id(id) {
+            Ok(id) => id,
+            Err(error) => return ipc::from_error(error),
+        };
+        match coordinator::items().into_iter().find(|item| item.id == id) {
+            Some(item) => ipc::ok(item_report(&item)),
+            None => ipc::err(crate::ipc::NOT_AVAILABLE, "Queue item not found."),
+        }
+    })
+    .await
+}
+
+fn item_report(item: &QueueItem) -> String {
+    let status = match item.status {
+        QueueStatus::Pending => "pending",
+        QueueStatus::Downloading => "downloading",
+        QueueStatus::Completed => "completed",
+        QueueStatus::Failed => "failed",
+        QueueStatus::Cancelled => "cancelled",
+    };
+    let line = |label: &str, value: &Option<String>| {
+        value
+            .as_deref()
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("\n{label}: {value}"))
+            .unwrap_or_default()
+    };
+    format!(
+        "URL: {}\nStatus: {status}{}{}",
+        redact_url_for_diagnostics(&item.url),
+        line("File", &item.filename),
+        line("Error", &item.error.as_deref().map(redact_urls_in_text)),
+    )
+}
+
 #[tauri::command]
 pub async fn cancel_queue() -> IpcResult<()> {
     tauri::async_runtime::spawn_blocking(cancel_queue_blocking)
@@ -1768,6 +1841,11 @@ pub async fn cancel_queue() -> IpcResult<()> {
 }
 
 fn cancel_queue_blocking() -> IpcResult<()> {
+    // E2E only: this file refuses one cancel, as an unreadable queue file would.
+    #[cfg(feature = "e2e")]
+    if std::fs::remove_file(crate::app_state::data_dir().join("e2e-refuse-queue-cancel")).is_ok() {
+        return ipc::err(crate::ipc::NOT_AVAILABLE, "E2E refused this queue cancel.");
+    }
     if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
         return ipc::from_error(error);
     }
@@ -1887,6 +1965,7 @@ mod run_drain_tests {
             error: None,
             started_at: 1,
             completed_at: 2,
+            request_id: None,
         }
     }
 

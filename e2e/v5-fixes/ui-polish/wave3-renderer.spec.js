@@ -14,6 +14,7 @@ import {
   setControl,
   waitFor,
   waitForAppReady,
+  waitForAutoPreview,
   waitForBackendSetting,
   waitForModal,
 } from "../../helpers/ui.js";
@@ -28,9 +29,16 @@ import { REPO_ROOT } from "../../helpers/profile.js";
 const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
 const DOWNLOADS = process.env.ROSI_E2E_DOWNLOADS;
 const TERMINAL = ["completed", "failed", "cancelled"];
-const REQUEST_BASE_KEYS = ["url", "outputPath"];
-const PRESET_PER_URL_KEYS = ["videoFormat", "audioFormat", "playlist"];
-const NOTICE_BODY = /^(\d+) completed, (\d+) failed\.$/;
+// Everything a fields submission may say. Option values stay out of it.
+const SOURCE_KEYS = [
+  "kind",
+  "text",
+  "mainUrl",
+  "presetId",
+  "presetApplied",
+  "formats",
+  "playlist",
+];
 
 // WebDriver key codes for browser.action("key"). Named keys such as "Escape"
 // are not accepted there, so each one is written as its private-use code point.
@@ -331,6 +339,10 @@ async function wrapBridge(name, ...answer) {
       state.calls[method] = [];
       const original = state.originals[method];
       bridge[method] = (...args) => {
+        // A faked lookup has nothing stored for a cache-only read.
+        if (answering && args[0]?.cache === "only") {
+          return Promise.resolve({ ok: true, data: null });
+        }
         state.calls[method].push(JSON.parse(JSON.stringify(args)));
         if (!answering) return original.apply(bridge, args);
         return Promise.resolve(fake);
@@ -348,6 +360,35 @@ async function bridgeCalls(name) {
     (method) => window.__wave3?.calls?.[method] ?? [],
     name,
   );
+}
+
+// The fields sources of the recorded submissions or summary reads, oldest first.
+async function submittedSources() {
+  return (await bridgeCalls("submitDownload")).map(([sent]) => sent.source);
+}
+
+async function described(source) {
+  const reply = await api("describeSubmission", source);
+  assert.equal(reply.ok, true, reply.error?.message);
+  return reply.data.request;
+}
+
+// Presses Download with a refused reply and returns the source it sent.
+async function captureSubmission(url, refusal, label) {
+  await wrapBridge("submitDownload", refusal);
+  await startDownloadUi(url);
+  await browser.waitUntil(
+    async () => (await bridgeCalls("submitDownload")).length === 1,
+    {
+      timeout: 15_000,
+      interval: 100,
+      timeoutMsg: `the ${label} download was never submitted`,
+    },
+  );
+  const [source] = await submittedSources();
+  const extra = Object.keys(source).filter((key) => !SOURCE_KEYS.includes(key));
+  assert.deepEqual(extra, [], `${label} source carried ${extra.join(", ")}`);
+  return source;
 }
 
 // Calls the real bridge method immediately, but holds its acknowledgment until
@@ -541,31 +582,36 @@ async function setSidebar(open) {
   );
 }
 
-// Answers preview lookups from a controlled fixture and records each call's
-// arguments. A lookup whose cookie choice has hookBrowser true is private.
+// Answers preview lookups from a controlled fixture and records each one. Like
+// Rust, the stub reads the cookie choice from the settings, and a lookup with
+// the browser hook on is private.
 async function wrapPreviewLookups() {
   await browser.execute(() => {
     const bridge = window.__ROSI_E2E__.api;
     const state = (window.__wave3 ??= { originals: {}, calls: {} });
-    if (!("getVideoInfo" in state.originals))
-      state.originals.getVideoInfo = bridge.getVideoInfo;
-    state.calls.getVideoInfo = [];
-    bridge.getVideoInfo = (...args) => {
-      state.calls.getVideoInfo.push(JSON.parse(JSON.stringify(args)));
-      const privateContext = args[2]?.hookBrowser === true;
+    if (!("lookUpVideo" in state.originals))
+      state.originals.lookUpVideo = bridge.lookUpVideo;
+    state.calls.lookUpVideo = [];
+    bridge.lookUpVideo = ({ url, cache }) => {
+      if (cache === "only") return Promise.resolve({ ok: true, data: null });
+      const privateContext =
+        window.__ROSI_E2E__.modules.settings.settingsStore.settings
+          .hookBrowser === true;
+      state.calls.lookUpVideo.push({ url, privateContext });
+      const info = {
+        title: privateContext ? "Private title" : "Public title",
+        uploader: "Controlled cookie fixture",
+        durationSeconds: 5,
+        thumbnail: null,
+        ext: "mp4",
+        viewCount: null,
+        isPlaylist: false,
+        playlistCount: null,
+        webpageUrl: null,
+      };
       return Promise.resolve({
         ok: true,
-        data: {
-          title: privateContext ? "Private title" : "Public title",
-          uploader: "Controlled cookie fixture",
-          durationSeconds: 5,
-          thumbnail: null,
-          ext: "mp4",
-          viewCount: null,
-          isPlaylist: false,
-          playlistCount: null,
-          webpageUrl: null,
-        },
+        data: { info, playlistMode: "current", cached: false },
       });
     };
   });
@@ -619,19 +665,24 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       const firstUrl = `${MEDIA}/slow.mp4?ui=${firstNeedle}`;
       const secondUrl = `${MEDIA}/slow.mp4?ui=${secondNeedle}`;
 
-      // The first start's reply is held. The backend starts that session when
+      // The first submission's reply is held. Rust starts that session when
       // the call goes through, so the session exists while the reply waits.
       await browser.execute(() => {
         const bridge = window.__ROSI_E2E__.api;
         const state = (window.__wave3 ??= { originals: {}, calls: {} });
-        state.originals.downloadVideo = bridge.downloadVideo;
+        state.originals.submitDownload = bridge.submitDownload;
         state.originals.cancelDownload = bridge.cancelDownload;
+        state.calls.submitDownload = [];
         state.calls.cancelDownload = [];
         state.replies = [];
         state.holdNext = true;
         state.held = null;
-        bridge.downloadVideo = (request) => {
-          const started = state.originals.downloadVideo.call(bridge, request);
+        bridge.submitDownload = (submission) => {
+          state.calls.submitDownload.push([submission.requestId]);
+          const started = state.originals.submitDownload.call(
+            bridge,
+            submission,
+          );
           if (!state.holdNext) return started;
           state.holdNext = false;
           return new Promise((resolve, reject) => {
@@ -647,7 +698,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           });
         };
         bridge.cancelDownload = (...args) => {
-          state.calls.cancelDownload.push([args[0] ?? null]);
+          state.calls.cancelDownload.push([args[0] ?? null, args[1] ?? null]);
           return state.originals.cancelDownload.apply(bridge, args);
         };
       });
@@ -658,8 +709,16 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         "the first start never reached the held reply",
         30_000,
       );
-      // Cancel while the first start's reply is still pending. No session id
-      // is known yet, so no stop may be sent.
+      await browser.waitUntil(
+        async () => processesMatching(firstNeedle).length > 0,
+        {
+          timeout: 60_000,
+          interval: 250,
+          timeoutMsg: "the first download never started",
+        },
+      );
+      // Cancel while the first start's reply is still pending. The stop names
+      // the submission, so it is sent at once.
       await clickById("downloadBtn");
       await waitFor(
         () =>
@@ -669,13 +728,14 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         "cancelling the pending start left the Download button loading",
         10_000,
       );
-      assert.equal(
-        (await bridgeCalls("cancelDownload")).length,
-        0,
-        "a stop was sent while the start reply was still pending",
+      const [[firstRequest]] = await bridgeCalls("submitDownload");
+      assert.deepEqual(
+        await bridgeCalls("cancelDownload"),
+        [[null, firstRequest]],
+        "the stop did not name the cancelled submission only",
       );
 
-      // The newer download starts while the first start is still held.
+      // The newer download starts while the first reply is still held.
       await startDownloadUi(secondUrl);
       await browser.waitUntil(
         async () => processesMatching(secondNeedle).length > 0,
@@ -686,7 +746,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         },
       );
 
-      // Release the stale reply. The renderer stops only that reply's session.
+      // Release the stale reply. It changes nothing.
       await browser.execute(() => window.__wave3.held.release());
       await waitFor(
         () => window.__wave3.replies.length === 1,
@@ -695,32 +755,6 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       );
       const staleReply = await browser.execute(() => window.__wave3.replies[0]);
       assert.equal(staleReply.ok, true, "the held start was refused");
-      assert.equal(
-        staleReply.data.started,
-        true,
-        "the held start did not start",
-      );
-      const staleSession = staleReply.data.sessionId;
-      assert.equal(
-        typeof staleSession,
-        "number",
-        "the held start replied without a session id",
-      );
-
-      await browser.waitUntil(
-        async () => (await bridgeCalls("cancelDownload")).length === 1,
-        {
-          timeout: 30_000,
-          interval: 100,
-          timeoutMsg: "the stale start's stop was never sent",
-        },
-      );
-      const stops = await bridgeCalls("cancelDownload");
-      assert.deepEqual(
-        stops,
-        [[staleSession]],
-        "the stale stop did not name the stale start's own session",
-      );
 
       await browser.waitUntil(
         async () =>
@@ -741,20 +775,23 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           interval: 250,
         },
       );
+      const stops = await bridgeCalls("cancelDownload");
+      assert.equal(stops.length, 1, "the late reply sent another stop");
 
       // The newer download must still be live and still shown as in progress.
       assert.ok(
         processesMatching(secondNeedle).length > 0,
         "the newer download stopped when the stale start was cancelled",
       );
-      assert.equal(
-        await browser.execute(() =>
+      assert.deepEqual(
+        await browser.execute(() => [
           document
             .getElementById("progress-container")
             ?.classList.contains("visible"),
-        ),
-        true,
-        "the newer download's progress bar closed",
+          document.getElementById("downloadBtn")?.classList.contains("loading"),
+        ]),
+        [true, true],
+        "the newer download's progress bar or Cancel button closed",
       );
       assert.equal(
         (await activityFor(secondUrl)).some(
@@ -776,7 +813,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       );
       await restoreWrappers();
       return {
-        staleSession,
+        staleRequest: firstRequest,
         stopsSent: stops.length,
         newerLiveAfterStaleStop: true,
       };
@@ -810,37 +847,26 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       };
       const url = `${MEDIA}/clip-one.mp4?ui=wave3-preset-shape`;
 
-      // Selected but not applied: the preset id and the per-URL keys only.
-      await wrapBridge("downloadVideo", refusal);
-      await startDownloadUi(url);
-      await browser.waitUntil(
-        async () => (await bridgeCalls("downloadVideo")).length === 1,
-        {
-          timeout: 15_000,
-          interval: 100,
-          timeoutMsg: "the unapplied preset download never reached the bridge",
-        },
-      );
-      const [[unapplied]] = await bridgeCalls("downloadVideo");
-      const unappliedExtra = Object.keys(unapplied).filter(
-        (key) =>
-          ![...REQUEST_BASE_KEYS, "presetId", ...PRESET_PER_URL_KEYS].includes(
-            key,
-          ),
-      );
-      assert.deepEqual(
-        unappliedExtra,
-        [],
-        `unapplied preset sent option keys: ${unappliedExtra.join(", ")}`,
+      const storedEmbed = (await api("getSettings")).embedMetadata === true;
+
+      // Selected but not applied: the preset id and what the screen shows.
+      const unapplied = await captureSubmission(
+        url,
+        refusal,
+        "unapplied preset",
       );
       assert.equal(unapplied.presetId, presetId, "presetId was not sent");
+      assert.notEqual(unapplied.presetApplied, true);
+      const unappliedRequest = await described(unapplied);
+      assert.equal(unappliedRequest.presetId, presetId);
+      assert.equal(unappliedRequest.embedMetadata === true, storedEmbed);
       await waitForToast(
         "wave3 stub start refusal",
         "the refusal was not shown",
       );
       await waitForButtonReady("Download did not settle after the refusal");
 
-      // Applied and not edited: the preset id and the URL fields, nothing else.
+      // Applied and not edited: the preset is the label over the settings.
       await clickById("applyPresetBtn");
       await waitFor(
         () =>
@@ -850,23 +876,12 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         "Apply did not confirm the preset",
         20_000,
       );
-      await wrapBridge("downloadVideo", refusal);
-      await startDownloadUi(url);
-      await browser.waitUntil(
-        async () => (await bridgeCalls("downloadVideo")).length === 1,
-        {
-          timeout: 15_000,
-          interval: 100,
-          timeoutMsg: "the applied preset download never reached the bridge",
-        },
-      );
-      const [[applied]] = await bridgeCalls("downloadVideo");
-      const appliedKeys = Object.keys(applied).sort();
-      assert.deepEqual(
-        appliedKeys.filter((key) => !REQUEST_BASE_KEYS.includes(key)),
-        ["presetId"],
-        `applied preset sent more than its id: ${appliedKeys.join(", ")}`,
-      );
+      const applied = await captureSubmission(url, refusal, "applied preset");
+      assert.equal(applied.presetId, presetId);
+      assert.equal(applied.presetApplied, true);
+      const appliedRequest = await described(applied);
+      assert.equal(appliedRequest.presetId, presetId);
+      assert.equal(appliedRequest.embedMetadata === true, storedEmbed);
       await waitForToast(
         "wave3 stub start refusal",
         "the applied refusal was not shown",
@@ -875,33 +890,26 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         "Download did not settle after the applied refusal",
       );
 
-      // Applied, then one control edited: the preset id and that key only.
-      const embedBefore = (await api("getSettings")).embedMetadata === true;
-      await setControl("embedMetadataToggle", !embedBefore);
-      await wrapBridge("downloadVideo", refusal);
-      await startDownloadUi(url);
-      await browser.waitUntil(
-        async () => (await bridgeCalls("downloadVideo")).length === 1,
-        {
-          timeout: 15_000,
-          interval: 100,
-          timeoutMsg: "the edited preset download never reached the bridge",
-        },
+      // Applied, then one control edited: the edit wins over the preset.
+      await setControl("embedMetadataToggle", !storedEmbed);
+      await waitForBackendSetting(
+        "embedMetadata",
+        !storedEmbed,
+        "the edit after Apply was not saved",
       );
-      const [[edited]] = await bridgeCalls("downloadVideo");
-      const editedKeys = Object.keys(edited)
-        .filter((key) => !REQUEST_BASE_KEYS.includes(key))
-        .sort();
-      assert.deepEqual(
-        editedKeys,
-        ["embedMetadata", "presetId"],
-        `edited preset sent ${editedKeys.join(", ")}`,
-      );
+      const edited = await captureSubmission(url, refusal, "edited preset");
+      assert.equal(edited.presetApplied, true);
+      const editedRequest = await described(edited);
+      assert.equal(editedRequest.presetId, presetId);
+      assert.equal(editedRequest.embedMetadata === true, !storedEmbed);
       await restoreWrappers();
       return {
         unappliedKeys: Object.keys(unapplied).sort(),
-        appliedKeys,
-        editedKeys,
+        appliedKeys: Object.keys(applied).sort(),
+        embedMetadata: {
+          stored: storedEmbed,
+          edited: editedRequest.embedMetadata === true,
+        },
       };
     }));
 
@@ -1008,7 +1016,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         askDownloadLocation: false,
         downloadFolder: scratchFolder(),
       });
-      await wrapBridge("resolveDownloadOptions");
+      await wrapBridge("describeSubmission");
       const url = `${MEDIA}/clip-one.mp4?ui=wave3-summary`;
       await setUrl(url);
       await clickById("fetchFormatsBtn");
@@ -1056,8 +1064,8 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       try {
         await browser.waitUntil(
           async () =>
-            (await bridgeCalls("resolveDownloadOptions")).some(
-              ([request]) => request.videoFormat === chosen,
+            (await bridgeCalls("describeSubmission")).some(
+              ([source]) => source.formats?.video === chosen,
             ),
           {
             timeout: 20_000,
@@ -1077,7 +1085,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           readiness: document.getElementById("downloadReadiness")?.textContent,
           url: document.getElementById("url").value,
         }));
-        const calls = await bridgeCalls("resolveDownloadOptions");
+        const calls = await bridgeCalls("describeSubmission");
         throw new Error(
           `${error.message}; seen=${JSON.stringify(seen)}; resolveCalls=${JSON.stringify(calls.slice(-3))}`,
         );
@@ -1094,7 +1102,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       const beforeClear = await browser.execute(
         () => document.getElementById("downloadOutputSummary")?.dataset.state,
       );
-      const resolvesBeforeClear = (await bridgeCalls("resolveDownloadOptions"))
+      const resolvesBeforeClear = (await bridgeCalls("describeSubmission"))
         .length;
 
       await clickById("clearUrl");
@@ -1106,7 +1114,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         10_000,
       );
       assert.equal(
-        (await bridgeCalls("resolveDownloadOptions")).length,
+        (await bridgeCalls("describeSubmission")).length,
         resolvesBeforeClear,
         "clearing the URL requested options for an empty URL",
       );
@@ -1124,7 +1132,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         "setup wizard did not open",
         20_000,
       );
-      await wrapBridge("saveSettings", {
+      await wrapBridge("updateSettings", {
         ok: false,
         error: { code: "STUB", message: "wave3 stub save failure" },
       });
@@ -1189,59 +1197,49 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         askDownloadLocation: false,
         downloadFolder: scratchFolder(),
       });
-      const url = `${MEDIA}/clip-one.mp4?ui=wave3-newer-version`;
+      const needle = "wave3-newer-version";
+      const url = `${MEDIA}/clip-one.mp4?ui=${needle}`;
       await setUrl(url);
-      await wrapBridge("saveSettings", {
-        ok: false,
-        error: {
-          code: "NEWER_VERSION",
-          message: "A newer ROSI version saved this file.",
-        },
+      await waitForButtonReady("Download was not ready for the URL");
+      const file = path.join(process.env.ROSI_E2E_DATA_DIR, "settings.json");
+      const stored = fs.readFileSync(file, "utf8");
+      const newer = JSON.stringify({
+        ...JSON.parse(stored),
+        settingsVersion: 9999,
       });
-      await wrapBridge("downloadVideo", {
-        ok: false,
-        error: { code: "STUB", message: "download reached the backend" },
-      });
-      // A change makes the next download flush settings, which the stub refuses.
-      const embedNow = (await api("getSettings")).embedMetadata === true;
-      await setControl("embedMetadataToggle", !embedNow);
-      await browser.waitUntil(
-        async () => (await bridgeCalls("saveSettings")).length >= 1,
-        {
-          timeout: 15_000,
-          interval: 100,
-          timeoutMsg: "the changed setting was never saved",
-        },
-      );
-      await startDownloadUi(url);
-      await waitForToast(
-        "Could not save download settings.",
-        "the refused download did not explain why it stopped",
-      );
-      const downloadCalls = (await bridgeCalls("downloadVideo")).length;
-      assert.equal(
-        downloadCalls,
-        0,
-        "a download reached the backend while a newer ROSI owned settings",
-      );
-      await restoreWrappers();
-      await applySettings({});
-      return { downloadCalls };
+      let recorded;
+      try {
+        fs.writeFileSync(file, newer);
+        await clickById("downloadBtn");
+        await waitForToast(
+          "Could not save download settings.",
+          "the refused download did not explain why it stopped",
+        );
+        await waitForButtonReady("Download did not settle after the refusal");
+        recorded = (await activityFor(url)).length;
+        assert.equal(recorded, 0, "a refused download was recorded");
+        assert.equal(processesMatching(needle).length, 0);
+        assert.equal(
+          fs.readFileSync(file, "utf8"),
+          newer,
+          "ROSI rewrote a newer settings file",
+        );
+      } finally {
+        fs.writeFileSync(file, stored);
+      }
+      return { recorded };
     }));
 
-  // Queue: a refused Clear leaves the running queue to drain into one notice
-  // with real counts, never "0 completed, 0 failed.".
-  it("reports real counts when a refused Clear is followed by a drained queue", async () =>
+  // Queue: a refused Clear is reported, and both queued items still complete.
+  it("keeps a running queue draining after a refused Clear", async () =>
     scenario("wave3-queue-complete-after-failed-clear", [17], async () => {
       assert.ok(MEDIA, "ROSI_E2E_MEDIA_URL is not set");
       await resetQueue();
       await applySettings({
-        notifications: true,
         advancedOptions: false,
         askDownloadLocation: false,
         downloadFolder: scratchFolder(),
       });
-      await wrapBridge("showNotification", null);
       await wrapBridge("clearQueue", {
         ok: false,
         error: { code: "STUB", message: "wave3 stub clear refusal" },
@@ -1299,54 +1297,23 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       // Put the real Clear back. The queue keeps running either way.
       await wrapBridge("clearQueue");
       await browser.waitUntil(
-        async () =>
-          (await bridgeCalls("showNotification")).some(
-            ([notice]) => notice?.title === "Queue Complete",
-          ),
+        async () => {
+          const items = await api("getQueue");
+          return (
+            items.length === urls.length &&
+            items.every((item) => TERMINAL.includes(item.status))
+          );
+        },
         {
           timeout: 180_000,
           interval: 250,
-          timeoutMsg: "the drained queue never sent Queue Complete",
+          timeoutMsg: "the queue never drained after the refused Clear",
         },
       );
-      await browser.waitUntil(
-        async () =>
-          (await api("getQueue")).every((item) =>
-            TERMINAL.includes(item.status),
-          ),
-        {
-          timeout: 60_000,
-          interval: 250,
-          timeoutMsg: "the drained queue still had unfinished items",
-        },
-      );
-      const notices = (await bridgeCalls("showNotification"))
-        .map(([notice]) => notice)
-        .filter((notice) => notice?.title === "Queue Complete");
-      assert.equal(
-        notices.length,
-        1,
-        "Queue Complete was not sent exactly once",
-      );
-      const match = NOTICE_BODY.exec(notices[0].body ?? "");
-      assert.ok(
-        match,
-        `Queue Complete body is not counted: ${notices[0].body}`,
-      );
-      assert.notEqual(
-        notices[0].body,
-        "0 completed, 0 failed.",
-        "Queue Complete reported zero outcomes for a drained run",
-      );
-      const completed = Number(match[1]);
-      const failed = Number(match[2]);
-      assert.equal(
-        completed + failed,
-        urls.length,
-        "the counts do not cover both items",
-      );
+      const statuses = (await api("getQueue")).map((item) => item.status);
+      assert.deepEqual(statuses, ["completed", "completed"]);
       await restoreWrappers();
-      return { body: notices[0].body, completed, failed };
+      return { statuses };
     }));
 
   // Shortcuts: Caps Lock delivers upper-case letters, and the sidebar blocks Cmd/Ctrl+F.
@@ -1542,7 +1509,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
   // Audit V4: NVENC visibility depends on conversion and GPU acceleration.
   it("does not match platform-hidden settings rows in search", async () =>
     scenario("wave3-a11y-settings-search", [23], async () => {
-      const platform = await api("getAppPlatform");
+      const { platform } = await api("getAppInfo");
       await applySettings({ convertEnabled: false, gpuAcceleration: false });
       await setSidebar(true);
       let hiddenStatus = "";
@@ -1804,7 +1771,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         input.value = name;
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }, "Audit Chapter Range");
-      await wrapBridge("saveSettings");
+      await wrapBridge("updateSettings");
       await clickById("savePresetBtn");
       // Save is the action that validates the range: it fills the inline error
       // and shows a warning, so the report is awaited only after that click.
@@ -1814,7 +1781,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
             .length > 0,
         "the invalid range was not reported in the form",
       );
-      const invalidSaveCalls = await bridgeCalls("saveSettings");
+      const invalidSaveCalls = await bridgeCalls("updateSettings");
       assert.equal(
         invalidSaveCalls.length,
         0,
@@ -1854,7 +1821,6 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           audioOnly: false,
           downloadPresets: [preset],
         });
-        await wrapBridge("resolveDownloadOptions");
         const url = `${MEDIA}/clip-one.mp4?ui=audit-r2-effective-preset`;
         await setUrl(url);
         await setControl("downloadPresetSelect", id);
@@ -1874,17 +1840,21 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         });
         assert.equal(summary.profile, "compatible");
 
-        await wrapBridge("downloadVideo", {
+        await wrapBridge("submitDownload", {
           ok: false,
           error: { code: "STUB", message: "manual request captured" },
         });
         await clickById("downloadBtn");
         await waitFor(
-          () => (window.__wave3?.calls?.downloadVideo?.length ?? 0) > 0,
+          () => (window.__wave3?.calls?.submitDownload?.length ?? 0) > 0,
           "manual Download was blocked before reaching the bridge",
         );
-        const manualRequest = (await bridgeCalls("downloadVideo"))[0]?.[0];
-        assert.equal(manualRequest?.presetId, id);
+        const [manualSource] = await submittedSources();
+        assert.equal(manualSource?.presetId, id);
+        const manualRequest = await described(manualSource);
+        assert.equal(manualRequest.profile, "compatible");
+        // Queue needs the real submission again.
+        await restoreWrappers();
 
         await setControl("queueUrlInput", url, { input: true });
         await clickById("addToQueueBtn");
@@ -1933,7 +1903,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       });
       const url = `${MEDIA}/clip-one.mp4?ui=audit-r3-cleared-format`;
       await setUrl(url);
-      await wrapBridge("resolveDownloadOptions");
+      await wrapBridge("describeSubmission");
       const apply = async () => {
         await openPresetPopover();
         await setControl("downloadPresetSelect", id);
@@ -1948,7 +1918,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         );
       };
       const resolvedRequestAfterClear = async (field, value) => {
-        const before = (await bridgeCalls("resolveDownloadOptions")).length;
+        const before = (await bridgeCalls("describeSubmission")).length;
         await setControl(field, "");
         // `before` is a Node-side count, so it is passed in as the argument: the
         // predicate runs in the page, where the variable does not exist.
@@ -1956,22 +1926,20 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           (previousCount) =>
             document.getElementById("downloadOutputSummary")?.dataset.state ===
               "resolved" &&
-            (window.__wave3?.calls?.resolveDownloadOptions?.length ?? 0) >
+            (window.__wave3?.calls?.describeSubmission?.length ?? 0) >
               previousCount,
           `${field} clear did not resolve effective options`,
           30_000,
           before,
         );
-        const calls = await bridgeCalls("resolveDownloadOptions");
-        const request = calls
+        const source = (await bridgeCalls("describeSubmission"))
           .map((args) => args[0])
-          .filter((candidate) => candidate?.url === url)
+          .filter((candidate) => candidate?.mainUrl === url)
           .at(-1);
-        assert.ok(request, `no effective request was captured for ${field}`);
-        const result = await api("resolveDownloadOptions", request);
-        assert.equal(result.ok, true, result.error?.message);
+        assert.ok(source, `no summary source was captured for ${field}`);
+        const request = await described(source);
         assert.equal(
-          result.data[field] ?? null,
+          request[field] ?? null,
           value,
           `${field} did not resolve to its explicit cleared value`,
         );
@@ -1992,7 +1960,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           value,
           `queued request restored the cleared ${field}`,
         );
-        return { request, resolved: result.data, queued: queued.request };
+        return { resolved: request, queued: queued.request };
       };
 
       await apply();
@@ -2016,21 +1984,25 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         askDownloadLocation: false,
         downloadFolder: scratchFolder(),
       });
-      await wrapBridge("getVideoInfo", {
+      await wrapBridge("lookUpVideo", {
         ok: true,
         data: {
-          title: "C preview",
-          uploader: "Audit fixture",
-          durationSeconds: 5,
-          thumbnail: null,
-          ext: "mp4",
-          viewCount: null,
-          isPlaylist: false,
-          playlistCount: null,
-          webpageUrl: null,
+          info: {
+            title: "C preview",
+            uploader: "Audit fixture",
+            durationSeconds: 5,
+            thumbnail: null,
+            ext: "mp4",
+            viewCount: null,
+            isPlaylist: false,
+            playlistCount: null,
+            webpageUrl: null,
+          },
+          playlistMode: "current",
+          cached: false,
         },
       });
-      await holdBridgeReply("addToQueue");
+      await holdBridgeReply("submitDownload");
       const first = `${MEDIA}/clip-one.mp4?ui=audit-r4-first`;
       const second = `${MEDIA}/clip-two.mp4?ui=audit-r4-second`;
       const current = `${MEDIA}/clip-one.mp4?ui=audit-r4-current`;
@@ -2080,30 +2052,37 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       await browser.execute(() => {
         const bridge = window.__ROSI_E2E__.api;
         const state = (window.__wave3 ??= { originals: {}, calls: {} });
-        state.originals.getVideoInfo = bridge.getVideoInfo;
-        state.calls.getVideoInfo = [];
+        state.originals.lookUpVideo = bridge.lookUpVideo;
+        state.calls.lookUpVideo = [];
         state.holdPrivatePreview = false;
         state.stalePreview = null;
         const info = (title) => ({
           ok: true,
           data: {
-            title,
-            uploader: "Controlled cookie fixture",
-            durationSeconds: 5,
-            thumbnail: null,
-            ext: "mp4",
-            viewCount: null,
-            isPlaylist: false,
-            playlistCount: null,
-            webpageUrl: null,
+            info: {
+              title,
+              uploader: "Controlled cookie fixture",
+              durationSeconds: 5,
+              thumbnail: null,
+              ext: "mp4",
+              viewCount: null,
+              isPlaylist: false,
+              playlistCount: null,
+              webpageUrl: null,
+            },
+            playlistMode: "current",
+            cached: false,
           },
         });
-        bridge.getVideoInfo = (...args) => {
-          const privateContext = args[2]?.hookBrowser === true;
-          state.calls.getVideoInfo.push({
-            args: JSON.parse(JSON.stringify(args)),
-            privateContext,
-          });
+        bridge.lookUpVideo = ({ url, cache }) => {
+          if (cache === "only") {
+            return Promise.resolve({ ok: true, data: null });
+          }
+          // Rust reads the cookie hook from the settings behind the ticket.
+          const privateContext =
+            window.__ROSI_E2E__.modules.settings.settingsStore.settings
+              .hookBrowser === true;
+          state.calls.lookUpVideo.push({ url, privateContext });
           if (privateContext && state.holdPrivatePreview) {
             state.holdPrivatePreview = false;
             return new Promise((resolve) => {
@@ -2180,7 +2159,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         });
         const result = await browser.execute(() => ({
           title: document.getElementById("preview-title")?.textContent ?? "",
-          contexts: window.__wave3.calls.getVideoInfo.map(
+          contexts: window.__wave3.calls.lookUpVideo.map(
             (call) => call.privateContext,
           ),
         }));
@@ -2200,7 +2179,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
 
   it("keeps Deno installation recovery visible after onboarding finishes", async () =>
     scenario("audit-r5-deno-feedback-survives-finish", [32], async () => {
-      const platform = await api("getAppPlatform");
+      const { platform } = await api("getAppInfo");
       await applySettings({
         firstLaunch: true,
         denoReminderDismissed: false,
@@ -2793,7 +2772,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           downloadFolder: scratchFolder(),
           downloadPresets: [preset],
         });
-        await wrapBridge("downloadVideo", refusal);
+        await wrapBridge("submitDownload", refusal);
         await setUrl(url);
         await setControl("downloadPresetSelect", id);
         await waitForButtonReady(
@@ -2801,7 +2780,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         );
         await clickById("downloadBtn");
         await browser.waitUntil(
-          async () => (await bridgeCalls("downloadVideo")).length === 1,
+          async () => (await bridgeCalls("submitDownload")).length === 1,
           {
             timeout: 15_000,
             interval: 100,
@@ -2809,31 +2788,21 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
               "manual Download was blocked before reaching the bridge",
           },
         );
-        const [[manual]] = await bridgeCalls("downloadVideo");
-        const manualExtra = Object.keys(manual).filter(
-          (key) =>
-            ![
-              ...REQUEST_BASE_KEYS,
-              "presetId",
-              ...PRESET_PER_URL_KEYS,
-            ].includes(key),
-        );
-        assert.deepEqual(
-          manualExtra,
-          [],
-          `unapplied Custom preset sent option keys: ${manualExtra.join(", ")}`,
-        );
+        const [manual] = await submittedSources();
         assert.equal(
           manual.presetId,
           id,
           "manual Download did not send presetId",
         );
+        assert.notEqual(manual.presetApplied, true);
+        assert.equal((await described(manual)).presetId, id);
         await waitForToast(
           "wave3 stub start refusal",
           "the manual refusal was not shown",
         );
         await waitForButtonReady("Download did not settle after the refusal");
 
+        await restoreWrappers();
         await setControl("queueUrlInput", url, { input: true });
         await clickById("addToQueueBtn");
         await browser.waitUntil(
@@ -2853,6 +2822,9 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         await resetQueue();
 
         // Global profile Custom with empty controls: the block still applies.
+        // Its own URL: the reset above recorded the queued one as cancelled.
+        const needle = "ui=audit-pre-visible-custom";
+        const blockedUrl = `${MEDIA}/clip-one.mp4?${needle}`;
         await applySettings({
           downloadMode: "custom",
           advancedOptions: true,
@@ -2860,21 +2832,32 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           downloadFolder: scratchFolder(),
           downloadPresets: [preset],
         });
-        await wrapBridge("downloadVideo", refusal);
-        await setUrl(url);
+        await setUrl(blockedUrl);
         await setControl("downloadPresetSelect", id);
         await waitForButtonReady(
           "Download was not ready under the global Custom profile",
+        );
+        // The preview's yt-dlp has the link in its command line too.
+        await waitForAutoPreview();
+        await waitForNoProcess(
+          needle,
+          "the automatic preview is still running",
         );
         await clickById("downloadBtn");
         await waitForToast(
           "Choose a video or audio quality first",
           "empty visible Custom controls did not block Download",
         );
+        await waitForButtonReady("Download did not settle after the block");
         assert.equal(
-          (await bridgeCalls("downloadVideo")).length,
+          (await activityFor(blockedUrl)).length,
           0,
-          "empty visible Custom controls still sent a download",
+          "empty visible Custom controls still started a download",
+        );
+        assert.equal(
+          processesMatching(needle).length,
+          0,
+          "empty visible Custom controls still ran yt-dlp",
         );
         await restoreWrappers();
         return {
@@ -2917,7 +2900,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       const url = `${MEDIA}/clip-one.mp4?ui=audit-pre-muxed-preset`;
       await setUrl(url);
       // The format list marks "18" as carrying audio, so the picker clears audio.
-      await wrapBridge("getFormats", {
+      await wrapBridge("lookUpFormats", {
         ok: true,
         data: {
           formats: [
@@ -2963,25 +2946,16 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         "the muxed video ID did not clear the audio select after Apply",
       );
 
-      await wrapBridge("downloadVideo", refusal);
-      await startDownloadUi(url);
-      await browser.waitUntil(
-        async () => (await bridgeCalls("downloadVideo")).length === 1,
-        {
-          timeout: 15_000,
-          interval: 100,
-          timeoutMsg: "the muxed preset download never reached the bridge",
-        },
-      );
-      const [[request]] = await bridgeCalls("downloadVideo");
+      const source = await captureSubmission(url, refusal, "muxed preset");
+      const request = await described(source);
       const requestKeys = Object.keys(request).sort();
       assert.equal(
-        request.presetId,
+        request.presetId ?? undefined,
         undefined,
-        `the muxed preset still sent its id with both formats: ${requestKeys.join(", ")}`,
+        "the muxed preset still sent its id with both formats",
       );
       assert.equal(
-        request.audioFormat,
+        request.audioFormat ?? undefined,
         undefined,
         "the preset's audio ID was sent with a muxed video ID",
       );
@@ -3015,7 +2989,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           "the private-context preview did not load",
           20_000,
         );
-        const lookupsBefore = (await bridgeCalls("getVideoInfo")).length;
+        const lookupsBefore = (await bridgeCalls("lookUpVideo")).length;
 
         await setSidebar(true);
         await browser.execute(() =>
@@ -3045,12 +3019,10 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           "the Browser reset kept the cached private-context preview",
           20_000,
         );
-        const calls = await bridgeCalls("getVideoInfo");
+        const calls = await bridgeCalls("lookUpVideo");
         const fresh = calls.slice(lookupsBefore);
         assert.ok(
-          fresh.some(
-            (args) => args[0] === url && args[2]?.hookBrowser !== true,
-          ),
+          fresh.some((call) => call.url === url && !call.privateContext),
           "the Browser reset did not start a lookup without browser cookies",
         );
         return {
@@ -3078,7 +3050,7 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
           "the private-context preview did not load",
           20_000,
         );
-        const lookupsBefore = (await bridgeCalls("getVideoInfo")).length;
+        const lookupsBefore = (await bridgeCalls("lookUpVideo")).length;
 
         // The native file dialog is not driven. The reply reports an import.
         await wrapBridge("importSettings", {
@@ -3101,18 +3073,17 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
         );
         await setSidebar(false);
         await browser.waitUntil(
-          async () =>
-            (await bridgeCalls("getVideoInfo")).length > lookupsBefore,
+          async () => (await bridgeCalls("lookUpVideo")).length > lookupsBefore,
           {
             timeout: 20_000,
             interval: 150,
             timeoutMsg: "the import kept the cached private-context preview",
           },
         );
-        const calls = await bridgeCalls("getVideoInfo");
+        const calls = await bridgeCalls("lookUpVideo");
         const fresh = calls.slice(lookupsBefore);
         assert.ok(
-          fresh.some((args) => args[0] === url),
+          fresh.some((call) => call.url === url),
           "the import did not re-look-up the current URL",
         );
         await restoreWrappers();

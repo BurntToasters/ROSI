@@ -1,11 +1,11 @@
 // Shared renderer types and small helpers used across the engine.
 import type {
+  AppInfo,
   DownloadPreset,
   JobProgressEvent,
   PlaylistSelection,
   Settings,
 } from '../generated/ipc-types';
-import { configureProgressPhases, showProgressBar } from './progress';
 import { icon, renderStatus } from '../modules/icons';
 import { api } from '../api';
 
@@ -17,37 +17,26 @@ export function logError(context: string, error?: unknown) {
   api.logError(text);
 }
 
+// What Rust says about this build, read once at startup. Null before that and when
+// the read failed, so no Store, Flatpak or platform rule applies by mistake.
+export const appInfo: { current: AppInfo | null } = { current: null };
+
+export async function loadAppInfo() {
+  try {
+    appInfo.current = await api.getAppInfo();
+  } catch (e) {
+    logError('Could not read the app info', e);
+  }
+}
+
+export const isStoreBuild = () => appInfo.current?.channel === 'msstore';
+export const isFlatpakBuild = () => appInfo.current?.flatpak === true;
+
 // IPC shapes come from the Rust types (src/generated/ipc-types.ts).
 export type RosiPlaylistSelection = PlaylistSelection;
 export type RosiDownloadPreset = DownloadPreset;
 export type RosiSettings = Settings;
 export type RosiJobProgressEvent = JobProgressEvent;
-
-export function resolveProgressPhaseFlags(
-  activeSettings: RosiSettings,
-  advancedFormats?: { videoFormat?: string; audioFormat?: string }
-) {
-  if (activeSettings.audioOnly || activeSettings.downloadMode === 'audio') {
-    return { needsMerge: false, needsConvert: activeSettings.convertEnabled };
-  }
-  const baseMerge = activeSettings.bestQuality || activeSettings.advancedOptions;
-  const needsMerge =
-    Boolean(advancedFormats?.videoFormat && advancedFormats?.audioFormat) || baseMerge;
-  return {
-    needsMerge,
-    needsConvert: activeSettings.convertEnabled,
-  };
-}
-
-export function applyActiveDownloadProgressPhases(
-  activeSettings: RosiSettings,
-  status = 'Downloading...',
-  advancedFormats?: { videoFormat?: string; audioFormat?: string }
-) {
-  const { needsMerge, needsConvert } = resolveProgressPhaseFlags(activeSettings, advancedFormats);
-  configureProgressPhases(needsMerge, needsConvert);
-  showProgressBar(status);
-}
 
 /** Write a status line, showing a leading Rust status emoji as an icon. */
 export function renderStatusText(target: HTMLElement, text: string) {

@@ -38,9 +38,13 @@ const sourceFiles = [
   "e2e/v5-fixes/network/network-policy.failure-modes.md",
   "e2e/v5-fixes/network/preview-cookies.spec.js",
   "e2e/v5-fixes/network/failure-modes.md",
+  "e2e/v5-fixes/network/lookup-context.spec.js",
+  "e2e/v5-fixes/network/lookup-context.failure-modes.md",
   "src-tauri/src/ip_policy.rs",
   "src-tauri/src/validation.rs",
   "src-tauri/src/network_security.rs",
+  "src-tauri/src/media_info.rs",
+  "src-tauri/src/preview_cache.rs",
   "docs/NETWORK-POLICY.md",
 ];
 fs.mkdirSync(artifactRoot, { recursive: true });
@@ -81,6 +85,7 @@ const result = spawnSyncTree(
       ROSI_E2E_SPECS: [
         "./v5-fixes/network/network-policy.spec.js",
         "./v5-fixes/network/preview-cookies.spec.js",
+        "./v5-fixes/network/lookup-context.spec.js",
       ].join(","),
       ROSI_V5_NETWORK_RESULTS_DIR: resultsDirectory,
       ROSI_E2E_YTDLP_ARGS_LOG: path.join(artifactRoot, "ytdlp-args.jsonl"),
@@ -121,6 +126,24 @@ try {
     ),
   );
 } catch {}
+let previewRendererObservations = [];
+try {
+  previewRendererObservations = JSON.parse(
+    fs.readFileSync(
+      path.join(resultsDirectory, "preview-renderer.observations.json"),
+      "utf8",
+    ),
+  );
+} catch {}
+let lookupObservations = [];
+try {
+  lookupObservations = JSON.parse(
+    fs.readFileSync(
+      path.join(resultsDirectory, "lookup-context.observations.json"),
+      "utf8",
+    ),
+  );
+} catch {}
 const body = {
   suite: "v5-fixes-network-policy",
   commit: gitCommit(),
@@ -148,13 +171,19 @@ const body = {
     })),
   observations,
   previewCookieObservations,
+  previewRendererObservations,
+  lookupObservations,
 };
 const passed =
   result.status === 0 &&
   observations.length === 4 &&
   observations.every((entry) => entry.invariantPassed === true) &&
-  previewCookieObservations.length === 7 &&
-  previewCookieObservations.every((entry) => entry.invariantPassed === true);
+  previewCookieObservations.length === 5 &&
+  previewCookieObservations.every((entry) => entry.invariantPassed === true) &&
+  previewRendererObservations.length === 2 &&
+  previewRendererObservations.every((entry) => entry.invariantPassed === true) &&
+  lookupObservations.length === 19 &&
+  lookupObservations.every((entry) => entry.invariantPassed === true);
 // The self-hash covers `passed`, so the verdict cannot be edited after the run.
 const unsigned = { ...body, passed };
 const report = {

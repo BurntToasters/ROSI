@@ -1,15 +1,15 @@
 // Deno detection, reminder, and install flow.
-import { RosiSettings, logError } from './core';
+import { RosiSettings, appInfo, isFlatpakBuild, logError } from './core';
 import { UI_MESSAGES, setRuntimeCheckFailed } from './messages';
 import { showModal } from './overlays';
 import { openExternalLink, showToast } from './ui-helpers';
 import { showRestartFailure } from './updater-ui';
 import { api } from '../api';
-import type { InstallResult } from '../generated/ipc-types';
+import type { InstallResult, SettingsTicket } from '../generated/ipc-types';
 
 // Automatic Deno install uses winget (Windows) or Homebrew (macOS) only when found.
 export function isLinuxPlatform() {
-  return /linux/i.test(navigator.userAgent) && !/android/i.test(navigator.userAgent);
+  return appInfo.current?.platform === 'linux';
 }
 
 export const DENO_INSTALL_DOCS = 'https://docs.deno.com/runtime/getting_started/installation/';
@@ -89,12 +89,11 @@ function retryDenoInstall() {
 export async function checkDenoInstallation(
   settings: RosiSettings,
   persist: () => Promise<boolean>,
-  flushBeforeRestart: () => Promise<boolean>,
-  isFlatpak = false
+  flushBeforeRestart: () => Promise<SettingsTicket | null>
 ) {
   // The Flatpak sandbox cannot run a Deno installed on the host, so the
   // reminder would ask for something that cannot help.
-  if (settings.denoReminderDismissed || isFlatpak) {
+  if (settings.denoReminderDismissed || isFlatpakBuild()) {
     return;
   }
 
@@ -164,9 +163,10 @@ export async function checkDenoInstallation(
                       label: 'Restart Now',
                       primary: true,
                       action: async () => {
-                        if (!(await flushBeforeRestart())) return;
+                        const ticket = await flushBeforeRestart();
+                        if (!ticket) return;
                         try {
-                          await api.restartApp();
+                          await api.restartApp(ticket);
                         } catch (error) {
                           showRestartFailure(error);
                         }

@@ -7,6 +7,16 @@ import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
 const DOWNLOADS = process.env.ROSI_E2E_DOWNLOADS;
 
+const SOURCE_KEYS = [
+  "kind",
+  "text",
+  "mainUrl",
+  "presetId",
+  "presetApplied",
+  "formats",
+  "playlist",
+];
+
 function withoutUrl(options) {
   const copy = { ...options };
   delete copy.url;
@@ -42,16 +52,21 @@ async function reloadApp() {
 }
 
 /** Record the renderer's own resolve and queue calls, not the harness's `api()` calls. */
+// The only bridge calls Apply may make. None of them starts a lookup.
+const APPLY_CALLS = [
+  "resolvePresetOptions",
+  "updateSettings",
+  "describeSubmission",
+  "setWindowTheme",
+];
+
 async function armRendererRecorder() {
   await browser.execute(() => {
     window.__b2Calls = [];
     window.__b2Armed = false;
-    for (const name of [
-      "resolveDownloadOptions",
-      "resolvePresetOptions",
-      "addToQueue",
-    ]) {
-      const original = window.__ROSI_E2E__.api[name];
+    // Every bridge call is recorded, so a new command cannot go unseen.
+    for (const [name, original] of Object.entries(window.__ROSI_E2E__.api)) {
+      if (typeof original !== "function") continue;
       window.__ROSI_E2E__.api[name] = (...args) => {
         if (window.__b2Armed) {
           window.__b2Calls.push({
@@ -162,22 +177,16 @@ async function waitForSettingOnDisk(key, value) {
   );
 }
 
-/**
- * Record the renderer's own downloadVideo call: the request it sent, the settings
- * the backend held when the call was made, and the start result it received.
- */
+/** Record the renderer's own submitDownload call and the reply it received. */
 async function armDownloadStartRecorder() {
   await browser.execute(() => {
     const hook = window.__ROSI_E2E__.api;
-    const original = hook.downloadVideo;
+    const original = hook.submitDownload;
     window.__e2eDownloadStart = null;
-    hook.downloadVideo = async (...args) => {
-      const snapshot = {
-        args: JSON.parse(JSON.stringify(args)),
-        settingsAtStart: JSON.parse(JSON.stringify(await hook.getSettings())),
-      };
+    hook.submitDownload = async (request) => {
+      const snapshot = { request: JSON.parse(JSON.stringify(request)) };
       try {
-        const result = await original(...args);
+        const result = await original(request);
         window.__e2eDownloadStart = {
           ...snapshot,
           result: JSON.parse(JSON.stringify(result ?? null)),
@@ -215,7 +224,7 @@ async function waitForDownloadStart() {
     () => browser.execute(() => window.__e2eDownloadStart !== null),
     {
       timeout: 30_000,
-      timeoutMsg: "manual download never reached downloadVideo",
+      timeoutMsg: "manual download never reached submitDownload",
     },
   );
   return browser.execute(() => window.__e2eDownloadStart);
@@ -477,7 +486,7 @@ describe("shared download option resolution", () => {
     assert.equal(rejectedPath.ok, false);
     assert.equal(rejectedPath.error.code, "INVALID_PATH");
   });
-  it("applied preset follows the stored value in Rust, not the renderer copy", async () => {
+  it("lets the settings decide for an applied preset", async () => {
     await api("clearQueue");
     const stored = {
       id: "resolver-applied",
@@ -522,83 +531,64 @@ describe("shared download option resolution", () => {
     const url = `${MEDIA}/clip-one.mp4?resolver=applied-${Date.now()}`;
     await recordRendererCalls(async () => {
       await setUrlField(url);
-      await waitForSummary("Convert to MP3");
+      await waitForSummary("Convert to M4A");
     });
     const [summaryCall] = (await takeRendererCalls())
       .filter(
         (call) =>
-          call.name === "resolveDownloadOptions" && call.args[0]?.url === url,
+          call.name === "describeSubmission" && call.args[0]?.mainUrl === url,
       )
       .slice(-1);
     assert.ok(summaryCall, "summary did not resolve through the backend");
-    const summaryKeys = Object.keys(summaryCall.args[0]).filter(
-      (key) => !["url", "outputPath"].includes(key),
-    );
+    const source = summaryCall.args[0];
     assert.deepEqual(
-      summaryKeys,
-      ["presetId"],
+      Object.keys(source).filter((key) => !SOURCE_KEYS.includes(key)),
+      [],
       "summary sent copied preset values as explicit overrides",
     );
-    const summaryText = (await summaryState()).text;
-    assert.doesNotMatch(
-      summaryText,
-      /Convert to M4A/,
-      "summary showed the cached copy",
-    );
-    const summaryRust = await api(
-      "resolveDownloadOptions",
-      summaryCall.args[0],
-    );
-    assert.equal(summaryRust.ok, true, summaryRust.error?.message);
-    assert.equal(summaryRust.data.convertFormat, "mp3");
-    assert.equal(summaryRust.data.presetName, stored.name);
+    assert.equal(source.presetId, stored.id);
+    assert.equal(source.presetApplied, true);
+    const described = await api("describeSubmission", source);
+    assert.equal(described.ok, true, described.error?.message);
+    assert.equal(described.data.request.convertFormat, "m4a");
+    assert.equal(described.data.request.presetName, stored.name);
 
-    // Saving from the renderer would write its cached preset list back over the
-    // stored edit, so reload before starting, then apply the edited preset.
-    await reloadApp();
-    await armRendererRecorder();
-    await selectAndApplyPreset(stored.id, stored.name);
-    await waitForSettingOnDisk("convertFormat", "mp3");
-
-    // The queue add goes through the renderer's builder. The stored request is
-    // checked below against Rust's own resolution, so copied values would show.
-    await setUrlField(url);
-    await waitForSummary("Convert to MP3");
-    await browser.execute((queueUrl) => {
-      document.getElementById("queueUrlInput").value = queueUrl;
-      document.getElementById("addToQueueBtn").click();
-    }, url);
-
-    await browser.waitUntil(
-      async () => {
-        const queue = await api("getQueue");
-        return queue.some((item) => item.url === url && item.request);
-      },
-      {
-        timeout: 20_000,
-        interval: 250,
-        timeoutMsg: "queue item was not stored",
-      },
-    );
-    const queue = await api("getQueue");
-    const queued = queue.find((item) => item.url === url);
-    const queueRust = await api("resolveDownloadOptions", {
-      presetId: stored.id,
-      url,
-    });
-    assert.equal(queueRust.ok, true, queueRust.error?.message);
+    const queuedRequest = async (queueUrl) => {
+      await browser.execute((value) => {
+        document.getElementById("queueUrlInput").value = value;
+        document.getElementById("addToQueueBtn").click();
+      }, queueUrl);
+      await browser.waitUntil(
+        async () => {
+          const queue = await api("getQueue");
+          return queue.some((item) => item.url === queueUrl && item.request);
+        },
+        {
+          timeout: 20_000,
+          interval: 250,
+          timeoutMsg: "queue item was not stored",
+        },
+      );
+      const queue = await api("getQueue");
+      return queue.find((item) => item.url === queueUrl).request;
+    };
     assert.deepEqual(
-      queued.request,
-      queueRust.data,
-      "queued request differs from resolve_download_options for the same request",
-    );
-    assert.equal(queued.request.convertFormat, "mp3");
-    assert.equal(queued.request.presetName, stored.name);
-    assert.deepEqual(
-      omitUrlAndOutput(queued.request),
-      omitUrlAndOutput(summaryRust.data),
+      omitUrlAndOutput(await queuedRequest(url)),
+      omitUrlAndOutput(described.data.request),
       "summary and queued request disagree",
     );
+
+    // Saving from the renderer would write its cached preset list back over the
+    // stored edit, so reload, then apply the edited preset.
+    await reloadApp();
+    await selectAndApplyPreset(stored.id, stored.name);
+    await waitForSettingOnDisk("convertFormat", "mp3");
+    const reapplied = `${url}&again=1`;
+    await setUrlField(reapplied);
+    await waitForSummary("Convert to MP3");
+    const request = await queuedRequest(reapplied);
+    assert.equal(request.convertFormat, "mp3");
+    assert.equal(request.presetName, stored.name);
   });
 
   it("preset preview takes no URL and shows backend values", async () => {
@@ -653,10 +643,13 @@ describe("shared download option resolution", () => {
       false,
       "a request during Apply carried the example.com placeholder",
     );
-    assert.equal(
-      calls.some((call) => call.name === "resolveDownloadOptions"),
-      false,
-      "Apply still resolved through the URL-based command",
+    // Apply reads the preset, saves the copied values and redraws the screen.
+    assert.deepEqual(
+      [...new Set(calls.map((call) => call.name))].filter(
+        (name) => !APPLY_CALLS.includes(name),
+      ),
+      [],
+      "Apply made a call it does not need",
     );
 
     // The controls show the backend's preset values, not the saved settings.
@@ -741,16 +734,20 @@ describe("shared download option resolution", () => {
       try {
         assert.equal(start.error, undefined, start.error);
         assert.equal(
-          Object.prototype.hasOwnProperty.call(start.args[0], "ffmpegPath"),
+          JSON.stringify(start.request).includes("ffmpegPath"),
           false,
           "manual request still sent the stored ffmpegPath",
         );
         assert.doesNotMatch(
-          String(start.result?.error?.message ?? ""),
+          String(start.result?.data?.message ?? ""),
           /ffmpegPath does not exist\./,
           "manual download was refused for the stale ffmpegPath",
         );
-        assert.equal(start.result?.ok, true, start.result?.error?.message);
+        assert.equal(
+          start.result?.data?.status,
+          "started",
+          JSON.stringify(start.result),
+        );
         const after = await api("getSettings");
         assert.equal(
           after.ffmpegPath,
@@ -798,16 +795,20 @@ describe("shared download option resolution", () => {
     try {
       assert.equal(start.error, undefined, start.error);
       assert.equal(
-        start.settingsAtStart?.convertEnabled,
-        true,
-        "backend held convertEnabled=false when the download started",
+        start.result?.data?.status,
+        "started",
+        JSON.stringify(start.result),
       );
       assert.equal(
-        start.args[0].outputPath,
-        undefined,
+        start.result.data.expectConvert,
+        true,
+        "the download started with convertEnabled=false",
+      );
+      assert.equal(
+        JSON.stringify(start.request).includes("outputPath"),
+        false,
         "no folder was chosen, so the request must not carry outputPath",
       );
-      assert.equal(start.result?.ok, true, start.result?.error?.message);
     } finally {
       await api("cancelDownload");
     }

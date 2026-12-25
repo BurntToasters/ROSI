@@ -11,6 +11,7 @@ import {
   api,
   clickById,
   clickModalButton,
+  recordActivity,
   waitFor,
   waitForAppReady,
   waitForModal,
@@ -450,7 +451,7 @@ describe("V5 fix: common yt-dlp errors read plainly in Activity", () => {
       async () => {
         const before = await api("getDownloadActivity");
         assert.equal(before.ok, true, JSON.stringify(before));
-        const revision = before.data.revision;
+        const request = { outputPath: process.env.ROSI_E2E_DOWNLOADS };
         const now = Date.now();
         const entries = ERROR_ROWS.map((row, index) => ({
           id: row.id,
@@ -458,7 +459,7 @@ describe("V5 fix: common yt-dlp errors read plainly in Activity", () => {
           outcome: "failed",
           statusMessage: "failed",
           url: `https://example.test/${row.id}`,
-          request: {},
+          request,
           filename: `${row.id}.mp4`,
           error: row.error,
           startedAt: now - 1000,
@@ -470,7 +471,7 @@ describe("V5 fix: common yt-dlp errors read plainly in Activity", () => {
           outcome: "success",
           statusMessage: "done",
           url: "https://example.test/beta4-success",
-          request: {},
+          request,
           filename: "beta4-success.mp4",
           startedAt: now - 1000,
           completedAt: now,
@@ -489,7 +490,8 @@ describe("V5 fix: common yt-dlp errors read plainly in Activity", () => {
             "the activity panel did not open",
             5_000,
           );
-          await emitEvent("download-activity-update", { revision, entries });
+          assert.equal((await api("clearDownloadActivity")).ok, true);
+          await recordActivity(entries);
           await waitFor(
             () =>
               document.querySelectorAll("#history-list .history-item")
@@ -552,10 +554,9 @@ describe("V5 fix: common yt-dlp errors read plainly in Activity", () => {
           assert.equal(view["beta4-success"].detail, null);
           return { summaries: SUMMARIES, rows: Object.keys(view).length };
         } finally {
-          await emitEvent("download-activity-update", {
-            revision,
-            entries: before.data.entries,
-          });
+          await api("clearDownloadActivity");
+          // The last record is listed first.
+          await recordActivity([...before.data.entries].reverse());
           if (selectedTab) {
             try {
               await clickById(selectedTab);

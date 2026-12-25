@@ -36,8 +36,7 @@ export function bindActivityControls() {
         reportLoadFailure();
         return;
       }
-      if (acceptActivityRevision(result.data.revision))
-        activityPanel?.setEntries(result.data.entries);
+      if (acceptActivityRevision(result.data.revision)) activityPanel?.setRows(result.data.rows);
     })
     .catch((error: unknown) => {
       logError('Could not load download activity', error);

@@ -219,8 +219,6 @@ export async function revealFileLocation(filePath: string) {
 // Shared with the renderer controller, which updates these while it runs.
 export const downloadState: {
   isDownloading: boolean;
-  downloadAbort: (() => void) | null;
 } = {
   isDownloading: false,
-  downloadAbort: null,
 };

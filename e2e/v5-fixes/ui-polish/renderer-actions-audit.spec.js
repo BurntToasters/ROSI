@@ -8,10 +8,12 @@ import {
   api,
   clickModalButton,
   reloadRenderer,
+  startQueueFromButton,
   waitFor,
   waitForAppReady,
   waitForModal,
 } from "../../helpers/ui.js";
+import { processesMatching, waitForNoProcess } from "../../helpers/host.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
 
 // Failure modes are numbered in renderer-actions-audit.failure-modes.md. Each
@@ -19,6 +21,11 @@ import { REPO_ROOT } from "../../helpers/profile.js";
 // `window.__ROSI_E2E__.api` object, and every stub is removed after each check.
 
 const MEDIA = process.env.ROSI_E2E_MEDIA_URL;
+const DATA_DIR = process.env.ROSI_E2E_DATA_DIR ?? "";
+const folderSeam = path.join(DATA_DIR, "e2e-folder-dialog.json");
+const saveSeam = path.join(DATA_DIR, "e2e-settings-save.json");
+const armFolderDialog = (answer) =>
+  fs.writeFileSync(folderSeam, JSON.stringify(answer));
 const WAIT_TOAST = "Wait for the current download to finish first.";
 
 const stamp = new Date()
@@ -149,13 +156,11 @@ async function clearToasts() {
   });
 }
 
-// Installs page-side recorders once. `calls` holds one entry per stubbed call
-// and `order` holds the stubbed calls in the order they happened.
+// Installs page-side recorders once. `calls` holds one entry per stubbed call.
 async function installProbe() {
   await browser.execute(() => {
     window.__actionsAudit = {
       calls: {},
-      order: [],
       original: {},
       held: null,
       rejections: [],
@@ -180,7 +185,6 @@ async function stubApi(name, how, payload = null) {
       probe.calls[target] = [];
       window.__ROSI_E2E__.api[target] = (...args) => {
         probe.calls[target].push(JSON.parse(JSON.stringify(args)));
-        probe.order.push(target);
         if (mode === "throw") return Promise.reject(new Error(data));
         const holds =
           mode === "hold" ||
@@ -197,32 +201,11 @@ async function stubApi(name, how, payload = null) {
   );
 }
 
-// Wraps the real method so the call is recorded in order and still runs.
-async function spyApi(name) {
-  await browser.execute((target) => {
-    const probe = window.__actionsAudit;
-    if (!(target in probe.original)) {
-      probe.original[target] = window.__ROSI_E2E__.api[target];
-    }
-    probe.calls[target] = [];
-    const original = probe.original[target];
-    window.__ROSI_E2E__.api[target] = (...args) => {
-      probe.calls[target].push(JSON.parse(JSON.stringify(args)));
-      probe.order.push(target);
-      return original(...args);
-    };
-  }, name);
-}
-
 function probeCalls(name) {
   return browser.execute(
     (target) => window.__actionsAudit.calls[target] ?? [],
     name,
   );
-}
-
-function probeOrder() {
-  return browser.execute(() => [...window.__actionsAudit.order]);
 }
 
 async function restoreProbe() {
@@ -284,14 +267,6 @@ async function typeUrl(url) {
 // The page click skips real pointer movement, so no toast opens under the cursor.
 async function pressDownload() {
   await browser.execute(() => document.getElementById("downloadBtn").click());
-}
-
-function downloadLoading() {
-  return browser.execute(
-    () =>
-      document.getElementById("downloadBtn")?.classList.contains("loading") ===
-      true,
-  );
 }
 
 async function waitForIdleButton(message) {
@@ -444,10 +419,44 @@ const FAIL_SAVE = {
   ok: false,
   error: { code: "INTERNAL_ERROR", message: "audit stub refused the save" },
 };
+
 const REFUSED = {
   ok: false,
   error: { code: "INTERNAL_ERROR", message: "audit refusal" },
 };
+
+async function replayEntries(entry) {
+  return (await api("getDownloadActivity")).data.entries.filter(
+    (candidate) => candidate.url === entry.url,
+  );
+}
+
+const replayRecords = async (entry) => (await replayEntries(entry)).length;
+
+async function waitForRecords(entry, count) {
+  await browser.waitUntil(async () => (await replayRecords(entry)) >= count, {
+    timeout: 60_000,
+    interval: 250,
+    timeoutMsg: `the replay never reached record ${count}`,
+  });
+}
+
+// The dialog is open once it took the answer file.
+async function waitForDialog() {
+  await browser.waitUntil(async () => !fs.existsSync(folderSeam), {
+    timeout: 20_000,
+    interval: 50,
+    timeoutMsg: "the replay never opened the folder dialog",
+  });
+}
+
+async function waitForProcess(needle) {
+  await browser.waitUntil(async () => processesMatching(needle).length > 0, {
+    timeout: 60_000,
+    interval: 250,
+    timeoutMsg: `no download process for ${needle}`,
+  });
+}
 
 describe("ROSI renderer actions audit: toasts, replay, presets, links, formats", () => {
   before(async () => {
@@ -463,6 +472,8 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
 
   afterEach(async () => {
     await restoreProbe().catch(() => {});
+    fs.rmSync(folderSeam, { force: true });
+    fs.rmSync(saveSeam, { force: true });
     await clearToasts().catch(() => {});
     await setAskEachTime(false).catch(() => {});
     await resetQueue().catch(() => {});
@@ -487,7 +498,7 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
       "renderer-actions-toast-default-duration",
       [1, 2],
       async () => {
-        await stubApi("downloadVideo", "value", {
+        await stubApi("submitDownload", "value", {
           ok: false,
           error: { code: "INTERNAL_ERROR", message: "audit toast refusal" },
         });
@@ -551,67 +562,81 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
 
   it("does not start a replay when a download began during the folder dialog", async function () {
     this.timeout(240_000);
-    await scenario("renderer-actions-replay-recheck", [3], async () => {
+    await scenario("renderer-actions-replay-recheck", [3, 16], async () => {
       const entry = await ensureSeedEntry();
       const folder = await downloadFolder();
       await showActivityRow(entry);
       await setAskEachTime(true);
-      // The first dialog call is held open. Later calls answer at once.
-      await stubApi("selectDownloadLocation", "hold-first", folder);
-      await stubApi("downloadVideo", "value", {
-        ok: true,
-        data: { started: true, sessionId: 424242 },
-      });
+      const records = await replayRecords(entry);
 
-      await clickReplay(entry);
-      await browser.waitUntil(
-        async () => (await probeCalls("selectDownloadLocation")).length === 1,
-        {
-          timeout: 10_000,
-          interval: 50,
-          timeoutMsg: "the replay never opened the folder dialog",
-        },
-      );
-
-      // A manual download starts while the replay waits on the dialog.
-      await typeUrl(`${MEDIA}/clip-one.mp4?renderer-actions=recheck`);
-      await pressDownload();
-      await browser.waitUntil(
-        async () =>
-          (await probeCalls("downloadVideo")).length === 1 &&
-          (await downloadLoading()),
-        {
-          timeout: 15_000,
-          interval: 100,
-          timeoutMsg: "the manual download never reached its running state",
-        },
-      );
+      // A download starts while the replay waits on its dialog.
+      armFolderDialog({ path: folder, delayMs: 3_000 });
       await clearToasts();
-
-      // The dialog now returns to the waiting replay.
-      await browser.execute(() => window.__actionsAudit.held.release());
+      await clickReplay(entry);
+      await waitForDialog();
+      const other = `${MEDIA}/slow.mp4?renderer-actions=recheck`;
+      assert.equal((await api("downloadVideo", { url: other })).ok, true);
       await waitForLastToast(
         WAIT_TOAST,
         "the late replay was not refused with the wait warning",
       );
-      const requests = await probeCalls("downloadVideo");
-      assert.equal(
-        requests.length,
-        1,
-        "the late replay sent a second download request",
+      await waitForIdleButton("the refused replay left the button loading");
+      assert.equal(await replayRecords(entry), records);
+      await waitForProcess("renderer-actions=recheck");
+      await api("cancelDownload");
+      await waitForNoProcess(
+        "renderer-actions=recheck",
+        "the other download survived cleanup",
+        { timeout: 60_000, interval: 250 },
       );
-      assert.equal(
-        await downloadLoading(),
-        true,
-        "the running download lost its loading state",
+      // The cancelled entry is written once the manual session has ended.
+      await waitFor(
+        (url) =>
+          [...document.querySelectorAll("#history-list .history-item")].some(
+            (row) =>
+              row.querySelector(".history-filename")?.title === url &&
+              row.querySelector(".history-status")?.textContent === "Cancelled",
+          ),
+        "the cancelled download never reached the activity rows",
+        60_000,
+        other,
       );
+      await setAskEachTime(false);
 
-      // Stop the stand-in download through the Cancel control.
-      await browser.execute(() =>
-        document.getElementById("downloadBtn").click(),
+      // While a queue item downloads, Download Again starts nothing.
+      const queued = `${MEDIA}/slow.mp4?renderer-actions=queued`;
+      assert.equal((await api("addToQueue", [queued])).data.added, 1);
+      await startQueueFromButton(queued);
+      await waitForProcess("renderer-actions=queued");
+      await showActivityRow(entry);
+      await clickReplay(entry);
+      await waitFor(
+        () =>
+          document
+            .getElementById("downloadReadiness")
+            ?.textContent.includes("A queue download is running"),
+        "the refused replay did not say why",
+        15_000,
       );
-      await waitForIdleButton("the Cancel control did not end the download");
-      return { requestsAfterRelease: requests.length };
+      await waitForIdleButton("the refused replay left the button loading");
+      assert.equal(await replayRecords(entry), records);
+      assert.ok(processesMatching("renderer-actions=queued").length > 0);
+      assert.equal(
+        await browser.execute(() =>
+          document
+            .getElementById("progress-container")
+            ?.classList.contains("visible"),
+        ),
+        true,
+        "the queue's progress bar closed",
+      );
+      await resetQueue();
+      await waitForNoProcess(
+        "renderer-actions=queued",
+        "the queued download survived cleanup",
+        { timeout: 60_000, interval: 250 },
+      );
+      return { replayRecords: records };
     });
   });
 
@@ -621,24 +646,18 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
       const entry = await ensureSeedEntry();
       await showActivityRow(entry);
       await setAskEachTime(true);
-      await stubApi("selectDownloadLocation", "throw", "audit dialog failure");
-      await stubApi("downloadVideo", "value", REFUSED);
+      const records = await replayRecords(entry);
+      armFolderDialog({ fail: true });
       await clearToasts();
       await clickReplay(entry);
       await waitForLastToast(
         "Could not open the save location dialog. Please try again.",
         "a failing folder dialog showed no error toast",
       );
-      assert.equal(
-        (await probeCalls("downloadVideo")).length,
-        0,
-        "a failing folder dialog still sent a request",
-      );
-      assert.equal(
-        await downloadLoading(),
-        false,
+      await waitForIdleButton(
         "a failing folder dialog left the button loading",
       );
+      assert.equal(await replayRecords(entry), records);
       const rejections = await browser.execute(
         () => window.__actionsAudit.rejections,
       );
@@ -651,136 +670,59 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
     this.timeout(240_000);
     await scenario(
       "renderer-actions-replay-ask-setting",
-      [5, 6, 7],
+      [5, 6, 7, 17],
       async () => {
         const entry = await ensureSeedEntry();
-        const folder = await downloadFolder();
+        const chosen = path.join(await downloadFolder(), "replay-chosen");
+        fs.mkdirSync(chosen, { recursive: true });
         await showActivityRow(entry);
+        const inChosen = async () =>
+          (await replayEntries(entry)).filter((record) =>
+            record.outputPath?.startsWith(chosen),
+          ).length;
 
-        // Ask every time off: no dialog, settings saved before the request.
-        // Start from Ask on (saved), then turn it off without waiting for the
-        // save, so the replay runs while that change is still pending.
+        // Ask every time off: no dialog. Start from Ask on (saved), then turn
+        // it off with a slow save, so the replay runs while it is pending.
         await setAskEachTime(true);
-        await stubApi("selectDownloadLocation", "value", folder);
-        await spyApi("saveSettings");
-        await stubApi("downloadVideo", "value", REFUSED);
+        armFolderDialog({ cancel: true });
+        fs.writeFileSync(saveSeam, JSON.stringify({ delayMs: 2_000 }));
+        const before = await replayRecords(entry);
         await browser.execute(() => {
           const control = document.getElementById("askDownloadLocationToggle");
           control.checked = false;
           control.dispatchEvent(new Event("change", { bubbles: true }));
         });
         await clickReplay(entry);
-        await browser.waitUntil(
-          async () => (await probeCalls("downloadVideo")).length === 1,
-          {
-            timeout: 15_000,
-            interval: 100,
-            timeoutMsg: "the replay with Ask off never sent its request",
-          },
-        );
-        assert.equal(
-          (await probeCalls("selectDownloadLocation")).length,
-          0,
+        await waitForRecords(entry, before + 1);
+        assert.ok(
+          fs.existsSync(folderSeam),
           "the replay asked for a folder with Ask every time off",
         );
-        const order = await probeOrder();
-        const saves = await probeCalls("saveSettings");
-        const pendingSave = saves.findIndex(
-          ([patch]) => patch?.askDownloadLocation === false,
-        );
-        assert.notEqual(
-          pendingSave,
-          -1,
-          "the pending Ask change was never saved",
-        );
-        // The pending save is the Nth saveSettings in the order list, N = its index in calls.
-        const saveSlots = order.flatMap((name, slot) =>
-          name === "saveSettings" ? [slot] : [],
-        );
-        const pendingAt = saveSlots[pendingSave] ?? -1;
-        assert.ok(
-          pendingAt !== -1 && pendingAt < order.indexOf("downloadVideo"),
-          `settings were not saved before the request: ${order.join(",")}`,
-        );
-        await waitForIdleButton("the refused replay left the button loading");
+        fs.rmSync(folderSeam, { force: true });
+        await waitForIdleButton("the replay left the button loading");
 
         // Ask every time on: one dialog, and its folder is the destination.
         await setAskEachTime(true);
-        await stubApi("selectDownloadLocation", "value", folder);
-        await stubApi("downloadVideo", "value", REFUSED);
+        await showActivityRow(entry);
+        armFolderDialog({ path: chosen });
         await clickReplay(entry);
-        await browser.waitUntil(
-          async () => (await probeCalls("downloadVideo")).length === 1,
-          {
-            timeout: 15_000,
-            interval: 100,
-            timeoutMsg: "the replay with Ask on never sent its request",
-          },
-        );
-        assert.equal(
-          (await probeCalls("selectDownloadLocation")).length,
-          1,
-          "the replay did not ask once with Ask every time on",
-        );
-        const [[askedRequest]] = await probeCalls("downloadVideo");
-        assert.equal(
-          askedRequest.outputPath,
-          folder,
-          "the request did not use the chosen folder",
-        );
-        await waitForIdleButton("the refused replay left the button loading");
+        await waitForRecords(entry, before + 2);
+        assert.equal(await inChosen(), 1, "the chosen folder was not used");
+        await waitForIdleButton("the replay left the button loading");
 
-        // A cancelled dialog starts nothing. The cancelled run is followed by a
-        // second replay that does reach the dialog; the only downloadVideo call
-        // recorded must be that second one, so the cancelled run sent nothing.
-        await stubApi("selectDownloadLocation", "value", null);
-        await stubApi("downloadVideo", "value", REFUSED);
+        // A dismissed dialog starts nothing. The replay after it records one.
+        await showActivityRow(entry);
+        armFolderDialog({ cancel: true });
         await clickReplay(entry);
-        await browser.waitUntil(
-          async () => (await probeCalls("selectDownloadLocation")).length === 1,
-          {
-            timeout: 10_000,
-            interval: 50,
-            timeoutMsg: "the cancelled replay never opened the dialog",
-          },
-        );
+        await waitForDialog();
         await waitForIdleButton("the cancelled replay left the button loading");
-        assert.equal(
-          await downloadLoading(),
-          false,
-          "a cancelled dialog left the button loading",
-        );
-        await stubApi("selectDownloadLocation", "value", folder);
+        armFolderDialog({ path: chosen });
         await clickReplay(entry);
-        await browser.waitUntil(
-          async () => (await probeCalls("selectDownloadLocation")).length === 1,
-          {
-            timeout: 10_000,
-            interval: 50,
-            timeoutMsg: "the second replay never opened the dialog",
-          },
-        );
-        await browser.waitUntil(
-          async () => (await probeCalls("downloadVideo")).length >= 1,
-          {
-            timeout: 15_000,
-            interval: 100,
-            timeoutMsg: "the second replay never sent its request",
-          },
-        );
-        const requests = await probeCalls("downloadVideo");
-        assert.equal(
-          requests.length,
-          1,
-          `expected exactly one request after the cancelled dialog, got ${requests.length}`,
-        );
-        assert.equal(
-          requests[0][0].outputPath,
-          folder,
-          "the one request is not the second replay",
-        );
+        await waitForRecords(entry, before + 3);
         await waitForIdleButton("the second replay left the button loading");
-        return { orderBeforeRequest: order.slice(0, 2), askedFolder: folder };
+        assert.equal(await replayRecords(entry), before + 3);
+        assert.equal(await inChosen(), 2);
+        return { askedFolder: chosen };
       },
     );
   });
@@ -835,7 +777,7 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
         const before = await presetState();
 
         // A failed save keeps nothing.
-        await stubApi("saveSettings", "value", FAIL_SAVE);
+        await stubApi("updateSettings", "value", FAIL_SAVE);
         await submitPresetName("audit failed");
         await waitForPresetStatus("Could not save the preset.");
         const failedSave = await presetState();
@@ -851,7 +793,7 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
         );
 
         // A double click submits once and disables the button while it waits.
-        await stubApi("saveSettings", "hold", FAIL_SAVE);
+        await stubApi("updateSettings", "hold", FAIL_SAVE);
         const duringWait = await browser.execute(() => {
           document.getElementById("presetNameInput").value = "audit double";
           const button = document.getElementById("savePresetBtn");
@@ -865,7 +807,7 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
           "Save stayed enabled during the save",
         );
         await browser.waitUntil(
-          async () => (await probeCalls("saveSettings")).length >= 1,
+          async () => (await probeCalls("updateSettings")).length >= 1,
           {
             timeout: 10_000,
             interval: 50,
@@ -879,7 +821,7 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
           10_000,
         );
         assert.equal(
-          (await probeCalls("saveSettings")).length,
+          (await probeCalls("updateSettings")).length,
           1,
           "a double click submitted the save twice",
         );
@@ -904,7 +846,7 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
           select.value = option.value;
           select.dispatchEvent(new Event("change", { bubbles: true }));
         });
-        await stubApi("saveSettings", "value", FAIL_SAVE);
+        await stubApi("updateSettings", "value", FAIL_SAVE);
         await browser.execute(() =>
           document.getElementById("deletePresetBtn").click(),
         );

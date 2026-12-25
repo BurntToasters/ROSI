@@ -35,7 +35,7 @@ export function hostFromUrl(url: string | null | undefined): string {
  * A URL the parser rejects is replaced as a whole; partially parsing a broken
  * authority could leak the part that failed.
  */
-export function redactUrl(url: string): string {
+function redactUrl(url: string): string {
   try {
     const parsed = new URL(url.trim());
     const hasQuery = (parsed.href.split('#')[0] ?? '').includes('?');

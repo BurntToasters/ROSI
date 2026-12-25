@@ -6,9 +6,6 @@ export default defineConfig(({ mode }) => ({
   publicDir: '../public',
   define: {
     'import.meta.env.VITE_ROSI_E2E': JSON.stringify(mode === 'e2e' ? '1' : ''),
-    'import.meta.env.VITE_ROSI_CHANNEL': JSON.stringify(
-      process.env.ROSI_DISTRIBUTION_CHANNEL === 'msstore' ? 'msstore' : 'github'
-    ),
   },
   build: {
     outDir: '../dist',

@@ -4,6 +4,7 @@
 
 use crate::app_state::{MAIN_WINDOW, SPLASH_WINDOW};
 use crate::constants::{SETTINGS_FLUSH_TIMEOUT, SPLASH_FADE_DELAY};
+use crate::types::SettingsTicket;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
@@ -428,7 +429,13 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub fn mark_main_window_ready(app: AppHandle, window: WebviewWindow) {
-    if window.label() != MAIN_WINDOW || REVEAL_CLAIMED.swap(true, Ordering::SeqCst) {
+    if window.label() != MAIN_WINDOW {
+        return;
+    }
+    // Ahead of the reveal claim: the fallback timer may have taken it, and the
+    // updater keeps its own once-per-process mark.
+    crate::updater::renderer_ready();
+    if REVEAL_CLAIMED.swap(true, Ordering::SeqCst) {
         return;
     }
     crate::logging::info("Main window reported ready.");
@@ -666,6 +673,7 @@ pub async fn notify_settings_flushed(
     app: AppHandle,
     window: WebviewWindow,
     generation: u64,
+    ticket: Option<SettingsTicket>,
 ) -> Result<(), String> {
     if window.label() != MAIN_WINDOW {
         return Err("Only the main window can complete a close request.".into());
@@ -682,6 +690,7 @@ pub async fn notify_settings_flushed(
         {
             std::thread::sleep(std::time::Duration::from_millis(delay));
         }
+        settings_on_disk(ticket)?;
         shutdown_for_close(generation)
     })
     .await;
@@ -1173,9 +1182,19 @@ fn macos_bundle_root(binary: &std::path::Path) -> Option<&std::path::Path> {
         .then_some(bundle)
 }
 
+/// Waits for the edits a lifecycle command's ticket names. Blocking pool only.
+fn settings_on_disk(ticket: Option<SettingsTicket>) -> Result<(), String> {
+    ticket.map_or(Ok(()), |ticket| {
+        crate::settings::barrier_for_lifecycle(&ticket).map_err(|error| error.message)
+    })
+}
+
 #[tauri::command]
-pub async fn restart_app(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || restart(&app))
-        .await
-        .map_err(|error| error.to_string())?
+pub async fn restart_app(app: AppHandle, ticket: Option<SettingsTicket>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        settings_on_disk(ticket)?;
+        restart(&app)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

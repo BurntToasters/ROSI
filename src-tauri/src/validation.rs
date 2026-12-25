@@ -5,14 +5,16 @@
 use crate::constants::*;
 use crate::ip_policy::{is_public_ipv4, is_public_ipv6};
 use crate::ipc::{
-    FalliblePayload, IpcError, JsonObject, INVALID_PATH, INVALID_URL, VALIDATION_ERROR,
+    FalliblePayload, Field, IpcError, JsonObject, RawDownloadRequest, RawPlaylist, INVALID_PATH,
+    INVALID_URL, VALIDATION_ERROR,
 };
 use crate::types::{
-    DownloadPreset, DownloadRequestOptions, NotificationInput, NotificationRequest,
-    PlaylistSelection, QueueReorderInput, SettingsPatchInput,
+    DockTab, DownloadPreset, DownloadProfile, DownloadRequestOptions, GpuType, PlaylistSelection,
+    QueueReorderInput, RejectedSetting, Settings, SettingsChanges, SettingsPatchInput, Theme,
+    UpdateChannel,
 };
-use serde::Serialize;
-use serde_json::{Map, Value};
+use serde::Deserialize;
+use serde_json::Value;
 use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
@@ -771,51 +773,47 @@ pub fn validate_external_url(url: &str) -> Result<String, IpcError> {
 // ---------------------------------------------------------------------------
 // Payload helpers
 
-fn as_object<'a>(value: &'a Value, message: &str) -> Result<&'a Map<String, Value>, IpcError> {
-    value.as_object().ok_or_else(|| validation_error(message))
-}
-
-fn optional_string<'a>(
-    object: &'a Map<String, Value>,
-    key: &str,
-) -> Result<Option<&'a str>, IpcError> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(value)) => Ok(Some(value.as_str())),
-        Some(_) => Err(validation_error(format!(
-            "{key} must be a string when provided."
+fn optional<'a, T>(field: &'a Field<T>, key: &str, kind: &str) -> Result<Option<&'a T>, IpcError> {
+    match field {
+        None => Ok(None),
+        Some(FalliblePayload::Typed(value)) => Ok(Some(value)),
+        Some(FalliblePayload::Invalid(_)) => Err(validation_error(format!(
+            "{key} must be a {kind} when provided."
         ))),
     }
 }
 
-fn optional_bool(object: &Map<String, Value>, key: &str) -> Result<Option<bool>, IpcError> {
-    match object.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Bool(value)) => Ok(Some(*value)),
-        Some(_) => Err(validation_error(format!(
-            "{key} must be a boolean when provided."
-        ))),
-    }
+fn optional_string<'a>(field: &'a Field<String>, key: &str) -> Result<Option<&'a str>, IpcError> {
+    Ok(optional(field, key, "string")?.map(String::as_str))
 }
 
-fn as_positive_index(value: &Value) -> Option<u32> {
-    let number = value.as_f64()?;
+fn optional_bool(field: &Field<bool>, key: &str) -> Result<Option<bool>, IpcError> {
+    Ok(optional(field, key, "boolean")?.copied())
+}
+
+fn as_positive_index(number: f64) -> Option<u32> {
     (number.fract() == 0.0 && number >= 1.0 && number <= f64::from(u32::MAX))
         .then_some(number as u32)
 }
 
-pub fn validate_playlist(value: &Value) -> Result<PlaylistSelection, IpcError> {
-    let object = as_object(value, "playlist must be an object.")?;
-    let mode = object.get("mode").and_then(Value::as_str).unwrap_or("");
+fn validate_playlist(
+    value: &FalliblePayload<JsonObject<RawPlaylist>>,
+) -> Result<PlaylistSelection, IpcError> {
+    let Some(JsonObject(playlist)) = value.typed() else {
+        return Err(validation_error("playlist must be an object."));
+    };
+    let mode = playlist
+        .mode
+        .as_ref()
+        .and_then(FalliblePayload::typed)
+        .map_or("", String::as_str);
     if !matches!(mode, "current" | "all" | "range") {
         return Err(validation_error(
             "playlist.mode must be current, all, or range.",
         ));
     }
-    let start = object.get("start").filter(|value| !value.is_null());
-    let end = object.get("end").filter(|value| !value.is_null());
     if mode != "range" {
-        if start.is_some() || end.is_some() {
+        if playlist.start.is_some() || playlist.end.is_some() {
             return Err(validation_error(
                 "playlist.start and playlist.end are only valid for range mode.",
             ));
@@ -826,9 +824,13 @@ pub fn validate_playlist(value: &Value) -> Result<PlaylistSelection, IpcError> {
             end: None,
         });
     }
-    let start = start.and_then(as_positive_index);
-    let end = end.and_then(as_positive_index);
-    match (start, end) {
+    let bound = |field: &Field<f64>| {
+        field
+            .as_ref()
+            .and_then(FalliblePayload::typed)
+            .and_then(|number| as_positive_index(*number))
+    };
+    match (bound(&playlist.start), bound(&playlist.end)) {
         (Some(start), Some(end)) if start <= end && end <= MAX_PLAYLIST_ITEM_INDEX => {
             Ok(PlaylistSelection {
                 mode: "range".to_string(),
@@ -874,9 +876,62 @@ pub fn preset_boolean_fields() -> &'static [&'static str] {
     PRESET_BOOLEAN_FIELDS
 }
 
-fn validate_preset_list(value: &Value) -> Result<Vec<DownloadPreset>, IpcError> {
-    let list = value
-        .as_array()
+/// One entry of a saved preset list before validation.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawPreset {
+    id: Field<String>,
+    name: Field<String>,
+    profile: Field<String>,
+    best_quality: Field<bool>,
+    audio_only: Field<bool>,
+    audio_format: Field<String>,
+    video_format: Field<String>,
+    audio_format_id: Field<String>,
+    convert_enabled: Field<bool>,
+    convert_format: Field<String>,
+    keep_original_after_convert: Field<bool>,
+    gpu_acceleration: Field<bool>,
+    gpu_type: Field<String>,
+    write_subtitles: Field<bool>,
+    subtitle_langs: Field<String>,
+    embed_thumbnail: Field<bool>,
+    embed_metadata: Field<bool>,
+    sponsorblock_remove: Field<bool>,
+    playlist: Field<JsonObject<RawPlaylist>>,
+}
+
+fn preset_flag(field: &Field<bool>, key: &str) -> Result<Option<bool>, IpcError> {
+    match field {
+        None => Ok(None),
+        Some(FalliblePayload::Typed(value)) => Ok(Some(*value)),
+        Some(FalliblePayload::Invalid(_)) => {
+            Err(validation_error(format!("Preset {key} must be a boolean.")))
+        }
+    }
+}
+
+/// An optional preset string that `accepts` must take, trimmed first if `trim`.
+fn preset_text(
+    field: &Field<String>,
+    key: &str,
+    trim: bool,
+    accepts: impl Fn(&str) -> bool,
+) -> Result<Option<String>, IpcError> {
+    let Some(field) = field else {
+        return Ok(None);
+    };
+    field
+        .typed()
+        .map(|value| if trim { value.trim() } else { value.as_str() })
+        .filter(|value| accepts(value))
+        .map(|value| Some(value.to_string()))
+        .ok_or_else(|| validation_error(format!("Preset {key} is invalid.")))
+}
+
+pub fn validate_preset_list(value: Value) -> Result<Vec<DownloadPreset>, IpcError> {
+    let list = serde_json::from_value::<Vec<FalliblePayload<JsonObject<RawPreset>>>>(value)
+        .ok()
         .filter(|list| list.len() <= MAX_DOWNLOAD_PRESETS)
         .ok_or_else(|| {
             validation_error(format!(
@@ -886,22 +941,22 @@ fn validate_preset_list(value: &Value) -> Result<Vec<DownloadPreset>, IpcError> 
     let mut presets = Vec::with_capacity(list.len());
     let mut ids = std::collections::HashSet::new();
     let mut names = std::collections::HashSet::new();
-    for raw in list {
-        let object = as_object(raw, "Each download preset must be an object.")?;
-        let id = object
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
-        let name = object
-            .get("name")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .unwrap_or("");
+    let trimmed = |field: &Field<String>| {
+        field
+            .as_ref()
+            .and_then(FalliblePayload::typed)
+            .map_or("", |value| value.trim())
+            .to_string()
+    };
+    for entry in list {
+        let JsonObject(raw) =
+            entry.into_typed(VALIDATION_ERROR, "Each download preset must be an object.")?;
+        let id = trimmed(&raw.id);
+        let name = trimmed(&raw.name);
         if id.is_empty()
             || id.len() > MAX_PRESET_ID_LENGTH
-            || !is_safe_identifier(id)
-            || ids.contains(id)
+            || !is_safe_identifier(&id)
+            || ids.contains(&id)
         {
             return Err(validation_error(
                 "Preset IDs must be unique safe identifiers.",
@@ -916,74 +971,52 @@ fn validate_preset_list(value: &Value) -> Result<Vec<DownloadPreset>, IpcError> 
                 "Preset names must be unique and at most {MAX_PRESET_NAME_LENGTH} characters."
             )));
         }
-        let profile = object.get("profile").and_then(Value::as_str).unwrap_or("");
-        if !allowed(ALLOWED_DOWNLOAD_PROFILES, profile) {
-            return Err(validation_error("Preset profile is invalid."));
-        }
-        let mut preset = DownloadPreset {
-            id: id.to_string(),
-            name: name.to_string(),
-            profile: profile.to_string(),
-            ..DownloadPreset::default()
+        let profile = raw
+            .profile
+            .as_ref()
+            .and_then(FalliblePayload::typed)
+            .filter(|value| allowed(ALLOWED_DOWNLOAD_PROFILES, value))
+            .ok_or_else(|| validation_error("Preset profile is invalid."))?;
+        // Struct fields are evaluated in the order written, which is the order
+        // refusals are reported in.
+        let preset = DownloadPreset {
+            id: id.clone(),
+            name,
+            profile: profile.clone(),
+            best_quality: preset_flag(&raw.best_quality, "bestQuality")?,
+            audio_only: preset_flag(&raw.audio_only, "audioOnly")?,
+            convert_enabled: preset_flag(&raw.convert_enabled, "convertEnabled")?,
+            keep_original_after_convert: preset_flag(
+                &raw.keep_original_after_convert,
+                "keepOriginalAfterConvert",
+            )?,
+            gpu_acceleration: preset_flag(&raw.gpu_acceleration, "gpuAcceleration")?,
+            write_subtitles: preset_flag(&raw.write_subtitles, "writeSubtitles")?,
+            embed_thumbnail: preset_flag(&raw.embed_thumbnail, "embedThumbnail")?,
+            embed_metadata: preset_flag(&raw.embed_metadata, "embedMetadata")?,
+            sponsorblock_remove: preset_flag(&raw.sponsorblock_remove, "sponsorblockRemove")?,
+            audio_format: preset_text(&raw.audio_format, "audioFormat", false, |value| {
+                allowed(ALLOWED_AUDIO_FORMATS, value)
+            })?,
+            video_format: preset_text(&raw.video_format, "videoFormat", true, is_format_id)?,
+            audio_format_id: preset_text(
+                &raw.audio_format_id,
+                "audioFormatId",
+                true,
+                is_format_id,
+            )?,
+            convert_format: preset_text(&raw.convert_format, "convertFormat", false, |value| {
+                allowed(ALLOWED_CONVERT_FORMATS, value)
+            })?,
+            gpu_type: preset_text(&raw.gpu_type, "gpuType", false, |value| {
+                allowed(ALLOWED_GPU_TYPES, value)
+            })?,
+            subtitle_langs: preset_text(&raw.subtitle_langs, "subtitleLangs", true, |value| {
+                value.len() <= 256 && is_subtitle_langs(value)
+            })?,
+            playlist: raw.playlist.as_ref().map(validate_playlist).transpose()?,
         };
-        for key in PRESET_BOOLEAN_FIELDS {
-            match object.get(*key) {
-                None | Some(Value::Null) => {}
-                Some(Value::Bool(value)) => set_preset_bool(&mut preset, key, *value),
-                Some(_) => {
-                    return Err(validation_error(format!("Preset {key} must be a boolean.")));
-                }
-            }
-        }
-        if let Some(value) = object.get("audioFormat").filter(|v| !v.is_null()) {
-            match value.as_str() {
-                Some(format) if allowed(ALLOWED_AUDIO_FORMATS, format) => {
-                    preset.audio_format = Some(format.to_string())
-                }
-                _ => return Err(validation_error("Preset audioFormat is invalid.")),
-            }
-        }
-        for key in ["videoFormat", "audioFormatId"] {
-            if let Some(value) = object.get(key).filter(|v| !v.is_null()) {
-                match value.as_str().map(str::trim) {
-                    Some(format) if is_format_id(format) => {
-                        if key == "videoFormat" {
-                            preset.video_format = Some(format.to_string());
-                        } else {
-                            preset.audio_format_id = Some(format.to_string());
-                        }
-                    }
-                    _ => return Err(validation_error(format!("Preset {key} is invalid."))),
-                }
-            }
-        }
-        if let Some(value) = object.get("convertFormat").filter(|v| !v.is_null()) {
-            match value.as_str() {
-                Some(format) if allowed(ALLOWED_CONVERT_FORMATS, format) => {
-                    preset.convert_format = Some(format.to_string())
-                }
-                _ => return Err(validation_error("Preset convertFormat is invalid.")),
-            }
-        }
-        if let Some(value) = object.get("gpuType").filter(|v| !v.is_null()) {
-            match value.as_str() {
-                Some(gpu) if allowed(ALLOWED_GPU_TYPES, gpu) => {
-                    preset.gpu_type = Some(gpu.to_string())
-                }
-                _ => return Err(validation_error("Preset gpuType is invalid.")),
-            }
-        }
-        if let Some(value) = object.get("subtitleLangs").filter(|v| !v.is_null()) {
-            let langs = value.as_str().map(str::trim).unwrap_or("");
-            if langs.is_empty() || langs.len() > 256 || !is_subtitle_langs(langs) {
-                return Err(validation_error("Preset subtitleLangs is invalid."));
-            }
-            preset.subtitle_langs = Some(langs.to_string());
-        }
-        if let Some(value) = object.get("playlist").filter(|v| !v.is_null()) {
-            preset.playlist = Some(validate_playlist(value)?);
-        }
-        ids.insert(id.to_string());
+        ids.insert(id);
         names.insert(normalized_name);
         presets.push(preset);
     }
@@ -1022,24 +1055,10 @@ pub fn validate_queue_reorder(
     }
 }
 
-const REQUEST_BOOLEAN_FIELDS: &[&str] = &[
-    "convertEnabled",
-    "keepOriginal",
-    "profileEnabled",
-    "bestQuality",
-    "advancedOptions",
-    "audioOnly",
-    "hookBrowser",
-    "gpuAcceleration",
-    "writeSubtitles",
-    "embedThumbnail",
-    "embedMetadata",
-    "sponsorblockRemove",
-];
-
-pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions, IpcError> {
-    let object = as_object(value, "Download payload must be an object.")?;
-    let url = match object.get("url").and_then(Value::as_str) {
+pub fn validate_download_request(
+    request: &RawDownloadRequest,
+) -> Result<DownloadRequestOptions, IpcError> {
+    let url = match request.url.as_ref().and_then(FalliblePayload::typed) {
         Some(url) if is_syntactically_safe_http_url(url) => url.trim().to_string(),
         _ => {
             return Err(IpcError::new(
@@ -1048,7 +1067,11 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
             ));
         }
     };
-    let output_path = match object.get("outputPath").and_then(Value::as_str) {
+    let output_path = match request
+        .output_path
+        .as_ref()
+        .and_then(FalliblePayload::typed)
+    {
         Some(path) if !path.trim().is_empty() => validate_output_path(path)?,
         _ => {
             return Err(path_error(
@@ -1056,12 +1079,11 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
             ));
         }
     };
-    let raw_ffmpeg_path = optional_string(object, "ffmpegPath")?;
-    let ffmpeg_path = match raw_ffmpeg_path {
+    let ffmpeg_path = match optional_string(&request.ffmpeg_path, "ffmpegPath")? {
         Some(value) if value.trim().is_empty() => Some(String::new()),
         value => validate_ffmpeg_path_value(value.map(str::trim))?,
     };
-    let convert_format = optional_string(object, "convertFormat")?
+    let convert_format = optional_string(&request.convert_format, "convertFormat")?
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
@@ -1072,24 +1094,30 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
             ));
         }
     }
-    let mut formats = [None, None];
-    for (slot, key) in formats.iter_mut().zip(["videoFormat", "audioFormat"]) {
-        if let Some(value) = optional_string(object, key)? {
-            if !is_format_id(value.trim()) {
-                return Err(validation_error(format!(
-                    "{key} must be a valid yt-dlp format ID."
-                )));
-            }
-            *slot = Some(value.trim().to_string());
+    let format_id = |field: &Field<String>, key: &str| {
+        let value = optional_string(field, key)?.map(str::trim);
+        if value.is_some_and(|value| !is_format_id(value)) {
+            return Err(validation_error(format!(
+                "{key} must be a valid yt-dlp format ID."
+            )));
         }
-    }
-    let mut booleans = std::collections::HashMap::new();
-    for key in REQUEST_BOOLEAN_FIELDS {
-        if let Some(value) = optional_bool(object, key)? {
-            booleans.insert(*key, value);
-        }
-    }
-    let mut profile = optional_string(object, "profile")?.map(str::to_string);
+        Ok(value.map(str::to_string))
+    };
+    let video_format = format_id(&request.video_format, "videoFormat")?;
+    let audio_format = format_id(&request.audio_format, "audioFormat")?;
+    let convert_enabled = optional_bool(&request.convert_enabled, "convertEnabled")?;
+    let keep_original = optional_bool(&request.keep_original, "keepOriginal")?;
+    let profile_enabled = optional_bool(&request.profile_enabled, "profileEnabled")?;
+    let best_quality = optional_bool(&request.best_quality, "bestQuality")?;
+    let advanced_options = optional_bool(&request.advanced_options, "advancedOptions")?;
+    let audio_only = optional_bool(&request.audio_only, "audioOnly")?;
+    let hook_browser = optional_bool(&request.hook_browser, "hookBrowser")?;
+    let gpu_acceleration = optional_bool(&request.gpu_acceleration, "gpuAcceleration")?;
+    let write_subtitles = optional_bool(&request.write_subtitles, "writeSubtitles")?;
+    let embed_thumbnail = optional_bool(&request.embed_thumbnail, "embedThumbnail")?;
+    let embed_metadata = optional_bool(&request.embed_metadata, "embedMetadata")?;
+    let sponsorblock_remove = optional_bool(&request.sponsorblock_remove, "sponsorblockRemove")?;
+    let mut profile = optional_string(&request.profile, "profile")?.map(str::to_string);
     if profile
         .as_deref()
         .is_some_and(|value| !allowed(ALLOWED_DOWNLOAD_PROFILES, value))
@@ -1099,17 +1127,18 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
         ));
     }
     // Requests stored by earlier builds marked a disabled profile this way.
-    if booleans.get("profileEnabled") == Some(&false) {
+    if profile_enabled == Some(false) {
         profile = Some("compatible".into());
     }
-    let audio_output_format = optional_string(object, "audioOutputFormat")?.map(str::to_string);
+    let audio_output_format =
+        optional_string(&request.audio_output_format, "audioOutputFormat")?.map(str::to_string);
     if audio_output_format
         .as_deref()
         .is_some_and(|value| !allowed(ALLOWED_AUDIO_FORMATS, value))
     {
         return Err(validation_error("audioOutputFormat is invalid."));
     }
-    let gpu_type = optional_string(object, "gpuType")?.map(str::to_string);
+    let gpu_type = optional_string(&request.gpu_type, "gpuType")?.map(str::to_string);
     if gpu_type
         .as_deref()
         .is_some_and(|value| !allowed(ALLOWED_GPU_TYPES, value))
@@ -1118,25 +1147,25 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
             "gpuType must be auto, nvidia, amd, or intel.",
         ));
     }
-    let browser_choice =
-        optional_string(object, "browserChoice")?.map(|value| value.trim().to_lowercase());
+    let browser_choice = optional_string(&request.browser_choice, "browserChoice")?
+        .map(|value| value.trim().to_lowercase());
     if browser_choice
         .as_deref()
         .is_some_and(|value| !allowed(ALLOWED_BROWSERS, value))
     {
         return Err(validation_error("browserChoice is not an allowed browser."));
     }
-    let subtitle_langs = match object.get("subtitleLangs").filter(|v| !v.is_null()) {
+    let subtitle_langs = match &request.subtitle_langs {
         None => None,
         Some(value) => {
-            let langs = value.as_str().map(str::trim).unwrap_or("");
+            let langs = value.typed().map_or("", |langs| langs.trim());
             if langs.is_empty() || langs.len() > 256 || !is_subtitle_langs(langs) {
                 return Err(validation_error("subtitleLangs is invalid."));
             }
             Some(langs.to_string())
         }
     };
-    let preset_id = optional_string(object, "presetId")?.map(str::trim);
+    let preset_id = optional_string(&request.preset_id, "presetId")?.map(str::trim);
     if let Some(id) = preset_id {
         if id.is_empty() || id.len() > MAX_PRESET_ID_LENGTH || !is_safe_identifier(id) {
             return Err(validation_error(
@@ -1144,7 +1173,7 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
             ));
         }
     }
-    let preset_name = optional_string(object, "presetName")?.map(str::trim);
+    let preset_name = optional_string(&request.preset_name, "presetName")?.map(str::trim);
     if let Some(name) = preset_name {
         if name.is_empty() || name.chars().count() > MAX_PRESET_NAME_LENGTH {
             return Err(validation_error(format!(
@@ -1152,38 +1181,37 @@ pub fn validate_download_request(value: &Value) -> Result<DownloadRequestOptions
             )));
         }
     }
-    let playlist = match object.get("playlist").filter(|v| !v.is_null()) {
-        Some(value) => Some(validate_playlist(value)?),
-        None => None,
-    };
-    let [video_format, audio_format] = formats;
-    let flag = |key: &str| booleans.get(key).copied();
+    let playlist = request
+        .playlist
+        .as_ref()
+        .map(validate_playlist)
+        .transpose()?;
     Ok(DownloadRequestOptions {
         url,
         output_path,
         ffmpeg_path,
-        convert_enabled: flag("convertEnabled"),
+        convert_enabled,
         convert_format,
-        keep_original: flag("keepOriginal"),
+        keep_original,
         video_format,
         audio_format,
         playlist,
         profile,
         preset_id: preset_id.map(str::to_string),
         preset_name: preset_name.map(str::to_string),
-        best_quality: flag("bestQuality"),
-        advanced_options: flag("advancedOptions"),
-        audio_only: flag("audioOnly"),
+        best_quality,
+        advanced_options,
+        audio_only,
         audio_output_format,
-        hook_browser: flag("hookBrowser"),
+        hook_browser,
         browser_choice,
-        gpu_acceleration: flag("gpuAcceleration"),
+        gpu_acceleration,
         gpu_type,
-        write_subtitles: flag("writeSubtitles"),
+        write_subtitles,
         subtitle_langs,
-        embed_thumbnail: flag("embedThumbnail"),
-        embed_metadata: flag("embedMetadata"),
-        sponsorblock_remove: flag("sponsorblockRemove"),
+        embed_thumbnail,
+        embed_metadata,
+        sponsorblock_remove,
     })
 }
 
@@ -1191,241 +1219,356 @@ fn enum_choice(
     field: Result<String, Value>,
     list: &[&str],
     message: &str,
-) -> Result<Value, IpcError> {
+) -> Result<String, IpcError> {
     match field {
-        Ok(choice) if allowed(list, &choice) => Ok(Value::String(choice)),
+        Ok(choice) if allowed(list, &choice) => Ok(choice),
         _ => Err(validation_error(message)),
     }
 }
 
-/// A string setting checked against a closed list: key, typed field, allowed values, refusal message.
-type ChoiceSetting = (
+/// A string setting checked against a closed list: key, typed field, stored
+/// value, allowed values, refusal message.
+type ChoiceSetting<'a> = (
     &'static str,
-    Option<FalliblePayload<String>>,
+    Field<String>,
+    &'a str,
     &'static [&'static str],
     &'static str,
 );
 
-fn boolean_setting(field: Result<bool, Value>, key: &str) -> Result<Value, IpcError> {
-    field
-        .map(Value::Bool)
-        .map_err(|_| validation_error(format!("{key} must be a boolean.")))
+fn boolean_setting(field: Result<bool, Value>, key: &str) -> Result<bool, IpcError> {
+    field.map_err(|_| validation_error(format!("{key} must be a boolean.")))
 }
 
 /// A validated settings patch plus the fields that were refused.
 pub struct SettingsPatch {
-    pub values: Map<String, Value>,
+    pub changes: SettingsChanges,
     pub rejected: Vec<RejectedSetting>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct RejectedSetting {
-    pub key: String,
-    pub message: String,
+/// Collects the refusals of one settings patch, so each settings group below
+/// can record its outcomes without sharing a closure.
+struct PatchBuilder {
+    rejected: Vec<RejectedSetting>,
 }
 
-/// Runs the policy for one known key. Returns `None` when the key is absent or
-/// already stored with the same JSON: an unchanged value is not validated
-/// again, so a stored path that is missing right now is not reported on every
-/// save. A wrong JSON type reaches the policy as `Err(raw)`.
-fn check_setting<T: Serialize>(
-    key: &str,
-    field: Option<FalliblePayload<T>>,
-    stored: &Map<String, Value>,
-    policy: impl FnOnce(Result<T, Value>) -> Result<Value, IpcError>,
-) -> Option<Result<Value, IpcError>> {
-    let field = field?;
-    if stored.get(key) == Some(&field.as_json()) {
-        return None;
-    }
-    Some(policy(field.into_result()))
-}
-
-/// Collects the validated values and refusals of one settings patch, so each
-/// settings group below can record its outcomes without sharing a closure.
-struct PatchBuilder<'a> {
-    patch: SettingsPatch,
-    stored: &'a Map<String, Value>,
-}
-
-impl PatchBuilder<'_> {
-    fn record(&mut self, key: &str, outcome: Option<Result<Value, IpcError>>) {
-        match outcome {
-            None => {}
-            Some(Ok(value)) => {
-                self.patch.values.insert(key.to_string(), value);
-            }
-            Some(Err(error)) => self.patch.rejected.push(RejectedSetting {
-                key: key.to_string(),
-                message: error.message,
-            }),
-        }
-    }
-
-    fn check<T: Serialize>(
+impl PatchBuilder {
+    /// Runs the policy for one known key and returns the value to save. Returns
+    /// `None` when the key is absent, refused, or already stored: an unchanged
+    /// value is not validated again, so a stored path that is missing right now
+    /// is not reported on every save. A wrong JSON type reaches the policy as
+    /// `Err(raw)`.
+    fn check<T: PartialEq, V>(
         &mut self,
         key: &str,
-        field: Option<FalliblePayload<T>>,
-        policy: impl FnOnce(Result<T, Value>) -> Result<Value, IpcError>,
-    ) {
-        let outcome = check_setting(key, field, self.stored, policy);
-        self.record(key, outcome);
+        field: Field<T>,
+        stored: &T,
+        policy: impl FnOnce(Result<T, Value>) -> Result<V, IpcError>,
+    ) -> Option<V> {
+        let field = field?;
+        if field.typed() == Some(stored) {
+            return None;
+        }
+        policy(field.into_result())
+            .map_err(|error| {
+                self.rejected.push(RejectedSetting {
+                    key: key.to_string(),
+                    message: error.message,
+                });
+            })
+            .ok()
     }
 }
 
 fn validate_settings_version_field(
-    builder: &mut PatchBuilder<'_>,
-    field: Option<FalliblePayload<f64>>,
-) {
-    builder.check("settingsVersion", field, |field| match field {
-        Ok(version)
-            if version.fract() == 0.0
-                && version >= 1.0
-                && version <= f64::from(CURRENT_SETTINGS_VERSION) =>
-        {
-            Ok(Value::from(version as u32))
-        }
-        _ => Err(validation_error(format!(
-            "settingsVersion must be an integer between 1 and {CURRENT_SETTINGS_VERSION}."
-        ))),
-    });
+    builder: &mut PatchBuilder,
+    field: Field<f64>,
+    stored: u32,
+) -> Option<u32> {
+    builder.check(
+        "settingsVersion",
+        field,
+        &f64::from(stored),
+        |field| match field {
+            Ok(version)
+                if version.fract() == 0.0
+                    && version >= 1.0
+                    && version <= f64::from(CURRENT_SETTINGS_VERSION) =>
+            {
+                Ok(version as u32)
+            }
+            _ => Err(validation_error(format!(
+                "settingsVersion must be an integer between 1 and {CURRENT_SETTINGS_VERSION}."
+            ))),
+        },
+    )
 }
 
 fn validate_download_presets_field(
-    builder: &mut PatchBuilder<'_>,
-    field: Option<FalliblePayload<Vec<DownloadPreset>>>,
-) {
-    builder.check("downloadPresets", field, |field| {
-        let presets = match field {
-            Ok(list) => {
-                validate_preset_list(&serde_json::to_value(list).unwrap_or(Value::Array(vec![])))
-            }
-            Err(raw) => validate_preset_list(&raw),
-        }?;
-        Ok(serde_json::to_value(presets).unwrap_or(Value::Array(vec![])))
-    });
+    builder: &mut PatchBuilder,
+    field: Field<Vec<DownloadPreset>>,
+    stored: &Vec<DownloadPreset>,
+) -> Option<Vec<DownloadPreset>> {
+    builder.check("downloadPresets", field, stored, |field| {
+        validate_preset_list(match field {
+            Ok(list) => serde_json::to_value(list).unwrap_or(Value::Array(vec![])),
+            Err(raw) => raw,
+        })
+    })
 }
 
-fn validate_flag_settings(builder: &mut PatchBuilder<'_>, input: &mut SettingsPatchInput) {
-    let flags: [(&str, Option<FalliblePayload<bool>>); 22] = [
-        ("showConsoleOutput", input.show_console_output.take()),
-        ("dockCollapsed", input.dock_collapsed.take()),
-        ("askDownloadLocation", input.ask_download_location.take()),
-        ("advancedOptions", input.advanced_options.take()),
-        ("audioOnly", input.audio_only.take()),
-        ("convertEnabled", input.convert_enabled.take()),
+fn validate_flag_settings(
+    builder: &mut PatchBuilder,
+    input: &mut SettingsPatchInput,
+    stored: &Settings,
+    changes: &mut SettingsChanges,
+) {
+    let flags: [(&str, Field<bool>, bool, &mut Option<bool>); 22] = [
+        (
+            "showConsoleOutput",
+            input.show_console_output.take(),
+            stored.show_console_output,
+            &mut changes.show_console_output,
+        ),
+        (
+            "dockCollapsed",
+            input.dock_collapsed.take(),
+            stored.dock_collapsed,
+            &mut changes.dock_collapsed,
+        ),
+        (
+            "askDownloadLocation",
+            input.ask_download_location.take(),
+            stored.ask_download_location,
+            &mut changes.ask_download_location,
+        ),
+        (
+            "advancedOptions",
+            input.advanced_options.take(),
+            stored.advanced_options,
+            &mut changes.advanced_options,
+        ),
+        (
+            "audioOnly",
+            input.audio_only.take(),
+            stored.audio_only,
+            &mut changes.audio_only,
+        ),
+        (
+            "convertEnabled",
+            input.convert_enabled.take(),
+            stored.convert_enabled,
+            &mut changes.convert_enabled,
+        ),
         (
             "keepOriginalAfterConvert",
             input.keep_original_after_convert.take(),
+            stored.keep_original_after_convert,
+            &mut changes.keep_original_after_convert,
         ),
-        ("firstLaunch", input.first_launch.take()),
-        ("hookBrowser", input.hook_browser.take()),
-        ("animateBackground", input.animate_background.take()),
-        ("flatUi", input.flat_ui.take()),
-        ("notifications", input.notifications.take()),
-        ("showTaskbarProgress", input.show_taskbar_progress.take()),
+        (
+            "firstLaunch",
+            input.first_launch.take(),
+            stored.first_launch,
+            &mut changes.first_launch,
+        ),
+        (
+            "hookBrowser",
+            input.hook_browser.take(),
+            stored.hook_browser,
+            &mut changes.hook_browser,
+        ),
+        (
+            "animateBackground",
+            input.animate_background.take(),
+            stored.animate_background,
+            &mut changes.animate_background,
+        ),
+        (
+            "flatUi",
+            input.flat_ui.take(),
+            stored.flat_ui,
+            &mut changes.flat_ui,
+        ),
+        (
+            "notifications",
+            input.notifications.take(),
+            stored.notifications,
+            &mut changes.notifications,
+        ),
+        (
+            "showTaskbarProgress",
+            input.show_taskbar_progress.take(),
+            stored.show_taskbar_progress,
+            &mut changes.show_taskbar_progress,
+        ),
         (
             "denoReminderDismissed",
             input.deno_reminder_dismissed.take(),
+            stored.deno_reminder_dismissed,
+            &mut changes.deno_reminder_dismissed,
         ),
-        ("gpuAcceleration", input.gpu_acceleration.take()),
-        ("bestQuality", input.best_quality.take()),
-        ("hideSupportModal", input.hide_support_modal.take()),
+        (
+            "gpuAcceleration",
+            input.gpu_acceleration.take(),
+            stored.gpu_acceleration,
+            &mut changes.gpu_acceleration,
+        ),
+        (
+            "bestQuality",
+            input.best_quality.take(),
+            stored.best_quality,
+            &mut changes.best_quality,
+        ),
+        (
+            "hideSupportModal",
+            input.hide_support_modal.take(),
+            stored.hide_support_modal,
+            &mut changes.hide_support_modal,
+        ),
         (
             "checkUpdatesOnStartup",
             input.check_updates_on_startup.take(),
+            stored.check_updates_on_startup,
+            &mut changes.check_updates_on_startup,
         ),
-        ("writeSubtitles", input.write_subtitles.take()),
-        ("embedThumbnail", input.embed_thumbnail.take()),
-        ("embedMetadata", input.embed_metadata.take()),
-        ("sponsorblockRemove", input.sponsorblock_remove.take()),
+        (
+            "writeSubtitles",
+            input.write_subtitles.take(),
+            stored.write_subtitles,
+            &mut changes.write_subtitles,
+        ),
+        (
+            "embedThumbnail",
+            input.embed_thumbnail.take(),
+            stored.embed_thumbnail,
+            &mut changes.embed_thumbnail,
+        ),
+        (
+            "embedMetadata",
+            input.embed_metadata.take(),
+            stored.embed_metadata,
+            &mut changes.embed_metadata,
+        ),
+        (
+            "sponsorblockRemove",
+            input.sponsorblock_remove.take(),
+            stored.sponsorblock_remove,
+            &mut changes.sponsorblock_remove,
+        ),
     ];
-    for (key, field) in flags {
-        builder.check(key, field, |field| boolean_setting(field, key));
+    for (key, field, stored, change) in flags {
+        *change = builder.check(key, field, &stored, |field| boolean_setting(field, key));
     }
 }
 
-fn validate_choice_settings(builder: &mut PatchBuilder<'_>, input: &mut SettingsPatchInput) {
+fn validate_choice_settings(
+    builder: &mut PatchBuilder,
+    input: &mut SettingsPatchInput,
+    stored: &Settings,
+    changes: &mut SettingsChanges,
+) {
     let choices: [ChoiceSetting; 7] = [
         (
             "downloadMode",
             input.download_mode.take(),
+            stored.download_mode.as_str(),
             ALLOWED_DOWNLOAD_PROFILES,
             "downloadMode must be compatible, best-video, audio, or custom.",
         ),
         (
             "dockTab",
             input.dock_tab.take(),
+            stored.dock_tab.as_str(),
             ALLOWED_DOCK_TABS,
             "dockTab must be queue, activity, or console.",
         ),
         (
             "theme",
             input.theme.take(),
+            stored.theme.as_str(),
             ALLOWED_THEMES,
             "theme must be one of: system, light, dark, purple.",
         ),
         (
             "gpuType",
             input.gpu_type.take(),
+            stored.gpu_type.as_str(),
             ALLOWED_GPU_TYPES,
             "gpuType must be one of: auto, nvidia, amd, intel.",
         ),
         (
             "audioFormat",
             input.audio_format.take(),
+            &stored.audio_format,
             ALLOWED_AUDIO_FORMATS,
             "audioFormat must be one of: mp3, flac, ogg, wav, m4a, opus.",
         ),
         (
             "convertFormat",
             input.convert_format.take(),
+            &stored.convert_format,
             ALLOWED_CONVERT_FORMATS,
             "convertFormat must be one of: mp4, mov, mp3, m4a.",
         ),
         (
             "updateChannel",
             input.update_channel.take(),
+            stored.update_channel.as_str(),
             ALLOWED_UPDATE_CHANNELS,
             "updateChannel must be auto, stable, or beta.",
         ),
     ];
-    for (key, field, list, message) in choices {
-        builder.check(key, field, |field| enum_choice(field, list, message));
-    }
+    let [download_mode, dock_tab, theme, gpu_type, audio_format, convert_format, update_channel] =
+        choices.map(|(key, field, stored, list, message)| {
+            builder.check(key, field, &stored.to_string(), |field| {
+                enum_choice(field, list, message)
+            })
+        });
+    // Each list is its enum's names, so an accepted choice always parses.
+    changes.download_mode = download_mode.as_deref().and_then(DownloadProfile::parse);
+    changes.dock_tab = dock_tab.as_deref().and_then(DockTab::parse);
+    changes.theme = theme.as_deref().and_then(Theme::parse);
+    changes.gpu_type = gpu_type.as_deref().and_then(GpuType::parse);
+    changes.audio_format = audio_format;
+    changes.convert_format = convert_format;
+    changes.update_channel = update_channel.as_deref().and_then(UpdateChannel::parse);
 }
 
 fn validate_subtitle_langs_field(
-    builder: &mut PatchBuilder<'_>,
-    field: Option<FalliblePayload<String>>,
-) {
-    builder.check("subtitleLangs", field, |field| match field {
-        Ok(langs) if langs.len() <= 256 && is_subtitle_langs(&langs) => Ok(Value::String(langs)),
+    builder: &mut PatchBuilder,
+    field: Field<String>,
+    stored: &String,
+) -> Option<String> {
+    builder.check("subtitleLangs", field, stored, |field| match field {
+        Ok(langs) if langs.len() <= 256 && is_subtitle_langs(&langs) => Ok(langs),
         _ => Err(validation_error(
             "subtitleLangs must be a comma-separated list of language codes (e.g. en,es).",
         )),
-    });
+    })
 }
 
 fn validate_browser_choice_field(
-    builder: &mut PatchBuilder<'_>,
-    field: Option<FalliblePayload<String>>,
-) {
-    builder.check("browserChoice", field, |field| {
+    builder: &mut PatchBuilder,
+    field: Field<String>,
+    stored: &String,
+) -> Option<String> {
+    builder.check("browserChoice", field, stored, |field| {
         let choice = field.map_err(|_| validation_error("browserChoice must be a string."))?;
         let normalized = choice.trim().to_lowercase();
         if !allowed(ALLOWED_BROWSERS, &normalized) {
             return Err(validation_error("browserChoice is not an allowed browser."));
         }
-        Ok(Value::String(normalized))
-    });
+        Ok(normalized)
+    })
 }
 
 fn validate_ffmpeg_path_field(
-    builder: &mut PatchBuilder<'_>,
-    field: Option<FalliblePayload<String>>,
-) {
-    builder.check("ffmpegPath", field, |field| {
+    builder: &mut PatchBuilder,
+    field: Field<String>,
+    stored: &String,
+) -> Option<String> {
+    builder.check("ffmpegPath", field, stored, |field| {
         let path = field.map_err(|_| validation_error("ffmpegPath must be a string."))?;
         if path.len() > 1024 {
             return Err(validation_error(
@@ -1433,110 +1576,100 @@ fn validate_ffmpeg_path_field(
             ));
         }
         let trimmed = path.trim();
-        Ok(Value::String(
+        Ok(
             validate_ffmpeg_path_value((!trimmed.is_empty()).then_some(trimmed))?
                 .unwrap_or_default(),
-        ))
-    });
+        )
+    })
 }
 
 fn validate_upstream_proxy_field(
-    builder: &mut PatchBuilder<'_>,
-    field: Option<FalliblePayload<String>>,
-) {
-    builder.check("upstreamProxy", field, |field| {
+    builder: &mut PatchBuilder,
+    field: Field<String>,
+    stored: &String,
+) -> Option<String> {
+    builder.check("upstreamProxy", field, stored, |field| {
         let proxy = field.map_err(|_| validation_error("upstreamProxy must be a string."))?;
         // Not trimmed: a value with surrounding whitespace is refused.
         crate::network_security::parse_upstream_proxy(&proxy).map_err(validation_error)?;
-        Ok(Value::String(proxy))
-    });
+        Ok(proxy)
+    })
 }
 
 fn validate_download_folder_field(
-    builder: &mut PatchBuilder<'_>,
-    field: Option<FalliblePayload<String>>,
-) {
-    builder.check("downloadFolder", field, |field| {
+    builder: &mut PatchBuilder,
+    field: Field<String>,
+    stored: &String,
+) -> Option<String> {
+    builder.check("downloadFolder", field, stored, |field| {
         let folder = field.map_err(|_| validation_error("downloadFolder must be a string."))?;
         if folder.len() > 4096 {
             return Err(validation_error(
                 "downloadFolder exceeds maximum length of 4096.",
             ));
         }
-        Ok(Value::String(validate_download_path(&folder)?))
-    });
+        validate_download_path(&folder)
+    })
 }
 
 /// Validate a partial settings update. Unknown keys are ignored. A known key
 /// with an invalid value is refused on its own, so one bad field never blocks
-/// saving the others (or the close flush). `stored` is the current settings
-/// JSON, used for the unchanged-value check.
+/// saving the others (or the close flush). `stored` is the current settings,
+/// used for the unchanged-value check.
 pub fn validate_settings_patch(
     payload: FalliblePayload<JsonObject<SettingsPatchInput>>,
-    stored: &Map<String, Value>,
+    stored: &Settings,
 ) -> Result<SettingsPatch, IpcError> {
     let mut input = payload
         .into_typed(VALIDATION_ERROR, "Settings payload must be an object.")?
         .0;
     let mut builder = PatchBuilder {
-        patch: SettingsPatch {
-            values: Map::new(),
-            rejected: Vec::new(),
-        },
-        stored,
+        rejected: Vec::new(),
     };
+    // Fields are evaluated in the order written; refusals are sorted below.
+    let mut changes = SettingsChanges {
+        settings_version: validate_settings_version_field(
+            &mut builder,
+            input.settings_version.take(),
+            stored.settings_version,
+        ),
+        download_presets: validate_download_presets_field(
+            &mut builder,
+            input.download_presets.take(),
+            &stored.download_presets,
+        ),
+        subtitle_langs: validate_subtitle_langs_field(
+            &mut builder,
+            input.subtitle_langs.take(),
+            &stored.subtitle_langs,
+        ),
+        browser_choice: validate_browser_choice_field(
+            &mut builder,
+            input.browser_choice.take(),
+            &stored.browser_choice,
+        ),
+        ffmpeg_path: validate_ffmpeg_path_field(
+            &mut builder,
+            input.ffmpeg_path.take(),
+            &stored.ffmpeg_path,
+        ),
+        upstream_proxy: validate_upstream_proxy_field(
+            &mut builder,
+            input.upstream_proxy.take(),
+            &stored.upstream_proxy,
+        ),
+        download_folder: validate_download_folder_field(
+            &mut builder,
+            input.download_folder.take(),
+            &stored.download_folder,
+        ),
+        ..SettingsChanges::default()
+    };
+    validate_flag_settings(&mut builder, &mut input, stored, &mut changes);
+    validate_choice_settings(&mut builder, &mut input, stored, &mut changes);
 
-    validate_settings_version_field(&mut builder, input.settings_version.take());
-    validate_download_presets_field(&mut builder, input.download_presets.take());
-    validate_flag_settings(&mut builder, &mut input);
-    validate_choice_settings(&mut builder, &mut input);
-    validate_subtitle_langs_field(&mut builder, input.subtitle_langs.take());
-    validate_browser_choice_field(&mut builder, input.browser_choice.take());
-    validate_ffmpeg_path_field(&mut builder, input.ffmpeg_path.take());
-    validate_upstream_proxy_field(&mut builder, input.upstream_proxy.take());
-    validate_download_folder_field(&mut builder, input.download_folder.take());
-
-    let mut patch = builder.patch;
+    let mut rejected = builder.rejected;
     // Matches the key order of the old map-based walk.
-    patch.rejected.sort_by(|a, b| a.key.cmp(&b.key));
-    Ok(patch)
-}
-
-/// `show_notification` options. A non-object is refused as a payload; a wrong
-/// type on any of the three fields refuses the group with one message.
-pub fn validate_notification(
-    payload: FalliblePayload<JsonObject<NotificationInput>>,
-) -> Result<NotificationRequest, IpcError> {
-    const FIELD_TYPES: &str =
-        "Notification title, body, and filePath must be strings when provided.";
-    let input = payload
-        .into_typed(VALIDATION_ERROR, "Notification payload must be an object.")?
-        .0;
-    let text = |field: Option<FalliblePayload<String>>| {
-        field
-            .map(|field| field.into_typed(VALIDATION_ERROR, FIELD_TYPES))
-            .transpose()
-    };
-    let title = text(input.title)?;
-    let body = text(input.body)?;
-    let file_path = text(input.file_path)?;
-    if title
-        .as_ref()
-        .is_some_and(|value| value.chars().count() > 256)
-        || body
-            .as_ref()
-            .is_some_and(|value| value.chars().count() > 1024)
-        || file_path.as_ref().is_some_and(|value| value.len() > 4096)
-    {
-        return Err(validation_error(
-            "Notification field exceeds maximum length.",
-        ));
-    }
-    if let Some(path) = file_path.filter(|path| !path.trim().is_empty()) {
-        validate_file_path(&path)?;
-    }
-    Ok(NotificationRequest {
-        title: title.map(|value| value.trim().to_string()),
-        body: body.map(|value| value.trim().to_string()),
-    })
+    rejected.sort_by(|a, b| a.key.cmp(&b.key));
+    Ok(SettingsPatch { changes, rejected })
 }

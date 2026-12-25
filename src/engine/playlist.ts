@@ -110,6 +110,11 @@ export function applyPlaylistValidation(result: PlaylistValidation) {
   setRangeInvalid(true);
 }
 
+/** Marks the range a refusal is about, if the controls still hold what was sent. */
+export function markRefusedRange(sent: PlaylistScopeSnapshot, message: string) {
+  if (playlistScopeMatches(sent)) applyPlaylistValidation({ ok: false, message });
+}
+
 /**
  * Validates the playlist scope. Updates the inline error text but never shows a
  * toast, so passive refreshes (the options summary) can call it freely.
@@ -141,15 +146,6 @@ export function resolvePlaylistSelection(): RosiPlaylistSelection | null {
     return null;
   }
   return result.selection;
-}
-
-export function looksLikePlaylistUrl(url: string) {
-  try {
-    const parsed = new URL(url);
-    return parsed.searchParams.has('list') || /\/playlist(?:\/|$)/i.test(parsed.pathname);
-  } catch {
-    return false;
-  }
 }
 
 export function applyPlaylistSelectionToRadios(playlist: RosiPlaylistSelection | null | undefined) {

@@ -2,57 +2,45 @@
 // call time, so a replaced method is seen everywhere. Each method maps to a
 // Rust command or a Tauri event. The E2E hook exposes this same object.
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { getVersion } from '@tauri-apps/api/app';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { call, fire } from './commands';
-
-/**
- * Browser-cookie choice for a listing or preview. An absent field keeps the
- * saved setting; no choice at all means the saved settings.
- */
-export interface RosiCookieChoice {
-  hookBrowser?: boolean;
-  browserChoice?: string;
-}
+import { call, fire, type Commands } from './commands';
 
 export interface RosiRendererApi {
-  restartApp: () => Promise<void>;
-  getChannel: () => 'github' | 'msstore';
-  getFormats: (
-    url: string,
-    cookies?: RosiCookieChoice
-  ) => Promise<RosiIpcResult<import('./generated/ipc-types').FormatList>>;
-  getVideoInfo: (
-    url: string,
-    playlistMode?: 'current' | 'all',
-    cookies?: RosiCookieChoice
-  ) => Promise<RosiIpcResult<import('./generated/ipc-types').VideoInfo>>;
+  restartApp: (ticket?: import('./generated/ipc-types').SettingsTicket) => Promise<void>;
   cancelVideoInfo: () => void;
+  lookUpFormats: (
+    request: Commands['look_up_formats']['args']
+  ) => Promise<RosiIpcResult<import('./generated/ipc-types').FormatList>>;
+  /** Null when `cache` is `only` and no preview is stored. */
+  lookUpVideo: (
+    request: Commands['look_up_video']['args']
+  ) => Promise<RosiIpcResult<import('./generated/ipc-types').VideoLookup | null>>;
   selectDownloadLocation: () => Promise<string | null>;
-  getSettings: () => Promise<RosiSettings>;
+  openSettings: () => Promise<import('./generated/ipc-types').SettingsSnapshot>;
+  updateSettings: (
+    clientId: number,
+    seq: number,
+    change: import('./generated/ipc-types').SettingsChange
+  ) => Promise<RosiIpcResult<import('./generated/ipc-types').SaveSettingsOutcome>>;
+  onSettingsChanged: (
+    callback: (snapshot: import('./generated/ipc-types').SettingsSnapshot) => void
+  ) => () => void;
   getDefaultSettings: () => Promise<RosiIpcResult<RosiSettings>>;
-  saveSettings: (
-    settings: Partial<RosiSettings>,
-    forMedia?: boolean
-  ) => Promise<RosiIpcResult<RosiSettings>>;
   resetSettings: () => Promise<void>;
   openExternal: (url: string) => Promise<RosiIpcResult<{ opened: boolean }>>;
-  downloadVideo: (
-    options: Partial<RosiDownloadRequestOptions>
-  ) => Promise<RosiIpcResult<import('./generated/ipc-types').DownloadStarted>>;
-  resolveDownloadOptions: (
-    options: Partial<RosiDownloadRequestOptions>
-  ) => Promise<RosiIpcResult<RosiDownloadRequestOptions>>;
   resolvePresetOptions: (presetId: string) => Promise<RosiIpcResult<RosiDownloadRequestOptions>>;
   extractQueueUrls: (text: string) => Promise<RosiIpcResult<RosiExtractedQueueUrls>>;
-  cancelDownload: (sessionId?: number) => void;
+  cancelDownload: (sessionId?: number, requestId?: string) => void;
+  submitDownload: (
+    submission: Commands['submit_download']['args']
+  ) => Promise<RosiIpcResult<import('./generated/ipc-types').SubmissionReply>>;
+  describeSubmission: (
+    source: import('./generated/ipc-types').SubmissionSource
+  ) => Promise<RosiIpcResult<import('./generated/ipc-types').SubmissionDescription>>;
   cancelFormats: () => void;
-  getAppVersion: () => Promise<string>;
-  getAppPlatform: () => Promise<NodeJS.Platform>;
+  getAppInfo: () => Promise<import('./generated/ipc-types').AppInfo>;
   checkDenoInstalled: () => Promise<boolean>;
   installDeno: () => Promise<import('./generated/ipc-types').InstallResult>;
-  detectGpu: () => Promise<{ nvidia: boolean; amd: boolean; intel: boolean }>;
-  isPackaged: () => Promise<boolean>;
   onProgress: (callback: (message: string) => void) => () => void;
   onJobProgress: (callback: (data: RosiJobProgressEvent) => void) => () => void;
   onMenuAction: (
@@ -63,11 +51,6 @@ export interface RosiRendererApi {
   onComplete: (callback: (message: string) => void) => () => void;
   onDownloadComplete: (callback: (completion: RosiDownloadCompletion) => void) => () => void;
   openFileLocation: (filePath: string) => Promise<RosiIpcResult<{ opened: boolean }>>;
-  showNotification: (options: {
-    title?: string;
-    body?: string;
-    filePath?: string;
-  }) => Promise<RosiIpcResult<{ shown: boolean }>>;
   exportSettings: () => Promise<RosiIpcResult<{ exported: boolean }>>;
   importSettings: () => Promise<RosiIpcResult<{ imported: boolean }>>;
   getStats: () => Promise<RosiDownloadStats>;
@@ -83,11 +66,10 @@ export interface RosiRendererApi {
   ) => () => void;
   logError: (message: string) => void;
   setWindowTheme: (theme: 'light' | 'dark') => void;
-  notifySettingsFlushed: (generation: number) => Promise<void>;
-  addToQueue: (
-    urls: string[],
-    options?: Partial<RosiDownloadRequestOptions>
-  ) => Promise<RosiIpcResult<import('./generated/ipc-types').AddResult>>;
+  notifySettingsFlushed: (
+    generation: number,
+    ticket?: import('./generated/ipc-types').SettingsTicket
+  ) => Promise<void>;
   removeFromQueue: (id: string) => Promise<RosiIpcResult<void>>;
   retryQueueItem: (id: string) => Promise<RosiIpcResult<void>>;
   reorderQueueItem: (request: {
@@ -96,17 +78,16 @@ export interface RosiRendererApi {
   }) => Promise<RosiIpcResult<void>>;
   clearQueue: () => Promise<RosiIpcResult<void>>;
   clearFinishedQueue: () => Promise<RosiIpcResult<{ removed: number }>>;
-  isFlatpak: () => Promise<boolean>;
   getQueue: () => Promise<RosiQueueItem[]>;
-  startQueue: () => Promise<RosiIpcResult<{ started: boolean }>>;
+  startQueue: (
+    ticket?: import('./generated/ipc-types').SettingsTicket
+  ) => Promise<RosiIpcResult<{ started: boolean }>>;
+  queueItemReport: (id: string) => Promise<RosiIpcResult<string>>;
   cancelQueue: () => Promise<RosiIpcResult<void>>;
   onPrepareForClose: (callback: (generation: number) => void | Promise<void>) => () => void;
   onQueueUpdate: (callback: (snapshot: RosiQueueSnapshot) => void) => () => void;
   onSettingsImported: (callback: (settings: RosiSettings) => void) => () => void;
 }
-
-const CHANNEL: 'github' | 'msstore' =
-  import.meta.env.VITE_ROSI_CHANNEL === 'msstore' ? 'msstore' : 'github';
 
 let prepareForCloseRegistration: Promise<void> = Promise.resolve();
 
@@ -146,53 +127,37 @@ export function waitForPrepareForCloseListener(): Promise<void> {
   return prepareForCloseRegistration;
 }
 
-// Only the choices the caller gave are sent, so a call without one is the same
-// IPC payload as before and Rust falls back to the saved settings.
-function cookieArgs(cookies?: RosiCookieChoice): RosiCookieChoice {
-  const args: RosiCookieChoice = {};
-  if (cookies?.hookBrowser !== undefined) args.hookBrowser = cookies.hookBrowser;
-  if (cookies?.browserChoice !== undefined) args.browserChoice = cookies.browserChoice;
-  return args;
-}
-
 export const api: RosiRendererApi = {
-  restartApp: () => call('restart_app'),
-  getChannel: () => CHANNEL,
-  getFormats: (url, cookies) => call('get_formats', { url, ...cookieArgs(cookies) }),
-  getVideoInfo: (url, playlistMode, cookies) =>
-    call('get_video_info', {
-      url,
-      playlistMode: playlistMode ?? null,
-      ...cookieArgs(cookies),
-    }),
+  restartApp: (ticket) => call('restart_app', ticket && { ticket }),
   cancelVideoInfo: () => fire('cancel_video_info'),
+  lookUpFormats: (request) => call('look_up_formats', request),
+  lookUpVideo: (request) => call('look_up_video', request),
   selectDownloadLocation: () => call('select_download_location'),
-  getSettings: () => call('get_settings'),
+  openSettings: () => call('open_settings'),
+  updateSettings: (clientId, seq, change) => call('update_settings', { clientId, seq, change }),
+  onSettingsChanged: (callback) => subscribe('settings-changed', callback),
   getDefaultSettings: () => call('get_default_settings'),
-  saveSettings: (settings, forMedia) =>
-    call('save_settings', forMedia === true ? { settings, forMedia: true } : { settings }),
   resetSettings: () => call('reset_settings'),
   openExternal: (url) => call('open_external', { url }),
-  downloadVideo: (options) => call('download_video', { options }),
-  resolveDownloadOptions: (options) => call('resolve_download_options', { options }),
   resolvePresetOptions: (presetId) => call('resolve_preset_options', { options: { presetId } }),
   extractQueueUrls: (text) => call('extract_queue_urls', { input: { text } }),
-  cancelDownload: (sessionId) =>
-    fire('cancel_download', sessionId === undefined ? undefined : { sessionId }),
+  cancelDownload: (sessionId, requestId) =>
+    fire(
+      'cancel_download',
+      sessionId === undefined && requestId === undefined ? undefined : { sessionId, requestId }
+    ),
+  submitDownload: (submission) => call('submit_download', submission),
+  describeSubmission: (source) => call('describe_submission', { source }),
   cancelFormats: () => fire('cancel_formats'),
-  getAppVersion: () => getVersion(),
-  getAppPlatform: () => call('get_app_platform'),
+  getAppInfo: () => call('get_app_info'),
   checkDenoInstalled: () => call('check_deno_installed'),
   installDeno: () => call('install_deno'),
-  detectGpu: () => call('detect_gpu'),
-  isPackaged: () => call('is_packaged'),
   onProgress: (callback) => subscribe('progress', callback),
   onJobProgress: (callback) => subscribe('job-progress', callback),
   onMenuAction: (callback) => subscribe('menu-action', callback),
   onComplete: (callback) => subscribe('complete', callback),
   onDownloadComplete: (callback) => subscribe('download-complete', callback),
   openFileLocation: (filePath) => call('open_file_location', { filePath }),
-  showNotification: (options) => call('show_notification', { options }),
   exportSettings: () => call('export_settings'),
   importSettings: () => call('import_settings'),
   getStats: () => call('get_stats'),
@@ -206,16 +171,16 @@ export const api: RosiRendererApi = {
       .setTheme(theme)
       .catch((error: unknown) => reportBridgeError('setTheme', error));
   },
-  notifySettingsFlushed: (generation) => call('notify_settings_flushed', { generation }),
-  addToQueue: (urls, options) => call('add_to_queue', { urls, options: options ?? null }),
+  notifySettingsFlushed: (generation, ticket) =>
+    call('notify_settings_flushed', ticket ? { generation, ticket } : { generation }),
   removeFromQueue: (id) => call('remove_from_queue', { id }),
   retryQueueItem: (id) => call('retry_queue_item', { id }),
   reorderQueueItem: (request) => call('reorder_queue_item', { request }),
   clearQueue: () => call('clear_queue'),
   clearFinishedQueue: () => call('clear_finished_queue'),
-  isFlatpak: () => call('is_flatpak'),
   getQueue: () => call('get_queue'),
-  startQueue: () => call('start_queue'),
+  startQueue: (ticket) => call('start_queue', ticket && { ticket }),
+  queueItemReport: (id) => call('queue_item_report', { id }),
   cancelQueue: () => call('cancel_queue'),
   onPrepareForClose: (callback) =>
     subscribe<number>('prepare-for-close', (generation) => {

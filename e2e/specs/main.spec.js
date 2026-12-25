@@ -15,15 +15,18 @@ import {
   api,
   clickById,
   clickModalButton,
+  executeClosing,
   reloadRenderer,
   restoreBridge,
   setControl,
   stubBridges,
   stubCalls,
   waitFor,
+  waitForBackendSetting,
   waitForModal,
   waitForQueueRunnerExit,
 } from "../helpers/ui.js";
+import { lookUpFormats } from "../helpers/lookup.js";
 
 const env = process.env;
 const DOWNLOADS = env.ROSI_E2E_DOWNLOADS;
@@ -589,6 +592,22 @@ async function restoreWizardSettings(original) {
   await reloadRenderer();
 }
 
+/** The notifications Rust recorded after `mark`, oldest first. */
+async function notificationsAfter(mark) {
+  const reply = await browser.executeAsync((done) => {
+    window.__TAURI__.core.invoke("e2e_notifications", {}).then(
+      (sent) => done({ sent }),
+      (error) => done({ error: String(error) }),
+    );
+  });
+  assert.equal(reply.error, undefined, reply.error);
+  return reply.sent.filter((notice) => notice.order > mark);
+}
+
+async function notificationMark() {
+  return (await notificationsAfter(0)).at(-1)?.order ?? 0;
+}
+
 /** Type a URL, press Download, and wait for its new activity entry. */
 async function downloadThroughUi(url, timeoutMsg) {
   await typeUrl(url);
@@ -799,9 +818,7 @@ describe("ROSI main window", () => {
         false,
     );
     assert.equal(wizardActive, false);
-    const version = await api("getAppVersion");
-    const platform = await api("getAppPlatform");
-    const channel = await api("getChannel");
+    const { version, platform, channel } = await api("getAppInfo");
     assert.match(version, /^\d+\.\d+\.\d+/);
     assert.ok(["darwin", "win32", "linux"].includes(platform));
     assert.equal(channel, "github");
@@ -1267,7 +1284,7 @@ describe("ROSI main window", () => {
   });
 
   it("rejects private-network and non-http URLs in the backend", async () => {
-    const privateHost = await api("getFormats", "http://192.168.1.10/video");
+    const privateHost = await lookUpFormats("http://192.168.1.10/video");
     assert.equal(privateHost.ok, false);
     assert.equal(privateHost.error.code, "INVALID_URL");
     const fileUrl = await api("addToQueue", ["file:///etc/passwd"]);
@@ -1717,7 +1734,7 @@ describe("ROSI main window", () => {
     });
     const after = await browser.execute(() => ({
       href: window.location.href,
-      api: typeof window.__ROSI_E2E__?.api?.getAppVersion,
+      api: typeof window.__ROSI_E2E__?.api?.getAppInfo,
     }));
     assert.equal(after.href, before);
     assert.equal(after.api, "function");
@@ -1783,7 +1800,7 @@ describe("ROSI main window", () => {
     const url = HAS_FFMPEG
       ? `${MEDIA}/dash/manifest.mpd`
       : `${MEDIA}/clip-one.mp4`;
-    const formats = await api("getFormats", url);
+    const formats = await lookUpFormats(url);
     assert.equal(formats.ok, true, formats.error?.message);
     assert.ok(Array.isArray(formats.data.formats));
     assert.ok(
@@ -1876,7 +1893,7 @@ describe("ROSI main window", () => {
   it("Compatible merges a split-only source after its combined-format preferences", async function () {
     if (skipWithoutFfmpeg(this, "compatible-split-download")) return;
     const url = `${MEDIA}/dash/manifest.mpd?compatible-split=1`;
-    const formats = await api("getFormats", url);
+    const formats = await lookUpFormats(url);
     assert.equal(formats.ok, true, formats.error?.message);
     assert.ok(
       formats.data.formats.some((format) => format.streamKind === "video"),
@@ -1950,7 +1967,7 @@ describe("ROSI main window", () => {
   it("custom split selection merges the selected audio format ID", async function () {
     if (skipWithoutFfmpeg(this, "custom-split-audio-selection")) return;
     const url = `${MEDIA}/dash/manifest.mpd?custom-split-audio=1`;
-    const formats = await api("getFormats", url);
+    const formats = await lookUpFormats(url);
     assert.equal(formats.ok, true, formats.error?.message);
     const video = formats.data.formats.find(
       (format) => format.streamKind === "video",
@@ -3577,13 +3594,12 @@ describe("ROSI main window", () => {
     const stubDeno = (mode) =>
       browser.execute((how) => {
         window.__rosiDeno = { installs: 0, external: [] };
-        Object.defineProperty(navigator, "userAgent", {
-          configurable: true,
-          get: () =>
-            how.linux
-              ? "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15"
-              : "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        });
+        const build = window.__ROSI_E2E__.modules.core.appInfo;
+        window.__rosiDenoBuild ??= build.current;
+        build.current = {
+          ...build.current,
+          platform: how.linux ? "linux" : "win32",
+        };
         window.__ROSI_E2E__.api.checkDenoInstalled = async () => {
           if (how.check === "throw") throw new Error("lookup failed");
           return false;
@@ -3705,6 +3721,9 @@ describe("ROSI main window", () => {
     ]);
     seen.linux = view.state;
     await leave();
+    await browser.execute(() => {
+      window.__ROSI_E2E__.modules.core.appInfo.current = window.__rosiDenoBuild;
+    });
 
     await restoreWizardSettings(original);
     record("setup-wizard-deno", seen);
@@ -4408,6 +4427,17 @@ describe("ROSI main window", () => {
       browser.execute(
         () => document.getElementById("presetStatus").textContent,
       );
+    // The file changes before the save reply reaches the page and sets the status.
+    const waitForPresetStatus = (text) =>
+      waitFor(
+        (expected) =>
+          document
+            .getElementById("presetStatus")
+            .textContent.includes(expected),
+        `the preset status never showed "${text}"`,
+        5_000,
+        text,
+      );
     const setName = (name) =>
       browser.execute((value) => {
         const input = document.getElementById("presetNameInput");
@@ -4428,13 +4458,7 @@ describe("ROSI main window", () => {
     );
     await setName("E2E Audio");
     await clickById("savePresetBtn");
-    await browser.waitUntil(
-      async () => /Saved E2E Audio/.test(await presetStatus()),
-      {
-        timeout: 5_000,
-        timeoutMsg: "preset was not saved",
-      },
-    );
+    await waitForPresetStatus("Saved E2E Audio");
     const saved = settingsOnDisk().downloadPresets.find(
       (preset) => preset.name === "E2E Audio",
     );
@@ -4456,7 +4480,7 @@ describe("ROSI main window", () => {
       "preset did not apply its profile",
     );
     assert.equal(settingsOnDisk().audioFormat, "flac");
-    assert.match(await presetStatus(), /Applied E2E Audio/);
+    await waitForPresetStatus("Applied E2E Audio");
 
     await clickById("deletePresetBtn");
     await waitForModal("Delete Preset?", {
@@ -4470,7 +4494,7 @@ describe("ROSI main window", () => {
         ),
       { timeout: 5_000, timeoutMsg: "preset was not deleted" },
     );
-    assert.match(await presetStatus(), /Deleted E2E Audio/);
+    await waitForPresetStatus("Deleted E2E Audio");
     await pressKey("#presetNameInput", { key: "Escape" });
     await setControl("profileAudioFormatSelect", original.audioFormat);
     await waitForSavedSetting(
@@ -4972,20 +4996,9 @@ describe("ROSI main window", () => {
       true,
       "notifications were not saved",
     );
-    await stubBridges({ showNotification: { ok: true } });
+    const from = await notificationMark();
     let drainCalls = [];
     let cancelCalls = [];
-    const flushQueueSnapshots = async () => {
-      await waitFor(() => {
-        const button = document.getElementById("clearFinishedQueueBtn");
-        return button !== null && !button.disabled;
-      }, "the renderer never showed the finished queue item");
-      assert.equal((await api("clearQueue")).ok, true);
-      await waitFor(
-        () => document.getElementById("clearFinishedQueueBtn").disabled,
-        "the renderer never showed the cleared queue",
-      );
-    };
     try {
       // A run that drains on its own sends exactly one notification.
       const drain = `${MEDIA}/clip-three.mp4?notify=drain`;
@@ -4998,23 +5011,23 @@ describe("ROSI main window", () => {
         { timeout: 120_000, timeoutMsg: "drained queue item never completed" },
       );
       await browser.waitUntil(
-        async () => (await stubCalls("showNotification")).length > 0,
+        async () => (await notificationsAfter(from)).length > 0,
         {
           timeout: 10_000,
           timeoutMsg: "drained queue run sent no notification",
         },
       );
-      // A clear is a snapshot behind every earlier one. Once the renderer
-      // shows it, any duplicate from the drained snapshots has been handled.
-      await flushQueueSnapshots();
-      drainCalls = await stubCalls("showNotification");
+      // Any duplicate has arrived by now.
+      await browser.pause(1_000);
+      assert.equal((await api("clearQueue")).ok, true);
+      drainCalls = await notificationsAfter(from);
       assert.equal(
         drainCalls.length,
         1,
         `drained run sent ${drainCalls.length} notifications`,
       );
-      assert.equal(drainCalls[0][0].title, "Queue Complete");
-      assert.equal(drainCalls[0][0].body, "1 completed, 0 failed.");
+      assert.equal(drainCalls[0].title, "Queue Complete");
+      assert.equal(drainCalls[0].body, "1 completed, 0 failed.");
 
       // A run the user cancels ends silently.
       const slow = `${MEDIA}/slow.mp4?notify=cancel`;
@@ -5042,15 +5055,15 @@ describe("ROSI main window", () => {
           "cancelled",
         { timeout: 30_000, timeoutMsg: "user cancel did not stop the run" },
       );
-      await flushQueueSnapshots();
-      cancelCalls = await stubCalls("showNotification");
+      // A send follows the outcome at once, so a short wait proves silence.
+      await browser.pause(1_500);
+      cancelCalls = await notificationsAfter(from);
       assert.equal(
         cancelCalls.length,
         drainCalls.length,
         `a user cancel sent ${cancelCalls.length - drainCalls.length} notification(s)`,
       );
     } finally {
-      await restoreBridge();
       await setControl("notificationsToggle", original);
       await waitForSavedSetting(
         "notifications",
@@ -5061,7 +5074,7 @@ describe("ROSI main window", () => {
     record("queue-notify-drain", {
       drained: drainCalls.length,
       afterUserCancel: cancelCalls.length,
-      title: drainCalls[0][0].title,
+      title: drainCalls[0].title,
     });
   });
 
@@ -5156,55 +5169,50 @@ describe("ROSI main window", () => {
   });
 
   it("keeps settings marked saved after a settings import", async () => {
-    await browser.waitUntil(
-      () =>
-        browser.execute(() => {
-          const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-          return store.settingsSavedRevision === store.settingsRevision;
-        }),
-      {
-        timeout: 15_000,
-        timeoutMsg: "settings were not saved before the import",
-      },
-    );
-    const revisionBefore = await browser.execute(
-      () => window.__ROSI_E2E__.modules.settings.settingsStore.settingsRevision,
-    );
-    // The backend emits settings-imported with the saved settings after an import.
-    const emitted = await browser.executeAsync((done) => {
-      const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-      window.__TAURI__.event
-        .emit("settings-imported", JSON.parse(JSON.stringify(store.settings)))
-        .then(
-          () => done(true),
-          (error) => done(String(error)),
-        );
-    });
-    assert.equal(emitted, true, "settings-imported was not emitted");
-    // The handler bumps the revision, so a higher revision proves it ran.
     await waitFor(
-      (previous) => {
-        const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-        return (
-          store.settingsRevision > previous &&
-          store.settingsSavedRevision === store.settingsRevision
-        );
-      },
-      "the import left the settings marked unsaved",
+      () =>
+        window.__ROSI_E2E__.modules.settings.settingsSaveState() === "saved",
+      "settings were not saved before the import",
       15_000,
-      revisionBefore,
     );
-    const revisions = await browser.execute(() => {
-      const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-      return {
-        saved: store.settingsSavedRevision,
-        current: store.settingsRevision,
-      };
-    });
+    // A real import through the E2E dialog seam, with one value changed, so the
+    // view shows when the imported settings arrived.
+    const current = await api("getSettings");
+    const target = !current.notifications;
+    const importFile = path.join(DATA_DIR, "e2e-main-import.json");
+    fs.writeFileSync(
+      importFile,
+      JSON.stringify({ ...current, notifications: target }),
+    );
+    fs.writeFileSync(
+      path.join(DATA_DIR, "e2e-settings-dialog.json"),
+      JSON.stringify({ path: importFile }),
+    );
+    const imported = await api("importSettings");
+    assert.equal(imported.ok, true, JSON.stringify(imported));
+    await waitFor(
+      (expected) =>
+        window.__ROSI_E2E__.modules.settings.settingsStore.settings
+          .notifications === expected &&
+        document.getElementById("notificationsToggle").checked === expected,
+      "the imported settings never reached the view",
+      15_000,
+      target,
+    );
+    const saveState = await browser.execute(() =>
+      window.__ROSI_E2E__.modules.settings.settingsSaveState(),
+    );
     assert.equal(
-      revisions.saved,
-      revisions.current,
+      saveState,
+      "saved",
       "the import left the settings marked unsaved",
+    );
+    fs.rmSync(importFile, { force: true });
+    await setControl("notificationsToggle", current.notifications);
+    await waitForBackendSetting(
+      "notifications",
+      current.notifications,
+      "notifications were not restored after the import",
     );
     // A valid link makes the options summary read the settings state.
     await typeUrl(`${MEDIA}/clip-one.mp4?import=1`);
@@ -5225,10 +5233,7 @@ describe("ROSI main window", () => {
       `options summary after import: ${summary}`,
     );
     await typeUrl("");
-    record("settings-import-saved", {
-      saved: revisions.saved,
-      current: revisions.current,
-    });
+    record("settings-import-saved", { saveState });
   });
 
   it("splits a mixed paste through the backend and queues only the safe links", async () => {
@@ -5276,7 +5281,7 @@ describe("ROSI main window", () => {
     );
     const queued = (await api("getQueue")).map((item) => item.url);
     assert.deepEqual(queued, kept, "queue differs from the safe links");
-    // The renderer writes this status only after api.addToQueue resolves, so
+    // The renderer writes this status only after Rust answers the add, so
     // wait for it rather than reading it as soon as the queue has the links.
     let status = "";
     await browser
@@ -5312,8 +5317,11 @@ describe("ROSI main window", () => {
     const asked = path.join(DOWNLOADS, "asked folder");
     fs.mkdirSync(picked, { recursive: true });
     fs.mkdirSync(asked, { recursive: true });
-    // The OS folder dialog is replaced by a recorder that returns a folder.
-    await stubBridges({ selectDownloadLocation: picked });
+    // The answer file stands in for the OS folder dialog, which removes it.
+    const dialogAnswer = path.join(DATA_DIR, "e2e-folder-dialog.json");
+    const answerDialog = (answer) =>
+      fs.writeFileSync(dialogAnswer, JSON.stringify(answer));
+    answerDialog({ path: picked });
     await clickById("changeDownloadFolderBtn");
     await waitForSavedSetting(
       "downloadFolder",
@@ -5327,13 +5335,13 @@ describe("ROSI main window", () => {
       picked,
     );
 
-    await stubBridges({ selectDownloadLocation: asked });
     await setControl("askDownloadLocationToggle", true);
     await waitForSavedSetting(
       "askDownloadLocation",
       true,
       "Ask every time was not saved",
     );
+    answerDialog({ path: asked });
     const entry = await downloadThroughUi(
       `${MEDIA}/clip-one.mp4?ask=1`,
       "ask-every-time download never finished",
@@ -5343,15 +5351,14 @@ describe("ROSI main window", () => {
       entry.outputPath.startsWith(asked),
       `saved to ${entry.outputPath}`,
     );
-    const pickerCalls = await stubCalls("selectDownloadLocation");
     assert.equal(
-      pickerCalls.length,
-      2,
+      fs.existsSync(dialogAnswer),
+      false,
       "the folder picker was not asked for the download",
     );
 
     // A cancelled picker cancels the download.
-    await stubBridges({ selectDownloadLocation: null });
+    answerDialog({ cancel: true });
     await typeUrl(`${MEDIA}/clip-one.mp4?ask=cancel`);
     await clickById("downloadBtn");
     await waitFor(
@@ -5370,7 +5377,6 @@ describe("ROSI main window", () => {
     assert.equal(cancelled.busy, false, "a cancelled picker still downloaded");
     assert.match(cancelled.console, /No save location selected/);
 
-    await restoreBridge();
     await setControl("askDownloadLocationToggle", false);
     await waitForSavedSetting(
       "askDownloadLocation",
@@ -5397,7 +5403,7 @@ describe("ROSI main window", () => {
       true,
       "notifications were not saved",
     );
-    await stubBridges({ showNotification: { ok: true } });
+    const from = await notificationMark();
     const entry = await downloadThroughUi(
       `${MEDIA}/clip-one.mp4?notify=1`,
       "notified download never finished",
@@ -5406,13 +5412,12 @@ describe("ROSI main window", () => {
     let calls = [];
     await browser.waitUntil(
       async () => {
-        calls = await stubCalls("showNotification");
+        calls = await notificationsAfter(from);
         return calls.length > 0;
       },
       { timeout: 5_000, timeoutMsg: "no notification was shown" },
     );
-    await restoreBridge();
-    assert.equal(calls[0][0].title, "Download Complete!");
+    assert.equal(calls[0].title, "Download Complete!");
     await setControl("notificationsToggle", original);
     await waitForSavedSetting(
       "notifications",
@@ -5420,7 +5425,7 @@ describe("ROSI main window", () => {
       "notifications were not restored",
     );
     await typeUrl("");
-    record("notifications", { title: calls[0][0].title });
+    record("notifications", { title: calls[0].title });
   });
 
   it("starts a new download right after one finishes", async () => {
@@ -5583,10 +5588,10 @@ describe("ROSI main window", () => {
       fs.readFileSync(path.join(DATA_DIR, "settings.json"), "utf8"),
     );
     const target = !before.notifications;
-    // Flip a toggle (saved after a 300 ms debounce) and close immediately:
+    // Flip a toggle and close in the same turn, while its save is in flight:
     // the close flow must flush it before the window goes away.
     const closeAt = Date.now();
-    await browser.execute((checked) => {
+    await executeClosing((checked) => {
       const toggle = document.getElementById("notificationsToggle");
       toggle.checked = checked;
       toggle.dispatchEvent(new Event("change", { bubbles: true }));

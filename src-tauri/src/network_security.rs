@@ -17,12 +17,15 @@ use crate::ip_policy::is_public_ip;
 use reqwest::redirect::Policy;
 use reqwest::Client;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
 use std::sync::mpsc;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Condvar, Mutex, OnceLock,
 };
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
 use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
@@ -45,7 +48,6 @@ const DNS_RESOLVER_WORKERS: usize = 4;
 const MAX_PENDING_DNS_QUERIES: usize = 16;
 const MAX_DNS_ANSWER_COUNT: usize = 32;
 const DNS_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
-const DNS_RESOLUTION_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const DNS_RESOLVER_START_TIMEOUT: Duration = Duration::from_secs(1);
 
 static DNS_RESOLVER: OnceLock<Option<Arc<DnsResolverPool>>> = OnceLock::new();
@@ -135,6 +137,15 @@ impl PendingDnsJob {
 impl Drop for PendingDnsJob {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+/// Wakes a blocking caller parked on its DNS reply.
+struct UnparkWaker(thread::Thread);
+
+impl Wake for UnparkWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
     }
 }
 
@@ -721,6 +732,9 @@ fn resolve_system_dns(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
     resolve_system_dns_with_cancel(host, port, None)
 }
 
+/// Blocks until the reply arrives, the job is dropped, `cancelled` is set, or
+/// the timeout passes. Whoever sets `cancelled` must then unpark the calling
+/// thread, or the flag is only seen at the next reply or timeout.
 fn resolve_system_dns_with_cancel(
     host: &str,
     port: u16,
@@ -732,6 +746,8 @@ fn resolve_system_dns_with_cancel(
     let resolver = shared_dns_resolver()?;
     let mut pending = resolver.enqueue(host, port)?;
     let deadline = Instant::now() + DNS_RESOLUTION_TIMEOUT;
+    let waker = Waker::from(Arc::new(UnparkWaker(thread::current())));
+    let mut context = Context::from_waker(&waker);
 
     loop {
         if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
@@ -743,20 +759,17 @@ fn resolve_system_dns_with_cancel(
             resolver.cancel(&mut pending);
             return None;
         }
-        // Blocking callers have no runtime to await on. They check the reply
-        // at the interval below, which only bounds how late a cancel is seen.
-        match pending.response.try_recv() {
-            Ok(result) => {
-                pending.finish();
-                return result;
-            }
-            Err(oneshot::error::TryRecvError::Closed) => {
-                pending.finish();
-                return None;
-            }
-            Err(oneshot::error::TryRecvError::Empty) => {}
+        // Blocking callers have no runtime to await on, so they poll the reply
+        // with a waker that unparks them. Unconstrained: inside a Tokio task
+        // with its budget spent, the wake-up would be deferred to this thread.
+        let mut reply = tokio::task::unconstrained(&mut pending.response);
+        if let Poll::Ready(answer) = Pin::new(&mut reply).poll(&mut context) {
+            pending.finish();
+            // A closed reply means the job was dropped, which is a refusal.
+            return answer.ok().flatten();
         }
-        thread::sleep(remaining.min(DNS_RESOLUTION_POLL_INTERVAL));
+        // An unpark that landed since the checks above ends this at once.
+        thread::park_timeout(remaining);
     }
 }
 

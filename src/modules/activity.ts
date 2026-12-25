@@ -1,7 +1,7 @@
 import { copyText } from './clipboard';
-import { formatBytes, hostFromUrl } from './format';
+import { formatBytes } from './format';
 import { api } from '../api';
-import type { DownloadActivitySnapshot } from '../generated/ipc-types';
+import type { ActivityRow, DownloadActivitySnapshot } from '../generated/ipc-types';
 
 // window.rosiMessages is published by engine/messages.ts before any render runs.
 const uiMessages = () => window.rosiMessages as NonNullable<Window['rosiMessages']>;
@@ -47,80 +47,27 @@ function loadLegacyHistory(): LegacyHistoryEntry[] {
 
 type ActivityFilter = 'all' | 'success' | 'failed' | 'cancelled';
 
-interface ActivityRow {
-  id: string;
-  outcome: 'success' | 'failed' | 'cancelled';
-  partial?: boolean;
-  title: string;
-  // The row's detail text without the relative time, which refreshes on its own.
-  details: string;
-  timestamp: number;
-  url: string | null;
-  outputPath?: string | null;
-  outputPaths?: string[] | null;
-  error?: string | null;
-  request?: RosiDownloadCompletion['request'];
-}
-
-/** Last non-empty path segment, decoded when possible. Query and hash are never used. */
-function lastPathSegmentFromUrl(url: string | null | undefined) {
-  if (!url) return '';
-  let pathname: string;
-  try {
-    pathname = new URL(url).pathname;
-  } catch {
-    return '';
-  }
-  const segments = pathname.split('/').filter((segment) => segment.length > 0);
-  const last = segments[segments.length - 1] ?? '';
-  try {
-    return decodeURIComponent(last);
-  } catch {
-    return last;
-  }
-}
-
-/** Filename first, then the URL's last path segment, then its host, then the raw URL. */
-function activityTitle(entry: Pick<RosiDownloadActivity, 'filename' | 'url'>) {
-  return (
-    entry.filename || lastPathSegmentFromUrl(entry.url) || hostFromUrl(entry.url) || entry.url || ''
-  );
-}
-
-function describeActivityProfile(entry: RosiDownloadActivity) {
-  if (entry.presetName) return entry.presetName;
-  if (entry.profile === 'compatible') return 'Compatible';
-  if (entry.profile === 'best-video') return 'Best Video';
-  if (entry.profile === 'audio') return 'Audio';
-  if (entry.profile === 'custom') return 'Custom';
+function describeActivityProfile(row: Pick<ActivityRow, 'presetName' | 'profile'>) {
+  if (row.presetName) return row.presetName;
+  if (row.profile === 'compatible') return 'Compatible';
+  if (row.profile === 'best-video') return 'Best Video';
+  if (row.profile === 'audio') return 'Audio';
+  if (row.profile === 'custom') return 'Custom';
   return '';
 }
 
 const LIVE_REGION_ID = 'activity-live-status';
 
-function activityStatusLabel(row: Pick<ActivityRow, 'partial' | 'outcome'>) {
-  return row.partial
-    ? uiMessages().activity.partial
-    : row.outcome === 'success'
-      ? uiMessages().activity.completed
-      : row.outcome === 'cancelled'
-        ? uiMessages().activity.cancelled
-        : uiMessages().activity.failed;
+/** A partly saved download is a kind of failure, for the filter and the styling. */
+function activityOutcome(row: ActivityRow) {
+  return row.class === 'partial' ? 'failed' : row.class;
 }
 
-/** An HTTP status counts only in yt-dlp's form ("HTTP Error 403", "HTTPError 403"). */
-function hasHttpStatus(error: string, code: number) {
-  return new RegExp(`\\bHTTP(?:\\s*Error)?\\s*${code}\\b`, 'i').test(error);
-}
-
-/** A plain summary for the four common failures; null keeps the raw error as shown. */
-function activityErrorSummary(error: string): string | null {
-  const messages = uiMessages().activity.errors;
-  if (hasHttpStatus(error, 403)) return messages.forbidden;
-  if (hasHttpStatus(error, 404)) return messages.notFound;
-  if (hasHttpStatus(error, 429)) return messages.rateLimited;
-  if (/\bUnsupported URL\b/i.test(error)) return messages.unsupportedUrl;
-  return null;
+function activityStatusLabel(row: ActivityRow) {
+  const messages = uiMessages().activity;
+  if (row.class === 'partial') return messages.partial;
+  if (row.class === 'success') return messages.completed;
+  return row.class === 'cancelled' ? messages.cancelled : messages.failed;
 }
 
 // The focused row action, by row id and action name, so it can be found again
@@ -192,66 +139,46 @@ function activityTimeText(
   return [details, when].filter(Boolean).join(' • ');
 }
 
-function toActivityRows(activityEntries: RosiDownloadActivity[]): ActivityRow[] {
-  if (activityEntries.length > 0) {
-    return activityEntries.map((entry) => {
-      // A failed entry's retained original is listed as an output and as
-      // a failure; count it once, as failed.
-      const failedPaths = entry.failedPaths ?? [];
-      const candidatePaths = [
-        ...new Set([...(entry.outputPaths ?? []), ...(entry.outputPath ? [entry.outputPath] : [])]),
-      ];
-      const successfulPaths = candidatePaths.filter(
-        (outputPath) => !failedPaths.includes(outputPath)
-      );
-      const successfulOutputs = successfulPaths.length;
-      const failedOutputs = failedPaths.length;
-      const host = hostFromUrl(entry.url);
-      const title = activityTitle(entry);
-      const parts = [
-        // The title already shows the host when it is the only identifier.
-        host !== title ? host : '',
-        describeActivityProfile(entry),
-        formatBytes(entry.sizeBytes),
-        failedOutputs > 0
-          ? uiMessages().activity.partialCount(successfulOutputs, successfulOutputs + failedOutputs)
-          : successfulOutputs > 1
-            ? uiMessages().activity.filesSaved(successfulOutputs)
-            : '',
-      ].filter(Boolean);
-      return {
-        id: entry.id,
-        outcome: entry.outcome,
-        partial: entry.outcome === 'failed' && successfulOutputs > 0 && failedOutputs > 0,
-        title,
-        details: parts.join(' • '),
-        timestamp: entry.completedAt,
-        url: entry.url,
-        outputPath:
-          entry.outputPath && successfulPaths.includes(entry.outputPath)
-            ? entry.outputPath
-            : (successfulPaths[0] ?? null),
-        outputPaths: entry.outputPaths,
-        error: entry.error,
-        request: entry.request,
-      };
-    });
-  }
-
+/** The pre-4.3 records in the shape of a row. They cannot be replayed. */
+function legacyRows(): ActivityRow[] {
   return loadLegacyHistory().map((entry, index) => ({
     id: `legacy-${index}`,
-    outcome: entry.status,
-    partial: false,
+    class: entry.status,
     title: entry.filename || 'Unknown file',
-    details: '',
-    timestamp: entry.timestamp,
-    url: null,
-    outputPath: entry.path ?? undefined,
+    host: null,
+    profile: null,
+    presetName: null,
+    sizeBytes: null,
+    savedCount: 0,
+    failedCount: 0,
+    revealPath: entry.status === 'success' ? (entry.path ?? null) : null,
+    url: '',
+    error: null,
+    errorKind: null,
+    completedAt: entry.timestamp,
+    canReplay: false,
   }));
 }
 
+// The row's detail text without the relative time, which refreshes on its own.
+function activityDetails(row: ActivityRow) {
+  const messages = uiMessages().activity;
+  return [
+    row.host,
+    describeActivityProfile(row),
+    formatBytes(row.sizeBytes),
+    row.failedCount > 0
+      ? messages.partialCount(row.savedCount, row.savedCount + row.failedCount)
+      : row.savedCount > 1
+        ? messages.filesSaved(row.savedCount)
+        : '',
+  ]
+    .filter(Boolean)
+    .join(' • ');
+}
+
 function filterActivityRows(rows: ActivityRow[], filter: ActivityFilter): ActivityRow[] {
-  return filter === 'all' ? rows : rows.filter((row) => row.outcome === filter);
+  return filter === 'all' ? rows : rows.filter((row) => activityOutcome(row) === filter);
 }
 
 function createActivityActionButton(
@@ -284,26 +211,22 @@ function createActivityActionButton(
 function appendActivityRowActions(
   actions: HTMLElement,
   row: ActivityRow,
-  activityEntries: RosiDownloadActivity[],
   deps: RosiActivityPanelDeps
 ) {
   const { showToast, revealFileLocation, icon, onReplay } = deps;
-  if (row.request) {
-    const entry = activityEntries.find((candidate) => candidate.id === row.id);
-    if (entry) {
-      actions.appendChild(
-        createActivityActionButton(
-          icon,
-          'rotate-ccw',
-          'Download Again',
-          `Download ${row.title} again`,
-          'replay',
-          () => {
-            onReplay(entry);
-          }
-        )
-      );
-    }
+  if (row.canReplay) {
+    actions.appendChild(
+      createActivityActionButton(
+        icon,
+        'rotate-ccw',
+        'Download Again',
+        `Download ${row.title} again`,
+        'replay',
+        () => {
+          onReplay(row.id);
+        }
+      )
+    );
   }
   if (row.url) {
     const sourceUrl = row.url;
@@ -324,8 +247,8 @@ function appendActivityRowActions(
       )
     );
   }
-  if (row.outputPath && (row.outcome === 'success' || row.outputPaths?.length)) {
-    const filePath = row.outputPath;
+  if (row.revealPath) {
+    const filePath = row.revealPath;
     actions.appendChild(
       createActivityActionButton(
         icon,
@@ -341,14 +264,9 @@ function appendActivityRowActions(
   }
 }
 
-function createActivityRowElement(
-  row: ActivityRow,
-  activityEntries: RosiDownloadActivity[],
-  deps: RosiActivityPanelDeps
-) {
+function createActivityRowElement(row: ActivityRow, deps: RosiActivityPanelDeps) {
   const { renderStatusText, formatRelativeTime } = deps;
-  const formatTime = (timestamp: number) =>
-    activityTimeText(row.details, timestamp, formatRelativeTime);
+  const details = activityDetails(row);
   const item = document.createElement('div');
   item.className = 'history-item';
   item.dataset.activityId = row.id;
@@ -365,12 +283,12 @@ function createActivityRowElement(
   const timeEl = document.createElement('span');
   timeEl.className = 'history-time';
   // The refresh timer rewrites this text from the stored details and timestamp.
-  timeEl.dataset.details = row.details;
-  timeEl.dataset.timestamp = String(row.timestamp);
-  timeEl.textContent = formatTime(row.timestamp);
+  timeEl.dataset.details = details;
+  timeEl.dataset.timestamp = String(row.completedAt);
+  timeEl.textContent = activityTimeText(details, row.completedAt, formatRelativeTime);
   info.append(filenameEl, timeEl);
   if (row.error) {
-    const summary = activityErrorSummary(row.error);
+    const summary = row.errorKind ? uiMessages().activity.errors[row.errorKind] : null;
     const errorEl = document.createElement('span');
     errorEl.className = 'history-error';
     renderStatusText(errorEl, summary ?? row.error);
@@ -387,18 +305,18 @@ function createActivityRowElement(
   const actions = document.createElement('div');
   actions.className = 'history-item-actions';
   const statusEl = document.createElement('span');
-  statusEl.className = `history-status ${row.outcome}${row.partial ? ' partial' : ''}`;
+  statusEl.className = `history-status ${activityOutcome(row)}${row.class === 'partial' ? ' partial' : ''}`;
   statusEl.textContent = statusLabel;
   actions.appendChild(statusEl);
 
-  appendActivityRowActions(actions, row, activityEntries, deps);
+  appendActivityRowActions(actions, row, deps);
 
   item.append(info, actions);
   return item;
 }
 
 function renderActivityList(
-  activityEntries: RosiDownloadActivity[],
+  activityRows: ActivityRow[],
   activityFilter: ActivityFilter,
   deps: RosiActivityPanelDeps
 ) {
@@ -407,7 +325,7 @@ function renderActivityList(
   const countEl = document.getElementById('history-count');
   if (!listEl || !historySection) return;
 
-  const rows = toActivityRows(activityEntries);
+  const rows = activityRows.length > 0 ? activityRows : legacyRows();
   const visibleRows = filterActivityRows(rows, activityFilter);
   if (countEl) countEl.textContent = String(rows.length);
 
@@ -434,7 +352,7 @@ function renderActivityList(
 
   const fragment = document.createDocumentFragment();
   visibleRows.forEach((row) => {
-    fragment.appendChild(createActivityRowElement(row, activityEntries, deps));
+    fragment.appendChild(createActivityRowElement(row, deps));
   });
   listEl.appendChild(fragment);
   restoreActivityFocus(listEl, focusKey);
@@ -490,7 +408,7 @@ function refreshRelativeTimes(formatRelativeTime: RosiActivityPanelDeps['formatR
 export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPanel {
   const { showToast, formatRelativeTime, markUnseen } = deps;
 
-  let activityEntries: RosiDownloadActivity[] = [];
+  let activityRows: ActivityRow[] = [];
   let activityFilter: ActivityFilter = 'all';
   let activityLoaded = false;
   let relativeTimeTimer: ReturnType<typeof setInterval> | null = null;
@@ -522,23 +440,23 @@ export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPane
   }
 
   function renderActivity() {
-    renderActivityList(activityEntries, activityFilter, deps);
+    renderActivityList(activityRows, activityFilter, deps);
     syncRelativeTimeTimer();
   }
 
-  function setActivityEntries(entries: RosiDownloadActivity[]) {
-    const previousIds = new Set(activityEntries.map((entry) => entry.id));
-    activityEntries = Array.isArray(entries) ? entries : [];
+  function setActivityRows(rows: ActivityRow[]) {
+    const previousIds = new Set(activityRows.map((row) => row.id));
+    activityRows = Array.isArray(rows) ? rows : [];
     // Compare ids, not counts: the backend caps the log, so a full list can gain
     // a new entry without growing. The first load is history, which is not news.
     const newIds = new Set(
-      activityEntries.filter((entry) => !previousIds.has(entry.id)).map((entry) => entry.id)
+      activityRows.filter((row) => !previousIds.has(row.id)).map((row) => row.id)
     );
     if (activityLoaded && newIds.size > 0) {
       markUnseen('activity');
     }
     if (activityLoaded) {
-      announceNewEntries(announcer, toActivityRows(activityEntries), newIds);
+      announceNewEntries(announcer, activityRows, newIds);
     }
     activityLoaded = true;
     renderActivity();
@@ -569,7 +487,7 @@ export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPane
       /* ignore */
     }
     // A late acknowledgment must not hide a completion that arrived after the clear.
-    if (acceptActivityRevision(cleared.revision)) setActivityEntries(cleared.entries);
+    if (acceptActivityRevision(cleared.revision)) setActivityRows(cleared.rows);
     return true;
   }
   renderActivity();
@@ -577,7 +495,7 @@ export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPane
   bindActivityFilterButtons(setActivityFilter);
 
   return {
-    setEntries: setActivityEntries,
+    setRows: setActivityRows,
     clear: clearActivity,
     markLoadFailed: () => {
       activityLoaded = true;

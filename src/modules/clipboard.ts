@@ -1,8 +1,39 @@
 // Clipboard writes for renderer modules. WebView2 refuses navigator.clipboard
 // while the window lacks focus, so a hidden textarea copy is the fallback.
 
-/** Resolves true when the text reached the clipboard by either route. */
-export async function copyText(text: string): Promise<boolean> {
+/**
+ * Resolves true when the text reached the clipboard by one of the routes. A
+ * promise of the text that rejects writes nothing and resolves false.
+ */
+export function copyText(text: string | Promise<string>): Promise<boolean> {
+  return typeof text === 'string' ? copyString(text) : copyPendingText(text);
+}
+
+async function copyPendingText(pending: Promise<string>): Promise<boolean> {
+  // WebKit allows a write only inside the click, so it starts before the text exists.
+  const written = writePendingText(pending);
+  let text: string;
+  try {
+    text = await pending;
+  } catch {
+    return false;
+  }
+  return (await written) || copyString(text);
+}
+
+async function writePendingText(pending: Promise<string>): Promise<boolean> {
+  try {
+    const blob = pending.then((text) => new Blob([text], { type: 'text/plain' }));
+    // A refused write may never read the blob, so its rejection is handled here.
+    blob.catch(() => {});
+    await navigator.clipboard.write([new ClipboardItem({ 'text/plain': blob })]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function copyString(text: string): Promise<boolean> {
   try {
     if (navigator.clipboard) {
       await navigator.clipboard.writeText(text);

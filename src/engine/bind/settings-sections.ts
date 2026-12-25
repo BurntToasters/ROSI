@@ -1,26 +1,16 @@
 // Startup bindings for settings search, reset, and collapsible sections.
-import { RosiSettings } from '../core';
 import { UI_MESSAGES } from '../messages';
 import { showModal } from '../overlays';
-import {
-  invalidatePreviewCookieContext,
-  reschedulePreviewAfterConfirmedCookieContext,
-} from '../preview-controller';
+import { invalidatePreviewCookieContext, prepareCookieContextPreview } from '../preview-controller';
 import { byId, refs } from '../refs';
-import {
-  loadDefaultSettings,
-  capturePrivacyActionToken,
-  persistSettings,
-  settingsStore,
-} from '../settings-store';
+import { editSettings } from '../settings-store';
 import {
   applySettingsSearch,
   setSettingsSectionCollapsed,
   updateUIFromSettings,
 } from '../settings-view';
-import { applyTheme } from '../theme';
 import { showToast } from '../ui-helpers';
-import { enforceWindowsBrowserChoice, notifyChannelIfChanged } from './settings-controls';
+import type { SettingsSection } from '../../generated/ipc-types';
 
 /** Settings search and per-section reset. */
 export function initSettingsSearch() {
@@ -57,40 +47,12 @@ export function initSettingsSearch() {
     });
   }
 
-  const SECTION_RESET_KEYS: Record<string, Array<keyof RosiSettings>> = {
-    download: [
-      'convertEnabled',
-      'convertFormat',
-      'keepOriginalAfterConvert',
-      'gpuAcceleration',
-      'gpuType',
-      'ffmpegPath',
-    ],
-    enhancements: [
-      'embedMetadata',
-      'embedThumbnail',
-      'sponsorblockRemove',
-      'writeSubtitles',
-      'subtitleLangs',
-    ],
-    browser: ['hookBrowser', 'browserChoice'],
-    interface: [
-      'showConsoleOutput',
-      'animateBackground',
-      'theme',
-      'notifications',
-      'showTaskbarProgress',
-    ],
-    application: ['checkUpdatesOnStartup', 'updateChannel', 'upstreamProxy'],
-  };
-
   document.querySelectorAll<HTMLButtonElement>('.settings-section-reset').forEach((button) => {
     button.addEventListener('click', async (event) => {
       // Keep the click from bubbling into the section collapse handler.
       event.stopPropagation();
-      const sectionName = button.dataset.resetSection ?? '';
-      const keys = SECTION_RESET_KEYS[sectionName];
-      if (!keys) return;
+      const sectionName = button.dataset.resetSection as SettingsSection | undefined;
+      if (!sectionName) return;
       const sectionLabel =
         button.closest('.settings-section')?.querySelector('.settings-section-title')
           ?.textContent ?? sectionName;
@@ -107,7 +69,7 @@ export function initSettingsSearch() {
           {
             label: UI_MESSAGES.settings.resetConfirm,
             danger: true,
-            action: () => void applySectionReset(keys),
+            action: () => void applySectionReset(sectionName),
           },
         ],
       });
@@ -115,46 +77,25 @@ export function initSettingsSearch() {
   });
 }
 
-async function applySectionReset(keys: string[]) {
-  const defaults = await loadDefaultSettings();
-  if (!defaults) {
-    showToast(UI_MESSAGES.settings.defaultsFailed, { type: 'error' });
-    return;
-  }
-  const settingsRecord = settingsStore.settings as unknown as Record<string, unknown>;
-  const defaultsRecord = defaults as unknown as Record<string, unknown>;
-  const previousChannel = settingsStore.settings.updateChannel;
-  keys.forEach((key) => {
-    settingsRecord[key] = defaultsRecord[key];
-  });
-  // Windows allows only Firefox for cookies. Re-apply the rule so a default of
-  // chrome never reaches the select, which would show blank.
-  enforceWindowsBrowserChoice();
-  updateUIFromSettings();
-  // The default language list is valid, so an earlier validation error no longer applies.
-  if (keys.includes('subtitleLangs')) {
-    refs.subtitleLangsInput?.removeAttribute('aria-invalid');
-    const subtitleLangsError = document.getElementById('subtitleLangsError');
-    if (subtitleLangsError) subtitleLangsError.textContent = '';
-  }
-  applyTheme(settingsStore.settings.theme ?? 'system');
-  // The reset already changed the on-screen privacy values. Drop metadata from
-  // the old context now, but schedule a fresh lookup only after the save
-  // confirms the reset.
-  const privacyReset =
-    keys.includes('hookBrowser') ||
-    keys.includes('browserChoice') ||
-    keys.includes('upstreamProxy');
+async function applySectionReset(section: SettingsSection) {
+  // Cached preview metadata belongs to the old cookie and proxy values. Drop it now,
+  // and schedule a fresh lookup only after the save confirms the reset.
+  const privacyReset = section === 'browser' || section === 'application';
   if (privacyReset) invalidatePreviewCookieContext({ reschedule: false });
-  // The updater learns the new channel only after the reset is saved. Rust writes the
-  // channel to disk on this notice, so a failed reset must not change it.
-  const privacyToken = capturePrivacyActionToken();
-  const saved = await persistSettings({ immediate: true });
+  const saving = editSettings({ type: 'resetSection', section });
+  const reschedule = privacyReset ? prepareCookieContextPreview() : null;
+  const saved = await saving;
   if (saved) {
-    // Same notice as the channel select, so the updater retires a candidate from the old channel.
-    notifyChannelIfChanged(previousChannel, settingsStore.settings.updateChannel);
+    // Also puts back any text typed into the section and never committed.
+    updateUIFromSettings();
+    // The default language list is valid, so an earlier validation error no longer applies.
+    if (section === 'enhancements') {
+      refs.subtitleLangsInput?.removeAttribute('aria-invalid');
+      const subtitleLangsError = document.getElementById('subtitleLangsError');
+      if (subtitleLangsError) subtitleLangsError.textContent = '';
+    }
     // A cached preview may hold metadata fetched with the browser cookies just reset.
-    if (privacyReset) reschedulePreviewAfterConfirmedCookieContext(privacyToken);
+    reschedule?.();
   }
   showToast(saved ? UI_MESSAGES.settings.resetSaved : UI_MESSAGES.settings.resetFailed, {
     type: saved ? 'success' : 'error',

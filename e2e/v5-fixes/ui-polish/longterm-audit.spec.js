@@ -10,6 +10,7 @@ import {
   clickById,
   setControl,
   waitForAppReady,
+  waitForAutoPreview,
   waitForBackendSetting,
 } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
@@ -54,6 +55,8 @@ const INFO_PLAYLIST = {
   isPlaylist: true,
   playlistCount: 3,
 };
+// A look_up_video answer for a stubbed preview.
+const lookup = (info) => ({ info, playlistMode: "current", cached: false });
 const PROFILE_BUTTONS = {
   compatible: "profileCompatibleBtn",
   "best-video": "profileBestVideoBtn",
@@ -272,8 +275,13 @@ async function stubBridge(
       }
       state.calls[target] = [];
       const stub = (...args) => {
+        // A cache-only read is not a lookup: the stub has nothing stored.
+        if (args[0]?.cache === "only") {
+          return Promise.resolve({ ok: true, data: null });
+        }
         state.calls[target].push(JSON.parse(JSON.stringify(args)));
-        const first = typeof args[0] === "string" ? args[0] : "";
+        const first =
+          typeof args[0] === "string" ? args[0] : (args[0]?.url ?? "");
         const shouldHold =
           options.hold ||
           (options.holdMatch && first.includes(options.holdMatch));
@@ -855,7 +863,7 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
     } catch {
       // Restored below as far as the page allows.
     }
-    for (const name of ["getVideoInfo", "downloadVideo", "getFormats"]) {
+    for (const name of ["lookUpVideo", "submitDownload", "lookUpFormats"]) {
       await restoreBridge(name);
     }
     await clearToasts();
@@ -934,8 +942,8 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
   it("U2 a loading preview does not show the previous video", async () =>
     scenario("preview-loading-hides-previous-video", [6, 7, 8, 9], async () => {
       await stubBridge(
-        "getVideoInfo",
-        { ok: true, data: INFO_A },
+        "lookUpVideo",
+        { ok: true, data: lookup(INFO_A) },
         { holdMatch: PREVIEW_HOLD_MATCH },
       );
       try {
@@ -955,9 +963,9 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
           "the card never entered the loading state for preview B",
         );
         await waitForState(
-          () => stubCallCount("getVideoInfo"),
+          () => stubCallCount("lookUpVideo"),
           (count) => count >= 2,
-          "preview B never called getVideoInfo",
+          "preview B never called lookUpVideo",
         );
         const card = await readPreviewCard();
         assert.notEqual(
@@ -983,8 +991,8 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
         await screenshot("longterm-audit-u2-loading-preview");
         return { previous: INFO_A.title, loadingCard: card };
       } finally {
-        await releaseHeld("getVideoInfo", { ok: true, data: INFO_B });
-        await restoreBridge("getVideoInfo");
+        await releaseHeld("lookUpVideo", { ok: true, data: lookup(INFO_B) });
+        await restoreBridge("lookUpVideo");
         await waitForState(
           readPreviewCard,
           (card) => !card.loading,
@@ -1004,8 +1012,8 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
       [11, 12, 13, 14, 15],
       async () => {
         await ensureAskEveryTimeOff();
-        await stubBridge("getVideoInfo", { ok: true, data: INFO_A });
-        await stubBridge("downloadVideo", DOWNLOAD_HELD_ERROR, { hold: true });
+        await stubBridge("lookUpVideo", { ok: true, data: lookup(INFO_A) });
+        await stubBridge("submitDownload", DOWNLOAD_HELD_ERROR, { hold: true });
         try {
           await setUrlField(VIDEO_URL);
           await waitForState(
@@ -1013,6 +1021,10 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
             (button) => !button.disabled,
             "Download button never became ready",
           );
+          // The automatic preview must be over before the held stub below
+          // replaces this one. Otherwise it is the held call, and the click
+          // cancels it.
+          await waitForAutoPreview();
           await clickById("downloadBtn");
           await waitForState(
             readDownloadButton,
@@ -1020,9 +1032,9 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
             "Download button never entered the busy state",
           );
           await waitForState(
-            () => stubCallCount("downloadVideo"),
+            () => stubCallCount("submitDownload"),
             (count) => count >= 1,
-            "downloadVideo was never called",
+            "submitDownload was never called",
           );
           const busyNow = await readDownloadButton();
           assert.ok(
@@ -1041,7 +1053,7 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
           );
           await screenshot("longterm-audit-u3-busy-button");
 
-          await releaseHeld("downloadVideo");
+          await releaseHeld("submitDownload");
           const idle = await waitForState(
             readDownloadButton,
             (button) => !button.loading,
@@ -1056,8 +1068,8 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
 
           // Preview busy state: a held lookup, then released with a real result.
           await stubBridge(
-            "getVideoInfo",
-            { ok: true, data: INFO_A },
+            "lookUpVideo",
+            { ok: true, data: lookup(INFO_A) },
             { hold: true },
           );
           await clickById("previewBtn");
@@ -1080,7 +1092,7 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
             "Cancel Preview",
             "busy Preview button lost its cancel label",
           );
-          await releaseHeld("getVideoInfo");
+          await releaseHeld("lookUpVideo");
           const previewIdle = await waitForState(
             readPreviewButton,
             (button) => !button.loading,
@@ -1088,9 +1100,9 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
           );
           return { download: busyNow, preview: previewBusy, previewIdle };
         } finally {
-          await releaseHeld("downloadVideo");
-          await restoreBridge("downloadVideo");
-          await restoreBridge("getVideoInfo");
+          await releaseHeld("submitDownload");
+          await restoreBridge("submitDownload");
+          await restoreBridge("lookUpVideo");
           await clearToasts();
           await restoreAskEveryTime();
           await browser.execute((text) => {
@@ -1372,8 +1384,11 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
   it("hiding the preview keeps the playlist choice", async () =>
     scenario("hidden-preview-keeps-playlist-scope", [47, 48, 49], async () => {
       await ensureAskEveryTimeOff();
-      await stubBridge("getVideoInfo", { ok: true, data: INFO_PLAYLIST });
-      await stubBridge("downloadVideo", DOWNLOAD_HELD_ERROR);
+      await stubBridge("lookUpVideo", {
+        ok: true,
+        data: lookup(INFO_PLAYLIST),
+      });
+      await stubBridge("submitDownload", DOWNLOAD_HELD_ERROR);
       try {
         await setUrlField(PLAYLIST_URL);
         await waitForState(
@@ -1391,7 +1406,7 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
             .querySelector('input[name="playlist-scope"][value="all"]')
             .click(),
         );
-        const lookups = await stubCallCount("getVideoInfo");
+        const lookups = await stubCallCount("lookUpVideo");
         await browser.execute(() =>
           document.getElementById("url").dispatchEvent(new Event("blur")),
         );
@@ -1400,18 +1415,18 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
         const hidden = await readPreviewCard();
         assert.equal(hidden.visible, false, "the hidden preview came back");
         assert.equal(
-          await stubCallCount("getVideoInfo"),
+          await stubCallCount("lookUpVideo"),
           lookups,
           "hiding the preview started another lookup",
         );
 
         await clickById("downloadBtn");
         await browser.waitUntil(
-          async () => (await stubCallCount("downloadVideo")) === 1,
+          async () => (await stubCallCount("submitDownload")) === 1,
           { timeout: 10_000, timeoutMsg: "Download sent no request" },
         );
         const request = await browser.execute(
-          () => window.__longtermAudit.calls.downloadVideo[0][0],
+          () => window.__longtermAudit.calls.submitDownload[0][0].source,
         );
         assert.equal(
           request.playlist?.mode,
@@ -1424,7 +1439,7 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
           "the refused download left the button busy",
         );
 
-        await stubBridge("getVideoInfo", { ok: true, data: INFO_A });
+        await stubBridge("lookUpVideo", { ok: true, data: lookup(INFO_A) });
         await setUrlField(PREVIEW_A_URL);
         const next = await waitForState(
           readPreviewCard,
@@ -1436,9 +1451,9 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
         assert.deepEqual(nextScope, { visible: false, mode: "current" });
         return { playlist: request.playlist, hidden, next, nextScope };
       } finally {
-        await restoreBridge("downloadVideo");
+        await restoreBridge("submitDownload");
         await clickById("previewClose");
-        await restoreBridge("getVideoInfo");
+        await restoreBridge("lookUpVideo");
         await clearToasts();
         await restoreAskEveryTime();
         await browser.execute((text) => {
@@ -1462,15 +1477,15 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
           ],
         },
       };
-      await stubBridge("getVideoInfo", { ok: true, data: INFO_A });
-      await stubBridge("getFormats", lateReply, { hold: true });
+      await stubBridge("lookUpVideo", { ok: true, data: lookup(INFO_A) });
+      await stubBridge("lookUpFormats", lateReply, { hold: true });
       try {
         await setUrlField(VIDEO_URL);
         await browser.execute(() =>
           document.getElementById("fetchFormatsBtn").click(),
         );
         await browser.waitUntil(
-          async () => (await stubCallCount("getFormats")) === 1,
+          async () => (await stubCallCount("lookUpFormats")) === 1,
           { timeout: 10_000, timeoutMsg: "the format check never started" },
         );
         const checking = await readFormatPicker();
@@ -1486,16 +1501,16 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
         const interrupted = await readFormatPicker();
         assert.deepEqual(interrupted, expected);
 
-        assert.equal(await releaseHeld("getFormats"), 1);
+        assert.equal(await releaseHeld("lookUpFormats"), 1);
         await browser.pause(300);
         const late = await readFormatPicker();
         assert.deepEqual(late, expected, "the late reply filled the lists");
         return { checking, interrupted, late };
       } finally {
-        await restoreBridge("getFormats");
+        await restoreBridge("lookUpFormats");
         await commitProxy(startProxy);
         await clickById("previewClose");
-        await restoreBridge("getVideoInfo");
+        await restoreBridge("lookUpVideo");
         await clearToasts();
         await browser.execute((text) => {
           document.getElementById("url").value = text;
@@ -1516,11 +1531,11 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
       await api("clearDownloadActivity");
       const page = await readPage(() =>
         window.__longtermAscii({
-          getVideoInfoStub: Boolean(
-            window.__ROSI_E2E__.api.getVideoInfo.longtermStub,
+          lookUpVideoStub: Boolean(
+            window.__ROSI_E2E__.api.lookUpVideo.longtermStub,
           ),
-          downloadVideoStub: Boolean(
-            window.__ROSI_E2E__.api.downloadVideo.longtermStub,
+          submitDownloadStub: Boolean(
+            window.__ROSI_E2E__.api.submitDownload.longtermStub,
           ),
           heldCalls: window.__longtermAudit?.held.length ?? 0,
           stubsInstalled: Object.keys(window.__longtermAudit?.originals ?? {})
@@ -1534,15 +1549,11 @@ describe("ROSI long-term audit: summary, preview, busy buttons, toasts, activity
             .classList.contains("loading"),
         }),
       );
+      assert.equal(page.lookUpVideoStub, false, "lookUpVideo is still stubbed");
       assert.equal(
-        page.getVideoInfoStub,
+        page.submitDownloadStub,
         false,
-        "getVideoInfo is still stubbed",
-      );
-      assert.equal(
-        page.downloadVideoStub,
-        false,
-        "downloadVideo is still stubbed",
+        "submitDownload is still stubbed",
       );
       assert.equal(page.heldCalls, 0, "a held call was never released");
       assert.equal(

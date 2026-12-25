@@ -272,6 +272,9 @@ fn run(receiver: Receiver<Command>, loaded: queue::QueueLoad) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
+        if let Some(run) = queue.drained.take() {
+            crate::notifications::queue_complete(run.completed, run.failed);
+        }
         coordinator.settle_starts(&mut queue, Instant::now());
     }
 }
@@ -409,6 +412,7 @@ fn evaluate_start(queue: &mut QueueState, timed_out: bool) -> Option<IpcResult<S
     queue.run_started_at = crate::app_state::now_ms();
     queue.run_epoch += 1;
     queue.active_session = None;
+    queue.forget_run();
     std::thread::spawn(queue::run_queue);
     Some(ipc::ok(Started { started: true }))
 }
@@ -696,6 +700,7 @@ impl Coordinator {
                 let ticket = run_ticket(queue);
                 queue.cancelled = true;
                 queue.running = false;
+                queue.forget_run();
                 self.wake_cancel_waiters();
                 let _ = reply.send(ticket);
             }
@@ -736,6 +741,7 @@ impl Coordinator {
                     queue.cancelled = true;
                     queue.running = false;
                     queue.active_item_id = None;
+                    queue.forget_run();
                     self.wake_cancel_waiters();
                 }
                 let _ = reply.send(ticket);
@@ -830,6 +836,7 @@ impl Coordinator {
         queue.cancelled = true;
         queue.running = false;
         queue.stopping = true;
+        queue.forget_run();
         self.wake_cancel_waiters();
         let interrupted = queue.active_item_id.take();
         if interrupted.is_some() {
@@ -927,6 +934,7 @@ fn pause_run(queue: &mut QueueState, item_id: &str) {
         entry.status = QueueStatus::Pending;
     }
     queue.running = false;
+    queue.forget_run();
     commit(queue);
 }
 

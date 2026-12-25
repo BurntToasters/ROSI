@@ -1,4 +1,4 @@
-// Typed get_formats payloads (FormatList in src-tauri media_info.rs).
+// Typed look_up_formats payloads (FormatList in src-tauri media_info.rs).
 function videoFormat(formatId, resolution) {
   return { formatId, streamKind: "video", resolution };
 }

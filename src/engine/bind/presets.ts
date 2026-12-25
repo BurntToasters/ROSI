@@ -1,19 +1,18 @@
 // Startup bindings for the preset menu.
-import { RosiDownloadPreset } from '../core';
 import {
   applyPresetToControls,
-  buildPresetFromCurrentSettings,
   clearAppliedPreset,
-  createPresetId,
   getSelectedPreset,
   isPresetPopoverOpen,
+  readAdvancedFormatSelections,
   renderPresetOptions,
   setPresetPopoverOpen,
   setPresetStatus,
 } from '../presets';
 import { showModal } from '../overlays';
+import { resolvePlaylistSelection } from '../playlist';
 import { byId, refs } from '../refs';
-import { getPresets, persistSettings, settingsStore } from '../settings-store';
+import { editSettings, submitSettings } from '../settings-store';
 
 /** Longer than the confirm dialog's 200 ms close, which restores focus to its opener. */
 const DIALOG_RESTORE_FOCUS_MS = 250;
@@ -37,7 +36,6 @@ function focusPresetPopoverFallback(
 /** Preset menu: apply, save, delete, and the popover. */
 export function initPresets() {
   // ── Saved presets ───────────────────────────────────────────────────────────
-  const MAX_PRESETS = 20;
   const downloadPresetSelect = (refs.downloadPresetSelect =
     byId<HTMLSelectElement>('downloadPresetSelect'));
   const applyPresetBtn = (refs.applyPresetBtn = byId<HTMLButtonElement>('applyPresetBtn'));
@@ -71,48 +69,33 @@ export function initPresets() {
         presetNameInput?.focus();
         return;
       }
-      const presets = getPresets();
-      const existingIndex = presets.findIndex(
-        (preset) => preset.name.toLowerCase() === name.toLowerCase()
-      );
-      if (existingIndex === -1 && presets.length >= MAX_PRESETS) {
-        setPresetStatus(`Preset limit reached (${MAX_PRESETS}). Delete one first.`);
-        return;
-      }
-      const id =
-        existingIndex >= 0
-          ? (presets[existingIndex] as RosiDownloadPreset).id
-          : createPresetId(name);
-      const preset = buildPresetFromCurrentSettings(id, name);
-      if (!preset) {
+      const playlist = resolvePlaylistSelection();
+      if (!playlist) {
         setPresetStatus('Fix the playlist range before saving this preset.');
         return;
       }
-      const nextPresets = [...presets];
-      if (existingIndex >= 0) {
-        nextPresets[existingIndex] = preset;
-      } else {
-        nextPresets.push(preset);
-      }
+      const { videoFormat, audioFormat } = readAdvancedFormatSelections();
       // The button stays disabled until the save settles, so a second click cannot submit twice.
       savePresetBtn.disabled = true;
-      let saved = false;
-      try {
-        settingsStore.settings.downloadPresets = nextPresets;
-        // The saved preset now holds the on-screen values, so nothing is copied any more.
-        clearAppliedPreset();
-        saved = await persistSettings({ immediate: true });
-      } finally {
-        // A failed save must not leave the unsaved preset in memory.
-        if (!saved) settingsStore.settings.downloadPresets = presets;
-        savePresetBtn.disabled = false;
-      }
-      renderPresetOptions(saved ? id : downloadPresetSelect?.value);
+      // The saved preset now holds the on-screen values, so nothing is copied any more.
+      clearAppliedPreset();
+      const result = await submitSettings({
+        type: 'savePreset',
+        name,
+        videoFormat,
+        audioFormatId: audioFormat,
+        playlist,
+      });
+      savePresetBtn.disabled = false;
+      // Rust names why it refused a preset, such as a full list.
+      const refusal = result.rejected.map((item) => item.message).join(' ');
+      const saved = result.saved && !refusal;
+      renderPresetOptions(saved ? (result.presetId ?? '') : downloadPresetSelect?.value);
       if (saved) {
         if (presetNameInput) presetNameInput.value = '';
-        setPresetStatus(`Saved ${preset.name}.`);
+        setPresetStatus(`Saved ${name}.`);
       } else {
-        setPresetStatus('Could not save the preset.');
+        setPresetStatus(refusal || 'Could not save the preset.');
       }
     });
   }
@@ -129,19 +112,9 @@ export function initPresets() {
             label: 'Delete',
             danger: true,
             action: async () => {
-              const previous = getPresets();
               deletePresetBtn.disabled = true;
-              let saved = false;
-              try {
-                settingsStore.settings.downloadPresets = previous.filter(
-                  (candidate) => candidate.id !== preset.id
-                );
-                saved = await persistSettings({ immediate: true });
-              } finally {
-                // A failed save must not leave the preset removed in memory.
-                if (!saved) settingsStore.settings.downloadPresets = previous;
-                renderPresetOptions(saved ? '' : preset.id);
-              }
+              const saved = await editSettings({ type: 'deletePreset', id: preset.id });
+              renderPresetOptions(saved ? '' : preset.id);
               setPresetStatus(saved ? `Deleted ${preset.name}.` : 'Could not delete the preset.');
               if (saved) {
                 // The confirm dialog restores focus to the Delete button after it closes,

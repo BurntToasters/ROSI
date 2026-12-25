@@ -454,9 +454,8 @@ describe("ROSI markup, queue cancel labels, and Remove finished", () => {
     await setSidebarOpen(true);
     const defaults = (await api("getDefaultSettings")).data;
     const marker = defaults.convertFormat === "mov" ? "mp3" : "mov";
-    // Seed through the renderer, as a user edit does. A direct saveSettings call
-    // skips the renderer's backend baseline, so the next section reset would
-    // send no patch for keys that look unchanged to the renderer.
+    // Seed through the renderer, as a user edit does, so the view holds the
+    // values before the section reset.
     await setControl("convertFormat", marker, { input: true });
     await setControl("upstreamProxyInput", PROXY, { input: true });
     await waitForBackendSettings(

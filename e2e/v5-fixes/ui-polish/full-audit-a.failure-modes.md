@@ -14,7 +14,7 @@ Test seams used, and what they do not prove:
 - `install_update` is intercepted through `window.__ROSI_E2E_IPC_STUBS__` in
   `call()` (E2E builds only). The stub records the call and never calls `next()`,
   so no real install runs.
-- `api.saveSettings` and `api.getVideoInfo` are replaced on the bridge object. The
+- `api.updateSettings` and `api.lookUpVideo` are replaced on the bridge object. The
   renderer reads them at call time, so the stub is seen by every caller.
 
 ## U1: showLicenses is idempotent while open
@@ -58,8 +58,8 @@ Test seams used, and what they do not prove:
 
 10. **The prompt is lost after the flush returns false.** The user chose Keep
     Downloading or the save failed, and nothing offers Update Ready again. Check
-    `update-ready-reoffered-after-failed-flush`: with `saveSettings` failing, press
-    Restart Now. The modal must show `Update Ready!` with key `updater-downloaded`
+    `update-ready-reoffered-after-failed-flush`: with `updateSettings` failing for a
+    changed setting, press Restart Now. The modal must show `Update Ready!` with key `updater-downloaded`
     again.
 11. **Install runs after a failed flush.** The guard is inverted, or the re-offer
     path falls through to `install_update`. Check
@@ -77,10 +77,9 @@ Test seams used, and what they do not prove:
 14. **The happy path regresses.** A successful flush must still call `install_update`
     once, with the candidate id, and must not show the prompt again. Check
     `update-ready-restart-installs`.
-15. **A throwing flush shows no error.** Not automated. `persistSettings` and
-    `drainSettingsSaves` catch their own errors, so the `catch` branch in the
-    updater is not reachable through the save stub. The branch is unchanged by this
-    fix.
+15. **A throwing flush shows no error.** Not automated. The settings store
+    catches its own save errors, so the `catch` branch in the updater is not
+    reachable through the save stub. The branch is unchanged by this fix.
 16. **The Keep Downloading choice takes a different path.** Not automated. That
     choice needs an active download, and the E2E seams cannot start one without a
     network fixture. It returns the same `false` as a failed save, so check 10
@@ -90,7 +89,7 @@ Test seams used, and what they do not prove:
 
 17. **A real failure that mentions "cancel" is hidden.** The card keeps `loading`,
     and no toast appears. Check `preview-failure-containing-cancel-shows-error`:
-    `getVideoInfo` resolves `INTERNAL_ERROR` with a message containing "cancel". The
+    `lookUpVideo` resolves `INTERNAL_ERROR` with a message containing "cancel". The
     manual preview must show a `Could not load preview.` error toast, and
     `#preview-card` must lose `visible` and `loading`.
 18. **A backend cancel shows an error.** A `NOT_AVAILABLE` result must still return
@@ -106,8 +105,8 @@ Test seams used, and what they do not prove:
 
 ## Shared profile
 
-21. **A stub or temporary element survives the spec.** `getVideoInfo`,
-    `saveSettings`, the `install_update` registry entry, the temporary opener, and
+21. **A stub or temporary element survives the spec.** `lookUpVideo`,
+    `updateSettings`, the `install_update` registry entry, the temporary opener, and
     the changed settings must all be put back. Check `shared-state-restored`: each
     bridge method is the original, the registry entry is gone, the opener is gone,
     and the settings match their starting values.

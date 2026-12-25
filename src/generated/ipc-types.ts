@@ -16,6 +16,24 @@ export type DownloadPreset = { id: string, name: string, profile: DownloadProfil
 
 export type Settings = { settingsVersion: number, theme: Theme, showConsoleOutput: boolean, dockTab: DockTab, dockCollapsed: boolean, downloadMode: DownloadProfile, downloadPresets: Array<DownloadPreset>, askDownloadLocation: boolean, advancedOptions: boolean, audioOnly: boolean, audioFormat: string, convertEnabled: boolean, convertFormat: string, keepOriginalAfterConvert: boolean, firstLaunch: boolean, hookBrowser: boolean, browserChoice: string, animateBackground: boolean, flatUi: boolean, notifications: boolean, denoReminderDismissed: boolean, gpuAcceleration: boolean, gpuType: GpuType, bestQuality: boolean, ffmpegPath: string, upstreamProxy: string, downloadFolder: string, hideSupportModal: boolean, checkUpdatesOnStartup: boolean, updateChannel: UpdateChannel, writeSubtitles: boolean, subtitleLangs: string, embedThumbnail: boolean, embedMetadata: boolean, sponsorblockRemove: boolean, showTaskbarProgress: boolean, };
 
+export type SettingsSnapshot = { settings: Settings, revision: number, privacyEpoch: number, clientId: number, };
+
+export type SettingsTicket = { clientId: number, seq: number, privacyEpoch: number, };
+
+export type RejectedSetting = { key: string, message: string, };
+
+export type SettingsSaveStatus = "saved" | "newerVersion";
+
+export type SaveSettingsOutcome = { snapshot: SettingsSnapshot, seq: number, rejected: Array<RejectedSetting>, status: SettingsSaveStatus, 
+/**
+ * The preset a `savePreset` change wrote.
+ */
+presetId?: string | null, };
+
+export type SettingsSection = "download" | "enhancements" | "browser" | "interface" | "application";
+
+export type SettingsChange = { "type": "patch", patch: Partial<Settings>, } | { "type": "setProfile", mode: DownloadProfile, } | { "type": "resetSection", section: SettingsSection, } | { "type": "savePreset", name: string, videoFormat?: string | null, audioFormatId?: string | null, playlist?: PlaylistSelection | null, } | { "type": "deletePreset", id: string, } | { "type": "completeSetup", patch: Partial<Settings>, mode?: DownloadProfile | null, } | { "type": "skipSetup" };
+
 export type DownloadRequestOptions = { url: string, outputPath: string, ffmpegPath?: string | null, convertEnabled?: boolean | null, convertFormat?: string | null, keepOriginal?: boolean | null, videoFormat?: string | null, 
 /**
  * A selected yt-dlp audio format ID.
@@ -30,13 +48,43 @@ export type Owner = "manual" | "queue";
 
 export type Outcome = "success" | "failed" | "cancelled";
 
-export type DownloadCompletion = { id: string, sessionId?: number | null, owner: Owner, queueItemId?: string | null, outcome: Outcome, statusMessage: string, url: string, profile?: DownloadProfile | null, presetId?: string | null, presetName?: string | null, request: DownloadRequestOptions, filename?: string | null, outputPath?: string | null, outputPaths?: Array<string> | null, failedPaths?: Array<string> | null, sizeBytes?: number | null, format?: string | null, error?: string | null, startedAt: number, completedAt: number, };
+export type DownloadCompletion = { id: string, sessionId?: number | null, owner: Owner, queueItemId?: string | null, outcome: Outcome, statusMessage: string, url: string, profile?: DownloadProfile | null, presetId?: string | null, presetName?: string | null, request: DownloadRequestOptions, filename?: string | null, outputPath?: string | null, outputPaths?: Array<string> | null, failedPaths?: Array<string> | null, sizeBytes?: number | null, format?: string | null, error?: string | null, startedAt: number, completedAt: number, 
+/**
+ * The submission this ended. Set on the event only, never stored.
+ */
+requestId?: string | null, };
 
-export type DownloadActivitySnapshot = { revision: number, entries: Array<DownloadCompletion>, };
+export type DownloadActivitySnapshot = { revision: number, 
+/**
+ * One row per record, newest first.
+ */
+rows: Array<ActivityRow>, };
+
+export type ActivityClass = "success" | "partial" | "failed" | "cancelled";
+
+export type ActivityErrorKind = "forbidden" | "notFound" | "rateLimited" | "unsupportedUrl";
+
+export type ActivityRow = { id: string, class: ActivityClass, title: string, 
+/**
+ * Null when the title already is the host, or there is none.
+ */
+host: string | null, profile: DownloadProfile | null, presetName: string | null, sizeBytes: number | null, savedCount: number, failedCount: number, 
+/**
+ * Null when there is no file to offer.
+ */
+revealPath: string | null, url: string, error: string | null, errorKind: ActivityErrorKind | null, completedAt: number, canReplay: boolean, };
+
+export type DistributionChannel = "github" | "msstore";
+
+export type AppInfo = { version: string, isBeta: boolean, channel: DistributionChannel, platform: "darwin" | "win32" | "linux", flatpak: boolean, packaged: boolean, };
 
 export type Phase = "download" | "merge" | "convert" | "idle";
 
 export type JobProgressEvent = { phase: Phase, sessionId?: number | null, 
+/**
+ * The submission that started the session, if one did.
+ */
+requestId?: string | null, 
 /**
  * `null` when the phase has no determinate percentage.
  */
@@ -67,6 +115,12 @@ export type QueueSnapshot = { revision: number, items: Array<QueueItem>, };
 
 export type VideoInfo = { title: string, uploader?: string | null, durationSeconds?: number | null, thumbnail?: string | null, ext?: string | null, viewCount?: number | null, isPlaylist: boolean, playlistCount?: number | null, webpageUrl?: string | null, };
 
+export type VideoLookup = { info: VideoInfo, playlistMode: "current" | "all", 
+/**
+ * Whether the preview came from the cache.
+ */
+cached: boolean, };
+
 export type StreamKind = "audio" | "video" | "audioVideo";
 
 export type FormatEntry = { formatId: string, streamKind: StreamKind, vcodec?: string | null, acodec?: string | null, resolution?: string | null, fps?: number | null, fileSizeBytes?: number | null, estimatedSizeBytes?: number | null, 
@@ -79,11 +133,7 @@ export type FormatList = { formats: Array<FormatEntry>, };
 
 export type DownloadStats = { totalDownloads: number, successfulDownloads: number, failedDownloads: number, cancelledDownloads: number, totalBytesDownloaded: number, formatCounts: { [key in string]: number }, firstDownloadAt?: number | null, lastDownloadAt?: number | null, };
 
-export type GpuDetectionResult = { nvidia: boolean, amd: boolean, intel: boolean, };
-
 export type IpcError = { code: "VALIDATION_ERROR" | "INVALID_URL" | "INVALID_PATH" | "NOT_AVAILABLE" | "INTERNAL_ERROR" | "NEWER_VERSION", message: string, details?: string | null, };
-
-export type DownloadRequestInput = { url?: string | null, outputPath?: string | null, ffmpegPath?: string | null, convertEnabled?: boolean | null, convertFormat?: string | null, keepOriginal?: boolean | null, videoFormat?: string | null, audioFormat?: string | null, playlist?: PlaylistSelection | null, profile?: string | null, presetId?: string | null, presetName?: string | null, bestQuality?: boolean | null, advancedOptions?: boolean | null, audioOnly?: boolean | null, audioOutputFormat?: string | null, hookBrowser?: boolean | null, browserChoice?: string | null, gpuAcceleration?: boolean | null, gpuType?: string | null, writeSubtitles?: boolean | null, subtitleLangs?: string | null, embedThumbnail?: boolean | null, embedMetadata?: boolean | null, sponsorblockRemove?: boolean | null, };
 
 export type PresetOptionsInput = { presetId: string, };
 
@@ -91,25 +141,55 @@ export type QueueTextInput = { text: string, };
 
 export type ExtractedQueueUrls = { urls: Array<string>, rejected: Array<string>, rejectedCount: number, };
 
-export type DownloadStarted = { started: boolean, sessionId: number, expectMerge: boolean, expectConvert: boolean, };
+export type SubmissionSource = { "kind": "fields", text: string, 
+/**
+ * The link the format pickers and playlist controls belong to.
+ */
+mainUrl?: string | null, presetId?: string | null, presetApplied?: boolean | null, formats?: SubmissionFormats | null, 
+/**
+ * Present only while the playlist controls are visible.
+ */
+playlist?: SubmissionPlaylist | null, } | { "kind": "activity", id: string, };
+
+export type SubmissionFormats = { 
+/**
+ * Whether the pickers list formats for the main link.
+ */
+listed: boolean, video?: string | null, audio?: string | null, };
+
+export type PlaylistMode = "current" | "all" | "range";
+
+export type SubmissionPlaylist = { mode: PlaylistMode, start?: number | null, end?: number | null, };
+
+export type SubmissionAction = "download" | "queue";
+
+export type SubmissionRefusal = "settings" | "preset" | "empty" | "url" | "links" | "format" | "playlist" | "queueRunning" | "downloadRunning" | "folderDialog" | "notFound" | "failed";
+
+export type CancelReason = "request" | "folder";
+
+export type SubmissionReply = { "status": "started", sessionId: number, expectMerge: boolean, expectConvert: boolean, } | { "status": "queued", added: number, skipped: number, 
+/**
+ * Pasted links that were not usable.
+ */
+rejected: number, } | { "status": "cancelled", reason: CancelReason, } | { "status": "refused", code: SubmissionRefusal, message: string, };
+
+export type SubmissionDescription = { request: DownloadRequestOptions, 
+/**
+ * Whether this request waits for a chosen video or audio format.
+ */
+needsFormat: boolean, };
 
 export type QueueStarted = { started: boolean, };
-
-export type AddResult = { added: number, skipped: number, };
 
 export type RemovedCount = { removed: number, };
 
 export type Opened = { opened: boolean, };
-
-export type Shown = { shown: boolean, };
 
 export type Exported = { exported: boolean, };
 
 export type Imported = { imported: boolean, };
 
 export type InstallResult = { success?: boolean | null, cancelled?: boolean | null, output?: string | null, error?: string | null, };
-
-export type NotificationInput = { title?: string, body?: string, filePath?: string, };
 
 export type QueueReorderInput = { id?: string, direction?: "up" | "down", };
 

@@ -48,14 +48,7 @@ const LATE_CLOSE_WINDOW_MS = 2000;
 /** Wait until the renderer has no settings save queued or in flight. */
 function waitForSettingsSavesIdle(message) {
   return waitFor(
-    () => {
-      const store = window.__ROSI_E2E__.modules.settings.settingsStore;
-      return (
-        !store.settingsSaveInFlight &&
-        store.settingsSaveWaiters.length === 0 &&
-        !store.persistDebounceTimer
-      );
-    },
+    () => window.__ROSI_E2E__.modules.settings.settingsSaveState() !== "saving",
     message,
     15_000,
   );

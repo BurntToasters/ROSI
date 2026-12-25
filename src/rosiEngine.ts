@@ -21,13 +21,17 @@ import {
   cancelScheduledPreview,
   invalidatePreviewCookieContext,
 } from './engine/preview-controller';
+import { renderPresetOptions } from './engine/presets';
 import { byId, refs } from './engine/refs';
 import {
-  checkUpdatesOnStartup,
   flushBeforeRestart,
-  persistSettings,
+  flushSettings,
+  newerVersionOwnsSettings,
+  openSettings,
+  patchSettings,
   settingsStore,
-  trackSettings,
+  settingsTicket,
+  useFallbackSettings,
 } from './engine/settings-store';
 import {
   maybeShowSupportModal,
@@ -35,7 +39,14 @@ import {
   updateUIFromSettings,
 } from './engine/settings-view';
 import { replayActivityDownload } from './engine/url-actions';
-import { RosiSettings, logError, renderStatusText } from './engine/core';
+import {
+  RosiSettings,
+  appInfo,
+  isStoreBuild,
+  loadAppInfo,
+  logError,
+  renderStatusText,
+} from './engine/core';
 import { initActivityPanel } from './modules/activity';
 import { icon } from './modules/icons';
 import { markUnseen } from './modules/dock';
@@ -121,18 +132,17 @@ function registerCloseListener(): Array<() => void> {
       }
     })
   );
-  refs.pendingManualCompletions = new Map<number, RosiDownloadCompletion>();
   return ipcCleanupFunctions;
 }
 
-/** Phase 2: load, track and apply the saved settings. */
+/** Phase 2: open the saved settings and apply the theme. */
 async function loadSettings() {
   try {
-    settingsStore.settings = (await api.getSettings()) as RosiSettings;
+    await openSettings();
   } catch (error) {
     logError('Failed to load settings', error);
     const fallback = await settingsAfterLoadFailure();
-    settingsStore.settings = fallback.settings;
+    useFallbackSettings(fallback.settings);
     showModal({
       title: 'Settings Error',
       message: fallback.defaultsFailed
@@ -141,81 +151,68 @@ async function loadSettings() {
       buttons: [{ label: 'OK', primary: true }],
     });
   }
-  settingsStore.settings = trackSettings(settingsStore.settings);
   applyTheme(settingsStore.settings.theme ?? 'system');
 }
 
+/**
+ * A Store build updates through the Store. This runs before the readiness report,
+ * so the window never shows these controls.
+ */
+function hideStoreManagedUpdateControls() {
+  if (!isStoreBuild()) return;
+  for (const id of ['checkUpdateBtn', 'checkUpdatesOnStartupLabel']) {
+    const element = document.getElementById(id);
+    if (element) element.style.display = 'none';
+  }
+}
+
 /** Phase 3a: show the app version and wire the release notes link. */
-async function applyAppVersion() {
-  try {
-    const version = await api.getAppVersion();
-    const versionLink = document.getElementById('versionLink');
-    const betaBadge = document.getElementById('betaBadge');
-    if (versionLink && version) {
-      versionLink.textContent = `v${version}`;
-      versionLink.setAttribute(
-        'aria-label',
-        `View Release Notes for v${version} (Opens Externally)`
-      );
-      versionLink.addEventListener('click', (event) => {
-        event.preventDefault();
-        void openExternalLink(
-          `https://github.com/BurntToasters/ROSI/releases/tag/v${version}`,
-          'the release notes'
-        );
-      });
-      // Same rule as is_beta_version in src-tauri/src/updater.rs; the Rust side
-      // owns the update policy, this only styles the version label.
-      if (/-(beta|alpha|rc)/i.test(version)) {
-        versionLink.classList.add('beta-version');
-        if (betaBadge) betaBadge.classList.remove('hidden');
-      }
-    }
-  } catch (e) {
-    logError('Could not get app version', e);
-    const versionLink = document.getElementById('versionLink');
-    if (versionLink) {
-      // No release to open, so drop the link: plain text, not a focusable "#" anchor.
-      versionLink.removeAttribute('href');
-      versionLink.removeAttribute('aria-label');
-      versionLink.textContent = 'Version Unknown';
-    }
+function applyAppVersion() {
+  const versionLink = document.getElementById('versionLink');
+  if (!versionLink) return;
+  if (!appInfo.current) {
+    // No release to open, so drop the link: plain text, not a focusable "#" anchor.
+    versionLink.removeAttribute('href');
+    versionLink.removeAttribute('aria-label');
+    versionLink.textContent = 'Version Unknown';
+    return;
+  }
+  const { version, isBeta } = appInfo.current;
+  versionLink.textContent = `v${version}`;
+  versionLink.setAttribute('aria-label', `View Release Notes for v${version} (Opens Externally)`);
+  versionLink.addEventListener('click', (event) => {
+    event.preventDefault();
+    void openExternalLink(
+      `https://github.com/BurntToasters/ROSI/releases/tag/v${version}`,
+      'the release notes'
+    );
+  });
+  if (isBeta) {
+    versionLink.classList.add('beta-version');
+    document.getElementById('betaBadge')?.classList.remove('hidden');
   }
 }
 
 /** Phase 3b: hide platform-specific settings. */
-async function applyPlatformUi() {
-  try {
-    const platform = await api.getAppPlatform();
-    const taskbarSetting = document.getElementById('taskbarProgressSetting');
-    const taskbarLinuxNote = document.getElementById('taskbarProgressLinuxNote');
-    if (platform === 'linux') {
-      taskbarSetting?.setAttribute('hidden', '');
-      taskbarLinuxNote?.classList.remove('hidden');
-    }
-    if (platform === 'darwin') {
-      // macOS always uses VideoToolbox; the vendor choice does not apply.
-      document.getElementById('gpuTypeContainer')?.classList.add('hidden');
-    }
-  } catch (e) {
-    logError('Could not resolve app platform for settings UI', e);
+function applyPlatformUi() {
+  const platform = appInfo.current?.platform;
+  if (platform === 'linux') {
+    document.getElementById('taskbarProgressSetting')?.setAttribute('hidden', '');
+    document.getElementById('taskbarProgressLinuxNote')?.classList.remove('hidden');
+  }
+  if (platform === 'darwin') {
+    // macOS always uses VideoToolbox; the vendor choice does not apply.
+    document.getElementById('gpuTypeContainer')?.classList.add('hidden');
   }
 }
 
-/** Phase 3c: detect the Flatpak build and start the auto-updater. */
-async function detectBuildAndStartUpdater() {
+/** Phase 3c: start the auto-updater. */
+function startUpdater() {
+  if (isStoreBuild()) return;
   try {
-    settingsStore.isFlatpakBuild = (await api.isFlatpak?.()) === true;
+    setupAutoUpdater(() => flushBeforeRestart('Installing the update'));
   } catch (e) {
-    logError('Could not detect the Flatpak build', e);
-  }
-  // The Flatpak cookie rule is applied by updateUIFromSettings, so it survives later refreshes.
-  if (api.getChannel() !== 'msstore') {
-    try {
-      setupAutoUpdater(() => flushBeforeRestart('Installing the update'));
-    } catch (e) {
-      logError('Failed to setup auto-updater', e);
-    }
+    logError('Failed to setup auto-updater', e);
   }
 }
 
@@ -234,10 +231,10 @@ function isExpiredCloseFlush(error: unknown): boolean {
 function installCloseHandler() {
   setPrepareForCloseHandler(async (generation) => {
     try {
-      const saved = await persistSettings({ immediate: true });
+      const saved = await flushSettings();
       // A settings file from a newer ROSI is preserved on purpose; it must not
       // keep the app from closing.
-      if (!saved && settingsStore.lastSettingsSaveErrorCode !== 'NEWER_VERSION') {
+      if (!saved && !newerVersionOwnsSettings()) {
         // Say so now. The backend only reports a pending save after its timeout.
         const detail = settingsStore.lastSettingsSaveErrorMessage;
         showToast(
@@ -246,7 +243,7 @@ function installCloseHandler() {
         );
         return;
       }
-      await api.notifySettingsFlushed(generation);
+      await api.notifySettingsFlushed(generation, settingsTicket());
     } catch (error) {
       if (isExpiredCloseFlush(error)) return;
       const detail = error instanceof Error ? error.message : String(error);
@@ -365,10 +362,17 @@ function applySettingsToControls() {
   } catch (e) {
     logError('Failed to update UI from settings', e);
   }
-  settingsStore.refreshSettingsControls = (privacyChanged) => {
+  settingsStore.refreshSettingsControls = (previous, privacyChanged) => {
     try {
       if (privacyChanged) invalidatePreviewCookieContext({ reschedule: false });
       updateUIFromSettings();
+      const { dockTab, dockCollapsed, downloadPresets } = settingsStore.settings;
+      if (dockTab !== previous.dockTab || dockCollapsed !== previous.dockCollapsed) {
+        syncDockFromSettings();
+      }
+      if (JSON.stringify(downloadPresets) !== JSON.stringify(previous.downloadPresets)) {
+        renderPresetOptions();
+      }
     } catch (e) {
       logError('Failed to refresh settings controls', e);
     }
@@ -400,8 +404,8 @@ function bindFeatureControls(ipcCleanupFunctions: Array<() => void>) {
     revealFileLocation,
     icon,
     markUnseen,
-    onReplay: (entry) => {
-      void replayActivityDownload(entry);
+    onReplay: (id) => {
+      replayActivityDownload(id);
     },
   });
 
@@ -432,36 +436,24 @@ function bindFeatureControls(ipcCleanupFunctions: Array<() => void>) {
   });
 }
 
+/** The Deno reminder gets a copy to write to; dismissing it is sent as an edit. */
+function checkDeno() {
+  void checkDenoInstallation(
+    { ...settingsStore.settings },
+    () => patchSettings({ denoReminderDismissed: true }),
+    () => flushBeforeRestart('Restarting ROSI')
+  );
+}
+
 /** Phase 8: first-run wizard, or the regular startup checks. */
 function startWizardOrStartupChecks() {
   if (settingsStore.settings.firstLaunch) {
-    launchSetupWizard(
-      settingsStore.settings,
-      applyTheme,
-      // The wizard's dependency keeps its (silent, immediate) shape.
-      (_silent, immediate) => persistSettings({ immediate }),
-      (outcome) => {
-        updateUIFromSettings();
-        if (!outcome.denoReviewed) {
-          void checkDenoInstallation(
-            settingsStore.settings,
-            () => persistSettings(),
-            () => flushBeforeRestart('Restarting ROSI'),
-            settingsStore.isFlatpakBuild
-          );
-        }
-        void checkUpdatesOnStartup();
-      },
-      settingsStore.isFlatpakBuild
-    );
+    launchSetupWizard(applyTheme, (outcome) => {
+      updateUIFromSettings();
+      if (!outcome.denoReviewed) checkDeno();
+    });
   } else {
-    void checkDenoInstallation(
-      settingsStore.settings,
-      () => persistSettings(),
-      () => flushBeforeRestart('Restarting ROSI'),
-      settingsStore.isFlatpakBuild
-    );
-    void checkUpdatesOnStartup();
+    checkDeno();
     setTimeout(maybeShowSupportModal, 1500);
   }
 }
@@ -476,10 +468,12 @@ function bindOverlaysAndShortcuts() {
 
 async function initializeRenderer() {
   const ipcCleanupFunctions = registerCloseListener();
+  await loadAppInfo();
+  hideStoreManagedUpdateControls();
   await loadSettings();
-  await applyAppVersion();
-  await applyPlatformUi();
-  await detectBuildAndStartUpdater();
+  applyAppVersion();
+  applyPlatformUi();
+  startUpdater();
   installCloseHandler();
   resolveDomRefs();
   applySettingsToControls();

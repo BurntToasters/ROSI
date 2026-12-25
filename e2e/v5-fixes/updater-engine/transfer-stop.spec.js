@@ -332,7 +332,15 @@ describe("Updater engine: transfer stop, unknown size, and the install path", ()
       fileName: "ROSI-9.4.0.bin",
       mode: "unsized",
     });
+    // ROSI shows no pulse while the system asks for less motion, so this case
+    // allows motion whatever the machine is set to. beta4-renderer.spec.js covers
+    // reduced motion. Each scenario reloads the page, which drops this.
     await browser.execute(() => {
+      const matchMedia = window.matchMedia.bind(window);
+      window.matchMedia = (query) =>
+        query.includes("prefers-reduced-motion")
+          ? Object.assign(new EventTarget(), { matches: false, media: query })
+          : matchMedia(query);
       window.u3Progress = [];
       window.__TAURI__.event.listen("updater-progress", (event) => {
         window.u3Progress.push(event.payload);
@@ -355,7 +363,10 @@ describe("Updater engine: transfer stop, unknown size, and the install path", ()
       const info = document.getElementById("update-banner-info");
       return {
         info: info?.textContent ?? "",
-        pulsing: bar ? bar.getAnimations().length : 0,
+        // Only the pulse repeats forever. The width transition ends by itself.
+        pulsing: (bar?.getAnimations() ?? []).filter(
+          (animation) => animation.effect?.getTiming().iterations === Infinity,
+        ).length,
         valueNow: wrapper ? wrapper.getAttribute("aria-valuenow") : null,
         progress: window.u3Progress.slice(),
       };

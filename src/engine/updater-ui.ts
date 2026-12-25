@@ -4,13 +4,17 @@
 // and e2e/v5-fixes/ui-polish/beta4-renderer.failure-modes.md.
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { call, fire } from '../commands';
-import type { CheckOrigin, UpdaterProgressEvent, UpdaterStatusEvent } from '../generated/ipc-types';
-import { logError } from './core';
+import type {
+  CheckOrigin,
+  SettingsTicket,
+  UpdaterProgressEvent,
+  UpdaterStatusEvent,
+} from '../generated/ipc-types';
+import { isStoreBuild, logError } from './core';
 import { formatUpdateProgressInfo } from '../modules/updates';
 import { currentModalData, modalQueue, retireModal, showModal } from './overlays';
 import { formatBytes } from './progress';
 import { openExternalLink, setButtonLoading, showToast } from './ui-helpers';
-import { api } from '../api';
 
 // The public ROSI website, the same host as the website and support links.
 const ROSI_WEBSITE_URL = 'https://rosie.run';
@@ -66,9 +70,7 @@ export function finishManualUpdateCheck() {
 }
 
 export async function checkForUpdates() {
-  const channel = api.getChannel();
-
-  if (channel === 'msstore') {
+  if (isStoreBuild()) {
     showModal({
       title: 'Microsoft Store Version',
       message:
@@ -154,11 +156,6 @@ export async function checkForUpdates() {
       priority: true,
     });
   }
-}
-
-/** Startup check: the result arrives as events, so nothing is shown for a refusal. */
-export async function checkForUpdatesOnStartup(): Promise<void> {
-  await call('check_for_updates');
 }
 
 /** The origin Rust attaches to an event; downloads and cancels carry none. */
@@ -354,7 +351,7 @@ function subscribe<T>(event: string, handler: (payload: T) => void): () => void 
   };
 }
 
-export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boolean>) {
+export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<SettingsTicket | null>) {
   const cancelBtn = document.getElementById('update-banner-cancel');
   if (cancelBtn) {
     cancelBtn.addEventListener('click', () => {
@@ -388,7 +385,8 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
           action: async () => {
             if (!isCurrentPrompt()) return;
             try {
-              if (await flushSettingsBeforeRestart()) {
+              const ticket = await flushSettingsBeforeRestart();
+              if (ticket) {
                 // The flush waits on the settings save. A manual check or a
                 // reissued `downloaded` event can retire this prompt meanwhile;
                 // installing it after that would bind the retired identity
@@ -396,7 +394,7 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<boole
                 if (!isCurrentPrompt()) return;
                 updateInstallActive = true;
                 try {
-                  await call('install_update', { candidateId });
+                  await call('install_update', { candidateId, ticket });
                 } finally {
                   updateInstallActive = false;
                 }

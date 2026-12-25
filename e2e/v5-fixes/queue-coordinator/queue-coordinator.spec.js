@@ -6,6 +6,9 @@ import { processesMatching, waitForNoProcess } from "../../helpers/host.js";
 import {
   activityFor,
   api,
+  releaseHeldStubs,
+  restoreBridge,
+  stubBridge,
   waitForAppReady,
   waitForQueueRunnerExit,
 } from "../../helpers/ui.js";
@@ -567,54 +570,183 @@ describe("queue and session coordinator behaviour", () => {
     assert.ok(consoleText.includes("Command: yt-dlp"), "console lost Command");
     assert.ok(!consoleText.includes("blueberry"), "console showed the token");
 
-    // Capture-only clipboard; the original descriptor is restored in finally.
+    // Every clipboard route is captured, so the real clipboard is never touched.
+    // The originals are restored in finally.
     await browser.execute(() => {
-      window.__rosiClipboardOwn =
-        Object.getOwnPropertyDescriptor(navigator, "clipboard") ?? null;
+      const saved = {
+        clipboard:
+          Object.getOwnPropertyDescriptor(navigator, "clipboard") ?? null,
+        item: Object.getOwnPropertyDescriptor(window, "ClipboardItem") ?? null,
+        execCommand:
+          Object.getOwnPropertyDescriptor(document, "execCommand") ?? null,
+      };
+      const capture = {
+        saved,
+        routes: [],
+        text: null,
+        refuseWrite: false,
+        refuseText: false,
+        unhandled: [],
+      };
+      capture.onUnhandled = (event) =>
+        capture.unhandled.push(String(event.reason));
+      window.addEventListener("unhandledrejection", capture.onUnhandled);
+      window.__rosiClipboard = capture;
+      const store = (text) => {
+        capture.text = text;
+      };
+      Object.defineProperty(window, "ClipboardItem", {
+        configurable: true,
+        value: class {
+          constructor(data) {
+            this.data = data;
+          }
+        },
+      });
       Object.defineProperty(navigator, "clipboard", {
         configurable: true,
         value: {
-          writeText: async (value) => {
-            window.__copiedDiagnostics = value;
+          write: async ([item]) => {
+            capture.routes.push("write");
+            if (capture.refuseWrite) throw new Error("write refused");
+            store(await (await item.data["text/plain"]).text());
           },
+          writeText: async (value) => {
+            capture.routes.push("writeText");
+            if (capture.refuseText) throw new Error("writeText refused");
+            store(value);
+          },
+        },
+      });
+      Object.defineProperty(document, "execCommand", {
+        configurable: true,
+        value: () => {
+          capture.routes.push("execCommand");
+          return false;
         },
       });
       document.getElementById("dockTabQueue")?.click();
     });
+    const captured = () =>
+      browser.execute(() => ({
+        routes: window.__rosiClipboard.routes,
+        text: window.__rosiClipboard.text,
+        status: document.getElementById("queueStatusMessage").textContent,
+      }));
+    const rearm = (refusals) =>
+      browser.execute((refuse) => {
+        Object.assign(window.__rosiClipboard, {
+          routes: [],
+          text: null,
+          refuseWrite: false,
+          refuseText: false,
+          ...refuse,
+        });
+        document.getElementById("queueStatusMessage").textContent = "";
+        document.querySelectorAll(".toast").forEach((node) => node.remove());
+      }, refusals);
+    const waitForCopied = () =>
+      browser.waitUntil(
+        async () =>
+          (await captured()).status === "Copied diagnostics to the clipboard.",
+        {
+          timeout: 10_000,
+          interval: 100,
+          timeoutMsg: "a finished copy did not say so",
+        },
+      );
+    const waitForWarning = (timeoutMsg) =>
+      browser.waitUntil(
+        () =>
+          browser.execute(() =>
+            [...document.querySelectorAll(".toast-message")].some((node) =>
+              node.textContent.includes(
+                "Could not copy diagnostics to the clipboard.",
+              ),
+            ),
+          ),
+        { timeout: 10_000, interval: 100, timeoutMsg },
+      );
+    const waitForText = () =>
+      browser.waitUntil(async () => (await captured()).text !== null, {
+        timeout: 10_000,
+        interval: 100,
+        timeoutMsg: "Copy Details never wrote to the clipboard",
+      });
     try {
       const copyButton = await browser.$(
         `.queue-item[data-queue-id="${row.id}"] .queue-item-copy`,
       );
+      // The reply is held, so only a write started inside the click shows here.
+      await stubBridge("queueItemReport", null, { hold: true, forward: true });
       await copyButton.click();
-      await browser.waitUntil(
-        () =>
-          browser.execute(() => typeof window.__copiedDiagnostics === "string"),
-        {
-          timeout: 10_000,
-          interval: 100,
-          timeoutMsg: "Copy Details never wrote to the clipboard",
-        },
-      );
-      const copied = await browser.execute(() => window.__copiedDiagnostics);
+      const early = await captured();
+      assert.deepEqual(early.routes, ["write"], "no write inside the click");
+      assert.equal(early.text, null, "text was written without a report");
+      assert.equal(await releaseHeldStubs(), 1, "no report was requested");
+      await waitForText();
+      await restoreBridge();
+      const { text: copied, routes } = await captured();
+      assert.deepEqual(routes, ["write"]);
       const host = new URL(url).hostname;
       assert.match(copied, /^URL: https?:\/\//m, copied);
       assert.ok(copied.includes(host), `host missing: ${copied}`);
       assert.ok(copied.includes("?<redacted>"), `query kept: ${copied}`);
       assert.ok(!copied.includes("rosi_marker"), `marker copied: ${copied}`);
       assert.ok(!copied.includes("blueberry"), `token copied: ${copied}`);
+      const report = await api("queueItemReport", row.id);
+      assert.equal(copied, report.data, "the copy built its own text");
+      await waitForCopied();
+
+      await rearm({ refuseWrite: true });
+      await copyButton.click();
+      await waitForText();
+      await waitForCopied();
+      const fallback = await captured();
+      assert.deepEqual(fallback.routes, ["write", "writeText"]);
+      assert.equal(fallback.text, report.data);
+
+      // Every route refuses: a warning, no success text, nothing thrown.
+      await rearm({ refuseWrite: true, refuseText: true });
+      await copyButton.click();
+      await waitForWarning("a copy refused by every route showed no warning");
+      assert.deepEqual(await captured(), {
+        routes: ["write", "writeText", "execCommand"],
+        text: null,
+        status: "",
+      });
+
+      await stubBridge("queueItemReport", {
+        ok: false,
+        error: { code: "NOT_AVAILABLE", message: "Queue item not found." },
+      });
+      await rearm({});
+      await copyButton.click();
+      await waitForWarning("a refused report showed no warning");
+      // The write was started before the refusal and must have stored nothing.
+      assert.deepEqual(await captured(), {
+        routes: ["write"],
+        text: null,
+        status: "",
+      });
+      assert.deepEqual(
+        await browser.execute(() => window.__rosiClipboard.unhandled),
+        [],
+        "a copy left an unhandled rejection",
+      );
     } finally {
+      await restoreBridge();
       await browser.execute(() => {
-        if (window.__rosiClipboardOwn) {
-          Object.defineProperty(
-            navigator,
-            "clipboard",
-            window.__rosiClipboardOwn,
-          );
-        } else {
-          delete navigator.clipboard;
-        }
-        delete window.__rosiClipboardOwn;
-        delete window.__copiedDiagnostics;
+        const { saved, onUnhandled } = window.__rosiClipboard;
+        window.removeEventListener("unhandledrejection", onUnhandled);
+        const restore = (target, name, descriptor) => {
+          if (descriptor) Object.defineProperty(target, name, descriptor);
+          else delete target[name];
+        };
+        restore(navigator, "clipboard", saved.clipboard);
+        restore(window, "ClipboardItem", saved.item);
+        restore(document, "execCommand", saved.execCommand);
+        delete window.__rosiClipboard;
       });
     }
   });

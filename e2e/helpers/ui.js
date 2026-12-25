@@ -64,6 +64,42 @@ export async function waitFor(
   });
 }
 
+/**
+ * Waits until the automatic preview of the link in the URL field is over. It
+ * starts 450 ms after the link changes (PREVIEW_DEBOUNCE_MS) and then runs the
+ * real lookup. A new link sets the button to "Preview" at once, and only a
+ * finished lookup changes that. A cancelled lookup leaves "Preview", so this
+ * times out for one.
+ */
+export async function waitForAutoPreview() {
+  await waitFor(
+    () => {
+      const button = document.getElementById("previewBtn");
+      const label = button.querySelector(".btn-label")?.textContent.trim();
+      return (
+        !button.classList.contains("loading") &&
+        (label === "Refresh" || label === "Retry Preview")
+      );
+    },
+    "the automatic preview did not finish",
+    30_000,
+  );
+}
+
+/**
+ * Run `script` in the page when it closes the main window. On Windows and Linux
+ * ROSI exits with that window, sometimes before WebDriver has answered, so a lost
+ * connection is not a failure there. The caller must prove the close from the log.
+ */
+export async function executeClosing(script, argument) {
+  try {
+    await browser.execute(script, argument);
+  } catch (error) {
+    const lost = /ECONNREFUSED|ECONNRESET|UND_ERR_SOCKET/.test(String(error));
+    if (process.platform === "darwin" || !lost) throw error;
+  }
+}
+
 /** Reload the webview and wait for the renderer to come back. */
 export async function reloadRenderer() {
   // Defer the reload: WebView2 tears down the script context before the
@@ -231,19 +267,32 @@ async function installStubs(list) {
       original: {},
       calls: [],
       held: [],
+      replies: [],
     });
-    for (const { name, value, hold, holdMatch } of items) {
+    for (const { name, value, hold, holdMatch, forward } of items) {
       if (typeof bridge[name] !== "function") {
         throw new Error(`cannot stub unknown bridge method ${name}`);
       }
       if (!(name in registry.original)) registry.original[name] = bridge[name];
       bridge[name] = (...args) => {
+        // A cache-only read is not a lookup: a stub has nothing stored.
+        if (!forward && args[0]?.cache === "only") {
+          return Promise.resolve({ ok: true, data: null });
+        }
         registry.calls.push({ name, args: JSON.parse(JSON.stringify(args)) });
-        const first = typeof args[0] === "string" ? args[0] : "";
+        const first =
+          typeof args[0] === "string" ? args[0] : (args[0]?.url ?? "");
         const parked = hold || (holdMatch && first.includes(holdMatch));
-        if (!parked) return Promise.resolve(value);
+        const answer = () => {
+          if (!forward) return value;
+          return registry.original[name](...args).then((reply) => {
+            registry.replies.push({ name, reply });
+            return reply;
+          });
+        };
+        if (!parked) return Promise.resolve(answer());
         return new Promise((resolve) =>
-          registry.held.push({ name, resolve, value }),
+          registry.held.push({ name, resolve, answer }),
         );
       };
     }
@@ -253,7 +302,8 @@ async function installStubs(list) {
 /**
  * Stub several bridge methods on window.__ROSI_E2E__.api; `map` is name to
  * resolved value. Each stub records `{ name, args }`. The first original of
- * each method is kept. Throws for an unknown method.
+ * each method is kept. Throws for an unknown method. A cache-only
+ * `lookUpVideo` read is answered with no data and not recorded.
  */
 export function stubBridges(map) {
   return installStubs(
@@ -262,6 +312,7 @@ export function stubBridges(map) {
       value: value ?? null,
       hold: false,
       holdMatch: null,
+      forward: false,
     })),
   );
 }
@@ -269,14 +320,22 @@ export function stubBridges(map) {
 /**
  * Stub one bridge method. `hold` (or `holdMatch`, matched against a string
  * first argument) parks the call until `releaseHeldStubs` or `restoreBridge`.
+ * `forward` answers with the real method instead of `value`, when released if
+ * held, and keeps each reply for `stubReplies`.
  */
 export function stubBridge(name, value, options) {
-  const { hold = false, holdMatch = null } = assertOptionsObject(
-    "stubBridge",
-    options,
-    ["hold", "holdMatch"],
-  );
-  return installStubs([{ name, value: value ?? null, hold, holdMatch }]);
+  const {
+    hold = false,
+    holdMatch = null,
+    forward = false,
+  } = assertOptionsObject("stubBridge", options, [
+    "hold",
+    "holdMatch",
+    "forward",
+  ]);
+  return installStubs([
+    { name, value: value ?? null, hold, holdMatch, forward },
+  ]);
 }
 
 /** Arguments of each recorded stub call, optionally for one method. */
@@ -290,11 +349,22 @@ export function stubCalls(name) {
   );
 }
 
+/** The real replies a forwarding stub of `name` has received so far. */
+export function stubReplies(name) {
+  return browser.execute(
+    (target) =>
+      (window.__rosiStubs?.replies ?? [])
+        .filter((entry) => entry.name === target)
+        .map((entry) => entry.reply),
+    name,
+  );
+}
+
 /** Resolve every held stub call; returns how many were held. */
 export function releaseHeldStubs() {
   return browser.execute(() => {
     const held = (window.__rosiStubs?.held ?? []).splice(0);
-    for (const call of held) call.resolve(call.value);
+    for (const call of held) call.resolve(call.answer());
     return held.length;
   });
 }
@@ -305,10 +375,86 @@ export function restoreBridge() {
     const stubs = window.__rosiStubs;
     if (!stubs) return [];
     Object.assign(window.__ROSI_E2E__.api, stubs.original);
-    for (const call of stubs.held.splice(0)) call.resolve(call.value);
+    for (const call of stubs.held.splice(0)) call.resolve(call.answer());
     window.__rosiStubs = undefined;
     return stubs.calls;
   });
+}
+
+/** Records completions through Rust, which builds their rows and sends the change event. */
+export async function recordActivity(records) {
+  const reply = await browser.executeAsync((wanted, done) => {
+    window.__TAURI__.core
+      .invoke("e2e_record_activity", { records: wanted })
+      .then(
+        (count) => done({ count }),
+        (error) => done({ thrown: String(error) }),
+      );
+  }, records);
+  if (reply.count !== records.length) {
+    throw new Error(`a record was refused: ${JSON.stringify(reply)}`);
+  }
+}
+
+// The success status of the Start button, in src/engine/bind/queue.ts.
+const QUEUE_STARTED = "Queue started processing.";
+
+/**
+ * Clicks Start once it is enabled, then waits until the queue row for `url`
+ * leaves pending or the button reports the start. It clicks once, so a refusal
+ * fails here with its text.
+ */
+export async function startQueueFromButton(url) {
+  const observe = async () => {
+    const page = await browser.execute(() => {
+      // The bridge rejects non-ASCII text.
+      const text = (node) =>
+        (node?.textContent ?? "").trim().replace(/[^\x20-\x7e]/g, "?");
+      const toasts = [
+        ...document.querySelectorAll(".toast .toast-message"),
+      ].filter((node) => !window.__rosiEarlierToasts?.has(node));
+      return {
+        disabled: document.getElementById("startQueueBtn")?.disabled ?? null,
+        queueStatusMessage: text(document.getElementById("queueStatusMessage")),
+        lastToast: text(toasts.at(-1)),
+      };
+    });
+    const rows = (await api("getQueue")).map((item) => ({
+      url: item.url,
+      status: item.status,
+    }));
+    return { ...page, rows };
+  };
+  const within15s = async (condition, failure) => {
+    try {
+      await browser.waitUntil(condition, { timeout: 15_000, interval: 100 });
+    } catch {
+      throw new Error(`${failure}: ${JSON.stringify(await observe())}`);
+    }
+  };
+
+  await within15s(
+    () =>
+      browser.execute(() => {
+        const button = document.getElementById("startQueueBtn");
+        if (!button || button.disabled) return false;
+        // Older status text and toasts are not this start's answer.
+        document.getElementById("queueStatusMessage").textContent = "";
+        window.__rosiEarlierToasts = new Set(
+          document.querySelectorAll(".toast .toast-message"),
+        );
+        button.click();
+        return true;
+      }),
+    "Start Queue never became enabled",
+  );
+  await within15s(async () => {
+    const { queueStatusMessage, rows } = await observe();
+    return (
+      queueStatusMessage === QUEUE_STARTED ||
+      rows.some((row) => row.url === url && row.status !== "pending")
+    );
+  }, "the queue start was not accepted");
 }
 
 /** Download activity entries for one URL; a failed or malformed reply throws. */

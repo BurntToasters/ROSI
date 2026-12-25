@@ -4,21 +4,22 @@ Written before the code changes. Each row names the way the fix could fail or
 regress and the E2E check that must catch it. Checks drive the real renderer on
 the built E2E binary. Backend answers are replaced only through the E2E IPC stub
 registry (`window.__ROSI_E2E_IPC_STUBS__`, read by `call()` in
-`src/commands.ts`); every stub is removed in a `finally` block.
+`src/commands.ts`); every stub is removed in a `finally` block. A save goes out
+only for an edit, so the drain and close checks change one setting first.
 
 ## Settings save drain (F6)
 
 1. **A thrown save reports success from a stale error code.** An earlier save
    left `lastSettingsSaveErrorCode` at `NEWER_VERSION`; a later save that throws
-   keeps that code, so `preserved` is true and `persistSettings` resolves true.
-   Check: set the code to `NEWER_VERSION`, make `save_settings` reject, and
-   expect `persistSettings({ immediate: true })` to resolve false.
+   keeps that code, so `preserved` is true and `flushSettings` resolves true.
+   Check: set the code to `NEWER_VERSION`, make `update_settings` reject, and
+   expect `flushSettings()` to resolve false.
 2. **A refused save keeps the code of the save before it.** A result with
    `ok: false` and a new code must replace the old code, and a later success must
    clear it. Check: after a `NEWER_VERSION` refusal then a plain `IO_ERROR`
    refusal, the store holds `IO_ERROR`; after a passing save it is null.
 3. **A real `NEWER_VERSION` refusal reports a save.** Waiters get only the real
-   result (E-H8), so a newer file must not resolve `persistSettings` true, which
+   result (E-H8), so a newer file must not resolve `flushSettings` true, which
    would let downloads and queue starts read settings that never reached disk.
    Check: a `NEWER_VERSION` refusal resolves false, leaves the code at
    `NEWER_VERSION`, and sets `#settingsSaveFeedback` to `data-state="error"`
@@ -33,7 +34,7 @@ registry (`window.__ROSI_E2E_IPC_STUBS__`, read by `call()` in
 ## Close handler save error (F7)
 
 6. **A failed final save shows nothing until the backend dialog.** Check: with
-   `save_settings` refused, a real window close produces a toast that names the
+   `update_settings` refused, a real window close produces a toast that names the
    failure, and the E2E cancel of that close generation still succeeds. A cancel
    after the 1.5 s backend flush timeout fails with "no longer current", so the
    cancel succeeding proves the toast came first.
@@ -43,7 +44,7 @@ registry (`window.__ROSI_E2E_IPC_STUBS__`, read by `call()` in
    `notify_settings_flushed`. Check: the recording stub sees zero calls after
    the failed save.
 9. **A successful save now toasts or stops acknowledging.** Check: with the
-   real `save_settings`, the close sends exactly one `notify_settings_flushed`
+   real `update_settings`, the close sends exactly one `notify_settings_flushed`
    with the generation that the `prepare-for-close` listener saw, and shows no
    failure toast.
 10. **A newer-version settings file now blocks the close or toasts.** That case
@@ -73,7 +74,7 @@ registry (`window.__ROSI_E2E_IPC_STUBS__`, read by `call()` in
     `get_default_settings` refused, Next, Skip and the error text are restored
     (`#wizard-error` visible, buttons enabled).
 15. **A failed skip save leaves the controls locked.** Check: with
-    `save_settings` refused, Next is enabled again, Skip is enabled again, the
+    `update_settings` refused, Next is enabled again, Skip is enabled again, the
     error is visible, and Next advances the step afterwards.
 16. **The block leaks after a skip finishes.** Check: after a successful skip
     the wizard is closed and `firstLaunch` is false on disk.

@@ -5,7 +5,7 @@ and the queue diagnostics copy). Each row names a way the fix could fail or
 regress and the check in `e2e/specs/main.spec.js` that must catch it. Checks
 drive the real renderer on the built E2E binary: real queue snapshots arrive
 through `api.onQueueUpdate`, real job-progress events through
-`api.onJobProgress`, and real settings import through `api.onSettingsImported`.
+`api.onJobProgress`, and a real settings import through `api.importSettings`.
 Where a row needs a backend event that the native queue cannot produce on
 demand, the check says so and uses the renderer listener directly.
 
@@ -49,12 +49,12 @@ queue `idle` events, and the bar must be hidden within 5 s after the run ends.
 
 ## B7: settings import clears "Settings are not saved"
 
-| Row  | Failure or regression                                            | Check that must fail                                                                                                                                                                            |
-| ---- | ---------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| B7-1 | Summary still says not saved after import                        | After a `settings-imported` event, the effective options summary no longer contains "Settings are not saved".                                                                                   |
-| B7-2 | Saved revision set before reconcile, so reconcile bumps it again | `settingsSavedRevision === settingsRevision` after the import handler returns.                                                                                                                  |
-| B7-3 | Import with a reconcile throw marks settings saved               | No fault seam exists. Not checked. The handler has no try around reconcile, so a throw skips the assignment.                                                                                    |
-| B7-4 | Save feedback shows a stale error after import                   | Not covered. Intended check: `#settingsSaveFeedback` does not show the not-saved error after import. The import test in `specs/main.spec.js` checks the revisions and the options summary only. |
+| Row  | Failure or regression                                         | Check that must fail                                                                                                                             |
+| ---- | ------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| B7-1 | Summary still says not saved after import                     | After a real import, the effective options summary no longer contains "Settings are not saved".                                                  |
+| B7-2 | The imported settings are treated as an unsaved renderer edit | `settingsSaveState()` is `saved` once the view shows the imported value.                                                                         |
+| B7-3 | The imported settings never reach the view                    | The store and the notifications toggle show the value changed in the imported file.                                                              |
+| B7-4 | Save feedback shows a stale error after import                | Not covered. Intended check: `#settingsSaveFeedback` does not show the not-saved error after import. `specs/main.spec.js` checks the save state. |
 
 ## B13: open "Failure details" survives a queue update
 
@@ -77,14 +77,16 @@ queue `idle` events, and the bar must be hidden within 5 s after the run ends.
 
 ## Diagnostics copy uses copyText
 
-| Row  | Failure or regression         | Check that must fail                                                                                                                                                                                                   |
-| ---- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| CP-1 | Copy success not reported     | Not covered. Intended check: with clipboard available, the queue status shows "Copied diagnostics to the clipboard."                                                                                                   |
-| CP-2 | Copy failure shows success    | Not covered. Intended check: with `navigator.clipboard.writeText` rejecting and the textarea fallback failing, the warning toast "Could not copy diagnostics to the clipboard." appears and the success text does not. |
-| CP-3 | Fallback path breaks the page | Not covered. Intended check: no exception escapes the click handler; the queue status still updates.                                                                                                                   |
+| Row  | Failure or regression         | Check that must fail                                                                                                               |
+| ---- | ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| CP-1 | Copy success not reported     | `copies redacted diagnostics`: after each finished copy the queue status shows "Copied diagnostics to the clipboard."              |
+| CP-2 | Copy failure shows success    | Same case, with `write`, `writeText` and the textarea fallback all refusing: the warning toast appears and the status stays empty. |
+| CP-3 | Fallback path breaks the page | Same case: no unhandled rejection is left after any of the four copies.                                                            |
 
-The check stubs both clipboard routes, so it proves the renderer decision, not
-the OS clipboard contents.
+The case is in `v5-fixes/queue-coordinator/queue-coordinator.spec.js`. It stubs
+every clipboard route, so it proves the renderer decision, not the OS clipboard
+contents. `docs/IMPLEMENTATION-5.2.md` records the one-time check of the real
+macOS clipboard.
 
 ## C4 (queue part): one notification when a queue run drains
 

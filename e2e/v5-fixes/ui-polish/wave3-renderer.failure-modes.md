@@ -23,35 +23,36 @@ Scenario names are the `scenario(...)` names in `wave3-renderer.spec.js`.
 
 ## E-H1: stale cancelled manual start
 
-1. **The stale stop is unscoped and ends a newer download.** Stopping with no
-   id, or with another session's id, kills the download the user started next.
-   Check `wave3-stale-stop-is-scoped`: the held start N is released after N+1 is
-   live. The only `cancelDownload` argument is N's own `sessionId`, and N+1's
-   yt-dlp process is still alive once N is cancelled.
-2. **The stale stop is never sent, so the cancelled session runs on.** Check
-   `wave3-stale-stop-is-scoped`: after release, the cancel wrapper records N's
-   `sessionId` and N's activity entry ends `cancelled`.
-3. **A stop is sent while the start is still pending.** Check
-   `wave3-stale-stop-is-scoped`: the cancel wrapper records 0 calls before the
-   held start is released.
-4. **The newer download is refused because the stale start owns the slot.**
+The Download button sends one `submit_download` with a request ID. Cancel sends
+that ID at once, whether or not the reply has arrived.
+
+1. **A late reply ends a newer download.** Check `wave3-stale-stop-is-scoped`:
+   the held reply of N is released after N+1 is live. N+1's yt-dlp process is
+   still alive, its progress bar and Cancel button stay, and no further
+   `cancelDownload` is sent.
+2. **Cancel before the reply leaves the session running.** Check
+   `wave3-stale-stop-is-scoped`: N's activity entry ends `cancelled` and its
+   yt-dlp process exits, though its reply is still held.
+3. **The stop does not name its own submission.** Check
+   `wave3-stale-stop-is-scoped`: exactly one `cancelDownload`, sent at the click,
+   with no session id and the request ID of N.
+4. **The newer download is refused because the cancelled start owns the slot.**
    Check `wave3-stale-stop-is-scoped`: N+1 is admitted (its process appears
-   before the release). If the backend refuses it, the scenario fails.
+   before the release).
 
 ## E-H2: preset request fields
 
 5. **An unapplied preset sends its stored values.** Selecting a preset and not
-   applying it must send `presetId` and the per-URL keys only. Check
-   `wave3-preset-request-shape` (unapplied): the download request keys are a
-   subset of `url`, `outputPath`, `presetId`, `videoFormat`, `audioFormat`,
-   `playlist`, and `presetId` equals the selected preset's id.
-6. **An applied, unedited preset sends more than `presetId`.** Check
-   `wave3-preset-request-shape` (applied): after Apply and a download, the
-   request keys are exactly `url`, optional `outputPath`, and `presetId`.
-7. **An applied then edited preset drops the edited key or sends the others.**
-   Check `wave3-preset-request-shape` (edited): after toggling
-   `#embedMetadataToggle`, the request carries `presetId` and `embedMetadata`
-   and no other option key.
+   applying it must send the preset id and what the screen shows. Check
+   `wave3-preset-request-shape` (unapplied): the submitted source has
+   `presetApplied` false and no option keys, and `describe_submission` of it
+   carries the preset id and the preset's stored value.
+6. **An applied, unedited preset is layered again over the settings.** Check
+   `wave3-preset-request-shape` (applied): the source has `presetApplied` true
+   and the described request carries the preset id and the applied value.
+7. **An edit after Apply is lost to the preset's stored value.** Check
+   `wave3-preset-request-shape` (edited): after toggling `#embedMetadataToggle`,
+   the described request carries the toggled value and the preset id.
 8. **Deleting a preset closes `#presetPopover`.** Check
    `wave3-preset-delete-keeps-popover`: after Delete is confirmed, the popover
    stays visible, `#presetStatus` reads "Deleted …", and focus is inside the
@@ -72,8 +73,8 @@ Scenario names are the `scenario(...)` names in `wave3-renderer.spec.js`.
 
 11. **A format change leaves the summary on the old state.** Check
     `wave3-summary-refreshes`: after a real format lookup, choosing an entry in
-    `#videoFormat` makes a new `resolveDownloadOptions` request that carries that
-    `videoFormat`, and `#downloadOutputSummary` leaves the `resolved` state until
+    `#videoFormat` makes a new `describeSubmission` call that carries that
+    video format, and `#downloadOutputSummary` leaves the `resolved` state until
     the reply lands.
 12. **Clearing the URL leaves the old resolved summary in place.** Check
     `wave3-summary-refreshes`: after `#clearUrl`, `#downloadOutputSummary` has
@@ -103,17 +104,18 @@ Scenario names are the `scenario(...)` names in `wave3-renderer.spec.js`.
     save is restored, a second Skip closes the wizard. A stuck `wizardSaving`
     would ignore that second click.
 16. **A newer settings file does not refuse a download.** Check
-    `wave3-newer-version-refuses-download`: with `saveSettings` answering
-    `NEWER_VERSION`, a Download press shows "Could not save download settings."
-    and the `downloadVideo` wrapper records 0 calls.
+    `wave3-newer-version-refuses-download`: with `settings.json` marked by a
+    newer `settingsVersion`, a Download press shows "Could not save download
+    settings.", starts no process, records no activity, and leaves the file as
+    it was.
 
 ## Queue completion
 
-17. **A failed Clear leaves the run in `stopping`, so the drain never notifies,
-    or the notice reports 0 and 0.** Check `wave3-queue-complete-after-failed-clear`:
-    with a stubbed `clearQueue` refusal during a running queue, the drain still
-    sends exactly one `Queue Complete` notice, its body is `N completed, M
-failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
+17. **A failed Clear stops the running queue or goes unreported.** Check
+    `wave3-queue-complete-after-failed-clear`: with a stubbed `clearQueue`
+    refusal during a running queue, the refusal is shown and both items still
+    reach `completed`. The drain notice and its counts are Rust's, covered in
+    `e2e/v5-fixes/submit/notify.spec.js`.
 
 ## Shortcuts
 
@@ -172,15 +174,16 @@ failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
     status, and the original range after reload.
 28. **A selected Compatible preset still inherits the global Custom format
     guard.** Check `audit-r2-readiness-and-submit-use-selected-preset`: without
-    Apply, readiness must resolve, manual Download must reach the bridge, and
-    Queue must resolve the same preset id and effective profile.
+    Apply, readiness must resolve, manual Download must be submitted with the
+    preset id, and Queue must resolve the same preset id and effective profile.
 29. **Clearing an applied preset format falls back to its stored id.** Check
     `audit-r3-cleared-format-stays-absent`: clear video and audio selections
-    separately and assert both effective-options results and the queued
-    snapshot omit the cleared format while retaining the other selection.
+    separately and assert both the described request and the queued snapshot
+    omit the cleared format while retaining the other selection.
 30. **A delayed batch acknowledgment clears a newer URL edit.** Check
-    `audit-r4-new-url-survives-batch-ack`: hold Add to Queue for A+B, type C,
-    release the response, and verify C remains with its own preview metadata.
+    `audit-r4-new-url-survives-batch-ack`: hold the queue submission for A+B,
+    type C, release the response, and verify C remains with its own preview
+    metadata.
 31. **Cookie changes reuse private preview metadata or allow an older reply to
     repaint it.** Check `audit-pr2-preview-follows-cookie-context`: hold one
     lookup, change the browser-cookie setting, and assert the stale result is
@@ -224,19 +227,20 @@ failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
     format controls are hidden, so the block points at a control the user
     cannot see. Check `audit-pre-unapplied-custom-preset-not-blocked`: with the
     preset selected and not applied, the readiness summary resolves, Download
-    reaches `downloadVideo` with `presetId` and no other option key, and Add to
-    Queue stores the same preset id. The same case keeps the block where it
-    belongs: with the global profile Custom, empty format controls, and the
-    preset supplying no formats, Download shows "Choose a video or audio quality
-    first" and the bridge records 0 calls.
+    is submitted with the preset id, and Add to Queue stores the same preset id.
+    The same case keeps the block where it belongs: with the global profile
+    Custom, empty format controls, and the preset supplying no formats, Download
+    shows "Choose a video or audio quality first" and starts nothing. The case
+    lets the automatic preview of the typed link finish before the click, so the
+    process check cannot count that lookup.
 40. **An applied older preset with a muxed video ID and an audio ID sends the
     audio ID.** Apply runs `syncFormatSelectionConstraints()`, which clears the
-    audio select when the video format already has audio, before the applied
-    snapshot is taken. The snapshot then has no audio, so the preset ID is sent
-    with both IDs and Rust reports "requested format is not available". Check
-    `audit-pre-muxed-preset-omits-audio-id`: after Apply with a stubbed format
-    list whose video ID is `audioVideo`, the download request carries no
-    `presetId` and no `audioFormat`, and `videoFormat` is the chosen video ID.
+    audio select when the video format already has audio. The preset then
+    supplies the audio ID again and Rust reports "requested format is not
+    available". Check `audit-pre-muxed-preset-omits-audio-id`: after Apply with
+    a stubbed format list whose video ID is `audioVideo`, the described request
+    carries no `presetId` and no `audioFormat`, and `videoFormat` is the chosen
+    video ID.
 41. **Resetting the Browser section leaves a private-context preview in the
     cache.** `applySectionReset` saves the cookie keys but does not call
     `invalidatePreviewCookieContext()`. Check
@@ -248,7 +252,7 @@ failed.` with N + M equal to 2, and it is never `0 completed, 0 failed.`.
     import that reports `imported: true`. Check
     `audit-pre-import-refreshes-preview`: with the same cached preview, an
     import reply of `imported: true` starts a new lookup for the current URL
-    (the `getVideoInfo` call count grows). The import reply is stubbed at the
+    (the `lookUpVideo` call count grows). The import reply is stubbed at the
     bridge, so the native file dialog is not driven here.
 43. **The first-open fetch assertion depends on WebKit resource timing.** WKWebView
     on the Tauri custom protocol does not reliably list `bundled-licenses.json`

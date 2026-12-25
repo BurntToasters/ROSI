@@ -5,72 +5,71 @@ fail or regress, and the check in `manual-lifecycle.spec.js` that must be able
 to fail for it. Rows marked "not driven" have no E2E check; the reason is given.
 
 The spec drives the real renderer through WebDriver. It wraps
-`window.__ROSI_E2E__.api.downloadVideo` (to hold the start reply) and
+`window.__ROSI_E2E__.api.submitDownload` (to hold the request or its reply) and
 `api.cancelDownload` (to count stops). It watches `#downloadBtn`,
 `#progress-container`, `#progress-status`, and `#progress-details`, and reads
 the activity log. Scenarios are `manual-lifecycle-cancel-before-reply`,
 `manual-lifecycle-cancel-then-restart`,
-`manual-lifecycle-cancel-after-reply-progress`, and
-`manual-lifecycle-complete-clears-details`. Results go to
+`manual-lifecycle-cancel-after-reply-progress`,
+`manual-lifecycle-complete-clears-details`, and the `manual-lifecycle-submit-*`
+checks. Results go to
 `e2e/artifacts/v5-fixes-ui-polish/<stamp>-manual-lifecycle-<pid>/report.json`.
 
 ## Cancel before the start reply (R1)
 
-1. **Cancel is never sent for the started session.** The reply lands after the
-   user cancelled, the UI is idle, and yt-dlp keeps running. Check
-   `manual-lifecycle-cancel-before-reply`: the cancel wrapper records one call
-   after the reply, the activity log has a `cancelled` entry for the URL, and no
-   yt-dlp process for the URL survives 30 s.
-2. **Cancel is sent before the reply.** A stop sent while no session exists is a
-   no-op, so the download keeps running. Check
-   `manual-lifecycle-cancel-before-reply`: the cancel wrapper records 0 calls
-   while the start gate is closed, and its single call has `repliesBefore === 1`.
-3. **Cancel is sent twice for one session.** A click stop plus a reply stop would
-   send two stops. Check `manual-lifecycle-cancel-before-reply`: the cancel count
-   is exactly 1 after the reply and a 2 s hold.
-4. **The cancelled start completes as a success.** The backend keeps running and
-   writes a `success` entry. Check `manual-lifecycle-cancel-before-reply`: the
-   activity entries for the URL include `cancelled` and no `success`.
-5. **The late reply flips the button back to loading.** `receiveManualDownloadStart`
-   or the bind handler sets the loading state after the reply. Check
-   `manual-lifecycle-cancel-before-reply`: after the gate opens and the 2 s hold,
-   the Download button has no `loading` class.
-6. **The late reply or its progress re-opens the progress bar.** Check
-   `manual-lifecycle-cancel-before-reply`: `#progress-container` is not visible
-   after the gate opens and the 2 s hold.
+A click sends one `submit_download` with a request ID. Cancel sends that ID once,
+whether or not Rust has installed the session. Check
+`manual-lifecycle-cancel-before-reply` drives both orders: the request held before
+Rust sees it, and the reply held after the session started.
+
+1. **yt-dlp keeps running.** No process for the URL may survive 30 s.
+2. **The stop does not name the submission.** The one recorded cancel carries the
+   request ID of the submission, and no session ID.
+3. **Cancel is sent twice for one submission.** The cancel count is exactly 1
+   after the reply and a 2 s hold.
+4. **The cancelled start completes as a success, or records twice.** The activity
+   entries for the URL are at most one `cancelled` entry and nothing else.
+5. **The late reply flips the button back to loading.** After the gate opens and
+   the 2 s hold, the Download button has no `loading` class.
+6. **The late reply or a late event re-opens the progress bar.**
+   `#progress-container` is not visible after the gate opens and the 2 s hold.
 7. **Cancel before the reply leaves the bar or button in the running state.**
-   Check `manual-lifecycle-cancel-before-reply`: right after the Cancel click
-   (gate still closed) the button is not `loading` and the bar is hidden.
-8. **Cancelled start N keeps running untracked after the user starts N+1.**
-   Cancel while N's start is pending sends no stop, then Download again makes N+1,
-   and N's reply (`started: true`) is dropped as stale, so nothing stops N's
-   session. Check `manual-lifecycle-cancel-then-restart`: both starts are held
-   behind the gate, released in order, and the cancel wrapper records exactly one
-   stop. The two downloads use distinct URLs (`cancel-then-restart-first` and
-   `-second`). N's activity entry must end `cancelled`, and N's process must be
-   gone within 30 s. N+1 is accepted as started or refused as already in progress,
-   and the outcome is recorded in the result. A `finally` block stops N+1 if it
-   runs, and `afterEach` plus the `beforeEach` idle wait keep later cases clean. The stop is sent for the stale reply only when that
-   operation is in `cancelledPendingOperations`, so a stale reply for an operation
-   the user never cancelled sends nothing.
-   8a. **The set grows, or a stale reply stops an unrelated session.** Not driven.
-   Covered by: `failManualDownloadStart` deleting the operation's entry (a failed
-   stale start leaves the set), `receiveManualDownloadStart` deleting it on every
-   settled reply, the bounded set (`CANCELLED_PENDING_MAX`), and the rule that only
-   a stale reply whose operation is in the set sends a stop. Residual: an IPC throw
-   on a stale operation skips the stale branch, so its entry stays until the cap
-   evicts it. Source review only.
-9. **Replay ("Download again") keeps the old cancel path.** `replayActivityDownload`
-   still calls `api.cancelDownload()` directly, so Cancel before the reply is a
-   no-op there. Not driven: the spec would need an activity row and a gated
-   replay, and the replay picker runs first. Covered by source review that
-   `url-actions.ts` uses `showManualDownloadRunning`, the helper the Download
-   button uses.
+   Right after the Cancel click (gate still closed) the button is not `loading`
+   and the bar is hidden.
+8. **The cancelled submission blocks or stops the next one.** Check
+   `manual-lifecycle-cancel-then-restart`: N is held, cancelled, and N+1 is sent.
+   Releasing both starts N+1 only, leaves its button in the running state, and
+   records nothing but at most one `cancelled` entry for N.
+9. **Replay ("Download again") keeps a second cancel path.** Not driven here.
+   `renderer-actions-audit.spec.js` drives replay, which shares
+   `submitManualDownload` with the Download button.
 10. **Cancel after a normal reply leaves the button loading or sends no stop.**
-    The shared running-state helper breaks the post-reply Cancel. Check
-    `manual-lifecycle-cancel-after-reply-progress`: after the click the button is
-    not `loading`, exactly one cancel is recorded, and the run ends as
+    Check `manual-lifecycle-cancel-after-reply-progress`: after the click the
+    button is not `loading`, exactly one cancel is recorded, and the run ends as
     `cancelled`.
+
+## Submit through Rust
+
+19. **A second click while a submission is open sends another one.** Check
+    `manual-lifecycle-submit-one-open`: with the request held, Download Again and
+    Enter in the URL field send nothing, and one submission reaches Rust.
+20. **A completion that arrives before the reply is lost.** Check
+    `manual-lifecycle-submit-completion-first`: the reply is held until the
+    download finished. The button leaves the running state, shows its result and
+    the bar showed; the late reply changes nothing.
+21. **A refused or queued submission touches the console or a queue's progress
+    bar.** Check `manual-lifecycle-submit-refused-queue-running`: with a queue
+    item downloading, Download is refused. The console keeps its earlier lines,
+    the queue's bar stays visible, the button is idle and the readiness line says
+    why.
+22. **Lines written between the click and the start are wiped.** Rust writes
+    console lines before its reply. Check
+    `manual-lifecycle-submit-console`: after a started download the console holds
+    the `Starting download` line of this run and none of the older lines.
+23. **A refused proxy edit just before Download still starts.** Check
+    `manual-lifecycle-submit-refused-proxy`: the proxy field is changed to a
+    value Rust refuses and Download is pressed in the same page turn. No process,
+    no activity record, no progress bar.
 
 ## Progress after a cancel (U5)
 
@@ -115,8 +114,20 @@ the activity log. Scenarios are `manual-lifecycle-cancel-before-reply`,
 
 17. **A type error appears in an untouched file.** `downloadState.isDownloading`
     and `previewState.isFetchingPreview` are now `boolean`. Check with
-     `npm run typecheck`, which runs outside this spec.
+    `npm run typecheck`, which runs outside this spec.
 
 18. **Manual completion hides the next queue job.** Start a queued slow download
     from the manual completion event. The progress card must remain visible through
     the manual job's two-second hide deadline, even between queue progress ticks.
+
+## Starting the queue from its button
+
+24. **The Start click lands on a disabled button and nothing happens.** Start is
+    enabled only once the queue update is drawn. `startQueueFromButton` clicks
+    once, after the button is enabled.
+25. **A start that was never accepted is reported as a missing process.** The
+    helper fails within 15 s with the button's disabled state, the queue status
+    text, the toast shown since the click and the queue rows. It does not click
+    again, so a refusal fails the case.
+26. **An older status text reads as this start's success.** The status line and
+    the toasts seen so far are set aside in the same page turn as the click.

@@ -10,9 +10,9 @@ import {
   restoreBridge,
   setControl,
   stubBridge,
-  stubCalls,
   waitFor,
   waitForAppReady,
+  waitForAutoPreview,
 } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
 
@@ -25,7 +25,7 @@ const QUEUED_A = `${MEDIA}/audit-b/queued-a.mp4`;
 const QUEUED_B = `${MEDIA}/audit-b/queued-b.mp4`;
 // Served as 404 by the local media server, so the queued download fails without network.
 const FAILED_URL = `${MEDIA}/missing.mp4?audit-b=failed-row`;
-const BLOCKED_MESSAGE = "Fix the playlist range before adding to the queue.";
+const BLOCKED_MESSAGE = /^Enter a playlist range using whole numbers/;
 const FOLDER_HINT = "No folder set. Downloads save to your Downloads folder.";
 
 const stamp = new Date()
@@ -121,12 +121,6 @@ async function scenario(name, failureModes, body) {
     throw error;
   }
 }
-
-// The auto preview starts 450 ms after the URL changes (PREVIEW_DEBOUNCE_MS)
-// and then runs the real lookup. The preview controller state is not exposed to
-// the page, so this stays a sleep. A hook counter for the pending preview timer
-// or the fetch in flight would replace it.
-const AUTO_PREVIEW_SETTLE_MS = 1_200;
 
 async function readSettings() {
   const read = await api("getSettings");
@@ -230,15 +224,14 @@ async function applyPlaylistScope(scope) {
   );
 }
 
-// Runs one add from the queue textarea and returns what the bridge received.
+// Runs one add from the queue textarea and returns the rows it queued.
 // The main URL, range, and textarea text are set first, the way a user would.
 async function runQueueAdd({ mainUrl, queueText, scope }) {
   await setUrlField(mainUrl);
-  // Let the URL preview settle before the scope is set, so it cannot reset it.
-  await browser.pause(AUTO_PREVIEW_SETTLE_MS);
+  // A late preview reply hides the scope, so it must be over before the scope is set.
+  await waitForAutoPreview();
   await applyPlaylistScope(scope);
-  await restoreBridge();
-  await stubBridge("addToQueue", { ok: true, data: { added: 1, skipped: 0 } });
+  await api("clearQueue");
   await browser.execute((text) => {
     const status = document.getElementById("queueStatusMessage");
     if (status) status.textContent = "";
@@ -247,8 +240,8 @@ async function runQueueAdd({ mainUrl, queueText, scope }) {
     input.dispatchEvent(new Event("input", { bubbles: true }));
   }, queueText);
   await browser.execute(() => document.getElementById("addToQueueBtn").click());
-  // Every add reports through the status text, which is written on a 0 ms
-  // timer after the stub call (or the range block), so it ends the flow.
+  // Every add reports through the status text after its reply, so it ends
+  // the flow.
   await waitFor(
     () =>
       (document.getElementById("queueStatusMessage")?.textContent.trim() ??
@@ -257,7 +250,7 @@ async function runQueueAdd({ mainUrl, queueText, scope }) {
     10_000,
   );
   return {
-    calls: await stubCalls("addToQueue"),
+    rows: await api("getQueue"),
     status: await queueStatus(),
   };
 }
@@ -271,6 +264,7 @@ async function queueStatus() {
 
 async function resetQueueForm() {
   await restoreBridge();
+  await api("clearQueue");
   await applyPlaylistScope(null);
   await setUrlField("");
   await browser.execute(() => {
@@ -281,9 +275,10 @@ async function resetQueueForm() {
   });
 }
 
-// The override object sent with the add (second argument), or an empty one.
-function overridesOf(call) {
-  return call[1] ?? {};
+// The playlist scope a queued row will download; "current" is none.
+function scopeOf(row) {
+  const playlist = row.request.playlist;
+  return playlist && playlist.mode !== "current" ? playlist : null;
 }
 
 async function selectDockTab(id) {
@@ -304,7 +299,7 @@ async function activeDockTab() {
 
 // Emits the activity list and waits for the panel to rebuild its rows, which
 // it does after deciding whether the tab is marked unseen.
-async function emitActivity(entries) {
+async function emitActivity(rows) {
   await browser.execute(() => {
     window.__auditBActivityRows =
       document.getElementById("history-list")?.firstElementChild ?? null;
@@ -312,7 +307,7 @@ async function emitActivity(entries) {
   // The renderer applies a snapshot only when its revision is not lower than
   // the last applied one, so the revision comes from a fresh backend read.
   const latest = await api("getDownloadActivity");
-  const snapshot = { revision: latest.data.revision, entries };
+  const snapshot = { revision: latest.data.revision, rows };
   await browser.execute(
     (next) => window.__TAURI__.event.emit("download-activity-update", next),
     snapshot,
@@ -337,21 +332,25 @@ async function activityBadge() {
   );
 }
 
-function activityEntry(id) {
-  const url = `https://example.test/${id}`;
+// A row as Rust sends it. These lists drop and re-send rows, which recorded
+// activity cannot do.
+function activityRow(id) {
   return {
     id,
-    owner: "manual",
-    outcome: "cancelled",
-    statusMessage: "Cancelled",
-    url,
-    request: { url },
-    filename: `${id}.mp4`,
-    outputPath: null,
-    outputPaths: [],
+    class: "cancelled",
+    title: `${id}.mp4`,
+    host: "example.test",
+    profile: null,
+    presetName: null,
+    sizeBytes: null,
+    savedCount: 0,
+    failedCount: 0,
+    revealPath: null,
+    url: `https://example.test/${id}`,
     error: null,
-    startedAt: Date.now() - 2000,
+    errorKind: null,
     completedAt: Date.now(),
+    canReplay: true,
   };
 }
 
@@ -401,12 +400,12 @@ describe("ROSI full audit B renderer fixes", () => {
           scope: { start: 5, end: 2 },
         });
         assert.equal(
-          run.calls.length,
+          run.rows.length,
           1,
           `expected the link to reach the queue, status was "${run.status}"`,
         );
-        assert.equal(run.status.includes("Fix the playlist range"), false);
-        return { overrides: overridesOf(run.calls[0]) };
+        assert.equal(run.status.includes("playlist range"), false);
+        return { playlist: scopeOf(run.rows[0]) };
       }));
 
     it("sends no playlist with other queue links even when the range is valid", async () =>
@@ -416,16 +415,13 @@ describe("ROSI full audit B renderer fixes", () => {
           queueText: QUEUED_A,
           scope: { start: 2, end: 4 },
         });
-        assert.equal(run.calls.length, 1, `status was "${run.status}"`);
+        assert.equal(run.rows.length, 1, `status was "${run.status}"`);
         assert.equal(
-          Object.prototype.hasOwnProperty.call(
-            overridesOf(run.calls[0]),
-            "playlist",
-          ),
-          false,
+          scopeOf(run.rows[0]),
+          null,
           "a link that is not the main URL carried the main URL's range",
         );
-        return { overrides: overridesOf(run.calls[0]) };
+        return { playlist: null };
       }));
 
     it("blocks the main URL alone when its range is invalid", async () =>
@@ -436,42 +432,34 @@ describe("ROSI full audit B renderer fixes", () => {
           scope: { start: 5, end: 2 },
         });
         assert.equal(
-          run.calls.length,
+          run.rows.length,
           0,
           "an invalid range still queued the main URL",
         );
-        assert.equal(run.status, BLOCKED_MESSAGE);
+        assert.match(run.status, BLOCKED_MESSAGE);
         return { status: run.status };
       }));
 
     it("sends the main URL's valid range, with or without padding", async () =>
       scenario("main-url-range-sent-to-queue", [4, 5], async () => {
+        const range = { mode: "range", start: 2, end: 4 };
         const plain = await runQueueAdd({
           mainUrl: MAIN_URL,
           queueText: MAIN_URL,
           scope: { start: 2, end: 4 },
         });
-        assert.equal(plain.calls.length, 1, `status was "${plain.status}"`);
-        assert.deepEqual(overridesOf(plain.calls[0]).playlist, {
-          mode: "range",
-          start: 2,
-          end: 4,
-        });
-        await restoreBridge();
+        assert.equal(plain.rows.length, 1, `status was "${plain.status}"`);
+        assert.deepEqual(scopeOf(plain.rows[0]), range);
         const padded = await runQueueAdd({
           mainUrl: MAIN_URL,
           queueText: `   ${MAIN_URL}   `,
           scope: { start: 2, end: 4 },
         });
-        assert.equal(padded.calls.length, 1, `status was "${padded.status}"`);
-        assert.deepEqual(overridesOf(padded.calls[0]).playlist, {
-          mode: "range",
-          start: 2,
-          end: 4,
-        });
+        assert.equal(padded.rows.length, 1, `status was "${padded.status}"`);
+        assert.deepEqual(scopeOf(padded.rows[0]), range);
         return {
-          plain: overridesOf(plain.calls[0]),
-          padded: overridesOf(padded.calls[0]),
+          plain: scopeOf(plain.rows[0]),
+          padded: scopeOf(padded.rows[0]),
         };
       }));
 
@@ -482,15 +470,9 @@ describe("ROSI full audit B renderer fixes", () => {
           queueText: `${MAIN_URL}\n${QUEUED_A}`,
           scope: { start: 5, end: 2 },
         });
-        assert.equal(run.calls.length, 1, `status was "${run.status}"`);
-        assert.equal(
-          Object.prototype.hasOwnProperty.call(
-            overridesOf(run.calls[0]),
-            "playlist",
-          ),
-          false,
-        );
-        return { overrides: overridesOf(run.calls[0]) };
+        assert.equal(run.rows.length, 2, `status was "${run.status}"`);
+        assert.deepEqual(run.rows.map(scopeOf), [null, null]);
+        return { queued: run.rows.length };
       }));
 
     it("sends no playlist for the main URL while the scope is hidden", async () =>
@@ -500,31 +482,25 @@ describe("ROSI full audit B renderer fixes", () => {
           queueText: MAIN_URL,
           scope: null,
         });
-        assert.equal(run.calls.length, 1, `status was "${run.status}"`);
-        assert.equal(
-          Object.prototype.hasOwnProperty.call(
-            overridesOf(run.calls[0]),
-            "playlist",
-          ),
-          false,
-        );
-        return { overrides: overridesOf(run.calls[0]) };
+        assert.equal(run.rows.length, 1, `status was "${run.status}"`);
+        assert.equal(scopeOf(run.rows[0]), null);
+        return { playlist: null };
       }));
 
     it("keeps the main URL's range and formats when the queue link differs only by fragment", async () =>
       scenario("main-url-fragment-keeps-range-and-formats", [32], async () => {
         const originalMode = (await readSettings()).downloadMode;
-        // The backend queue URL drops the fragment, so extraction returns this
-        // value while the main URL below still carries `#t=5`.
+        // The queued link drops the fragment while the main URL below still
+        // carries `#t=5`.
         const mainUrl = `${MEDIA}/clip-one.mp4?audit-b=main-fragment#t=5`;
         try {
           await setDownloadProfile("custom");
           await setUrlField(mainUrl);
-          await browser.pause(AUTO_PREVIEW_SETTLE_MS);
+          await waitForAutoPreview();
           await applyPlaylistScope({ start: 2, end: 4 });
           await restoreBridge();
           // Seed format picker state through the real fetchFormats path.
-          await stubBridge("getFormats", {
+          await stubBridge("lookUpFormats", {
             ok: true,
             data: {
               formats: [
@@ -556,28 +532,28 @@ describe("ROSI full audit B renderer fixes", () => {
             return option.value;
           });
 
-          // runQueueAdd restores the bridge, stubs addToQueue, and adds the
-          // queue text through the visible Add control.
+          // runQueueAdd adds the queue text through the visible Add control.
           const run = await runQueueAdd({
             mainUrl,
             queueText: mainUrl,
             scope: { start: 2, end: 4 },
           });
-          assert.equal(run.calls.length, 1, `status was "${run.status}"`);
-          const overrides = overridesOf(run.calls[0]);
+          assert.equal(run.rows.length, 1, `status was "${run.status}"`);
+          const { request } = run.rows[0];
           assert.deepEqual(
-            overrides.playlist,
+            request.playlist,
             { mode: "range", start: 2, end: 4 },
             "the fragment-normalized main URL lost its playlist range",
           );
           assert.equal(
-            overrides.videoFormat,
+            request.videoFormat,
             videoFormat,
             "the fragment-normalized main URL lost its format selection",
           );
-          return { videoFormat, overrides };
+          return { videoFormat, playlist: request.playlist };
         } finally {
           await restoreBridge();
+          await api("clearQueue");
           await applyPlaylistScope(null);
           await setUrlField("");
           await setDownloadProfile(originalMode);
@@ -728,7 +704,7 @@ describe("ROSI full audit B renderer fixes", () => {
       const ids = ["a1", "a2", "a3", "a4", "a5", "a6"].map(
         (id) => `audit-b-${id}`,
       );
-      const [a1, a2, a3, a4, a5, a6] = ids.map((id) => activityEntry(id));
+      const [a1, a2, a3, a4, a5, a6] = ids.map((id) => activityRow(id));
       try {
         await scenario("activity-unseen-at-cap", [15], async () => {
           // Selecting the tab clears its badge, so the first load is cleared too.
@@ -779,7 +755,7 @@ describe("ROSI full audit B renderer fixes", () => {
           return { selectedMarked: false };
         });
       } finally {
-        await emitActivity(real.data.entries ?? []);
+        await emitActivity(real.data.rows ?? []);
         await selectDockTab(originalTab ?? "dockTabQueue");
       }
     });

@@ -13,7 +13,6 @@ type RosiDownloadCompletion = import('./generated/ipc-types').DownloadCompletion
 type RosiDownloadRequestOptions = import('./generated/ipc-types').DownloadRequestOptions;
 type RosiSettings = import('./generated/ipc-types').Settings;
 type RosiExtractedQueueUrls = import('./generated/ipc-types').ExtractedQueueUrls;
-type RosiDownloadActivity = RosiDownloadCompletion;
 
 interface RosiActivityPanelDeps {
   showToast: (
@@ -25,11 +24,11 @@ interface RosiActivityPanelDeps {
   revealFileLocation: (filePath: string) => Promise<void>;
   icon: (name: string, size: number) => SVGSVGElement | null;
   markUnseen: (tab: string) => void;
-  onReplay: (entry: RosiDownloadActivity) => void;
+  onReplay: (id: string) => void;
 }
 
 interface RosiActivityPanel {
-  setEntries: (entries: RosiDownloadActivity[]) => void;
+  setRows: (rows: import('./generated/ipc-types').ActivityRow[]) => void;
   clear: () => Promise<boolean>;
   // A failed startup read counts as the load, so the next event is news, not history.
   markLoadFailed: () => void;

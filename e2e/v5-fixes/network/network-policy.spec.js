@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
+import { lookUpFormats } from "../../helpers/lookup.js";
 
 const resultsDirectory = process.env.ROSI_V5_NETWORK_RESULTS_DIR;
 const observations = [];
@@ -99,7 +100,7 @@ describe("V5 network destination policy", () => {
     // through as public. The literal must now stop at the URL pre-check with
     // INVALID_URL, for both a format listing and the queue.
     const literal = "http://[3fff:0010::1]/video";
-    const formats = await api("getFormats", literal);
+    const formats = await lookUpFormats(literal);
     const queued = await api("addToQueue", [literal]);
     const refused =
       formats.ok === false && formats.error?.code === "INVALID_URL";

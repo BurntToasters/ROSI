@@ -26,7 +26,6 @@ function readBackendConstant(name: string): number {
   return Number(match[1].replace(/_/g, ''));
 }
 
-const MAX_DOWNLOAD_PRESETS = readBackendConstant('MAX_DOWNLOAD_PRESETS');
 const MAX_PLAYLIST_ITEM_INDEX = readBackendConstant('MAX_PLAYLIST_ITEM_INDEX');
 
 function readNumericLiteral(name: string): number {
@@ -38,10 +37,6 @@ function readNumericLiteral(name: string): number {
 }
 
 describe('renderer constants mirror the backend limits', () => {
-  it('uses the same saved-preset cap as the settings validator', () => {
-    expect(readNumericLiteral('MAX_PRESETS')).toBe(MAX_DOWNLOAD_PRESETS);
-  });
-
   it('uses the same playlist index ceiling as the payload validator', () => {
     expect(readNumericLiteral('MAX_PLAYLIST_INDEX')).toBe(MAX_PLAYLIST_ITEM_INDEX);
   });

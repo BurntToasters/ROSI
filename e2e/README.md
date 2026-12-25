@@ -86,9 +86,11 @@ delays, so both modes use the same waits.
 | `download-process-targeted.spec.js` via `run-download-process.mjs`  | Download and process (captions, sidecars, GPU, playlists)                         | Same runner with `ROSI_REPAIRS_SPEC`, verified report (macOS and Linux)         |
 | `download-session.spec.js` via `download-session-run.mjs`           | Download and process (artwork, queue drain)                                       | Runner, `result.json` verified under `e2e/artifacts/audit4-repairs/`            |
 | `platform-probes/probes.spec.js` via `run-probes.mjs`               | Security (`--security`), renderer (`--ui`), process termination (`--termination`) | Four launches, one per mode, macOS only. Every `invariantPassed` must be `true` |
-| `renderer-dom-checks/run.cjs`                                       | Renderer and updater (jsdom, no app)                                              | Node runner, all 15 checks must pass, and the two E-H7 guards must pass         |
+| `renderer-dom-checks/run.cjs`                                       | Renderer and updater (jsdom, no app)                                              | Node runner, all 15 checks and every guard must pass                            |
 | `e2e/v5-fixes/<area>/*.spec.js` (no `run.mjs` in the area)          | Whatever the area covers                                                          | WebdriverIO pass per area, one fresh profile each                               |
 | `e2e/v5-fixes/<area>/run.mjs` and the specs it drives               | Whatever the area covers                                                          | Runner only, after the build; verified report (see below)                       |
+| `e2e/v5-fixes/async-proxy/run.mjs`                                  | Security and network (async proxy)                                                | Runner, `report.json` under `e2e/artifacts/v5-fixes-async-proxy/`               |
+| `e2e/v5-fixes/deno-installer/run.mjs`                               | Deno installer                                                                    | Runner, `report.json` under `e2e/artifacts/v5-fixes-deno-installer/`            |
 | `e2e/v5-fixes/network/run.mjs`                                      | Security and network policy                                                       | Runner, `report.json` under `e2e/artifacts/v5-fixes-network/`                   |
 | `e2e/v5-fixes/persistence/run.mjs`                                  | Persistence acceptance                                                            | Runner, `report.json` under `e2e/artifacts/v5-fixes-persistence/`               |
 | `e2e/v5-fixes/downloader/run.mjs`                                   | Downloader (install fallback, orphan sweep, panic log)                            | Runner, `report.json` under `e2e/artifacts/v5-fixes-downloader/`                |
@@ -110,8 +112,9 @@ the E2E binary hash checks are described in the manifest and runner.
   (`scripts/e2e/process-tree.js`: `taskkill /T` on Windows, a process-group kill
   elsewhere). Each outer timeout is larger than the inner budgets it wraps. The
   long-term runner makes 15 launches with 180 s budgets, so its outer budget is
-  15 x 180 s plus 120 s. The persistence runner makes 18 launches with 180 s
-  budgets, so its outer budget is 18 x 180 s plus 120 s.
+  15 x 180 s plus 120 s. The persistence runner makes 24 launches with 180 s
+  budgets (22 seed modes, then `settings-authority.spec.js` twice on one shared
+  profile), so its outer budget is 24 x 180 s plus 120 s.
   `scripts/e2e-runners.test.mjs` checks these counts against the runner files.
 - Before each WebdriverIO pass and each runner stage, the gate waits up to 15 s
   for the embedded WebDriver port (127.0.0.1:4445, or `TAURI_WEBDRIVER_PORT`) to
@@ -256,9 +259,9 @@ result is inferred from existing E2E report files.
 - `v5-fixes/updater-engine/cancelled-busy.spec.js` (CB8): a check while a live
   transfer holds the engine is refused with reason `busy`, and the refused check
   emits no status. The earlier expectation (`null`) predated the Busy variant.
-- `v5-fixes/network/network-policy.spec.js`: `3fff:0010::1` is refused as
-  `INVALID_URL` by `getFormats` and `addToQueue` (the observation count in
-  `network/run.mjs` is now 4).
+- `v5-fixes/network/network-policy.spec.js`: `look_up_formats` refuses
+  `3fff:0010::1` as `INVALID_URL`, and a queue add skips it (the observation
+  count in `network/run.mjs` is 4).
 
 Not covered by any spec yet (see each area's `failure-modes.md`): the A11a
 flush at exit (`v5-fixes/lifecycle-flush` has an inventory only; a spec that
@@ -273,6 +276,61 @@ pass times from the run logs): cancel-records 1.9 s, app-bundle-refusal 1 s,
 updater cancelled-busy 2.6 s, media-dispatch ffmpeg-path-fallback 14 s,
 typed-formats stdout-truncation 26.9 s, download-options audio-and-progress
 29.4 s. The downloader runner ran as a standalone runner after a fresh E2E build.
+
+### ROSI 5.2 coverage
+
+Each area keeps its failure inventory beside its specs.
+
+- `v5-fixes/submit/` (WebdriverIO pass, `queue` group): `submit.spec.js`
+  (refusals, links, screen choices, presets), `dialog.spec.js` (the **Ask Every
+  Time** folder dialog and Download Again), `cancel.spec.js` (request IDs),
+  `notify.spec.js` (the finished-download and finished-queue notifications),
+  `rows.spec.js` (activity rows, the queue item report, app info, the ticketed
+  queue start), and `removed-commands.spec.js` (the old command names are
+  refused).
+- `v5-fixes/persistence/settings-authority.spec.js`: settings order, barriers,
+  privacy epoch, derived rules, presets, and section reset. `persistence/run.mjs`
+  launches it twice.
+- `v5-fixes/network/lookup-context.spec.js`, run by `network/run.mjs`: the
+  cookies, proxy, playlist mode, and preview cache of `look_up_formats` and
+  `look_up_video`.
+- `v5-fixes/updater-engine/startup-check.spec.js`: the startup update check that
+  Rust runs, read with `e2e_startup_check`, against a local signed feed.
+- `v5-fixes/typed-formats/typed-requests.spec.js`: request, preset, settings
+  patch, and metadata inputs are accepted and refused as before.
+  `typed-stored.spec.js` then reads the rows the first spec left in the shared
+  profile.
+- `v5-fixes/ui-polish/settings-view.spec.js`: the renderer's view of the
+  settings during slow, failed, and outside changes.
+- `renderer-dom-checks/appinfo.cjs` (jsdom): what a Store build, a Flatpak
+  build, and a failed app info read show. `run.cjs` gates these as guards.
+
+`helpers/lookup.js` runs a lookup with the ticket the renderer would send.
+
+### E2E adapters and test seams
+
+The `e2e` feature builds `src-tauri/src/e2e_adapters.rs`. It keeps six commands
+the renderer no longer calls, renamed `e2e_get_settings`, `e2e_save_settings`,
+`e2e_download_video`, `e2e_add_to_queue`, `e2e_resolve_download_options`, and
+`e2e_detect_gpu`. `window.__ROSI_E2E__.api` offers them as `getSettings`,
+`saveSettings`, `downloadVideo`, `addToQueue`, `resolveDownloadOptions`, and
+`detectGpu`. Removing the leftover adapters is planned for beta.3. New specs use
+the live commands.
+
+All seams below exist in E2E builds only. Files sit in the data directory.
+
+| Seam                                                                     | Effect                                                                |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| `e2e-settings-save.json` (`delayMs`, `fail`)                             | Slows or fails the next `update_settings`                             |
+| `update_settings` change `{"type": "e2eBarrier", "ticket", "lifecycle"}` | Runs the media or lifecycle barrier                                   |
+| `e2e-preview-cache-clock.json` (`advanceMs`)                             | Moves the preview cache clock forward                                 |
+| `?rosi-e2e-metadata-fixture=1` on a video lookup                         | Answers from `e2e-metadata-fixture.json`                              |
+| `e2e-folder-dialog.json` (`path`, `cancel` or `fail`, `delayMs`)         | Answers the download folder dialog                                    |
+| `e2e-settings-dialog.json`                                               | Answers the settings import and export dialogs                        |
+| `e2e_notifications`                                                      | Returns the notifications recorded instead of shown                   |
+| `e2e_record_activity`                                                    | Adds activity records                                                 |
+| `e2e_startup_check`                                                      | Returns what each startup update check decided, and can re-arm it     |
+| `ROSI_E2E_YTDLP_ARGS_LOG` (environment)                                  | Records each lookup's yt-dlp arguments and stops before yt-dlp starts |
 
 ### Manual verifiers and probes (not in the gate)
 
@@ -338,6 +396,8 @@ a UI change is in scope.
   cannot dismiss them. `src-tauri/src/notices.rs` logs and records them instead;
   assert one with the `e2e_native_notices` command. New alerts with only an OK
   button go through `notices::show`. See `e2e/native-notices.failure-modes.md`.
+- E2E builds record operating system notifications instead of showing them.
+  Assert one with the `e2e_notifications` command.
 
 ## Suites not wired into the gate
 
