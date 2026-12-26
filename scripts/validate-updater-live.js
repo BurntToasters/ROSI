@@ -249,6 +249,11 @@ export function collectManifestArtifactRefs(bodies) {
       if (previous && previous.url !== entry.url) {
         throw new Error(`updater-live: conflicting URLs for ${name}`);
       }
+      if (previous && previous.signature !== entry.signature) {
+        throw new Error(
+          `updater-live: conflicting signatures for ${name} at ${target}`,
+        );
+      }
       artifacts.set(name, { url: entry.url, signature: entry.signature });
     }
   }

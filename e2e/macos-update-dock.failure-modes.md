@@ -90,3 +90,12 @@ Proof:
   user-writable `/Applications/ROSI.app` and once with an admin-owned one. An
   upgrade from a build without this fix (for example beta.5 to beta.6) does
   not exercise the new relaunch script on the old side and is not this check.
+
+### 5.2 Beta 2 U6
+
+If the volume cannot exchange directory entries atomically, leave the live
+app untouched. Exercise failure to undo an exchange after validation fails,
+including an unsupported reverse exchange. Keep the old copy at a named
+recovery path outside temporary staging. Run the exact privileged script
+against a disposable install without elevation, interrupt it immediately
+before and after the exchange and check both Contents and the outer file ID.

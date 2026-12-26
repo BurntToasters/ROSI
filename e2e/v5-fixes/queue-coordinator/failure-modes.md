@@ -251,3 +251,5 @@ link" action keep the full link. Scenario: `queue-coordinator.spec.js`,
    stays the same.
 9. The Copy Details row is not the cancelled item, so the wrong row is
    checked. Check: the button is found by `data-queue-id` of the item's own id.
+
+- W6. A refused report or clipboard write can leave the previous success announced. Keep the live status between attempts, require a persistent failure alongside the warning, and prevent a delayed older report from reaching the clipboard fallback or replacing the newer status.

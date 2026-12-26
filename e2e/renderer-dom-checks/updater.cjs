@@ -63,6 +63,13 @@ const api = new Proxy(
       }),
     checkDenoInstalled: () => Promise.resolve(true),
     getQueue: () => Promise.resolve([]),
+    getQueueSnapshot: () =>
+      Promise.resolve({
+        revision: 0,
+        items: [],
+        running: false,
+        pauseReason: null,
+      }),
     lookUpFormats: () =>
       ok(formatList([videoFormat("137", "1920x1080"), audioFormat("140")])),
     lookUpVideo: () => ok(null),

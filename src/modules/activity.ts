@@ -25,7 +25,7 @@ export function acceptActivityRevision(revision: number): boolean {
 
 interface LegacyHistoryEntry {
   filename: string;
-  path: string | null;
+  path?: string | null;
   timestamp: number;
   status: 'success' | 'failed' | 'cancelled';
 }
@@ -39,7 +39,16 @@ function loadLegacyHistory(): LegacyHistoryEntry[] {
   try {
     const data = localStorage.getItem(HISTORY_KEY);
     const parsed: unknown = data ? JSON.parse(data) : [];
-    return Array.isArray(parsed) ? (parsed as LegacyHistoryEntry[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (entry): entry is LegacyHistoryEntry =>
+        entry !== null &&
+        typeof entry === 'object' &&
+        typeof entry.filename === 'string' &&
+        (entry.path == null || typeof entry.path === 'string') &&
+        Number.isFinite(entry.timestamp) &&
+        ['success', 'failed', 'cancelled'].includes(entry.status)
+    );
   } catch {
     return [];
   }
@@ -167,11 +176,13 @@ function activityDetails(row: ActivityRow) {
     row.host,
     describeActivityProfile(row),
     formatBytes(row.sizeBytes),
-    row.failedCount > 0
-      ? messages.partialCount(row.savedCount, row.savedCount + row.failedCount)
-      : row.savedCount > 1
-        ? messages.filesSaved(row.savedCount)
-        : '',
+    row.failedCount === null
+      ? messages.filesSaved(row.savedCount)
+      : row.failedCount > 0
+        ? messages.partialCount(row.savedCount, row.savedCount + row.failedCount)
+        : row.savedCount > 1
+          ? messages.filesSaved(row.savedCount)
+          : '',
   ]
     .filter(Boolean)
     .join(' • ');
@@ -316,7 +327,7 @@ function createActivityRowElement(row: ActivityRow, deps: RosiActivityPanelDeps)
 }
 
 function renderActivityList(
-  activityRows: ActivityRow[],
+  rows: ActivityRow[],
   activityFilter: ActivityFilter,
   deps: RosiActivityPanelDeps
 ) {
@@ -325,7 +336,6 @@ function renderActivityList(
   const countEl = document.getElementById('history-count');
   if (!listEl || !historySection) return;
 
-  const rows = activityRows.length > 0 ? activityRows : legacyRows();
   const visibleRows = filterActivityRows(rows, activityFilter);
   if (countEl) countEl.textContent = String(rows.length);
 
@@ -440,7 +450,12 @@ export function initActivityPanel(deps: RosiActivityPanelDeps): RosiActivityPane
   }
 
   function renderActivity() {
-    renderActivityList(activityRows, activityFilter, deps);
+    // Consult browser history only after the native read confirms an empty log.
+    renderActivityList(
+      activityLoaded && activityRows.length === 0 ? legacyRows() : activityRows,
+      activityFilter,
+      deps
+    );
     syncRelativeTimeTimer();
   }
 

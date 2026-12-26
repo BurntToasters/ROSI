@@ -57,8 +57,13 @@ passing process exit cannot hide an invariant failure.
    and produce a valid MP4, or return a clear failure without damaging
    source/destination files. Cancellation while the codec probe is starting or
    running must kill the probe and settle the session without later conversion.
-   A forced wrapper failure of `h264_nvenc` proves that a CPU retry produces a
-   valid MP4.
+   T2 and T6. A forced wrapper failure of the platform encoder proves that a
+   CPU retry produces a valid MP4. A saved NVIDIA selection on a Mac must
+   attempt VideoToolbox. The Linux fixture accepts NVENC probing and rejects
+   the actual encode. Also exercise a VA-API-only Linux FFmpeg fixture,
+   checking the render device and frame upload in the probe and conversion,
+   vendor matching, cache reuse, and CPU fallback when no encoder qualifies.
+   Real driver compatibility and playback require installed GPU hosts.
 7. **Shared authentication/runtime arguments (F15).** With browser-cookie
    hooking enabled, format discovery and preview must receive the same
    validated cookie-source arguments as a download. Invalid browser values must
@@ -102,7 +107,9 @@ passing process exit cannot hide an invariant failure.
    newline-free byte stream or an oversized line containing multibyte UTF-8
    must keep reader memory, retained diagnostics, and renderer events bounded;
    truncation must preserve useful leading/trailing context and valid text, and
-   cancellation must still complete promptly.
+   cancellation must still complete promptly. Put complete words on both sides
+   of the truncated token. Require both words on the same rendered line and
+   reject any leaked suffix of the incomplete token (H3).
 
 The follow-up native E2E records a collision between distinct same-stem MP4 and
 WebM inputs, a 10-request metadata replacement/cancel duration, forced GPU

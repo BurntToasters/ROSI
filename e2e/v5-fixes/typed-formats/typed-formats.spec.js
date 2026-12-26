@@ -530,6 +530,107 @@ describe("typed format discovery", () => {
     });
   });
 
+  it("extracts audio for an Audio preset despite a stale Custom video selection", async () => {
+    const server = await startDashServer();
+    const original = await api("getSettings");
+    const preset = {
+      id: "listen",
+      name: "Listen",
+      profile: "audio",
+      audioFormat: "mp3",
+    };
+    try {
+      const saved = await api("saveSettings", {
+        downloadMode: "custom",
+        downloadPresets: [preset],
+        askDownloadLocation: false,
+        downloadFolder: DOWNLOADS,
+        convertEnabled: false,
+      });
+      assert.equal(saved.ok, true, JSON.stringify(saved));
+      await browser.waitUntil(
+        async () =>
+          browser.execute(
+            () =>
+              window.__ROSI_E2E__.modules.settings.settingsStore.settings
+                .downloadMode === "custom" &&
+              !!document.querySelector(
+                '#downloadPresetSelect option[value="listen"]',
+              ),
+          ),
+        {
+          timeout: 10000,
+          timeoutMsg: "Custom profile and Audio preset were not loaded",
+        },
+      );
+      for (const [video, action] of [
+        ["1200", "download"],
+        ["600", "queue"],
+      ]) {
+        const url = server.baseUrl + "/manifest.mpd?audio=" + action;
+        const source = {
+          kind: "fields",
+          text: url,
+          mainUrl: url,
+          presetId: preset.id,
+          formats: { listed: true, video },
+        };
+        const description = await api("describeSubmission", source);
+        assert.equal(
+          description.data?.request?.profile,
+          "audio",
+          JSON.stringify(description),
+        );
+        assert.equal(description.data.request.videoFormat, undefined);
+        assert.equal(description.data.needsFormat, false);
+        const ticket = await browser.execute(() =>
+          window.__ROSI_E2E__.modules.settings.settingsTicket(),
+        );
+        const result = await api("submitDownload", {
+          requestId: "audio-" + action,
+          action,
+          source,
+          ticket,
+        });
+        if (action === "queue") {
+          assert.equal(result.data?.status, "queued", JSON.stringify(result));
+          const item = (await api("getQueue")).find((row) => row.url === url);
+          assert.equal(item.request.profile, "audio");
+          assert.equal(item.request.videoFormat, undefined);
+          assert.equal((await api("startQueue", ticket)).ok, true);
+        } else {
+          assert.equal(result.data?.status, "started", JSON.stringify(result));
+        }
+        const entry = await waitForDownload(
+          url,
+          90_000,
+          "Audio preset download did not finish",
+        );
+        assert.equal(entry.outcome, "success", JSON.stringify(entry));
+        assert.deepEqual(probeMedia(entry.outputPath), [
+          { type: "audio", codec: "mp3" },
+        ]);
+      }
+    } finally {
+      await api("clearFinishedQueue");
+      const {
+        downloadMode,
+        downloadPresets,
+        askDownloadLocation,
+        downloadFolder,
+        convertEnabled,
+      } = original;
+      await api("saveSettings", {
+        downloadMode,
+        downloadPresets,
+        askDownloadLocation,
+        downloadFolder,
+        convertEnabled,
+      });
+      await server.close();
+    }
+  });
+
   it("uses a muxed video format on its own when a separate audio ID is also set", async () => {
     const server = await startDashServer();
     try {

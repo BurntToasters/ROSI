@@ -871,3 +871,100 @@ test("a RUSTFLAGS change during a run is reported", () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("E2E build pins the debug output and rejects a missing or broken fallback pair", (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-e2e-tools-"));
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const config = path.join(tmp, "tauri.e2e.conf.json");
+  const args = buildModule.e2eTauriBuildArgs(config);
+  assert.equal(
+    args[args.indexOf("--target-dir") + 1],
+    path.join(tmp, "target"),
+  );
+  assert.throws(() => buildModule.provisionTestPair(tmp, null), /FFmpeg/);
+  const stub = path.join(tmp, "ffmpeg");
+  fs.writeFileSync(stub, "#!/bin/sh\nexit 127\n", { mode: 0o755 });
+  assert.throws(
+    () =>
+      buildModule.provisionTestPair(tmp, { binary: stub, source: "system" }),
+    /FFmpeg|ffprobe/,
+  );
+  if (process.platform === "win32") return;
+  const probe = path.join(tmp, "ffprobe");
+  for (const file of [stub, probe])
+    fs.writeFileSync(
+      file,
+      `#!/bin/sh\necho '${path.basename(file)} version fixture'\n`,
+      { mode: 0o755 },
+    );
+  for (let round = 0; round < 2; round++) {
+    buildModule.provisionTestPair(tmp, { binary: stub, source: "system" });
+    for (const file of [stub, probe])
+      assert.deepEqual(
+        fs.readFileSync(path.join(tmp, "rosi-" + path.basename(file))),
+        fs.readFileSync(file),
+      );
+  }
+});
+
+test("the compiler must identify the exact E2E executable before stamping it", () => {
+  const binary = path.resolve("target/debug/rosi");
+  const message = (executable, features = ["e2e"]) =>
+    JSON.stringify({
+      reason: "compiler-artifact",
+      target: { name: "rosi", kind: ["bin"] },
+      executable,
+      features,
+    });
+  const correct = message(binary);
+  const other = message(path.resolve("target/other/debug/rosi"));
+  const args = buildModule.e2eTauriBuildArgs("src-tauri/tauri.e2e.conf.json");
+  assert.ok(args.includes("--message-format=json-render-diagnostics"));
+  for (const output of ["", other, correct + "\n" + other, message(binary, [])])
+    assert.throws(
+      () => buildModule.e2eCompilerArtifact(output, binary),
+      /compiler/i,
+    );
+  assert.equal(
+    buildModule.e2eCompilerArtifact("Vite output\n" + correct, binary),
+    binary,
+  );
+});
+
+test("a stability repeat preserves screenshots and rejects changed run inputs", async (t) => {
+  const { archiveRunEvidence, verifyArchivedRun } =
+    await import("./e2e/stability.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-stability-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const source = path.join(root, "e2e/artifacts");
+  fs.mkdirSync(source, { recursive: true });
+  const runs = [];
+  for (let i = 1; i <= 3; i++) {
+    fs.writeFileSync(path.join(source, "same.png"), String(i));
+    const digest = crypto.createHash("sha256").update(String(i)).digest("hex");
+    const dir = path.join(root, "copy-" + i);
+    const data = {
+      runId: String(i),
+      worktreeStatusSha256: i === 3 ? "changed" : "first",
+      binarySha256: "same",
+      screenshots: [{ path: "e2e/artifacts/same.png", sha256: digest }],
+      scenarios: [],
+    };
+    const saved = archiveRunEvidence(data, dir, root);
+    assert.equal(
+      fs.readFileSync(path.join(dir, "e2e/artifacts/same.png"), "utf8"),
+      String(i),
+    );
+    runs.push(saved);
+  }
+  assert.doesNotThrow(() => verifyArchivedRun(runs[0], runs[1].identity, root));
+  assert.throws(
+    () => verifyArchivedRun(runs[0], runs[2].identity, root),
+    /inputs/,
+  );
+  fs.writeFileSync(path.join(root, "copy-1/e2e/artifacts/same.png"), "changed");
+  assert.throws(
+    () => verifyArchivedRun(runs[0], runs[0].identity, root),
+    /changed/,
+  );
+});

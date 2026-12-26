@@ -49,6 +49,17 @@ pub(super) fn validate_request(id: u64, request: &DownloadRequestOptions, ytdlp:
 /// Resolve and create the download folder. `None` once the session has been
 /// failed.
 pub(super) fn prepare_download_dir(id: u64, request: &DownloadRequestOptions) -> Option<PathBuf> {
+    if crate::validation::requires_folder_grant()
+        && crate::validation::validate_download_path(&request.output_path).is_err()
+    {
+        fail_session(
+            id,
+            "Access to the download folder changed. Choose the folder again.",
+            "❌ Failed (Invalid Folder).",
+            CompletionMeta::default(),
+        );
+        return None;
+    }
     let download_dir = resolve_path(&request.output_path);
     let download_path = download_dir.to_string_lossy().into_owned();
     with_session(id, move |session| {
@@ -204,6 +215,18 @@ pub(super) fn build_command_args(
         path_output_file: Some(path_output_file),
     });
     let mut args = args;
+    #[cfg(feature = "e2e")]
+    {
+        // Tests exercise the real selection without reading any browser data.
+        let capture = crate::app_state::data_dir().join("e2e-capture-browser-flag");
+        if capture.is_file() {
+            let flag = args.iter().position(|arg| arg == "--cookies-from-browser");
+            if let Some(index) = flag {
+                args.drain(index..index + 2);
+            }
+            let _ = std::fs::write(capture, flag.is_some().to_string());
+        }
+    }
     let proxy_index = args
         .iter()
         .position(|argument| argument == "--")

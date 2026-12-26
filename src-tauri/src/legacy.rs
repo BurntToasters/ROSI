@@ -81,7 +81,7 @@ pub fn recovery_message() -> Option<String> {
     if marker.version != 1 || marker.retry_files.is_empty() {
         return None;
     }
-    Some(format!("Some ROSI 4 data could not be imported: {}. The original ROSI 4 files are preserved. Repair the destination and restart ROSI to retry; existing ROSI 5 data will be preserved.", marker.retry_files.join(", ")))
+    Some(format!("Some ROSI 4 data could not be imported: {}. The original files are preserved. Restore access and restart ROSI to retry. If you edit the queue before restarting, ROSI will keep your new queue.", marker.retry_files.join(", ")))
 }
 
 /// Import ROSI 4 data if this is the first ROSI 5 launch. Call after
@@ -95,6 +95,9 @@ pub fn import_on_first_launch(app: &AppHandle) {
         return;
     }
     let Some(source) = find_source(app, &data) else {
+        if let Some(marker) = &previous {
+            defer_queue_if_needed(marker);
+        }
         return;
     };
     // Early V5 markers called partial imports complete. Recover known skips
@@ -138,6 +141,7 @@ pub fn import_on_first_launch(app: &AppHandle) {
         return;
     }
     let marker = import_from(&source, &data, carry, settings_exist);
+    defer_queue_if_needed(&marker);
     match marker.outcome.as_str() {
         "imported" => crate::logging::info(&format!(
             "Imported ROSI 4 data from {}: {}",
@@ -158,6 +162,19 @@ pub fn import_on_first_launch(app: &AppHandle) {
     }
     if let Err(error) = write_json(&data.join(MARKER_FILE), &marker) {
         crate::logging::warn(&format!("Could not record the ROSI 4 import: {error}"));
+    }
+}
+
+fn defer_queue_if_needed(marker: &Marker) {
+    if marker.version == 1
+        && marker.retry_files.iter().any(|name| {
+            matches!(
+                name.as_str(),
+                "download-queue.json" | "download-queue.backup.json"
+            )
+        })
+    {
+        crate::queue::defer_idle_save();
     }
 }
 
@@ -301,7 +318,7 @@ fn import_from(source: &Path, data: &Path, carry: Carry, settings_exist: bool) -
                 retry
                     .as_ref()
                     .is_none_or(|files| files.iter().any(|file| file == name))
-                    && source.join(name).exists()
+                    && (retry.is_some() || source.join(name).try_exists().unwrap_or(true))
                     && !regular_file(&data.join(name))
             })
             .map(|(name, _, _)| (*name).to_string())
@@ -312,7 +329,7 @@ fn import_from(source: &Path, data: &Path, carry: Carry, settings_exist: bool) -
             marker.reason = Some(format!("Could not preserve migration intent: {error}"));
             return marker;
         }
-        marker.retry_files.clear();
+        let expected = std::mem::take(&mut marker.retry_files);
         for (name, max_bytes, shape) in DATA_FILES {
             if retry
                 .as_ref()
@@ -321,7 +338,7 @@ fn import_from(source: &Path, data: &Path, carry: Carry, settings_exist: bool) -
                 continue;
             }
             let path = source.join(name);
-            if !path.exists() {
+            if !expected.iter().any(|file| file == name) && matches!(path.try_exists(), Ok(false)) {
                 continue;
             }
             let destination = data.join(name);
@@ -339,18 +356,25 @@ fn import_from(source: &Path, data: &Path, carry: Carry, settings_exist: bool) -
                 marker.retry_files.push((*name).to_string());
                 Err(BLOCKED_REASON.into())
             } else {
-                read_json(&path, *max_bytes).and_then(|value| {
-                    let matches = match shape {
-                        Shape::Array => value.is_array(),
-                        Shape::Object => value.is_object(),
-                    };
-                    if !matches {
-                        return Err("unexpected JSON structure".into());
-                    }
-                    write_json(&destination, &value).inspect_err(|_| {
-                        marker.retry_files.push((*name).to_string());
+                // A source I/O fault needs another launch. Malformed bytes
+                // are a final skip, like a file with the wrong JSON shape.
+                crate::fs_util::read_bounded_bytes(&path, *max_bytes)
+                    .and_then(|bytes| bytes.ok_or_else(|| "file disappeared".to_string()))
+                    .inspect_err(|_| marker.retry_files.push((*name).to_string()))
+                    .and_then(|bytes| {
+                        let value: Value = serde_json::from_slice(&bytes)
+                            .map_err(|error| format!("invalid JSON ({error})"))?;
+                        let matches = match shape {
+                            Shape::Array => value.is_array(),
+                            Shape::Object => value.is_object(),
+                        };
+                        if !matches {
+                            return Err("unexpected JSON structure".into());
+                        }
+                        write_json(&destination, &value).inspect_err(|_| {
+                            marker.retry_files.push((*name).to_string());
+                        })
                     })
-                })
             };
             match outcome {
                 Ok(()) => marker.imported.push((*name).to_string()),
@@ -378,7 +402,7 @@ fn import_from(source: &Path, data: &Path, carry: Carry, settings_exist: bool) -
             }
             .into();
             marker.reason = (!marker.retry_files.is_empty()).then(||
-                "Some ROSI 4 files could not be written. Repair their destinations and restart ROSI to retry; existing ROSI 5 files will be preserved.".into());
+                "Some ROSI 4 files could not be imported. Restore access and restart ROSI to retry. Existing ROSI 5 files will be preserved.".into());
         }
         Err(error) => {
             marker.outcome = "failed".into();

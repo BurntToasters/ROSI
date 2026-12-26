@@ -50,6 +50,10 @@ use crate::{
 #[path = "appimage_install.rs"]
 mod appimage_install;
 
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "dragonfly",
+          target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
+pub use appimage_install::appimage_recovery_matches;
+
 // macOS app extraction uses `BoundedArchiveReader` from this module. Its flate2
 // and tar dependencies are unconditional on macOS, so macOS does not need `zip`.
 #[cfg(any(
@@ -1824,7 +1828,10 @@ impl Update {
                 {
                     return Err(Error::Io(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
-                        "Failed to install a complete app bundle with the expected identity",
+                        format!(
+                            "Could not confirm atomic app installation. Check the recovery directory at {} before retrying.",
+                            backup_path.display()
+                        ),
                     )));
                 }
                 if let Err(error) = remove_macos_bundle_entry(&backup_path) {
@@ -1946,9 +1953,8 @@ fn remove_validated_macos_backup(
 /// Dock keep a second, stale icon after restart. `backup` holds the old
 /// `Contents`, so it passes the same identity checks as a whole bundle.
 /// Failure modes: e2e/macos-update-dock.failure-modes.md.
-/// `swap_contents` exchanges both `Contents` in one step, so a crash never leaves
-/// the app without `Contents`. When it reports the step unavailable, the two-step
-/// move runs instead (U1-1 to U1-3 in e2e/v5-fixes/updater-engine/failure-modes.md).
+/// Prepare the replacement at the recovery path before exchanging Contents.
+/// The old copy lands outside temporary storage in that same atomic step.
 #[cfg(target_os = "macos")]
 fn swap_macos_app_contents(
     staged: &Path,
@@ -1964,54 +1970,53 @@ fn swap_macos_app_contents(
     let staged_contents = staged.join("Contents");
     let live_contents = live.join("Contents");
     let backup_contents = backup.join("Contents");
-    let swapped = match swap_contents(&staged_contents, &live_contents) {
-        Ok(swapped) => swapped,
-        Err(error) => {
-            let _ = std::fs::remove_dir(backup);
-            return Err(error);
-        }
-    };
-    let installed = if swapped {
-        // The live path holds the new Contents and the old ones sit at the staged
-        // path, so only the old Contents move to the backup.
-        match std::fs::rename(&staged_contents, &backup_contents) {
-            Ok(()) => Ok(()),
-            Err(error) => {
-                if let Err(undo) = swap_contents(&staged_contents, &live_contents) {
-                    log::warn!("could not undo the app Contents swap: {undo}");
-                }
-                let _ = std::fs::remove_dir(backup);
-                return Err(error);
-            }
-        }
-    } else {
-        if let Err(error) = std::fs::rename(&live_contents, &backup_contents) {
-            let _ = std::fs::remove_dir(backup);
-            return Err(error);
-        }
-        move_contents(&staged_contents, &live_contents)
-    };
-    let installed = installed.and_then(|()| {
-        if macos_bundle_matches(live, expected) {
-            Ok(())
-        } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "installed app bundle failed identity validation",
-            ))
-        }
-    });
-    if let Err(error) = installed {
-        if let Err(restore_error) = restore_macos_live_bundle(live, backup, expected) {
-            return Err(std::io::Error::new(
-                restore_error.kind(),
-                format!(
-                    "{error}; could not restore the app Contents: {restore_error}; the backup is kept at {}",
-                    backup.display()
-                ),
-            ));
-        }
+    if let Err(error) = move_contents(&staged_contents, &backup_contents) {
+        // The destination did not exist before this operation. No exchange
+        // was attempted, so any partial copy is ours to remove.
+        let _ = remove_macos_bundle_entry(&backup_contents);
+        let _ = std::fs::remove_dir(backup);
         return Err(error);
+    }
+    if !macos_bundle_matches(backup, expected) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("replacement failed validation at {}", backup.display()),
+        ));
+    }
+    let exchange = || match swap_contents(&backup_contents, &live_contents)? {
+        true => Ok(()),
+        false => Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "This volume cannot exchange app Contents atomically. Install the update manually.",
+        )),
+    };
+    if let Err(error) = exchange() {
+        // No change to live. Put the new bundle back in staging in case the
+        // caller retries a permission failure with administrator approval.
+        if let Err(restore) = crate::install_safety::move_dir_replacing(&backup_contents, &staged_contents) {
+            return Err(std::io::Error::other(format!(
+                "{error}; failed to return the staged update from {}: {restore}", backup.display()
+            )));
+        }
+        let _ = std::fs::remove_dir(backup);
+        return Err(error);
+    }
+    if !macos_bundle_matches(live, expected) {
+        if let Err(undo) = exchange() {
+            return Err(std::io::Error::other(format!(
+                "The installed app failed validation. Could not undo the exchange: {undo}. The previous app is kept at {}",
+                backup.display()
+            )));
+        }
+        // The old live Contents are in place. Only the failed replacement
+        // remains at our backup path.
+        if macos_bundle_matches(live, expected) {
+            let _ = remove_macos_bundle_entry(backup);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "installed app bundle failed identity validation",
+        ));
     }
     // The backup was validated before the swap and stays a complete recovery
     // point until the new live bundle has passed the same identity check.
@@ -3662,30 +3667,51 @@ mod macos_dock_identity_tests {
         assert!(leftovers(root.path()).is_empty());
     }
 
-    // Row 4.
+    // Row 4. A volume without RENAME_SWAP must never move the live Contents.
     #[test]
-    fn macos_failed_rollback_keeps_backup() {
-        let (_root, app, backup) = installed_fixture();
+    fn macos_unsupported_exchange_defers_installation() {
+        let (root, app, backup) = installed_fixture();
         let stage = tempfile::tempdir().unwrap();
         write_bundle(stage.path(), "new");
-        let app_for_lock = app.clone();
+        let mark = file_reference(&app);
+        let before = inode(&app.join("Contents"));
         let error = swap_macos_app_contents(
-            stage.path(),
-            &app,
-            &backup,
-            &identity(),
+            stage.path(), &app, &backup, &identity(),
             |_, _| Ok(false),
-            move |_, _| {
-                std::fs::set_permissions(&app_for_lock, std::fs::Permissions::from_mode(0o555))?;
-                Err(std::io::Error::other("injected move failure"))
-            },
-        )
-        .unwrap_err();
-        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let message = error.to_string();
-        assert!(message.contains("injected move failure") && message.contains("backup is kept"), "{message}");
-        assert_eq!(version(&backup), "old");
-        assert!(macos_bundle_matches(&backup, &identity()));
+            crate::install_safety::move_dir_replacing,
+        ).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(inode(&app.join("Contents")), before);
+        assert_eq!(canonical(&resolve(&mark)), canonical(&app));
+        assert_eq!(version(&app), "old");
+        assert!(leftovers(root.path()).is_empty());
+    }
+
+    #[test]
+    fn macos_failed_rollback_keeps_backup() {
+        for unsupported in [false, true] {
+            let (_root, app, backup) = installed_fixture();
+            let stage = tempfile::tempdir().unwrap();
+            write_bundle(stage.path(), "new");
+            let invoked = std::cell::Cell::new(false);
+            let error = swap_macos_app_contents(
+                stage.path(), &app, &backup, &identity(),
+                |staged, live| {
+                    if invoked.replace(true) {
+                        if unsupported { return Ok(false) }
+                        return Err(std::io::Error::other("injected rollback failure"));
+                    }
+                    assert!(crate::install_safety::swap_dirs_atomically(staged, live)?);
+                    std::fs::remove_file(live.join("MacOS/rosi-ffmpeg"))?;
+                    Ok(true)
+                },
+                crate::install_safety::move_dir_replacing,
+            ).unwrap_err();
+            drop(stage);
+            assert!(error.to_string().contains(backup.to_str().unwrap()), "{error}");
+            assert_eq!(version(&backup), "old");
+            assert!(macos_bundle_matches(&backup, &identity()));
+        }
     }
 
     // Row 5.
@@ -3773,17 +3799,23 @@ mod macos_dock_identity_tests {
         assert!(!backup.exists());
         assert_eq!(canonical(&resolve(&mark)), canonical(&app));
 
-        let failing = MACOS_PRIVILEGED_INSTALL_SCRIPT.replace(
-            "/bin/mv -f \\\"$NEW/Contents\\\" \\\"$SRC/Contents\\\"",
-            "/usr/bin/false",
-        );
-        assert_ne!(failing, MACOS_PRIVILEGED_INSTALL_SCRIPT, "fault injection must match");
-        let stage = tempfile::tempdir().unwrap();
-        write_bundle(stage.path(), "newer");
-        assert!(!run_admin_script(&failing, &app, stage.path(), &backup));
-        assert_eq!(version(&app), "new", "rollback must restore the live Contents");
-        assert!(!app.join("Contents/Contents").exists());
-        assert_eq!(inode(&app), inode_before);
+        let step = "result=$(exchange) || exit 1";
+        for (inject, installed, retained) in [
+            ("exit 1", "new", "newer"),
+            ("result=$(exchange) || exit 1; exit 1", "newer", "new"),
+        ] {
+            let failing = MACOS_PRIVILEGED_INSTALL_SCRIPT.replace(step, inject);
+            assert_ne!(failing, MACOS_PRIVILEGED_INSTALL_SCRIPT, "fault injection must match");
+            let stage = tempfile::tempdir().unwrap();
+            write_bundle(stage.path(), "newer");
+            assert!(!run_admin_script(&failing, &app, stage.path(), &backup));
+            assert_eq!(version(&app), installed);
+            assert_eq!(version(&backup), retained);
+            assert!(macos_bundle_matches(&app, &identity()));
+            assert_eq!(inode(&app), inode_before);
+            assert_eq!(canonical(&resolve(&mark)), canonical(&app));
+            std::fs::remove_dir_all(&backup).unwrap();
+        }
         assert!(leftovers(root.path()).is_empty());
 
         // Recovery inside the script: installed Contents missing, backup complete.

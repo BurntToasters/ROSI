@@ -26,6 +26,7 @@
             "allow-e2e-configure-updater",
             "allow-e2e-updater-probe",
             "allow-e2e-cancel-close-request",
+            "allow-e2e-macos-lifecycle",
             "allow-e2e-native-notices",
             "allow-e2e-notifications",
             "allow-e2e-record-activity",

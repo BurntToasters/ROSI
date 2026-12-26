@@ -31,3 +31,9 @@ Proof:
 - Release: `npm run build:mac:dmg:ulmo` inside `release:mac:continue`, followed
   by `test:e2e:macos-native-packages -- --require-real-builds`, which already
   mounts each DMG, checks the app signature, and validates the staple.
+
+## Mac submission credentials
+
+- An app or image submission may fail before spawn, exit nonzero, or echo credentials on either stream. An error that carries arguments, tool output or its original cause can disclose a password to the outer release runner.
+- Test a fake failing notary tool with an inert password and marker text in both streams. Require only the stage and status. Verify no password enters the child environment or arguments. Check both app and image uploads.
+- Missing credentials and password-only configuration must stop before signing. Check both Keychain and App Store Connect API key selection.

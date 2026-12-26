@@ -2,6 +2,7 @@
 import {
   applyPresetToControls,
   clearAppliedPreset,
+  selectSavedPreset,
   getSelectedPreset,
   isPresetPopoverOpen,
   readAdvancedFormatSelections,
@@ -10,7 +11,8 @@ import {
   setPresetStatus,
 } from '../presets';
 import { showModal } from '../overlays';
-import { resolvePlaylistSelection } from '../playlist';
+import { syncFormatSelectionConstraints } from '../formats';
+import { resolvePlaylistSelection, syncPlaylistPreset } from '../playlist';
 import { byId, refs } from '../refs';
 import { editSettings, submitSettings } from '../settings-store';
 
@@ -43,13 +45,23 @@ export function initPresets() {
   const savePresetBtn = byId<HTMLButtonElement>('savePresetBtn');
   const deletePresetBtn = (refs.deletePresetBtn = byId<HTMLButtonElement>('deletePresetBtn'));
   refs.presetStatus = byId<HTMLElement>('presetStatus');
+  let selectionVersion = 0;
 
   if (downloadPresetSelect) {
     downloadPresetSelect.addEventListener('change', () => {
+      selectionVersion++;
       clearAppliedPreset();
       if (applyPresetBtn) applyPresetBtn.disabled = !downloadPresetSelect.value;
       if (deletePresetBtn) deletePresetBtn.disabled = !downloadPresetSelect.value;
       const preset = getSelectedPreset();
+      syncPlaylistPreset(preset?.playlist);
+      if (preset && preset.profile !== 'custom') {
+        for (const id of ['videoFormat', 'audioFormat']) {
+          const picker = byId<HTMLSelectElement>(id);
+          if (picker) picker.value = '';
+        }
+        syncFormatSelectionConstraints();
+      }
       setPresetStatus(preset ? `${preset.name} selected for the next download.` : '');
     });
   }
@@ -57,6 +69,7 @@ export function initPresets() {
     applyPresetBtn.addEventListener('click', async () => {
       const preset = getSelectedPreset();
       if (!preset) return;
+      selectionVersion++;
       const applied = await applyPresetToControls(preset);
       setPresetStatus(applied ? `Applied ${preset.name}.` : `Could not apply ${preset.name}.`);
     });
@@ -77,8 +90,8 @@ export function initPresets() {
       const { videoFormat, audioFormat } = readAdvancedFormatSelections();
       // The button stays disabled until the save settles, so a second click cannot submit twice.
       savePresetBtn.disabled = true;
-      // The saved preset now holds the on-screen values, so nothing is copied any more.
-      clearAppliedPreset();
+      const selected = downloadPresetSelect?.value;
+      const version = selectionVersion;
       const result = await submitSettings({
         type: 'savePreset',
         name,
@@ -90,9 +103,12 @@ export function initPresets() {
       // Rust names why it refused a preset, such as a full list.
       const refusal = result.rejected.map((item) => item.message).join(' ');
       const saved = result.saved && !refusal;
-      renderPresetOptions(saved ? (result.presetId ?? '') : downloadPresetSelect?.value);
+      // A refused save leaves Apply in effect. Clearing it would make the old
+      // preset override later choices, including Keep Original, on submission.
+      if (version !== selectionVersion || selected !== downloadPresetSelect?.value) return;
       if (saved) {
-        if (presetNameInput) presetNameInput.value = '';
+        selectSavedPreset(result.presetId ?? '');
+        if (presetNameInput?.value.trim() === name) presetNameInput.value = '';
         setPresetStatus(`Saved ${name}.`);
       } else {
         setPresetStatus(refusal || 'Could not save the preset.');

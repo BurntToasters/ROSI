@@ -5,10 +5,12 @@ E2E binary once, runs every suite below against that binary, writes evidence to
 `e2e/artifacts/`, and fails if any suite fails, skips without an allowance in
 `ALLOWED_E2E_SKIPS`, or does not report. Every allowance names a platform and a
 non-empty `reason`. Allowances live in `e2e/suites.json`, except three hard-coded in
-`scripts/e2e/runners/native.js` (see "Skip allowances" below). Hosted CI does
-not run the full gate: it needs the FFmpeg distribution from `FFMPEG_DL_SERVER`,
-which only maintainer machines have, and a multi-OS run costs too many hosted
-minutes. Release proof is a local full-gate report from each available platform
+`scripts/e2e/runners/native.js` (see "Skip allowances" below). Hosted CI runs the native matrix on manual dispatch.
+For local runs the gate uses the real bundled pair when available. Otherwise
+set `ROSI_E2E_FFMPEG` to an absolute path to `ffmpeg` with `ffprobe` beside it,
+or put the pair on PATH. Both tools must run. The gate stages them only in the
+E2E debug directory and records their hashes. Production builds still require
+the approved distributions. Release proof is a local full-gate report from each available platform
 (see `docs/RELEASE-STABLE.md`).
 
 `ROSI_E2E_ONLY=<spec>` runs one ad-hoc spec for debugging. Its verdict comes
@@ -17,6 +19,22 @@ release evidence rejects it. A blank value counts as unset.
 `npm run test:all` refuses to start while `ROSI_E2E_ONLY`, `ROSI_E2E_GROUPS` or
 `ROSI_E2E_REUSE` holds a non-blank value, unless `--skip-e2e` is given. A leftover
 selector would otherwise turn the gate into a partial run that exits 0.
+
+The E2E application refuses to start without an absolute `ROSI_E2E_DATA_DIR`
+below a filesystem root. The harness supplies a fresh directory for each
+profile. A direct WebdriverIO pass records each file, full test title and
+outcome under `wdioPasses[].executed`. Every selected file needs a passing
+case. Title filters also require all selected titles to pass.
+
+The full report at `e2e/artifacts/e2e-report-<platform>-<arch>.json` tracks
+the latest full run. Each full repeat series retains the original reports,
+screenshots and referenced runner reports in
+`e2e/artifacts/stability/<platform>-<arch>/<series>/runs/<run-id>/`.
+The series summary records file digests and rejects changed evidence or
+different sources and builds. A clean full `test:all` stores a separate
+snapshot under `e2e/artifacts/quality/<report-sha256>/`. Resolve the paths
+inside a retained report relative to its snapshot directory. Verification
+still checks the current debug executable against the recorded hash.
 
 `e2e/suites.json` is the canonical static scenario inventory and feature index.
 It maps the existing files to their current runner owners. Files are named by
@@ -112,9 +130,9 @@ the E2E binary hash checks are described in the manifest and runner.
   (`scripts/e2e/process-tree.js`: `taskkill /T` on Windows, a process-group kill
   elsewhere). Each outer timeout is larger than the inner budgets it wraps. The
   long-term runner makes 15 launches with 180 s budgets, so its outer budget is
-  15 x 180 s plus 120 s. The persistence runner makes 24 launches with 180 s
-  budgets (22 seed modes, then `settings-authority.spec.js` twice on one shared
-  profile), so its outer budget is 24 x 180 s plus 120 s.
+  15 x 180 s plus 120 s. The persistence runner makes 30 launches with 180 s
+  budgets (22 seed modes, two settings-authority phases and six records
+  phases), so its outer budget is 30 x 180 s plus 120 s.
   `scripts/e2e-runners.test.mjs` checks these counts against the runner files.
 - Before each WebdriverIO pass and each runner stage, the gate waits up to 15 s
   for the embedded WebDriver port (127.0.0.1:4445, or `TAURI_WEBDRIVER_PORT`) to
@@ -123,6 +141,9 @@ the E2E binary hash checks are described in the manifest and runner.
 - The report records the SHA-256 of the E2E binary and of the sidecars beside
   it (`rosi-yt-dlp`, `rosi-ffmpeg`, `rosi-ffprobe`), checked again at the end
   of the run. `reusedBinary` records whether the build step was skipped.
+  The build checks Cargo's reported executable path and E2E feature.
+  Explicit ad-hoc reuse requires matching source, installed tool versions,
+  build configuration, executable and sidecar hashes.
 
 ### Windows skips for the process-repair suites
 

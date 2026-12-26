@@ -226,3 +226,12 @@ download, and reading the announced yt-dlp command. It must contain
 Windows already skips this case because the probe needs a PE executable, and
 the fixture rewrite keeps the suite's empty-probe isolation. The E2E report
 stays under `e2e/artifacts/v5-fixes-deno-installer/`.
+
+## Package-manager exit and runtime verification (T5)
+
+An installer can exit successfully while the runtime is missing, below the
+supported floor, or too slow. Use the isolated macOS Homebrew fixture and
+the real post-install probe. Each case must fail with guidance, and the
+next supported runtime must be accepted on recheck and on installation.
+Only the fixture may bypass the confirmation dialog. Never invoke a host
+package manager in this suite.

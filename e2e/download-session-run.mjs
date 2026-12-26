@@ -1,3 +1,4 @@
+import { e2eBinaryIsFresh } from "../scripts/e2e/build.js";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
@@ -6,7 +7,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "./helpers/profile.js";
 import { cleanupProfile } from "../scripts/e2e/common.js";
@@ -14,12 +14,7 @@ import { cleanupProfile } from "../scripts/e2e/common.js";
 const sha256 = (bytes) =>
   crypto.createHash("sha256").update(bytes).digest("hex");
 const binary = e2eBinaryPath();
-const stamp = e2eStampPath();
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(stamp) ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running audit four repairs.",
   );

@@ -21,10 +21,18 @@ fn row(entry: &DownloadCompletion) -> ActivityRow {
         .map(String::as_str)
         .filter(|path| seen.insert(path))
         .collect();
+    let saved_count = entry.saved_count.unwrap_or(saved.len());
+    let failed_count = entry.failed_count;
     let class = match entry.outcome {
         Outcome::Success => ActivityClass::Success,
         Outcome::Cancelled => ActivityClass::Cancelled,
-        Outcome::Failed if !saved.is_empty() && !failed.is_empty() => ActivityClass::Partial,
+        Outcome::Failed
+            if saved_count > 0
+                && (entry.partial_playlist == Some(true)
+                    || failed_count.is_some_and(|n| n > 0)) =>
+        {
+            ActivityClass::Partial
+        }
         Outcome::Failed => ActivityClass::Failed,
     };
     let offers_reveal = entry.outcome == Outcome::Success
@@ -65,8 +73,8 @@ fn row(entry: &DownloadCompletion) -> ActivityRow {
         profile: entry.profile.clone(),
         preset_name: present(&entry.preset_name),
         size_bytes: entry.size_bytes,
-        saved_count: saved.len(),
-        failed_count: failed.len(),
+        saved_count,
+        failed_count,
         reveal_path,
         url: entry.url.clone(),
         error_kind: error.as_deref().and_then(error_kind),

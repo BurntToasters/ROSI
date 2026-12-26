@@ -11,12 +11,10 @@ fixes:
 - macOS privileged install must not interpolate bundle paths into a shell
   string. Paths are AppleScript handler arguments, quoted with
   `quoted form of` before `do shell script`.
-- macOS must not `rm -rf` the live `.app` before the replacement is in place.
-  The live bundle is renamed to a same-volume sibling backup
-  (`.{app_name}.rosi-update-backup-{hash}`, hash of the extract path), the new bundle is moved in, then the backup is
-  deleted. Failure restores the backup. Staging lives next to the `.app`, not
-  under `/tmp`, so a dropped `TempDir` cannot erase the installed app. `EXDEV`
-  copies onto the app's volume before the swap.
+- macOS exchanges the staged and live Contents atomically on the install
+  volume, preserving the Dock directory identity. Both regular and privileged
+  installs leave the previous Contents at the sibling recovery path until the
+  new bundle passes validation. An unsupported exchange defers installation.
 - macOS live, staged, and recovery bundles must each contain executable,
   non-symlink `rosi-yt-dlp`, `rosi-ffmpeg`, and `rosi-ffprobe` sidecars as well
   as the host executable and Resources directory. Rust and the privileged

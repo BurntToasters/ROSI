@@ -369,7 +369,7 @@ pub fn pick_download_folder(app: &tauri::AppHandle) -> FolderPick {
     match take_e2e_dialog_answer(E2E_FOLDER_DIALOG_FILE) {
         Ok(Some(E2eDialogAnswer::Path(path))) => {
             // A message box would block the spec, so E2E records it instead.
-            return check_picked_folder(&path.to_string_lossy(), |message| {
+            return check_picked_folder(&path, |message| {
                 crate::notices::show(
                     "Folder Not Allowed",
                     &message,
@@ -387,7 +387,10 @@ pub fn pick_download_folder(app: &tauri::AppHandle) -> FolderPick {
     }
     // Prefer the user's last-chosen folder over the generic Downloads dir.
     let saved = crate::settings::load().download_folder;
-    let default = if !saved.trim().is_empty() && std::path::Path::new(&saved).exists() {
+    let default = if !saved.trim().is_empty()
+        && crate::validation::validate_download_path(&saved).is_ok()
+        && std::path::Path::new(&saved).exists()
+    {
         std::path::PathBuf::from(saved)
     } else {
         crate::app_state::downloads_dir()
@@ -405,7 +408,7 @@ pub fn pick_download_folder(app: &tauri::AppHandle) -> FolderPick {
         return FolderPick::Dismissed;
     };
     let picked = match folder.into_path() {
-        Ok(path) => path.to_string_lossy().into_owned(),
+        Ok(path) => path,
         Err(error) => return FolderPick::Failed(error.to_string()),
     };
     check_picked_folder(&picked, |text| {
@@ -423,7 +426,14 @@ pub fn pick_download_folder(app: &tauri::AppHandle) -> FolderPick {
 
 /// Refuse a folder the download path rules reject here, so the renderer never
 /// stores a value that every later settings save would refuse.
-fn check_picked_folder(picked: &str, tell_user: impl FnOnce(String)) -> FolderPick {
+fn check_picked_folder(picked: &std::path::Path, tell_user: impl FnOnce(String)) -> FolderPick {
+    let Some(picked) = picked.to_str() else {
+        tell_user(
+            "ROSI cannot represent this folder name. Please choose a folder with a Unicode name."
+                .into(),
+        );
+        return FolderPick::Refused;
+    };
     match crate::validation::validate_download_path(picked) {
         Ok(valid) if !valid.is_empty() => FolderPick::Picked(valid),
         Ok(_) => FolderPick::Dismissed,

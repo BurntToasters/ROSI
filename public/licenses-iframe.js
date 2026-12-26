@@ -193,6 +193,13 @@
       .then(function (entries) {
         container.textContent = '';
         for (var i = 0; i < entries.length; i += 1) {
+          if (entries[i].label === 'yt-dlp') {
+            var source = entries[i].text.match(/^License: ([^\r\n]+)/m);
+            var binary = entries[i].text.match(/combined work is therefore licensed under ([A-Za-z0-9.+-]+)\./);
+            if (!source || !binary) throw new Error('The yt-dlp distribution notice needs review.');
+            document.getElementById('yt-dlp-license-summary').textContent =
+              'Standalone binary: ' + binary[1] + '. Source project: ' + source[1] + '.';
+          }
           if (entries[i].label === 'FFmpeg notice') {
             renderFfmpegSummary(entries[i].ffmpegSummary);
           }

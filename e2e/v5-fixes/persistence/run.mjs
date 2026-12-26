@@ -1,10 +1,11 @@
+import { e2eBinaryIsFresh } from "../../../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
 import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
@@ -31,11 +32,7 @@ if (!artifactRoot.startsWith(`${ownedRoot}${path.sep}`)) {
   );
 }
 const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
-const stamp = e2eStampPath();
-if (
-  !fs.existsSync(stamp) ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running these probes.",
   );
@@ -123,7 +120,22 @@ const seeds = {
   "queue-legacy-array": (dir) =>
     fs.writeFileSync(
       path.join(dir, "download-queue.json"),
-      JSON.stringify(legacyQueue),
+      JSON.stringify([
+        ...legacyQueue,
+        {
+          id: "old-root",
+          url: itemD,
+          status: "pending",
+          request: {
+            outputPath:
+              process.platform === "win32" ? "C:\\Windows\\System32" : "/etc",
+            presetId: "archived-preset",
+            profile: "custom",
+            videoFormat: "137",
+            playlist: { mode: "range", start: 3, end: 5 },
+          },
+        },
+      ]),
     ),
   "queue-backup-previous": (dir) =>
     fs.writeFileSync(
@@ -158,11 +170,14 @@ const seeds = {
     });
     fs.mkdirSync(path.join(dir, "download-queue.backup.json"));
   },
-  "queue-idle-close-backup": (dir) =>
+  "queue-idle-close-backup": (dir) => {
+    fs.writeFileSync(path.join(dir, "e2e-hold-queue-load"), "");
+    fs.writeFileSync(path.join(dir, "e2e-hold-activity-load"), "");
     fs.writeFileSync(
       path.join(dir, "download-queue.json"),
       JSON.stringify(legacyQueue),
-    ),
+    );
+  },
   "queue-retry-duplicate": (dir, profile) =>
     fs.writeFileSync(
       path.join(dir, "download-queue.json"),
@@ -275,6 +290,7 @@ function launch(mode, spec, profile, env) {
         ...process.env,
         ...profile.env,
         ROSI_E2E_BINARY: binary,
+        ROSI_E2E_DOWNLOADS: profile.downloads,
         ROSI_E2E_SPECS: `./v5-fixes/persistence/${spec}`,
         ROSI_PERSISTENCE_ARTIFACTS: directory,
         ...env,
@@ -368,6 +384,75 @@ for (const phase of ["live", "relaunch"]) {
   });
 }
 cleanupProfile(authorityProfile.profileDir);
+
+// A v4 queue that cannot be read at launch, with and without a later v5
+// edit. Keep the same profile and compare hashes across idle closes.
+for (const phases of [
+  ["records-idle", "records-idle-again", "records-repair", "records-reopen"],
+  ["records-edit", "records-preserved"],
+]) {
+  const profile = createE2eProfile();
+  const legacy = path.join(profile.profileDir, "legacy-v4");
+  fs.mkdirSync(legacy);
+  profile.env.ROSI_E2E_LEGACY_V4_DIR = legacy;
+  fs.renameSync(
+    path.join(profile.dataDir, "settings.json"),
+    path.join(legacy, "settings.json"),
+  );
+  const source = path.join(legacy, "download-queue.json");
+  const hidden = path.join(legacy, "saved-queue");
+  fs.writeFileSync(hidden, JSON.stringify(legacyQueue));
+  const original = sha256(hidden);
+  fs.mkdirSync(source);
+  const reserved = net.createServer();
+  await new Promise((resolve) => reserved.listen(0, "127.0.0.1", resolve));
+  const port = reserved.address().port;
+  await new Promise((resolve) => reserved.close(resolve));
+  const first = (index, id) => ({
+    id,
+    owner: "manual",
+    outcome: "success",
+    profile: "audio",
+    url: `http://127.0.0.1:${port}/row-${index}.mp4`,
+    request: {
+      outputPath: path.join(profile.downloads, `row-${index}`),
+      profile: "audio",
+      profileEnabled: index !== 2,
+    },
+    startedAt: 1,
+    completedAt: 2,
+  });
+  fs.writeFileSync(
+    path.join(legacy, "download-activity.json"),
+    JSON.stringify([
+      first(1, "duplicate"),
+      first(2, "duplicate"),
+      first(3, " duplicate "),
+      { id: "rejected" },
+    ]),
+  );
+  for (const mode of phases) {
+    if (mode.endsWith("repair") || mode.endsWith("preserved")) {
+      fs.rmdirSync(source);
+      fs.renameSync(hidden, source);
+    }
+    const before = hashProfile(profile.dataDir);
+    const { result, observation } = launch(mode, "records.spec.js", profile, {
+      ROSI_PERSISTENCE_MODE: mode,
+      ROSI_RECORDS_PORT: String(port),
+    });
+    const sourceUnchanged =
+      sha256(fs.existsSync(hidden) ? hidden : source) === original;
+    observation.invariantPassed =
+      observation.invariantPassed === true && sourceUnchanged;
+    addObservation(observation, result, {
+      sourceUnchanged,
+      dataBefore: before,
+      dataAfter: hashProfile(profile.dataDir),
+    });
+  }
+  cleanupProfile(profile.profileDir);
+}
 
 const unsigned = {
   commit: gitCommit(),

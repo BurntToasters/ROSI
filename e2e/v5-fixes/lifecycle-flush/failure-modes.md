@@ -41,3 +41,19 @@ Rows are numbered as the case checks; "NOT RUN" means not covered by this spec.
 9. Windows: the read-only attribute does not stop writes into a directory the
    way POSIX mode bits do. The case is recorded as skipped on win32 with an
    allowance. Linux: same mode-bit behavior as macOS; NOT run on this host.
+
+## Close, restart and startup
+
+- An unblurred proxy, subtitle or tool field can be newer than the edit queue.
+  Commit it and drain all pending edits before acknowledging close or restart.
+  Suspend interactive changes during the final handoff, restoring the controls
+  if the attempt fails or is withdrawn (state-updater.spec.js).
+- Startup must reach a visible, listening renderer even if queue restoration
+  blocks. A mutation cannot overtake restoration. Idle shutdown must not wait
+  on an unrelated Activity read. A real writer requires durability or a bounded
+  error with a retry choice (persistence's queue-idle-close-backup profile).
+- On macOS, the safety reveal must not consume listener readiness. Settings
+  and Licenses each reach their own window once. Discard unclaimed actions on
+  destruction. Verify native termination, menu and Dock Quit during active work
+  or delayed saves, including cancellation, retry and the no-window case.
+  Real Dock UI and OS logout require foreground platform verification.

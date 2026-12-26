@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import {
   clearQualityGateProof,
+  qualityGateInputs,
   recordSuccessfulQualityGate,
 } from "./release-session.js";
 
@@ -453,7 +454,8 @@ function main({
   root = resolve(__dirname, ".."),
   clearProof = clearQualityGateProof,
   recordProof = recordSuccessfulQualityGate,
-  runner = runCommand,
+  runner: execute = runCommand,
+  captureInputs = qualityGateInputs,
   parseCoverage: parseCoverageResults = parseCoverage,
   requireCleanProof = false,
   skipE2e = false,
@@ -479,6 +481,27 @@ function main({
     );
     return 1;
   }
+  const initialInputs = captureInputs(root);
+  let drift = false;
+  const runner = (...args) => {
+    const ok = execute(...args);
+    if (drift) return ok;
+    const current = captureInputs(root);
+    if (JSON.stringify(current) !== JSON.stringify(initialInputs)) {
+      drift = true;
+      console.error(
+        "Source, dependencies or toolchain changed during " +
+          args[0] +
+          " (" +
+          initialInputs.commit +
+          " -> " +
+          current.commit +
+          ")" +
+          ". Run the complete gate again.",
+      );
+    }
+    return ok;
+  };
   printBanner();
 
   runner("typecheck", npm, ["run", "typecheck"], null, results);
@@ -600,8 +623,19 @@ function main({
   }
 
   const exitCode = printSummary(results);
+  if (drift) return 1;
   if (exitCode === 0) {
-    const qualityGate = recordProof(root, { skipE2e, gateStartedAt });
+    const qualityGate = initialInputs.worktreeDirty
+      ? {
+          recorded: false,
+          dirtyFiles:
+            "This checkout was dirty at the start of the quality gate.",
+        }
+      : recordProof(root, {
+          skipE2e,
+          gateStartedAt,
+          initialInputs,
+        });
     if (qualityGate.recorded) {
       console.log(
         `Release quality-gate proof recorded (scope: ${skipE2e ? "build-vm-partial, E2E skipped" : "full local E2E"}).`,

@@ -6,11 +6,23 @@ import type * as Ipc from './generated/ipc-types';
 
 type Envelope<T> = { ok: true; data: T } | { ok: false; error: Ipc.IpcError };
 
+export type SubmissionFields = Extract<Ipc.SubmissionSource, { kind: 'fields' }>;
+
+// A replay can only start a manual download. Queue adds and descriptions
+// always read fields from the screen.
+type SubmitRequest = {
+  requestId: string;
+  ticket: Ipc.SettingsTicket;
+} & (
+  | { action: 'download'; source: Ipc.SubmissionSource }
+  | { action: 'queue'; source: SubmissionFields }
+);
+
 export interface Commands {
   // Starts a new settings client; edits and tickets from older ones are refused.
   open_settings: { args: void; result: Ipc.SettingsSnapshot };
   update_settings: {
-    args: { clientId: number; seq: number; change: Ipc.SettingsChange };
+    args: { clientId: number; seq: number; change: Ipc.SettingsChange; forMedia?: boolean };
     result: Envelope<Ipc.SaveSettingsOutcome>;
   };
   get_default_settings: { args: void; result: Envelope<Ipc.Settings> };
@@ -18,15 +30,15 @@ export interface Commands {
   export_settings: { args: void; result: Envelope<Ipc.Exported> };
   import_settings: { args: void; result: Envelope<Ipc.Imported> };
   get_stats: { args: void; result: Ipc.DownloadStats };
-  reset_stats: { args: void; result: Envelope<void> };
+  reset_stats: { args: void; result: Envelope<null> };
   get_download_activity: { args: void; result: Envelope<Ipc.DownloadActivitySnapshot> };
   clear_download_activity: { args: void; result: Envelope<Ipc.DownloadActivitySnapshot> };
-  cancel_formats: { args: void; result: void };
-  cancel_video_info: { args: void; result: void };
+  cancel_formats: { args: { clientId: number; lookupSeq: number }; result: void };
+  cancel_video_info: { args: { clientId: number; lookupSeq: number }; result: void };
   // Rust picks cookies, playlist mode and cache use from the settings behind the
   // ticket. A refusal's `details` is `settings` or `preset`.
   look_up_formats: {
-    args: { url: string; presetId?: string; ticket: Ipc.SettingsTicket };
+    args: { url: string; presetId?: string; ticket: Ipc.SettingsTicket; lookupSeq: number };
     result: Envelope<Ipc.FormatList>;
   };
   look_up_video: {
@@ -34,6 +46,7 @@ export interface Commands {
       url: string;
       presetId?: string;
       ticket: Ipc.SettingsTicket;
+      lookupSeq: number;
       cache: 'only' | 'prefer' | 'refresh';
     };
     result: Envelope<Ipc.VideoLookup | null>;
@@ -49,37 +62,33 @@ export interface Commands {
   // The one path for downloads and queue adds. Only a malformed payload is an
   // error; every other outcome is a reply.
   submit_download: {
-    args: {
-      requestId: string;
-      source: Ipc.SubmissionSource;
-      action: Ipc.SubmissionAction;
-      ticket: Ipc.SettingsTicket;
-    };
+    args: SubmitRequest;
     result: Envelope<Ipc.SubmissionReply>;
   };
   // What a submit of the same fields would run, for the options summary.
   describe_submission: {
-    args: { source: Ipc.SubmissionSource };
+    args: { source: SubmissionFields };
     result: Envelope<Ipc.SubmissionDescription>;
   };
   extract_queue_urls: {
     args: { input: Ipc.QueueTextInput };
     result: Envelope<Ipc.ExtractedQueueUrls>;
   };
-  remove_from_queue: { args: { id: string }; result: Envelope<void> };
-  retry_queue_item: { args: { id: string }; result: Envelope<void> };
-  reorder_queue_item: { args: { request: Ipc.QueueReorderInput }; result: Envelope<void> };
-  clear_queue: { args: void; result: Envelope<void> };
+  remove_from_queue: { args: { id: string }; result: Envelope<null> };
+  retry_queue_item: { args: { id: string; outputPath?: string }; result: Envelope<null> };
+  reorder_queue_item: { args: { request: Ipc.QueueReorderInput }; result: Envelope<null> };
+  clear_queue: { args: void; result: Envelope<null> };
   clear_finished_queue: { args: void; result: Envelope<Ipc.RemovedCount> };
   get_queue: { args: void; result: Ipc.QueueItem[] };
-  // With a ticket the run waits for those settings edits; a refusal's `details`
-  // is `settings`.
+  get_queue_snapshot: { args: void; result: Ipc.QueueSnapshot };
+  get_manual_download: { args: void; result: Ipc.ManualDownloadSnapshot };
+  // The run waits for these edits. A refusal's `details` is `settings`.
   start_queue: {
-    args: { ticket?: Ipc.SettingsTicket } | undefined;
+    args: { ticket: Ipc.SettingsTicket };
     result: Envelope<Ipc.QueueStarted>;
   };
   queue_item_report: { args: { id: string }; result: Envelope<string> };
-  cancel_queue: { args: void; result: Envelope<void> };
+  cancel_queue: { args: void; result: Envelope<null> };
   select_download_location: { args: void; result: string | null };
   open_external: { args: { url: string }; result: Envelope<Ipc.Opened> };
   open_file_location: { args: { filePath: string }; result: Envelope<Ipc.Opened> };
@@ -93,7 +102,11 @@ export interface Commands {
     args: { candidateId: number; ticket?: Ipc.SettingsTicket };
     result: void;
   };
-  cancel_update_download: { args: void; result: void };
+  get_update_transfer: { args: void; result: Ipc.UpdateTransfer | null };
+  cancel_update_download: {
+    args: { candidateId?: number; generation?: number } | undefined;
+    result: void;
+  };
   set_update_channel: { args: { channel: Ipc.UpdateChannel }; result: void };
   restart_app: { args: { ticket?: Ipc.SettingsTicket } | undefined; result: void };
   log_error: { args: { message: string }; result: void };

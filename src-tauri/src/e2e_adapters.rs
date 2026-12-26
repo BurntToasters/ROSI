@@ -226,7 +226,7 @@ fn add_to_queue(
             _ => String::new(),
         })
         .collect();
-    crate::queue::add_rows(urls, overrides.is_some(), |url| {
+    crate::queue::add_rows(urls, overrides.is_some(), None, |url| {
         crate::queue::build_request(url, &settings, overrides.as_ref())
     })
 }

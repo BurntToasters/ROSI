@@ -263,3 +263,5 @@ that ID at once, whether or not the reply has arrived.
     under `#cargo-licenses-container`. At first open `window.__wave3.licenseLoadCount`
     is exactly 1. Reopen must keep the count at 1 and reuse the tagged document.
     Resource entries are recorded for diagnosis but are not required.
+
+- W7. A missing Deno check or failed installer can finish between Next and Finish and be treated as reviewed while hidden. Leave the step before resolution, verify Finish presents recovery once, and verify Back displays a settled result without a duplicate reminder.

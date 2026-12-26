@@ -110,7 +110,7 @@ const AUDIO_DIFF = {
   profile: "audio",
   audioOnly: true,
   audioOutputFormat: "flac",
-  videoFormat: "137",
+  // The legacy preset includes video 137. Audio mode must drop only that ID.
   audioFormat: "140",
   embedMetadata: true,
   playlist: { mode: "all" },
@@ -647,7 +647,6 @@ describe("typed requests, presets, settings patches and metadata", () => {
       "null overrides",
     );
     const unbound = { ...AUDIO_DIFF };
-    delete unbound.videoFormat;
     delete unbound.audioFormat;
     await resolves(
       { ...audio, profile: "best-video" },

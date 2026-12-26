@@ -82,6 +82,7 @@ it: S = `submit.spec.js`, D = `dialog.spec.js`, C = `cancel.spec.js`.
 | C7  | A cancelled queue add is still admitted                                       | C    |
 | C8  | Events lack the request ID, or the activity or queue file stores it           | C    |
 | C9  | A new submit after a cancel is refused while the old session is shutting down | C    |
+| C10 | An unrelated process containing barrier or m=next- is mistaken for a surviving download. Keep a decoy running for the barrier case. Require each started yt-dlp to carry the exact per-request test URL, and never print unrelated command lines. | C |
 
 ## Notifications
 
@@ -146,3 +147,107 @@ W = `rows.spec.js`.
 - A native folder dialog that cannot open. The E2E answer file stands in for it.
 - A run that drains in the claim step because its pending rows were removed
   between two items. The gap is a few milliseconds.
+
+## Current video on a playlist-only page
+
+A playlist-only extractor can ignore --no-playlist. The default scope must not fetch any media entries, including when the preview is absent or length unknown. Require a clear choice of a range or the full playlist. Check a direct video still downloads once. Count requests, final files and Activity outcomes, including the explicit range and full collection controls.
+Check a direct video URL carrying a list and an index. It must still fetch
+only that video. Compare the exact published bytes with the selected entries.
+
+## Queue admission, replay and interruption
+
+- A newer schema, refused save, failed save or externally changed proxy during
+  row one permits a request for row two. In notify.spec.js two independent
+  loopback servers count direct and proxied traffic. The second row must stay
+  pending, with the same ID and a visible pause reason. A successful in-app
+  proxy edit must send only the next row through that proxy.
+- A queue start, retry or Activity replay revives a saved browser permission,
+  or silently changes accounts. Capture only the presence of the yt-dlp browser
+  option and strip it before launch. Check saved-on/current-off, saved-off,
+  changed account and a matching enabled control, preserving the media profile.
+- A gap between items looks idle. Hold the runner after publication and check
+  the revisioned startup read, Start and Cancel. Pauses must clear the running
+  state and must never announce completion.
+- Removed results disappear from the summary or remain in the per-ID map.
+  Remove and clear finished rows before the last item finishes. Verify bounded
+  live IDs and final totals, including a retry replacing an earlier outcome.
+- A missing custom FFmpeg blocks an in-memory Activity replay. Remove a
+  temporary tool, switch to the default and check the same destination and
+  media profile on replay.
+- Cancel waits for settings I/O. Hold the settings lock while a slow child is
+  active and assert the child exits during the hold and each row is recorded
+  exactly once.
+
+## Download folder spelling and conversion history
+
+- D4. Two allowed sibling folders can differ by one final space. Picker,
+  saved-default, queued, and replayed downloads must use precisely the named
+  directory. Invalid Unicode from the native picker and names that Win32
+  would silently redirect must be refused. A whitespace-only setting still
+  selects the default. Check Activity and disk, including the empty sibling.
+- P6. A conversion can publish two outputs per playlist entry. At 5,000
+  and 5,001 entries the full count must survive limiting the detail to 10,000
+  paths, even when the last output is stored separately. Revalidate the
+  persisted record and compare counts. Retained failed originals must not
+  also count as successes.
+
+## Completion privacy (H1–H3)
+
+- An opt-out becomes a send when the final item drains or a manual job finishes
+  with damaged settings. Exercise both, plus missing, malformed, future and
+  inaccessible settings for failures. Check both directions of a valid toggle.
+- A short query or a cut-off fragment is sent in an error notification. Use a
+  local unsupported page, check the saved replay URL and the notification, and
+  exercise a synthetic first line longer than the OS body limit.
+- A clipped URL leaks its suffix in progress, an evicted stderr prefix, the log,
+  the queue report or the notification. Feed a line over the 32 KiB limit and
+  a series of shorter links over the 100 kB tail limit. Require a harmless final
+  error to survive. Keep the source query intact for intentional replay.
+
+## Cancellation, close and renderer replacement
+
+- A cancel received after publication but before owner finalization must win once,
+  retain the published file, record Cancelled and send no success notification.
+- A cancel during final batch validation, or a close that invalidates a request
+  while its folder prompt is outstanding, leaves no late session or rows.
+- Reloading during a slow manual job must recover its request ID, current
+  session and Cancel control. A missed completion must recover from matching
+  idle. Idle or snapshot replies for an earlier job must leave a new job alone.
+- A failed event must never synchronously acquire the logging writer on the
+  coordinator or owner. Failure injection uses the E2E event sink.
+
+- C5. Queue or describe can accept Activity at the typed boundary even though Rust rejects these combinations. Reorder with either field missing must give a validation envelope, and success with both fields must return explicit null data and the correct order.
+
+## Linux session and portable destinations (T1, T3, T4)
+
+- A second Linux bus can share a profile and sweep a live stage. While a
+  loopback transfer is running, start a second native process on a new bus.
+  Require a profile refusal, unchanged intermediate inode and queue, and
+  the expected final bytes. A stale lock file must have no effect after exit.
+  Separately check same-bus focus and forced-exit recovery on installed Linux.
+- An imported home folder can be writable inside Flatpak and still disappear
+  on exit. Simulate the mount table with a granted XDG folder. An ungranted
+  import must prompt before transfer. A revoked destination must pause a
+  queued row and prompt for Activity replay. Reject symlinks escaping a grant,
+  disabled XDG defaults and missing portal document roots. Confirm host-side
+  hashes after exiting an installed sandbox as a separate packaging check.
+- A read-write mount can contain a folder whose write permission was revoked.
+  Remove write access after saving the destination. Require the folder dialog
+  before any staging, then restore permissions during cleanup.
+  An existing file in a granted folder must still pass reveal validation.
+- Startup recovery must validate the default destination too. A configured
+  path ending in a space must not cause a sweep of its unspaced sibling.
+  An unavailable default grant must be left alone.
+- On Windows, an empty file named ffmpeg.exe can be selected as executable.
+  Use a real empty tool directory so the first transfer falls back consistently
+  before removing the saved directory and replaying the record.
+- A Windows drive prefix with either separator can become relative on Unix.
+  Import each spelling with prompting off, then require a folder decision
+  before adding a queue item. Preserve native drive paths on Windows.
+
+### Slow warning write during lost completion (P4)
+
+Drop the completion event and hold that warning at the log file while the
+writer owns its lock. The session and queue must still answer, including an
+old cancellation. Refuse a false pass if the log lock was never held or if
+the storage delay expires before the replies. Always release the writer.

@@ -1,5 +1,6 @@
 // Custom-profile format listing and its request state.
-import { isValidUrl, logError } from './core';
+import { batchHintUrls, isValidUrl, logError } from './core';
+import { refreshEffectiveOptionsSummary } from './messages';
 import { showModal } from './overlays';
 import { refs } from './refs';
 import { settingsTicket } from './settings-store';
@@ -86,7 +87,11 @@ function watchVideoFormatSelection(select: HTMLSelectElement | null) {
   constraintListeners.add(select);
 }
 
-export function clearAdvancedFormatSelections() {
+function clearAdvancedFormatSelections(preserveDiscovery = false) {
+  if (!preserveDiscovery) {
+    discoveredFormatsById.clear();
+    discoveredFormatUrl = null;
+  }
   setSelectMessage(
     document.getElementById('videoFormat') as HTMLSelectElement | null,
     'Select Video Format'
@@ -99,17 +104,19 @@ export function clearAdvancedFormatSelections() {
   syncFormatSelectionConstraints();
 }
 
-export function invalidateFormatRequest() {
-  if (formatRequestUrl === null) return;
-  formatRequestGeneration += 1;
-  formatRequestUrl = null;
-  isFetchingFormats = false;
-  fetchFormatsAbort = null;
-  api.cancelFormats?.();
-  const btn = document.getElementById('fetchFormatsBtn') as HTMLButtonElement | null;
-  if (btn) setButtonLoading(btn, false);
-  // The interrupted check left both lists on "Loading...".
-  clearAdvancedFormatSelections();
+export function invalidateFormatRequest({ preserveDiscovery = false } = {}) {
+  if (formatRequestUrl !== null) {
+    formatRequestGeneration += 1;
+    formatRequestUrl = null;
+    isFetchingFormats = false;
+    fetchFormatsAbort = null;
+    api.cancelFormats?.();
+    const btn = document.getElementById('fetchFormatsBtn') as HTMLButtonElement | null;
+    if (btn) setButtonLoading(btn, false);
+  }
+  // Completed lists and their stream constraints belong to the old URL or
+  // browser context too. Apply alone reuses metadata from the same discovery.
+  clearAdvancedFormatSelections(preserveDiscovery);
 }
 
 export async function fetchFormats() {
@@ -125,6 +132,10 @@ export async function fetchFormats() {
       return;
     }
 
+    if (batchHintUrls(videoUrl).length > 1) {
+      showToast('Check formats for one link at a time.', { type: 'warning' });
+      return;
+    }
     if (!isValidUrl(videoUrl)) {
       clearAdvancedFormatSelections();
       setPickerMessage('Invalid URL');
@@ -168,6 +179,7 @@ export async function fetchFormats() {
     );
     setSelectMessage(videoSelect, 'Loading...');
     setSelectMessage(audioSelect, 'Loading...');
+    refreshEffectiveOptionsSummary();
 
     try {
       // Rust reads the cookies, proxy and preset behind the ticket, or refuses.
@@ -228,6 +240,7 @@ export async function fetchFormats() {
         formatRequestUrl = null;
         fetchFormatsAbort = null;
         setButtonLoading(btn, false);
+        refreshEffectiveOptionsSummary();
       }
     }
   } catch (outerError) {

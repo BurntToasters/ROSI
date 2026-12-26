@@ -1,11 +1,18 @@
 import { execFileSync } from "node:child_process";
-import { rmSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
-import { resolveWindowsSigningArtifacts } from "./windows-signing-artifacts.js";
+import {
+  resolveWindowsSigningArtifacts,
+  signWindowsArtifact,
+  verifyWindowsAuthenticode,
+  windowsInstallerPath,
+} from "./windows-signing-artifacts.js";
 import {
   resolveCargoTargetDirectory,
+  assertStoreSource,
+  storeBuildSource,
   storeBuildIdentityPath,
   writeStoreBuildIdentity,
 } from "./store-build-identity.js";
@@ -49,28 +56,14 @@ const valueAfter = (flag) => {
   );
 };
 const target = valueAfter("--target");
-if (!target.includes("windows"))
+if (!/^(?:x86_64|aarch64)-pc-windows-msvc$/u.test(target))
   throw new Error("A Windows --target is required.");
 const root = fileURLToPath(new URL("..", import.meta.url));
-const signScript = fileURLToPath(
-  new URL("./windows-artifact-sign.ps1", import.meta.url),
+const config = JSON.parse(
+  readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"),
 );
-
-function runPowershell(scriptPath, extraArgs = []) {
-  execFileSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      scriptPath,
-      ...extraArgs,
-    ],
-    { stdio: "inherit", env: process.env },
-  );
-}
+if (msStore && !args.includes("--no-bundle"))
+  throw new Error("Store builds require --no-bundle.");
 
 const buildEnv = { ...process.env };
 if (msStore) {
@@ -83,7 +76,14 @@ if (msStore) {
 }
 const cargoTargetDirectory = resolveCargoTargetDirectory(root, buildEnv);
 const targetReleaseDir = path.join(cargoTargetDirectory, target, "release");
+const installer =
+  !args.includes("--no-bundle") &&
+  (!valueAfter("--bundles") ||
+    valueAfter("--bundles").split(",").includes("nsis"))
+    ? windowsInstallerPath(targetReleaseDir, target, config)
+    : null;
 let storeCargoOutput = null;
+let buildSource;
 
 const tauriCli = fileURLToPath(
   new URL("../node_modules/@tauri-apps/cli/tauri.js", import.meta.url),
@@ -93,12 +93,14 @@ if (msStore) {
     path.join(targetReleaseDir, "rosi.exe"),
   );
   rmSync(identityFile, { force: true });
+  buildSource = storeBuildSource(root);
   const cargoOutput = execFileSync(
     process.execPath,
     [
       tauriCli,
       "build",
       ...args,
+      "--no-sign",
       "--",
       "--locked",
       "--message-format=json-render-diagnostics",
@@ -114,6 +116,8 @@ if (msStore) {
   process.stdout.write(cargoOutput);
   storeCargoOutput = cargoOutput;
 } else {
+  // A warm directory must not satisfy today's build with yesterday's installer.
+  if (installer) rmSync(installer, { force: true });
   execFileSync(
     process.execPath,
     [tauriCli, "build", ...args, "--", "--locked"],
@@ -121,29 +125,23 @@ if (msStore) {
   );
 }
 if (!skipWindowsCodeSigning) {
-  const runtimeExecutables = resolveWindowsSigningArtifacts(targetReleaseDir);
-  for (const executable of runtimeExecutables) {
-    console.log(
-      `[tauri-windows-build] Finalizing Authenticode signature: ${executable}`,
-    );
-    runPowershell(signScript, ["-FilePath", executable]);
+  const artifacts = resolveWindowsSigningArtifacts(targetReleaseDir, {
+    msStore,
+    installer,
+  });
+  // Tauri signed the installer before creating the updater signature. Re-signing
+  // it here would change those bytes. Store helpers retain their upstream pins.
+  for (const executable of artifacts) {
+    if (executable !== installer) signWindowsArtifact(executable);
   }
-  execFileSync(
-    "powershell.exe",
-    [
-      "-NoProfile",
-      "-NonInteractive",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      fileURLToPath(
-        new URL("./verify-windows-authenticode.ps1", import.meta.url),
-      ),
-      "-TargetReleaseDir",
-      targetReleaseDir,
-    ],
-    { stdio: "inherit", env: process.env },
-  );
+  for (const executable of artifacts) {
+    verifyWindowsAuthenticode(
+      executable,
+      path.basename(executable) === "rosi.exe" ? config.version : undefined,
+    );
+  }
+}
+if (!msStore && !skipWindowsCodeSigning) {
   // Tauri's signCommand signs external binaries in place in src-tauri/binaries.
   // The signed copies are already bundled; restore the verified originals so
   // the tree matches .sidecar-manifest.json and later Cargo builds (such as the
@@ -159,12 +157,14 @@ if (!skipWindowsCodeSigning) {
   );
 }
 if (msStore) {
+  assertStoreSource(buildSource, storeBuildSource(root));
   const { identity, file } = writeStoreBuildIdentity({
+    ...buildSource,
     stdout: storeCargoOutput,
     rustTarget: target,
     channel: "msstore",
   });
   console.log(
-    `[tauri-windows-build] Store build identity recorded after signing: ${identity.sha256} (${identity.executable}, ${file})`,
+    `[tauri-windows-build] Store build identity recorded: ${identity.sha256} (${identity.executable}, ${file})`,
   );
 }

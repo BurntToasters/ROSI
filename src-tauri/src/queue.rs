@@ -11,7 +11,8 @@ use crate::ipc::{
 };
 use crate::types::{
     DownloadCompletion, DownloadRequestOptions, ExtractedQueueUrls, Outcome, Owner, QueueItem,
-    QueueProgress, QueueReorderInput, QueueStatus, QueueTextInput, Settings, SettingsTicket,
+    QueueProgress, QueueReorderInput, QueueSnapshot, QueueStatus, QueueTextInput, Settings,
+    SettingsTicket,
 };
 use crate::validation::{
     normalize_queue_url, redact_url_for_diagnostics, redact_urls_in_text, validate_file_location,
@@ -31,6 +32,7 @@ pub(crate) struct QueueState {
     pub(crate) items: Vec<QueueItem>,
     pub(crate) revision: u64,
     pub(crate) running: bool,
+    pub(crate) pause_reason: Option<PauseReason>,
     pub(crate) cancelled: bool,
     pub(crate) active_item_id: Option<String>,
     /// The session the runner registered for the active item. Cancels target
@@ -53,19 +55,79 @@ pub(crate) struct QueueState {
     pub(crate) load_unavailable: Option<String>,
     /// How each item of the live run ended, the latest outcome per item.
     pub(crate) run_outcomes: HashMap<String, Outcome>,
+    /// Totals for rows removed during this run. Only live IDs can be retried.
+    pub(crate) retired: RunSummary,
     /// Set when a run drains by itself, until the coordinator announces it.
     pub(crate) drained: Option<RunSummary>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum PauseReason {
+    Settings,
+    Window,
+    Folder,
+}
+
+impl PauseReason {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Settings => "Queue paused. Review your saved settings and start the queue again.",
+            Self::Window => "Queue paused while the window was closed. Start the queue to resume.",
+            Self::Folder => "Queue paused. Choose a new folder for the pending item, then start the queue again.",
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct RunSummary {
     pub(crate) completed: usize,
     pub(crate) failed: usize,
 }
 
 impl QueueState {
+    pub(crate) fn view(&self) -> QueueSnapshot {
+        QueueSnapshot {
+            revision: self.revision,
+            // Display snapshots carry every row so a missed revision can be
+            // recovered. The renderer acts by ID and never uses the saved
+            // request. Keep it in the full read and persistence snapshots.
+            items: self
+                .items
+                .iter()
+                .map(|item| QueueItem {
+                    id: item.id.clone(),
+                    url: item.url.clone(),
+                    status: item.status,
+                    added_at: item.added_at,
+                    started_at: item.started_at,
+                    completed_at: item.completed_at,
+                    request: None,
+                    needs_folder: item.needs_folder,
+                    filename: item.filename.clone(),
+                    output_path: item.output_path.clone(),
+                    size_bytes: item.size_bytes,
+                    error: item.error.clone(),
+                })
+                .collect(),
+            running: self.running,
+            pause_reason: self.pause_reason.map(|reason| reason.message().to_owned()),
+            #[cfg(feature = "e2e")]
+            live_outcome_count: self.run_outcomes.len(),
+        }
+    }
+
     /// Drops the run's outcomes. A run the user stopped is not announced.
     pub(crate) fn forget_run(&mut self) {
         self.run_outcomes.clear();
+        self.retired = RunSummary::default();
+    }
+
+    pub(crate) fn retire(&mut self, id: &str) {
+        match self.run_outcomes.remove(id) {
+            Some(Outcome::Success) => self.retired.completed += 1,
+            Some(Outcome::Failed) => self.retired.failed += 1,
+            _ => {}
+        }
     }
 
     /// Ends the outcome collection of a run that drained by itself.
@@ -76,8 +138,8 @@ impl QueueState {
                 .filter(|outcome| **outcome == wanted)
                 .count()
         };
-        let completed = count(Outcome::Success);
-        let failed = count(Outcome::Failed);
+        let completed = self.retired.completed + count(Outcome::Success);
+        let failed = self.retired.failed + count(Outcome::Failed);
         self.forget_run();
         if completed + failed > 0 {
             self.drained = Some(RunSummary { completed, failed });
@@ -310,6 +372,24 @@ fn normalize_item(value: &Value, used_ids: &mut HashSet<String>) -> Option<Queue
         Some("cancelled") => QueueStatus::Cancelled,
         _ => QueueStatus::Pending,
     };
+    // A missing snapshot is a legacy URL-only row. A saved snapshot must
+    // never take that fallback. Recheck its remaining fields independently
+    // if the only invalid field was a destination that moved out of scope.
+    let mut needs_folder = None;
+    let request = match object.get("request").filter(|raw| !raw.is_null()) {
+        None => None,
+        Some(raw) => {
+            let normalized = crate::activity::normalize_stored_request(Some(raw), Some(&url));
+            Some(if let Some(valid) = normalized {
+                valid
+            } else {
+                // The OS default can itself be ungranted (e.g. a disabled
+                // XDG Downloads folder). A retry must provide a fresh path.
+                needs_folder = Some(true);
+                crate::activity::request_for_folder_retry(raw, &url)?
+            })
+        }
+    };
     let mut item = QueueItem {
         id,
         url: url.clone(),
@@ -317,7 +397,8 @@ fn normalize_item(value: &Value, used_ids: &mut HashSet<String>) -> Option<Queue
         added_at: positive_ms(object.get("addedAt")).unwrap_or_else(crate::app_state::now_ms),
         started_at: None,
         completed_at: None,
-        request: crate::activity::normalize_stored_request(object.get("request"), Some(&url)),
+        request,
+        needs_folder,
         filename: None,
         output_path: None,
         size_bytes: None,
@@ -482,6 +563,8 @@ fn read_persisted_files() -> QueueLoad {
 /// Read the persisted queue. Called once, by the first caller that starts the
 /// coordinator, so the coordinator thread itself never reads disk.
 pub(crate) fn load_persisted() -> QueueLoad {
+    #[cfg(feature = "e2e")]
+    crate::app_state::hold_load("queue");
     read_persisted_files()
 }
 
@@ -643,6 +726,12 @@ fn writer_loop(receiver: std::sync::mpsc::Receiver<WriteRequest>) {
             }
             continue;
         };
+        if DEFER_IDLE_SAVE.load(Ordering::SeqCst) {
+            for ack in flushes {
+                let _ = ack.send(Ok(0));
+            }
+            continue;
+        }
         let result = persistence()
             .flush(&mut revisions, revision, snapshot)
             .map(|()| revision);
@@ -652,8 +741,18 @@ fn writer_loop(receiver: std::sync::mpsc::Receiver<WriteRequest>) {
     }
 }
 
+/// A v4 component still needs importing. A close-only flush must not
+/// create a v5 primary from the empty or fallback queue. The first real
+/// change takes precedence, including a deliberate clear.
+static DEFER_IDLE_SAVE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn defer_idle_save() {
+    DEFER_IDLE_SAVE.store(true, Ordering::SeqCst);
+}
+
 /// Debounced (300 ms) background persistence.
 pub(crate) fn schedule_persist() {
+    DEFER_IDLE_SAVE.store(false, Ordering::SeqCst);
     let _ = writer().send(WriteRequest::Debounced);
 }
 
@@ -690,6 +789,7 @@ pub fn flush() -> Result<(), String> {
 pub fn queued_output_folders() -> Vec<PathBuf> {
     coordinator::items()
         .iter()
+        .filter(|item| item.needs_folder != Some(true))
         .filter_map(|item| item.request.as_ref())
         .map(|request| PathBuf::from(&request.output_path))
         .collect()
@@ -708,35 +808,20 @@ pub(crate) fn build_request(
     crate::download_options::resolve_queue_request(settings, url, overrides)
 }
 
-/// The stored snapshot, or a settings-derived request when the row has none.
-/// `settings` is `None` only for a cancel while settings are unreadable; that
-/// record never starts a request, so the documented defaults may fill it.
-fn resolve_request(item: &QueueItem, settings: Option<&Settings>) -> DownloadRequestOptions {
-    let stored = item
-        .request
-        .as_ref()
-        .and_then(|request| serde_json::to_value(request).ok());
-    if let Some(request) =
-        crate::activity::normalize_stored_request(stored.as_ref(), Some(&item.url))
-    {
-        return request;
+/// Recheck every stored request at execution time. Only legacy rows without
+/// any request may take the current media defaults, and they have no saved
+/// permission to use a browser.
+fn resolve_request(item: &QueueItem, settings: &Settings) -> Option<DownloadRequestOptions> {
+    if item.needs_folder == Some(true) {
+        return None;
     }
-    let Some(settings) = settings else {
-        return crate::download_options::request_from_settings(&item.url, &crate::settings::load());
-    };
-    match build_request(&item.url, settings, None) {
-        Ok(request) => request,
-        Err(_) => {
-            // Settings-derived values can sit outside the strict path
-            // allow-list; they were validated when saved and the downloader
-            // still confines the finished file to the target directory.
-            crate::logging::warn(&format!(
-                "Running queued {} from unvalidated settings-derived options.",
-                redact_url_for_diagnostics(&item.url)
-            ));
-            crate::download_options::request_from_settings(&item.url, settings)
-        }
+    if let Some(request) = &item.request {
+        let stored = serde_json::to_value(request).ok()?;
+        return crate::activity::normalize_stored_request(Some(&stored), Some(&item.url));
     }
+    let mut request = build_request(&item.url, settings, None).ok()?;
+    request.hook_browser = Some(false);
+    Some(request)
 }
 
 pub(crate) fn clear_attempt(item: &mut QueueItem) {
@@ -771,6 +856,9 @@ fn synthetic_completion(
         output_path: None,
         output_paths: None,
         failed_paths: None,
+        saved_count: None,
+        failed_count: None,
+        partial_playlist: None,
         size_bytes: None,
         format: None,
         error: (outcome == Outcome::Failed).then(|| message.to_string()),
@@ -882,6 +970,14 @@ fn finish_item(item_id: &str, completion: DownloadCompletion) {
             reply,
         })
     });
+    #[cfg(feature = "e2e")]
+    {
+        let hold = crate::app_state::data_dir().join("e2e-hold-after-queue-item");
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while hold.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
     crate::activity::record(&completion);
 }
 
@@ -927,49 +1023,47 @@ fn nonterminal_urls() -> HashSet<String> {
 
 /// Runner thread for one queue run. It does the settings, request, and
 /// download waits; every queue transition is a coordinator request.
-pub(crate) fn run_queue() {
+pub(crate) fn run_queue(ticket: SettingsTicket, first: Settings) {
     let _finished = RunnerFinished;
+    let mut approved = Some(first);
     loop {
         let Some(Some(item)) =
             coordinator::request(|reply| Command::Queue(QueueCommand::ClaimNext { reply }))
         else {
             return;
         };
-        if crate::app_state::main_window().is_none() {
-            // Nothing can show this item's outcome, so the run stops here and
-            // the claimed item goes back to pending. Failing it would also fail
-            // every item after it, one claim at a time.
-            crate::logging::warn(
-                "Queue run paused: no main window is open. Pending items stay queued.",
-            );
+        let pause = |reason: PauseReason| {
+            crate::logging::warn(reason.message());
             let _ = coordinator::request(|reply| {
                 Command::Queue(QueueCommand::PauseRun {
                     item_id: item.id.clone(),
+                    reason,
                     reply,
                 })
             });
+        };
+        if crate::app_state::main_window().is_none() {
+            pause(PauseReason::Window);
             return;
         }
-        // A failed settings read must not run this item with defaults. Put it
-        // back to pending and end the run instead of stranding it as
-        // downloading; a later start can retry once settings are readable.
-        let settings = match crate::settings::load_for_network() {
-            Ok(settings) => settings,
-            Err(error) => {
-                crate::logging::error(&format!(
-                    "Queue run paused before the next item: settings could not be read: {error}"
-                ));
-                let _ = coordinator::request(|reply| {
-                    Command::Queue(QueueCommand::PauseRun {
-                        item_id: item.id.clone(),
-                        reply,
-                    })
-                });
-                return;
-            }
+        // The first claim uses the exact Start approval. Later claims read
+        // accepted in-app edits but must still pass the original privacy epoch,
+        // schema and failed-save checks. This runner is a blocking thread.
+        let settings = match approved.take() {
+            Some(settings) => settings,
+            None => match crate::settings::barrier_for_media(&ticket) {
+                Ok(settings) => settings,
+                Err(_) => {
+                    pause(PauseReason::Settings);
+                    return;
+                }
+            },
         };
-        let request = resolve_request(&item, Some(&settings));
-        let resolved = crate::download_options::resolve_validated(&settings, request);
+        let Some(request) = resolve_request(&item, &settings) else {
+            pause(PauseReason::Folder);
+            return;
+        };
+        let resolved = crate::download_options::resolve_stored(&settings, request);
         let request = resolved.request.clone();
         let Some(progress) = coordinator::request(|reply| {
             Command::Queue(QueueCommand::Prepare {
@@ -1098,6 +1192,7 @@ mod persistence_tests {
             started_at: None,
             completed_at: None,
             request: None,
+            needs_folder: None,
             filename: None,
             output_path: None,
             size_bytes: None,
@@ -1572,12 +1667,13 @@ pub(crate) fn check_batch_size(count: usize) -> Result<(), IpcError> {
 pub(crate) fn add_links(
     urls: Vec<String>,
     strict: bool,
+    request_id: String,
     resolve: impl Fn(&str) -> Result<DownloadRequestOptions, IpcError>,
 ) -> IpcResult<AddResult> {
     if let Err(error) = check_batch_size(urls.len()).and_then(|()| ensure_queue_writable()) {
         return ipc::from_error(error);
     }
-    add_rows(urls, strict, resolve)
+    add_rows(urls, strict, Some(request_id), resolve)
 }
 
 /// Build a row per new link and admit them. `strict` means the caller chose
@@ -1587,6 +1683,7 @@ pub(crate) fn add_links(
 pub(crate) fn add_rows(
     urls: Vec<String>,
     strict: bool,
+    request_id: Option<String>,
     resolve: impl Fn(&str) -> Result<DownloadRequestOptions, IpcError>,
 ) -> IpcResult<AddResult> {
     let nonterminal = nonterminal_urls();
@@ -1629,6 +1726,7 @@ pub(crate) fn add_rows(
             started_at: None,
             completed_at: None,
             request,
+            needs_folder: None,
             filename: None,
             output_path: None,
             size_bytes: None,
@@ -1641,7 +1739,11 @@ pub(crate) fn add_rows(
         }
         return ipc::err(VALIDATION_ERROR, "No valid URLs provided.");
     }
-    coordinator::admit_items(pending, skipped)
+    #[cfg(feature = "e2e")]
+    if std::fs::remove_file(crate::app_state::data_dir().join("e2e-delay-admission")).is_ok() {
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+    coordinator::admit_items(pending, skipped, request_id)
 }
 
 /// The renderer sends the bare ID string. A non-string is refused with the
@@ -1666,13 +1768,37 @@ pub async fn remove_from_queue(id: FalliblePayload<String>) -> IpcResult<()> {
 }
 
 #[tauri::command]
-pub async fn retry_queue_item(id: FalliblePayload<String>) -> IpcResult<()> {
+pub async fn retry_queue_item(
+    id: FalliblePayload<String>,
+    output_path: Option<String>,
+) -> IpcResult<()> {
     run_blocking(move || match typed_queue_item_id(id) {
         Ok(id) => {
             if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
                 return ipc::from_error(error);
             }
-            coordinator::retry_item(id)
+            let replacement = if let Some(folder) = output_path {
+                // The caller may replace only the destination. Recover the
+                // choices from the coordinator and validate off its thread.
+                let Some(row) = coordinator::items()
+                    .into_iter()
+                    .find(|row| row.id == id && row.needs_folder == Some(true))
+                else {
+                    return ipc::err(VALIDATION_ERROR, "This row does not need a new folder.");
+                };
+                let mut request = row.request.unwrap_or_default();
+                request.output_path = folder;
+                let stored = serde_json::to_value(request).ok();
+                let Some(validated) =
+                    crate::activity::normalize_stored_request(stored.as_ref(), Some(&row.url))
+                else {
+                    return ipc::err(crate::ipc::INVALID_PATH, "Choose a valid download folder.");
+                };
+                Some(Box::new(validated))
+            } else {
+                None
+            };
+            coordinator::retry_item(id, replacement)
         }
         Err(error) => ipc::from_error(error),
     })
@@ -1703,6 +1829,10 @@ pub async fn clear_queue() -> IpcResult<()> {
 }
 
 fn clear_queue_blocking() -> IpcResult<()> {
+    let _admission = match crate::updater::admit_change() {
+        Ok(permit) => permit,
+        Err(error) => return ipc::from_error(error),
+    };
     if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
         return ipc::from_error(error);
     }
@@ -1733,6 +1863,10 @@ fn clear_queue_blocking() -> IpcResult<()> {
 #[tauri::command]
 pub async fn clear_finished_queue() -> IpcResult<RemovedCount> {
     run_blocking(|| {
+        let _admission = match crate::updater::admit_change() {
+            Ok(permit) => permit,
+            Err(error) => return ipc::from_error(error),
+        };
         if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
             return ipc::from_error(error);
         }
@@ -1764,27 +1898,44 @@ pub async fn get_queue() -> Vec<QueueItem> {
     }
 }
 
-/// With a ticket, the run starts only once the settings edits it names are on
-/// disk. A refusal's `details` is `settings`.
+/// The complete view for startup, with the same revision and run state as
+/// queue-update. The array-only read remains available for older callers.
+#[tauri::command]
+pub async fn get_queue_snapshot() -> Result<QueueSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        coordinator::request(|reply| Command::Queue(QueueCommand::View { reply }))
+            .ok_or_else(|| "Queue coordinator is not running.".to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// Start only after the renderer's edits have reached disk. A refusal's
+/// `details` is `settings`.
 #[tauri::command]
 pub async fn start_queue(ticket: Option<SettingsTicket>) -> IpcResult<Started> {
     run_blocking(move || start_queue_blocking(ticket)).await
 }
 
 fn start_queue_blocking(ticket: Option<SettingsTicket>) -> IpcResult<Started> {
-    if let Some(Err(mut error)) = ticket.as_ref().map(crate::settings::barrier_for_media) {
-        error.details = Some("settings".into());
-        return ipc::from_error(error);
-    }
+    #[cfg(feature = "e2e")]
+    let ticket = ticket.unwrap_or_else(crate::settings::current_ticket);
+    #[cfg(not(feature = "e2e"))]
+    let Some(ticket) = ticket
+    else {
+        return ipc::err(VALIDATION_ERROR, "A settings ticket is required.");
+    };
+    let settings = match crate::settings::barrier_for_media(&ticket) {
+        Ok(settings) => settings,
+        Err(mut error) => {
+            error.details = Some("settings".into());
+            return ipc::from_error(error);
+        }
+    };
     if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
         return ipc::from_error(error);
     }
-    // The runner reads settings for each item. Refuse to start with an
-    // unreadable file instead of pausing after the queue already started.
-    if let Err(error) = crate::settings::load_for_network() {
-        return ipc::err(crate::ipc::INTERNAL_ERROR, error);
-    }
-    coordinator::start()
+    coordinator::start(ticket, settings)
 }
 
 #[derive(serde::Serialize)]
@@ -1846,10 +1997,13 @@ fn cancel_queue_blocking() -> IpcResult<()> {
     if std::fs::remove_file(crate::app_state::data_dir().join("e2e-refuse-queue-cancel")).is_ok() {
         return ipc::err(crate::ipc::NOT_AVAILABLE, "E2E refused this queue cancel.");
     }
+    let _admission = match crate::updater::admit_change() {
+        Ok(permit) => permit,
+        Err(error) => return ipc::from_error(error),
+    };
     if let Err(error) = ensure_queue_writable().and_then(require_seen_queue) {
         return ipc::from_error(error);
     }
-    let settings = crate::settings::load_for_network();
     let Some(RunTicket {
         epoch,
         active_item,
@@ -1877,11 +2031,20 @@ fn cancel_queue_blocking() -> IpcResult<()> {
             "Queue coordinator is not running.",
         );
     };
+    // Only an old URL-only row needs settings to describe its cancelled
+    // attempt. The active child has already been signalled, even if settings
+    // or the default download mount are unavailable.
+    let defaults = std::cell::OnceCell::new();
     let completions: Vec<(String, DownloadCompletion)> = items
         .iter()
         .filter(|item| item.status == QueueStatus::Pending)
         .map(|item| {
-            let request = resolve_request(item, settings.as_ref().ok());
+            let request = item.request.clone().unwrap_or_else(|| {
+                crate::download_options::request_from_settings(
+                    &item.url,
+                    defaults.get_or_init(crate::settings::load),
+                )
+            });
             (
                 item.id.clone(),
                 synthetic_completion(
@@ -1926,6 +2089,7 @@ mod run_drain_tests {
             started_at: None,
             completed_at: None,
             request: None,
+            needs_folder: None,
             filename: None,
             output_path: None,
             size_bytes: None,
@@ -1960,6 +2124,9 @@ mod run_drain_tests {
             output_path: None,
             output_paths: None,
             failed_paths: None,
+            saved_count: None,
+            failed_count: None,
+            partial_playlist: None,
             size_bytes: None,
             format: None,
             error: None,

@@ -1099,8 +1099,13 @@ test("each outer runner timeout exceeds the inner budgets it wraps", () => {
     /^  "[^"]+": \(/gm,
   );
   assert.equal(seedModes, 22);
-  // settings-authority.spec.js is launched twice beside the seed modes.
-  const persistenceLaunches = seedModes + 2;
+  // Two settings-authority launches and six records launches on shared profiles.
+  const recordPhases = countIn(
+    "e2e/v5-fixes/persistence/run.mjs",
+    /"records-(?:idle|idle-again|repair|reopen|edit|preserved)"/g,
+  );
+  assert.equal(recordPhases, 6);
+  const persistenceLaunches = seedModes + 2 + recordPhases;
   assert.ok(
     PERSISTENCE_RUNNER_TIMEOUT_MS >
       persistenceLaunches * LAUNCH_MS + TREE_KILL_GRACE_MS,
@@ -1174,4 +1179,61 @@ test("E2E helper options reject misspelled keys and name the allowed ones", asyn
     () => stubBridge("setUpdateChannel", 1, { holdd: true }),
     /stubBridge does not accept option\(s\) holdd; allowed: hold, holdMatch/,
   );
+});
+
+test("ad hoc and grouped passes reject zero, skipped files and duplicate cases", async () => {
+  const { checkExecutedCases } = await import("./e2e/runners/wdio-passes.js");
+  const a = { file: "./one.spec.js", title: "Suite one", passed: true };
+  const b = { file: "two.spec.js", title: "Suite two", passed: true };
+  const specs = "./one.spec.js,./two.spec.js";
+  assert.throws(() => checkExecutedCases([], specs), /no passing/);
+  assert.throws(() => checkExecutedCases([a], specs), /two.spec.js/);
+  assert.throws(() => checkExecutedCases([a, a, b], specs), /duplicate/);
+  assert.throws(
+    () =>
+      checkExecutedCases(
+        [a, b, { ...a, title: "failed case", passed: false }],
+        specs,
+      ),
+    /failed case/,
+  );
+  assert.throws(
+    () => checkExecutedCases([a, b], specs, [a.title, a.title]),
+    /duplicate/,
+  );
+  assert.throws(() => checkExecutedCases([a, b], a.file), /unexpected/i);
+  assert.throws(
+    () => checkExecutedCases([a, b], specs, ["unknown title"]),
+    /unknown title/,
+  );
+  assert.doesNotThrow(() =>
+    checkExecutedCases([a, b], specs, [a.title, b.title]),
+  );
+});
+
+test("a failed WDIO exit retains the executed file and case outcomes", async (t) => {
+  const { runRecordedWdioPass } = await import("./e2e/runners/wdio-passes.js");
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-executed-"));
+  t.after(() => fs.rmSync(profileDir, { recursive: true, force: true }));
+  const records = [true, false].map((passed) => ({
+    file: "spec.js",
+    title: "passed " + passed,
+    passed,
+  }));
+  const pass = { profile: { profileDir } };
+  await runRecordedWdioPass(
+    pass,
+    { ROSI_E2E_SPECS: "./spec.js" },
+    {},
+    async (run) => {
+      fs.writeFileSync(
+        run.executedPath,
+        records.map((row) => JSON.stringify(row)).join("\n"),
+      );
+      throw new Error("WDIO failed");
+    },
+  );
+  assert.equal(pass.status, "failed");
+  assert.match(pass.reason, /WDIO failed/);
+  assert.deepEqual(pass.executed, records);
 });

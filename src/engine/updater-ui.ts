@@ -13,6 +13,7 @@ import type {
 import { isStoreBuild, logError } from './core';
 import { formatUpdateProgressInfo } from '../modules/updates';
 import { currentModalData, modalQueue, retireModal, showModal } from './overlays';
+import { duringSettingsHandoff } from './lifecycle';
 import { formatBytes } from './progress';
 import { openExternalLink, setButtonLoading, showToast } from './ui-helpers';
 
@@ -332,32 +333,37 @@ export function releasePageUrl(version: string): string {
   return `https://github.com/BurntToasters/ROSI/releases/tag/v${encodeURIComponent(version)}`;
 }
 
-/** Subscribes to one updater event; the returned function stops it. */
-function subscribe<T>(event: string, handler: (payload: T) => void): () => void {
+/** Register cleanup now and resolve only once native has installed the listener. */
+function subscribe<T>(event: string, handler: (payload: T) => void): Promise<void> {
   let disposed = false;
   let stop: UnlistenFn | null = null;
-  listen<T>(event, (message) => {
-    if (!disposed) handler(message.payload);
-  })
-    .then((unlisten) => {
-      if (disposed) unlisten();
-      else stop = unlisten;
-    })
-    .catch((error: unknown) => logError(`Could not listen for ${event}`, error));
-  return () => {
+  updaterCleanupFunctions.push(() => {
     disposed = true;
     stop?.();
     stop = null;
-  };
+  });
+  return listen<T>(event, (message) => {
+    if (!disposed) handler(message.payload);
+  }).then((unlisten) => {
+    if (disposed) unlisten();
+    else stop = unlisten;
+  });
 }
 
 export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<SettingsTicket | null>) {
+  let generation: number | undefined;
+  let restoredOrSuperseded = false;
+  let latestProgress: UpdaterProgressEvent | null = null;
   const cancelBtn = document.getElementById('update-banner-cancel');
-  if (cancelBtn) {
-    cancelBtn.addEventListener('click', () => {
-      fire('cancel_update_download');
-    });
-  }
+  const cancel = () => {
+    if (updaterCandidateId === null || !updateDownloadActive) return;
+    fire('cancel_update_download', { candidateId: updaterCandidateId, generation });
+  };
+  cancelBtn?.addEventListener('click', cancel);
+  updaterCleanupFunctions.push(() => {
+    restoredOrSuperseded = true;
+    cancelBtn?.removeEventListener('click', cancel);
+  });
 
   // Each ready prompt has its own identity. Native reuses a downloaded
   // candidate id for the same pending update (`decide` re-emits `downloaded`
@@ -394,7 +400,9 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<Setti
                 if (!isCurrentPrompt()) return;
                 updateInstallActive = true;
                 try {
-                  await call('install_update', { candidateId, ticket });
+                  await duringSettingsHandoff(() =>
+                    call('install_update', { candidateId, ticket })
+                  );
                 } finally {
                   updateInstallActive = false;
                 }
@@ -418,102 +426,64 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<Setti
     });
   }
 
-  updaterCleanupFunctions.push(
-    subscribe<UpdaterStatusEvent>('updater-status', (data) => {
-      // Only a manual-origin result settles the user's Check button. A background
-      // or startup result never consumes it. A downloaded event has no origin,
-      // so it settles only after this manual check's own `checking` event:
-      // an older download must not end a newer wait. Every manual `checking`
-      // event re-arms the failsafe, including a background check that adopted
-      // the manual origin.
-      const isManualEvent = eventOrigin(data) === 'manual';
-      if (isManualEvent && data.status === 'checking' && isManualUpdateCheck) {
-        manualCheckAnnounced = true;
-        armManualCheckTimeout();
-      }
-      // A terminal event settles only the check whose `checking` event arrived
-      // first. An older manual or downloaded event cannot end a newer wait.
-      const settlesManualCheck =
-        isManualUpdateCheck &&
-        manualCheckAnnounced &&
-        data.status !== 'checking' &&
-        (isManualEvent || data.status === 'downloaded');
-      if (settlesManualCheck) {
-        finishManualUpdateCheck();
-      }
+  const statusReady = subscribe<UpdaterStatusEvent>('updater-status', (data) => {
+    // A status delivered while the initial read is in flight owns the UI.
+    restoredOrSuperseded = true;
+    // Only a manual-origin result settles the user's Check button. A background
+    // or startup result never consumes it. A downloaded event has no origin,
+    // so it settles only after this manual check's own `checking` event:
+    // an older download must not end a newer wait. Every manual `checking`
+    // event re-arms the failsafe, including a background check that adopted
+    // the manual origin.
+    const isManualEvent = eventOrigin(data) === 'manual';
+    if (isManualEvent && data.status === 'checking' && isManualUpdateCheck) {
+      manualCheckAnnounced = true;
+      armManualCheckTimeout();
+    }
+    // A terminal event settles only the check whose `checking` event arrived
+    // first. An older manual or downloaded event cannot end a newer wait.
+    const settlesManualCheck =
+      isManualUpdateCheck &&
+      manualCheckAnnounced &&
+      data.status !== 'checking' &&
+      (isManualEvent || data.status === 'downloaded');
+    if (settlesManualCheck) {
+      finishManualUpdateCheck();
+    }
 
-      switch (data.status) {
-        case 'checking':
-          // A check accepted just before a download or install began is
-          // superseded by that action, so it must not forget the candidate the
-          // action owns. The busy outcome below leaves that action's UI alone.
-          if (!updateDownloadActive && !updateInstallActive) {
-            updaterCandidateId = null;
-          }
-          retireModal('updater-candidate');
-          retireModal('updater-downloaded');
-          break;
+    switch (data.status) {
+      case 'checking':
+        // A check accepted just before a download or install began is
+        // superseded by that action, so it must not forget the candidate the
+        // action owns. The busy outcome below leaves that action's UI alone.
+        if (!updateDownloadActive && !updateInstallActive) {
+          updaterCandidateId = null;
+        }
+        retireModal('updater-candidate');
+        retireModal('updater-downloaded');
+        break;
 
-        case 'available': {
-          const candidateId = data.candidateId;
-          updaterCandidateId = candidateId;
-          retireModal('updater-candidate');
-          retireModal('updater-downloaded');
-          hideUpdateBanner();
-          const version = data.version;
-          const isBetaUpdate = data.isBeta;
-          if (data.manualInstall) {
-            showModal({
-              title: isBetaUpdate ? 'Beta Update Available!' : 'Update Available!',
-              key: 'updater-candidate',
-              message: `${isBetaUpdate ? 'A new beta version' : 'A new version'} (v${version}) of ROSI is available!\n\nFlatpak builds cannot be updated inside the app. Open the release page to download and reinstall it.`,
-              priority: isManualEvent,
-              buttons: [
-                {
-                  label: 'Open Release Page',
-                  primary: true,
-                  action: () => {
-                    if (updaterCandidateId !== candidateId) return;
-                    void openExternalLink(releasePageUrl(version), 'the release page');
-                  },
-                },
-                { label: 'Later' },
-              ],
-            });
-            break;
-          }
+      case 'available': {
+        const candidateId = data.candidateId;
+        updaterCandidateId = candidateId;
+        retireModal('updater-candidate');
+        retireModal('updater-downloaded');
+        hideUpdateBanner();
+        const version = data.version;
+        const isBetaUpdate = data.isBeta;
+        if (data.manualInstall) {
           showModal({
             title: isBetaUpdate ? 'Beta Update Available!' : 'Update Available!',
             key: 'updater-candidate',
-            message: isBetaUpdate
-              ? `A new beta version (v${version}) of ROSI is available!\n\nWould you like to download and install it?`
-              : `A new version (v${version}) of ROSI is available!\n\nWould you like to download and install it?`,
+            message: `${isBetaUpdate ? 'A new beta version' : 'A new version'} (v${version}) of ROSI is available!\n\nFlatpak builds cannot be updated inside the app. Open the release page to download and reinstall it.`,
             priority: isManualEvent,
             buttons: [
               {
-                label: 'Download & Install',
+                label: 'Open Release Page',
                 primary: true,
-                action: async () => {
+                action: () => {
                   if (updaterCandidateId !== candidateId) return;
-                  showUpdateBanner();
-                  try {
-                    const result = await call('download_update', { candidateId });
-                    // A status event for a newer candidate, a check, or a cancel already
-                    // changed the UI; a late settlement for this candidate must not add to it.
-                    if (updaterCandidateId !== candidateId) return;
-                    if (result.cancelled) {
-                      // The cancelled status event owns the message.
-                      hideUpdateBanner();
-                    } else if (!result.success) {
-                      // Covers a refused download, which arrives without a status event.
-                      hideUpdateBanner();
-                      showUpdateError(result.error ?? 'The update could not be downloaded.');
-                    }
-                  } catch (error) {
-                    if (updaterCandidateId !== candidateId) return;
-                    hideUpdateBanner();
-                    showUpdateError(errorMessage(error));
-                  }
+                  void openExternalLink(releasePageUrl(version), 'the release page');
                 },
               },
               { label: 'Later' },
@@ -521,88 +491,150 @@ export function setupAutoUpdater(flushSettingsBeforeRestart: () => Promise<Setti
           });
           break;
         }
+        showModal({
+          title: isBetaUpdate ? 'Beta Update Available!' : 'Update Available!',
+          key: 'updater-candidate',
+          message: isBetaUpdate
+            ? `A new beta version (v${version}) of ROSI is available!\n\nWould you like to download and install it?`
+            : `A new version (v${version}) of ROSI is available!\n\nWould you like to download and install it?`,
+          priority: isManualEvent,
+          buttons: [
+            {
+              label: 'Download & Install',
+              primary: true,
+              action: async () => {
+                if (updaterCandidateId !== candidateId) return;
+                generation = undefined;
+                showUpdateBanner();
+                try {
+                  const result = await call('download_update', { candidateId });
+                  // A status event for a newer candidate, a check, or a cancel already
+                  // changed the UI; a late settlement for this candidate must not add to it.
+                  if (updaterCandidateId !== candidateId) return;
+                  if (result.cancelled) {
+                    // The cancelled status event owns the message.
+                    hideUpdateBanner();
+                  } else if (!result.success) {
+                    // Covers a refused download, which arrives without a status event.
+                    hideUpdateBanner();
+                    showUpdateError(result.error ?? 'The update could not be downloaded.');
+                  }
+                } catch (error) {
+                  if (updaterCandidateId !== candidateId) return;
+                  hideUpdateBanner();
+                  showUpdateError(errorMessage(error));
+                }
+              },
+            },
+            { label: 'Later' },
+          ],
+        });
+        break;
+      }
 
-        case 'not-available':
-          updaterCandidateId = null;
-          retireModal('updater-candidate');
-          retireModal('updater-downloaded');
-          hideUpdateBanner();
-          if (isManualEvent) {
-            showModal({
-              title: 'ROSI Is Up to Date!',
-              message: `You are running the latest version (v${data.version}).`,
-              buttons: [{ label: 'OK', primary: true }],
-              priority: true,
-            });
-          }
-          break;
+      case 'not-available':
+        updaterCandidateId = null;
+        retireModal('updater-candidate');
+        retireModal('updater-downloaded');
+        hideUpdateBanner();
+        if (isManualEvent) {
+          showModal({
+            title: 'ROSI Is Up to Date!',
+            message: `You are running the latest version (v${data.version}).`,
+            buttons: [{ label: 'OK', primary: true }],
+            priority: true,
+          });
+        }
+        break;
 
-        case 'error':
-          // A manual check accepted just before a download or install began is
-          // settled by Rust before its generation is fenced. That action owns
-          // the UI, so its busy outcome must not close the banner or open an
-          // error prompt for the check it superseded.
-          if (
-            isManualEvent &&
-            data.kind === 'feed' &&
-            (updateDownloadActive || updateInstallActive)
-          ) {
-            break;
-          }
-          updaterCandidateId = null;
-          retireModal('updater-candidate');
-          retireModal('updater-downloaded');
-          hideUpdateBanner();
-          if (data.kind === 'feed' && !isManualEvent) break;
-          showUpdateError(data.message);
-          break;
-
-        case 'cancelled':
-          updaterCandidateId = null;
-          retireModal('updater-candidate');
-          retireModal('updater-downloaded');
-          hideUpdateBanner();
-          showToast('The update download was cancelled.', { type: 'info' });
-          break;
-
-        case 'downloaded': {
-          const candidateId = data.candidateId;
-          updaterCandidateId = candidateId;
-          retireModal('updater-candidate');
-          retireModal('updater-downloaded');
-          hideUpdateBanner();
-          showUpdateReadyPrompt(candidateId, data.version);
+      case 'error':
+        // A manual check accepted just before a download or install began is
+        // settled by Rust before its generation is fenced. That action owns
+        // the UI, so its busy outcome must not close the banner or open an
+        // error prompt for the check it superseded.
+        if (
+          isManualEvent &&
+          data.kind === 'feed' &&
+          (updateDownloadActive || updateInstallActive)
+        ) {
           break;
         }
+        updaterCandidateId = null;
+        retireModal('updater-candidate');
+        retireModal('updater-downloaded');
+        hideUpdateBanner();
+        if (data.kind === 'feed' && !isManualEvent) break;
+        showUpdateError(data.message);
+        break;
+
+      case 'cancelled':
+        updaterCandidateId = null;
+        retireModal('updater-candidate');
+        retireModal('updater-downloaded');
+        hideUpdateBanner();
+        showToast('The update download was cancelled.', { type: 'info' });
+        break;
+
+      case 'downloaded': {
+        const candidateId = data.candidateId;
+        updaterCandidateId = candidateId;
+        retireModal('updater-candidate');
+        retireModal('updater-downloaded');
+        hideUpdateBanner();
+        showUpdateReadyPrompt(candidateId, data.version);
+        break;
       }
+    }
+  });
+
+  function renderProgress(data: UpdaterProgressEvent) {
+    const progressBar = document.getElementById('update-banner-bar') as HTMLElement | null;
+    const progressWrapper = document.getElementById('update-banner-progress');
+    const progressInfo = document.getElementById('update-banner-info');
+
+    if (data.total > 0) {
+      // The total is known: a determinate bar, as before.
+      setBannerIndeterminate(progressBar, progressWrapper, false);
+      if (progressBar) {
+        progressBar.style.width = `${data.percent}%`;
+      }
+      if (progressWrapper) {
+        progressWrapper.setAttribute('aria-valuenow', String(Math.round(data.percent)));
+      }
+    } else {
+      // No Content-Length: received bytes and speed only, with a pulsing bar.
+      setBannerIndeterminate(progressBar, progressWrapper, true);
+    }
+
+    if (progressInfo) {
+      progressInfo.textContent = formatUpdateProgressInfo(data, formatBytes);
+    }
+  }
+
+  const progressReady = subscribe<UpdaterProgressEvent>('updater-progress', (data) => {
+    if (!restoredOrSuperseded) latestProgress = data;
+    if (updateDownloadActive) renderProgress(data);
+  });
+
+  // macOS can keep the transfer running while its only window is closed.
+  // Reconnect after both subscriptions, even if no more chunks will arrive.
+  void Promise.all([statusReady, progressReady])
+    .then(() => call('get_update_transfer'))
+    .then((transfer) => {
+      if (restoredOrSuperseded || !transfer) return;
+      restoredOrSuperseded = true;
+      updaterCandidateId = transfer.candidateId;
+      if (transfer.phase === 'downloaded') {
+        hideUpdateBanner();
+        showUpdateReadyPrompt(transfer.candidateId, transfer.version);
+        return;
+      }
+      generation = transfer.generation;
+      showUpdateBanner();
+      const progress = latestProgress ?? transfer.progress;
+      if (progress) renderProgress(progress);
     })
-  );
-
-  updaterCleanupFunctions.push(
-    subscribe<UpdaterProgressEvent>('updater-progress', (data) => {
-      const progressBar = document.getElementById('update-banner-bar') as HTMLElement | null;
-      const progressWrapper = document.getElementById('update-banner-progress');
-      const progressInfo = document.getElementById('update-banner-info');
-
-      if (data.total > 0) {
-        // The total is known: a determinate bar, as before.
-        setBannerIndeterminate(progressBar, progressWrapper, false);
-        if (progressBar) {
-          progressBar.style.width = `${data.percent}%`;
-        }
-        if (progressWrapper) {
-          progressWrapper.setAttribute('aria-valuenow', String(Math.round(data.percent)));
-        }
-      } else {
-        // No Content-Length: received bytes and speed only, with a pulsing bar.
-        setBannerIndeterminate(progressBar, progressWrapper, true);
-      }
-
-      if (progressInfo) {
-        progressInfo.textContent = formatUpdateProgressInfo(data, formatBytes);
-      }
-    })
-  );
+    .catch((error: unknown) => logError('Could not reconnect to the updater', error));
 }
 
 export function cleanupUpdaterListeners() {

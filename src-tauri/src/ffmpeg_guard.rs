@@ -798,7 +798,7 @@ fn resolve_executable(path: &Path) -> Option<PathBuf> {
         .filter(|candidate| candidate.is_file())
 }
 
-fn resolve_probe(ffmpeg: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_probe(ffmpeg: &Path) -> Option<PathBuf> {
     let executable = resolve_executable(ffmpeg)?;
     let selected = if is_bare_name(ffmpeg) {
         &executable

@@ -7,7 +7,7 @@ use crate::ipc::{
     NOT_AVAILABLE, VALIDATION_ERROR,
 };
 use crate::preview_cache;
-use crate::process_util::{TrackedError, TrackedReservation, TrackedSlot};
+use crate::process_util::{ReservationError, TrackedError, TrackedReservation, TrackedSlot};
 use crate::types::{
     FormatEntry, FormatList, Settings, SettingsTicket, StreamKind, VideoInfo, VideoLookup,
 };
@@ -833,21 +833,47 @@ fn fetch_video_info(
     }
 }
 
-#[tauri::command]
-pub async fn cancel_formats() {
-    // Cancelling terminates the lookup's process tree.
-    let _ = tauri::async_runtime::spawn_blocking(|| FORMATS.cancel()).await;
+pub(crate) fn open_client(client_id: u64) {
+    FORMATS.open_client(client_id);
+    VIDEO_INFO.open_client(client_id);
 }
 
 #[tauri::command]
-pub async fn cancel_video_info() {
-    let _ = tauri::async_runtime::spawn_blocking(|| VIDEO_INFO.cancel()).await;
+pub async fn cancel_formats(client_id: u64, lookup_seq: u64) {
+    // Cancelling terminates the lookup's process tree.
+    let _ =
+        tauri::async_runtime::spawn_blocking(move || FORMATS.cancel(Some((client_id, lookup_seq))))
+            .await;
+}
+
+#[tauri::command]
+pub async fn cancel_video_info(client_id: u64, lookup_seq: u64) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        VIDEO_INFO.cancel(Some((client_id, lookup_seq)))
+    })
+    .await;
 }
 
 /// Marks a refusal with what the renderer branches on: `settings` or `preset`.
 fn refusal(mut error: IpcError, reason: &str) -> IpcError {
     error.details = Some(reason.into());
     error
+}
+
+fn reserve(
+    slot: &'static TrackedSlot,
+    client_id: u64,
+    lookup_seq: u64,
+    cancelled: &'static str,
+) -> Result<TrackedReservation<'static>, IpcError> {
+    slot.reserve(client_id, lookup_seq)
+        .map_err(|error| match error {
+            ReservationError::StaleClient => refusal(
+                IpcError::new(NOT_AVAILABLE, crate::settings::STALE_CLIENT),
+                "settings",
+            ),
+            ReservationError::Cancelled => IpcError::new(NOT_AVAILABLE, cancelled),
+        })
 }
 
 /// Waits until the click's settings are saved, then resolves from them the
@@ -858,13 +884,13 @@ fn lookup_options(
     ticket: &SettingsTicket,
     reservation: Option<&TrackedReservation<'static>>,
     cancelled: &'static str,
-) -> Result<ResolvedDownloadOptions, IpcError> {
-    let barrier = crate::settings::barrier_for_media(ticket);
+) -> Result<(ResolvedDownloadOptions, u64), IpcError> {
+    let barrier = crate::settings::barrier_for_lookup(ticket);
     // A cancel during the wait wins over whatever the barrier answered.
     if reservation.is_some_and(TrackedReservation::is_cancelled) {
         return Err(IpcError::new(NOT_AVAILABLE, cancelled));
     }
-    let settings = barrier.map_err(|error| refusal(error, "settings"))?;
+    let (settings, revision) = barrier.map_err(|error| refusal(error, "settings"))?;
     let unresolved = || refusal(IpcError::new(VALIDATION_ERROR, PRESET_UNRESOLVED), "preset");
     let preset_id = preset_id
         .map(FalliblePayload::into_result)
@@ -880,19 +906,20 @@ fn lookup_options(
         }
         request["presetId"] = id.as_str().into();
     }
-    crate::download_options::resolve_value(&settings, request).map_err(|error| {
+    let resolved = crate::download_options::resolve_value(&settings, request).map_err(|error| {
         if preset_id.is_some() {
             unresolved()
         } else {
             error
         }
-    })
+    })?;
+    Ok((resolved, revision))
 }
 
 fn checked_url(url: FalliblePayload<String>) -> Option<String> {
     url.into_typed(INVALID_URL, "Invalid URL provided.")
         .ok()
-        .filter(|url| is_safe_http_url(url))
+        .filter(|url| is_safe_http_url(url) && !crate::submit::has_multiple_links(url))
 }
 
 /// Lists a URL's formats with the cookies and settings decided here.
@@ -901,10 +928,8 @@ pub async fn look_up_formats(
     url: FalliblePayload<String>,
     preset_id: Option<FalliblePayload<String>>,
     ticket: FalliblePayload<SettingsTicket>,
+    lookup_seq: u64,
 ) -> IpcResult<FormatList> {
-    let Ok(reservation) = tauri::async_runtime::spawn_blocking(|| FORMATS.reserve()).await else {
-        return ipc::err(INTERNAL_ERROR, "Format lookup could not start.");
-    };
     let Some(url) = checked_url(url) else {
         return ipc::err(INVALID_URL, "Invalid URL provided.");
     };
@@ -913,7 +938,16 @@ pub async fn look_up_formats(
         Err(error) => return ipc::from_error(error),
     };
     crate::queue::run_blocking(move || {
-        let resolved = match lookup_options(
+        let reservation = match reserve(
+            &FORMATS,
+            ticket.client_id,
+            lookup_seq,
+            FORMAT_FETCH_CANCELLED,
+        ) {
+            Ok(reservation) => reservation,
+            Err(error) => return ipc::from_error(error),
+        };
+        let (resolved, revision) = match lookup_options(
             &url,
             preset_id,
             &ticket,
@@ -929,7 +963,8 @@ pub async fn look_up_formats(
             resolved.effective_settings,
             reservation,
         ) {
-            Ok(formats) => ipc::ok(formats),
+            Ok(formats) if preview_cache::is_current(revision) => ipc::ok(formats),
+            Ok(_) => ipc::err(NOT_AVAILABLE, FORMAT_FETCH_CANCELLED),
             Err(error) => ipc_error(error),
         }
     })
@@ -956,21 +991,12 @@ pub async fn look_up_video(
     preset_id: Option<FalliblePayload<String>>,
     ticket: FalliblePayload<SettingsTicket>,
     cache: FalliblePayload<PreviewCacheUse>,
+    lookup_seq: u64,
 ) -> IpcResult<Option<VideoLookup>> {
     let cache = match cache.into_typed(VALIDATION_ERROR, "cache must be only, prefer, or refresh.")
     {
         Ok(cache) => cache,
         Err(error) => return ipc::from_error(error),
-    };
-    // A cache-only read takes no reservation: reserving ends the running lookup.
-    let reservation = if cache == PreviewCacheUse::Only {
-        None
-    } else {
-        let reserved = tauri::async_runtime::spawn_blocking(|| VIDEO_INFO.reserve()).await;
-        let Ok(reservation) = reserved else {
-            return ipc::err(INTERNAL_ERROR, "Video info lookup could not start.");
-        };
-        Some(reservation)
     };
     let Some(url) = checked_url(url) else {
         return ipc::err(INVALID_URL, "Invalid URL provided.");
@@ -980,7 +1006,21 @@ pub async fn look_up_video(
         Err(error) => return ipc::from_error(error),
     };
     crate::queue::run_blocking(move || {
-        let resolved = match lookup_options(
+        // A cache-only read takes no reservation: reserving ends the running lookup.
+        let reservation = if cache == PreviewCacheUse::Only {
+            None
+        } else {
+            match reserve(
+                &VIDEO_INFO,
+                ticket.client_id,
+                lookup_seq,
+                VIDEO_INFO_CANCELLED,
+            ) {
+                Ok(reservation) => Some(reservation),
+                Err(error) => return ipc::from_error(error),
+            }
+        };
+        let (resolved, revision) = match lookup_options(
             &url,
             preset_id,
             &ticket,
@@ -995,7 +1035,7 @@ pub async fn look_up_video(
         let playlist_mode = resolve_playlist_mode(&url);
         let key = preview_cache::Key::new(&url, playlist_mode, &settings);
         if cache != PreviewCacheUse::Refresh {
-            if let Some(info) = preview_cache::get(&key, ticket.privacy_epoch) {
+            if let Some(info) = preview_cache::get(&key, revision) {
                 return ipc::ok(Some(VideoLookup {
                     info,
                     playlist_mode,
@@ -1006,15 +1046,19 @@ pub async fn look_up_video(
         let Some(reservation) = reservation else {
             return ipc::ok(None);
         };
+        if !preview_cache::is_current(revision) {
+            return ipc::err(NOT_AVAILABLE, VIDEO_INFO_CANCELLED);
+        }
         match fetch_video_info(url, playlist_mode, settings, reservation) {
-            Ok(info) => {
-                preview_cache::put(key, ticket.privacy_epoch, &info);
+            Ok(info) if preview_cache::is_current(revision) => {
+                preview_cache::put(key, revision, &info);
                 ipc::ok(Some(VideoLookup {
                     info,
                     playlist_mode,
                     cached: false,
                 }))
             }
+            Ok(_) => ipc::err(NOT_AVAILABLE, VIDEO_INFO_CANCELLED),
             Err(error) => ipc_error(error),
         }
     })
@@ -1022,8 +1066,8 @@ pub async fn look_up_video(
 }
 
 pub fn cancel_all() {
-    FORMATS.cancel();
-    VIDEO_INFO.cancel();
+    FORMATS.cancel(None);
+    VIDEO_INFO.cancel(None);
 }
 
 #[cfg(test)]

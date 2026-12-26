@@ -7,6 +7,7 @@
 // staples each image. Local mode: --dmg <path> [--out <path>] --no-notarize
 // converts one image and runs every check except signing and notarization.
 
+import { notarizationArgs, submitForNotarization } from "./macos-notary.mjs";
 import crypto from "crypto";
 import fs from "fs";
 import os from "os";
@@ -133,30 +134,6 @@ function firstDifference(left, right) {
         converted: right[index] ?? null,
       };
     }
-  }
-  return null;
-}
-
-function notarizationArgs(env) {
-  if (env.APPLE_API_KEY && env.APPLE_API_ISSUER && env.APPLE_API_KEY_PATH) {
-    return [
-      "--key",
-      env.APPLE_API_KEY_PATH,
-      "--key-id",
-      env.APPLE_API_KEY,
-      "--issuer",
-      env.APPLE_API_ISSUER,
-    ];
-  }
-  if (env.APPLE_ID && env.APPLE_PASSWORD && env.APPLE_TEAM_ID) {
-    return [
-      "--apple-id",
-      env.APPLE_ID,
-      "--password",
-      env.APPLE_PASSWORD,
-      "--team-id",
-      env.APPLE_TEAM_ID,
-    ];
   }
   return null;
 }
@@ -326,9 +303,7 @@ export function convertDmg({
       run("codesign", ["--verify", "--strict", staged]);
       assertDeveloperIdSignature(staged, identity, env);
       step("signed");
-      run("xcrun", ["notarytool", "submit", staged, "--wait", ...credentials], {
-        stdio: ["ignore", "pipe", "pipe"],
-      });
+      submitForNotarization(staged, credentials, env);
       step("notarized");
       run("xcrun", ["stapler", "staple", staged]);
       run("xcrun", ["stapler", "validate", staged]);
@@ -403,7 +378,7 @@ function main() {
   if (options.notarize) {
     if (!process.env.APPLE_SIGNING_IDENTITY || !notarizationArgs(process.env)) {
       throw new Error(
-        "APPLE_SIGNING_IDENTITY and notarization credentials (APPLE_ID, APPLE_PASSWORD, APPLE_TEAM_ID or an API key) are required.",
+        "APPLE_SIGNING_IDENTITY and notarization credentials (APPLE_NOTARY_PROFILE or an API key) are required.",
       );
     }
   }

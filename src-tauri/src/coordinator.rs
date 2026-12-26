@@ -24,7 +24,7 @@ use crate::ipc::{self, IpcResult, INTERNAL_ERROR, NOT_AVAILABLE, VALIDATION_ERRO
 use crate::queue::{self, AddResult, QueueState, Started};
 use crate::types::{
     DownloadCompletion, DownloadRequestOptions, Owner, QueueItem, QueueProgress, QueueSnapshot,
-    QueueStatus,
+    QueueStatus, Settings, SettingsTicket,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -71,6 +71,7 @@ pub enum Command {
 
 pub enum QueueCommand {
     Admit {
+        request_id: Option<String>,
         pending: Vec<QueueItem>,
         skipped: usize,
         reply: Sender<IpcResult<AddResult>>,
@@ -81,6 +82,7 @@ pub enum QueueCommand {
     },
     Retry {
         id: String,
+        replacement: Option<Box<DownloadRequestOptions>>,
         reply: Sender<IpcResult<()>>,
     },
     Reorder {
@@ -92,6 +94,8 @@ pub enum QueueCommand {
         reply: Sender<usize>,
     },
     Start {
+        ticket: SettingsTicket,
+        first: Box<Settings>,
         reply: Sender<IpcResult<Started>>,
     },
     /// Cancels the active session, then answers once the runner has exited and
@@ -127,6 +131,7 @@ pub enum QueueCommand {
     /// item to pending without an outcome and ends the run.
     PauseRun {
         item_id: String,
+        reason: queue::PauseReason,
         reply: Sender<()>,
     },
     ClearItems {
@@ -137,6 +142,9 @@ pub enum QueueCommand {
     Snapshot {
         bump: bool,
         reply: Sender<(u64, Vec<QueueItem>)>,
+    },
+    View {
+        reply: Sender<QueueSnapshot>,
     },
     /// Why the startup queue read is still unavailable, or `None` once a retry
     /// has reconciled it. Reads no disk; the caller retries off this thread.
@@ -216,13 +224,20 @@ struct Await {
     wake_on_cancel: bool,
 }
 
+struct PendingStart {
+    reply: Sender<IpcResult<Started>>,
+    ticket: SettingsTicket,
+    first: Box<Settings>,
+    deadline: Instant,
+}
+
 #[derive(Default)]
 struct Coordinator {
     sinks: HashMap<u64, Sender<DownloadCompletion>>,
     /// Sessions each pending await still waits on, with the reply to send once
     /// that set is empty.
     awaits: Vec<Await>,
-    starts: Vec<(Sender<IpcResult<Started>>, Instant)>,
+    starts: Vec<PendingStart>,
     stop: StopState,
 }
 
@@ -256,11 +271,7 @@ fn run(receiver: Receiver<Command>, loaded: queue::QueueLoad) {
     };
     let mut coordinator = Coordinator::default();
     loop {
-        let next_deadline = coordinator
-            .starts
-            .iter()
-            .map(|(_, deadline)| *deadline)
-            .min();
+        let next_deadline = coordinator.starts.iter().map(|start| start.deadline).min();
         let received = match next_deadline {
             Some(deadline) => {
                 receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()))
@@ -289,6 +300,10 @@ pub fn request<T>(build: impl FnOnce(Sender<T>) -> Command) -> Option<T> {
 
 /// `request` for Tauri handlers: a stopped coordinator is an internal error.
 fn request_ipc<T: Serialize>(build: impl FnOnce(Sender<IpcResult<T>>) -> Command) -> IpcResult<T> {
+    let _admission = match crate::updater::admit_change() {
+        Ok(permit) => permit,
+        Err(error) => return ipc::from_error(error),
+    };
     request(build).unwrap_or_else(|| ipc::err(INTERNAL_ERROR, "Queue coordinator is not running."))
 }
 
@@ -360,11 +375,15 @@ pub(crate) fn reconcile_loaded(items: Vec<QueueItem>) -> bool {
 /// unavailable no save is scheduled: the existing file must not be replaced by
 /// a fallback.
 fn commit(queue: &mut QueueState) {
-    let (revision, items) = queue::revisioned_snapshot(queue, true);
-    crate::app_state::emit("queue-update", QueueSnapshot { revision, items });
+    publish(queue);
     if queue.load_unavailable.is_none() {
         queue::schedule_persist();
     }
+}
+
+fn publish(queue: &mut QueueState) {
+    queue.revision = queue.revision.saturating_add(1);
+    crate::app_state::emit("queue-update", queue.view());
 }
 
 /// Whether `start_queue` should wait for a runner that is still exiting after
@@ -374,7 +393,11 @@ pub(crate) fn start_waits_for_exit(queue: &QueueState) -> bool {
 }
 
 /// Decide a start. `None` keeps the caller waiting for the runner to exit.
-fn evaluate_start(queue: &mut QueueState, timed_out: bool) -> Option<IpcResult<Started>> {
+fn evaluate_start(
+    queue: &mut QueueState,
+    timed_out: bool,
+    start: &PendingStart,
+) -> Option<IpcResult<Started>> {
     if !timed_out && start_waits_for_exit(queue) {
         return None;
     }
@@ -407,13 +430,17 @@ fn evaluate_start(queue: &mut QueueState, timed_out: bool) -> Option<IpcResult<S
         ));
     }
     queue.running = true;
+    queue.pause_reason = None;
     queue.cancelled = false;
     queue.runner_alive = true;
     queue.run_started_at = crate::app_state::now_ms();
     queue.run_epoch += 1;
     queue.active_session = None;
     queue.forget_run();
-    std::thread::spawn(queue::run_queue);
+    publish(queue);
+    let ticket = start.ticket;
+    let first = (*start.first).clone();
+    std::thread::spawn(move || queue::run_queue(ticket, first));
     Some(ipc::ok(Started { started: true }))
 }
 
@@ -428,6 +455,7 @@ fn nonterminal_url_set(items: &[QueueItem]) -> HashSet<String> {
 
 fn admit(
     queue: &mut QueueState,
+    request_id: Option<String>,
     pending: Vec<QueueItem>,
     mut skipped: usize,
 ) -> IpcResult<AddResult> {
@@ -469,6 +497,13 @@ fn admit(
                 )
             }
         }
+        // Admission follows all validation. Do not ask the session owner here.
+        if request_id
+            .as_deref()
+            .is_some_and(crate::submit::invalidated)
+        {
+            return ipc::err(NOT_AVAILABLE, "The submission was cancelled.");
+        }
         queue.items.extend(accepted);
         commit(queue);
     }
@@ -489,11 +524,16 @@ fn remove(queue: &mut QueueState, id: &str) -> IpcResult<()> {
         );
     }
     queue.items.remove(index);
+    queue.retire(id);
     commit(queue);
     ipc::ok(())
 }
 
-fn retry(queue: &mut QueueState, id: &str) -> IpcResult<()> {
+fn retry(
+    queue: &mut QueueState,
+    id: &str,
+    replacement: Option<Box<DownloadRequestOptions>>,
+) -> IpcResult<()> {
     if queue.load_unavailable.is_some() {
         return ipc::err(NOT_AVAILABLE, QUEUE_UNAVAILABLE);
     }
@@ -501,20 +541,35 @@ fn retry(queue: &mut QueueState, id: &str) -> IpcResult<()> {
         return ipc::err(NOT_AVAILABLE, "Queue item not found.");
     };
     let row = &queue.items[index];
-    if row.status != QueueStatus::Failed && row.status != QueueStatus::Cancelled {
+    if (row.needs_folder == Some(true)) != replacement.is_some() {
+        return ipc::err(
+            VALIDATION_ERROR,
+            "Check this item's download folder before retrying.",
+        );
+    }
+    let pending_repair = row.status == QueueStatus::Pending && replacement.is_some();
+    if !pending_repair && row.status != QueueStatus::Failed && row.status != QueueStatus::Cancelled
+    {
         return ipc::err(
             VALIDATION_ERROR,
             "Only failed or cancelled queue items can be retried.",
         );
     }
     // A retry makes the row pending, so it is held to the same URL rule as Add.
-    if nonterminal_url_set(&queue.items).contains(&row.url) {
+    if !pending_repair && nonterminal_url_set(&queue.items).contains(&row.url) {
         return ipc::err(
             VALIDATION_ERROR,
             "This link is already queued. Remove the other entry to retry this one.",
         );
     }
     let item = &mut queue.items[index];
+    if let Some(request) = replacement {
+        item.request = Some(*request);
+        item.needs_folder = None;
+        if matches!(queue.pause_reason, Some(queue::PauseReason::Folder)) {
+            queue.pause_reason = None;
+        }
+    }
     queue::clear_attempt(item);
     item.status = QueueStatus::Pending;
     commit(queue);
@@ -567,9 +622,15 @@ fn clear_finished(queue: &mut QueueState) -> usize {
         return 0;
     }
     let before = queue.items.len();
-    queue
-        .items
-        .retain(|item| matches!(item.status, QueueStatus::Pending | QueueStatus::Downloading));
+    let mut items = std::mem::take(&mut queue.items);
+    items.retain(|item| {
+        if matches!(item.status, QueueStatus::Pending | QueueStatus::Downloading) {
+            return true;
+        }
+        queue.retire(&item.id);
+        false
+    });
+    queue.items = items;
     let removed = before - queue.items.len();
     if removed > 0 {
         commit(queue);
@@ -664,17 +725,22 @@ impl Coordinator {
     fn handle_queue(&mut self, command: QueueCommand, queue: &mut QueueState) {
         match command {
             QueueCommand::Admit {
+                request_id,
                 pending,
                 skipped,
                 reply,
             } => {
-                let _ = reply.send(admit(queue, pending, skipped));
+                let _ = reply.send(admit(queue, request_id, pending, skipped));
             }
             QueueCommand::Remove { id, reply } => {
                 let _ = reply.send(remove(queue, &id));
             }
-            QueueCommand::Retry { id, reply } => {
-                let _ = reply.send(retry(queue, &id));
+            QueueCommand::Retry {
+                id,
+                replacement,
+                reply,
+            } => {
+                let _ = reply.send(retry(queue, &id, replacement));
             }
             QueueCommand::Reorder { id, up, reply } => {
                 let _ = reply.send(reorder(queue, &id, up));
@@ -682,14 +748,17 @@ impl Coordinator {
             QueueCommand::ClearFinished { reply } => {
                 let _ = reply.send(clear_finished(queue));
             }
-            QueueCommand::Start { reply } => {
-                let answer = evaluate_start(queue, false);
-                match answer {
-                    Some(result) => {
-                        let _ = reply.send(result);
-                    }
-                    None => self.starts.push((reply, Instant::now() + RUNNER_EXIT_WAIT)),
-                }
+            QueueCommand::Start {
+                ticket,
+                first,
+                reply,
+            } => {
+                self.starts.push(PendingStart {
+                    ticket,
+                    first,
+                    reply,
+                    deadline: Instant::now() + RUNNER_EXIT_WAIT,
+                });
             }
             QueueCommand::Stop { reply } => self.stop(queue, reply),
             QueueCommand::StopCancelSettled => {
@@ -700,6 +769,7 @@ impl Coordinator {
                 let ticket = run_ticket(queue);
                 queue.cancelled = true;
                 queue.running = false;
+                queue.pause_reason = None;
                 queue.forget_run();
                 self.wake_cancel_waiters();
                 let _ = reply.send(ticket);
@@ -746,13 +816,18 @@ impl Coordinator {
                 }
                 let _ = reply.send(ticket);
             }
-            QueueCommand::PauseRun { item_id, reply } => {
-                pause_run(queue, &item_id);
+            QueueCommand::PauseRun {
+                item_id,
+                reason,
+                reply,
+            } => {
+                pause_run(queue, &item_id, reason);
                 let _ = reply.send(());
             }
             QueueCommand::ClearItems { reply } => {
                 if queue.load_unavailable.is_none() {
                     queue.items.clear();
+                    queue.pause_reason = None;
                     commit(queue);
                 }
                 let _ = reply.send(());
@@ -760,6 +835,9 @@ impl Coordinator {
             QueueCommand::Snapshot { bump, reply } => {
                 let snapshot = queue::revisioned_snapshot(queue, bump);
                 let _ = reply.send(snapshot);
+            }
+            QueueCommand::View { reply } => {
+                let _ = reply.send(queue.view());
             }
             QueueCommand::LoadStatus { reply } => {
                 let _ = reply.send(queue.load_unavailable.clone());
@@ -771,8 +849,7 @@ impl Coordinator {
                     queue.load_unavailable = None;
                     // The file already holds these items, so publish the new
                     // revision without scheduling another save.
-                    let (revision, items) = queue::revisioned_snapshot(queue, true);
-                    crate::app_state::emit("queue-update", QueueSnapshot { revision, items });
+                    publish(queue);
                 }
                 let _ = reply.send(reconciled);
             }
@@ -896,13 +973,13 @@ impl Coordinator {
             return;
         }
         let mut still_waiting = Vec::new();
-        for (reply, deadline) in std::mem::take(&mut self.starts) {
-            let answer = evaluate_start(queue, now >= deadline);
+        for start in std::mem::take(&mut self.starts) {
+            let answer = evaluate_start(queue, now >= start.deadline, &start);
             match answer {
                 Some(result) => {
-                    let _ = reply.send(result);
+                    let _ = start.reply.send(result);
                 }
-                None => still_waiting.push((reply, deadline)),
+                None => still_waiting.push(start),
             }
         }
         self.starts = still_waiting;
@@ -921,7 +998,7 @@ fn run_ticket(queue: &QueueState) -> RunTicket {
 
 /// Return the runner's claimed item to pending and end the run. No outcome is
 /// recorded: the item was never attempted, so it stays queued for a later run.
-fn pause_run(queue: &mut QueueState, item_id: &str) {
+fn pause_run(queue: &mut QueueState, item_id: &str, reason: queue::PauseReason) {
     if queue.active_item_id.as_deref() == Some(item_id) {
         queue.active_item_id = None;
     }
@@ -932,6 +1009,12 @@ fn pause_run(queue: &mut QueueState, item_id: &str) {
     {
         queue::clear_attempt(entry);
         entry.status = QueueStatus::Pending;
+        if matches!(reason, queue::PauseReason::Folder) {
+            entry.needs_folder = Some(true);
+        }
+    }
+    if queue.running {
+        queue.pause_reason = Some(reason);
     }
     queue.running = false;
     queue.forget_run();
@@ -960,9 +1043,14 @@ fn item_unstarted(queue: &mut QueueState, item_id: &str, completion: &DownloadCo
 
 /// Admit already-built queue items. Duplicates of non-terminal URLs are
 /// skipped here too, against the state as it is now.
-pub fn admit_items(pending: Vec<QueueItem>, skipped: usize) -> IpcResult<AddResult> {
+pub fn admit_items(
+    pending: Vec<QueueItem>,
+    skipped: usize,
+    request_id: Option<String>,
+) -> IpcResult<AddResult> {
     request_ipc(|reply| {
         Command::Queue(QueueCommand::Admit {
+            request_id,
             pending,
             skipped,
             reply,
@@ -979,16 +1067,28 @@ pub fn remove_item(id: String) -> IpcResult<()> {
     request_ipc(|reply| Command::Queue(QueueCommand::Remove { id, reply }))
 }
 
-pub fn retry_item(id: String) -> IpcResult<()> {
-    request_ipc(|reply| Command::Queue(QueueCommand::Retry { id, reply }))
+pub fn retry_item(id: String, replacement: Option<Box<DownloadRequestOptions>>) -> IpcResult<()> {
+    request_ipc(|reply| {
+        Command::Queue(QueueCommand::Retry {
+            id,
+            replacement,
+            reply,
+        })
+    })
 }
 
 pub fn reorder_item(id: String, up: bool) -> IpcResult<()> {
     request_ipc(|reply| Command::Queue(QueueCommand::Reorder { id, up, reply }))
 }
 
-pub fn start() -> IpcResult<Started> {
-    request_ipc(|reply| Command::Queue(QueueCommand::Start { reply }))
+pub fn start(ticket: SettingsTicket, first: Settings) -> IpcResult<Started> {
+    request_ipc(|reply| {
+        Command::Queue(QueueCommand::Start {
+            ticket,
+            first: Box::new(first),
+            reply,
+        })
+    })
 }
 
 pub fn stop() {

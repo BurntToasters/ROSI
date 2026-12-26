@@ -365,3 +365,22 @@ reload drops any page-side `getAppInfo` stub.
 | RR-7 | A refused or thrown report still says "Copied", or writes to the clipboard. | `copies redacted diagnostics`, refused half: warning toast, no write, no success status. |
 | RR-8 | The clipboard write starts only after the report arrived, outside the click, so WebKit refuses it. | `copies redacted diagnostics`: with the reply held, `write` has already started and holds no text. |
 | RR-9 | A refused `write` leaves the report uncopied. | Same case: with `write` rejecting, the report arrives through `writeText`. |
+
+## History, queue and progress controls (interface.spec.js)
+
+- W1. A null or malformed legacy row can abort binding or hide valid siblings. Repeat a reload without clearing storage, check the valid row and exercise Settings, Escape and Download. Native history takes precedence once populated.
+- W2. Custom controls, a status and a multiline queue input can clip every pending action in a minimum window. Check a complete row, scroll to the last action and hit-test it with normal and larger text after focus and blur.
+- W3. The last line of a scrolling prompt may be unreachable from OK. Enter the message with Tab, return with Shift+Tab, use Page Down and Escape, verify the opener and no extra stop for a short replacement.
+- W4. Two same-path watch links can have indistinguishable titles and accessible actions. A reorder can also change the label or reveal an arbitrary query token. Compare before and after Alt+Up, remove by ID and check the survivor.
+- W5. Unknown progress can inherit zero or a previous percentage. Verify fill geometry, accessibility and failure text through unknown, determinate, unknown and failed states.
+- P1. Reorder, append and removal can reconstruct unaffected controls, lose row state or leave stale positions. Exercise a full queue, compare DOM identities and check the first/last controls and surviving ID against the native snapshot.
+- P1. Display snapshots can resend all request options at each revision. Compare encoded sizes, require 500 IDs with no request payloads, and verify that the full native read still contains the saved requests.
+
+### Edits crossing a preset save or section reset
+
+- D1. Save an applied preset with retention off, then turn retention on during
+  the delayed write. The saved preset keeps its earlier value. Both files must
+  survive the next conversion using the checked box.
+- S1 and S6. Twice refuse a browser or channel change while a later section
+  reset waits. After a successful reset no retained patch may resurrect the
+  old choice on the next media ticket, unrelated edit or reload.

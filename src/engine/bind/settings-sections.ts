@@ -3,7 +3,7 @@ import { UI_MESSAGES } from '../messages';
 import { showModal } from '../overlays';
 import { invalidatePreviewCookieContext, prepareCookieContextPreview } from '../preview-controller';
 import { byId, refs } from '../refs';
-import { editSettings } from '../settings-store';
+import { editSettings, failedSettingsSection, flushSettings } from '../settings-store';
 import {
   applySettingsSearch,
   setSettingsSectionCollapsed,
@@ -14,6 +14,11 @@ import type { SettingsSection } from '../../generated/ipc-types';
 
 /** Settings search and per-section reset. */
 export function initSettingsSearch() {
+  document.getElementById('retrySettingsSave')?.addEventListener('click', () => {
+    const section = failedSettingsSection();
+    if (section) void applySectionReset(section);
+    else void flushSettings();
+  });
   // ── Settings search and per-section reset ───────────────────────────────────
   const settingsSearchInput = byId<HTMLInputElement>('settingsSearch');
   refs.settingsSearchStatus = byId<HTMLElement>('settingsSearchStatus');

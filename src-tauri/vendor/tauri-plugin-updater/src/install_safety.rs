@@ -16,11 +16,13 @@ use std::path::{Component, Path, PathBuf};
 /// shell. Every candidate must have the expected bundle identifier,
 /// executable, and Resources directory. Only `Contents` moves: the outer
 /// `.app` directory keeps its file id, which the Dock item points at. `$BAK`
-/// holds the old `Contents` and is removed only after its identity has been
-/// verified and a complete replacement is live.
+/// starts with a validated same-volume copy and becomes the old bundle in
+/// one exchange. The JXA call follows upstream 2.14.1, scoped to Contents.
+/// Only an explicit "swapped" permits cleanup. If interrupted, both sides
+/// remain in place. The initial restore handles incomplete legacy installs.
 pub const MACOS_PRIVILEGED_INSTALL_SCRIPT: &str = r#"
 on installUpdate(srcPath, newPath, backupPath, bundleIdentifier, executableName)
-  do shell script "NEW=" & quoted form of newPath & "; SRC=" & quoted form of srcPath & "; BAK=" & quoted form of backupPath & "; BID=" & quoted form of bundleIdentifier & "; EXE=" & quoted form of executableName & "; set -e; valid_bundle() { B=\"$1\"; /bin/test ! -L \"$B\" && /bin/test -d \"$B\" && /bin/test ! -L \"$B/Contents\" && /bin/test -d \"$B/Contents\" && /bin/test ! -L \"$B/Contents/Info.plist\" && /bin/test -f \"$B/Contents/Info.plist\" && /bin/test ! -L \"$B/Contents/Resources\" && /bin/test -d \"$B/Contents/Resources\" && /bin/test ! -L \"$B/Contents/MacOS\" && /bin/test -d \"$B/Contents/MacOS\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$BID\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/$EXE\" && /bin/test -f \"$B/Contents/MacOS/$EXE\" && /bin/test -s \"$B/Contents/MacOS/$EXE\" && /bin/test -x \"$B/Contents/MacOS/$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -f \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -s \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -x \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffprobe\"; }; /bin/test -d \"$NEW/Contents\" || exit 1; valid_bundle \"$NEW\" || exit 1; if ! valid_bundle \"$SRC\"; then if valid_bundle \"$BAK\"; then if /bin/test -L \"$SRC\" || { /bin/test -e \"$SRC\" && /bin/test ! -d \"$SRC\"; }; then /bin/rm -f \"$SRC\" || exit 1; fi; /bin/mkdir -p \"$SRC\" || exit 1; if /bin/test -e \"$SRC/Contents\" || /bin/test -L \"$SRC/Contents\"; then /bin/rm -rf \"$SRC/Contents\" || exit 1; fi; /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\" || exit 1; valid_bundle \"$SRC\" || exit 1; /bin/rm -rf \"$BAK\" || exit 1; else exit 1; fi; fi; /bin/test -d \"$SRC/Contents\" || exit 1; if /bin/test -e \"$BAK\" && ! valid_bundle \"$BAK\"; then /bin/rmdir \"$BAK\" 2>/dev/null || exit 1; fi; if /bin/test -e \"$BAK\"; then /bin/rm -rf \"$BAK\"; fi; /bin/mkdir \"$BAK\" || exit 1; /bin/mv -f \"$SRC/Contents\" \"$BAK/Contents\" || { /bin/rmdir \"$BAK\"; exit 1; }; valid_bundle \"$BAK\" || { /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\"; /bin/rmdir \"$BAK\"; exit 1; }; if /bin/mv -f \"$NEW/Contents\" \"$SRC/Contents\" && valid_bundle \"$SRC\"; then if ! /bin/rm -rf \"$BAK\"; then :; fi; exit 0; fi; if /bin/test -e \"$SRC/Contents\" || /bin/test -L \"$SRC/Contents\"; then /bin/rm -rf \"$SRC/Contents\"; fi; /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\" && /bin/rmdir \"$BAK\"; exit 1" with administrator privileges
+  do shell script "NEW=" & quoted form of newPath & "; SRC=" & quoted form of srcPath & "; BAK=" & quoted form of backupPath & "; BID=" & quoted form of bundleIdentifier & "; EXE=" & quoted form of executableName & "; set -e; valid_bundle() { B=\"$1\"; /bin/test ! -L \"$B\" && /bin/test -d \"$B\" && /bin/test ! -L \"$B/Contents\" && /bin/test -d \"$B/Contents\" && /bin/test ! -L \"$B/Contents/Info.plist\" && /bin/test -f \"$B/Contents/Info.plist\" && /bin/test ! -L \"$B/Contents/Resources\" && /bin/test -d \"$B/Contents/Resources\" && /bin/test ! -L \"$B/Contents/MacOS\" && /bin/test -d \"$B/Contents/MacOS\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$BID\" && /usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' \"$B/Contents/Info.plist\" 2>/dev/null | /usr/bin/grep -Fqx -- \"$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/$EXE\" && /bin/test -f \"$B/Contents/MacOS/$EXE\" && /bin/test -s \"$B/Contents/MacOS/$EXE\" && /bin/test -x \"$B/Contents/MacOS/$EXE\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -f \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -s \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test -x \"$B/Contents/MacOS/rosi-yt-dlp\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffmpeg\" && /bin/test ! -L \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -f \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -s \"$B/Contents/MacOS/rosi-ffprobe\" && /bin/test -x \"$B/Contents/MacOS/rosi-ffprobe\"; }; /bin/test -d \"$NEW/Contents\" || exit 1; valid_bundle \"$NEW\" || exit 1; if ! valid_bundle \"$SRC\"; then if valid_bundle \"$BAK\"; then if /bin/test -L \"$SRC\" || { /bin/test -e \"$SRC\" && /bin/test ! -d \"$SRC\"; }; then /bin/rm -f \"$SRC\" || exit 1; fi; /bin/mkdir -p \"$SRC\" || exit 1; if /bin/test -e \"$SRC/Contents\" || /bin/test -L \"$SRC/Contents\"; then /bin/rm -rf \"$SRC/Contents\" || exit 1; fi; /bin/mv -f \"$BAK/Contents\" \"$SRC/Contents\" || exit 1; valid_bundle \"$SRC\" || exit 1; /bin/rm -rf \"$BAK\" || exit 1; else exit 1; fi; fi; /bin/test -d \"$SRC/Contents\" || exit 1; if /bin/test -e \"$BAK\" && ! valid_bundle \"$BAK\"; then /bin/rmdir \"$BAK\" 2>/dev/null || exit 1; fi; if /bin/test -e \"$BAK\"; then /bin/rm -rf \"$BAK\"; fi; COPY=$(/usr/bin/mktemp -d \"$BAK.copy.XXXXXXXX\") || exit 1; /usr/bin/ditto \"$NEW/Contents\" \"$COPY/Contents\" && valid_bundle \"$COPY\" || { /bin/rm -rf \"$COPY\"; exit 1; }; /bin/mv \"$COPY\" \"$BAK\" || exit 1; valid_bundle \"$BAK\" || exit 1; exchange() { /usr/bin/osascript -l JavaScript -e 'function run(argv) { ObjC.import(\"stdio\"); return $.renamex_np(argv[0], argv[1], 2) === 0 ? \"swapped\" : \"failed\"; }' \"$BAK/Contents\" \"$SRC/Contents\"; }; result=$(exchange) || exit 1; /bin/test \"$result\" = swapped || exit 1; if valid_bundle \"$SRC\"; then /bin/rm -rf \"$BAK\" || :; exit 0; fi; rollback=$(exchange) || exit 1; /bin/test \"$rollback\" = swapped && valid_bundle \"$SRC\" || exit 1; /bin/rm -rf \"$BAK\"; exit 1" with administrator privileges
 end installUpdate
 "#;
 
@@ -684,7 +686,7 @@ pub fn move_dir_replacing(src: &Path, dst: &Path) -> std::io::Result<()> {
 /// Swaps two existing paths in one `renamex_np(RENAME_SWAP)` call, so no
 /// reader sees either side missing. Returns `Ok(false)` without changing
 /// anything when the swap is unavailable for these paths (ENOTSUP, EINVAL or
-/// EXDEV), so the caller can use the two-step move instead.
+/// EXDEV), so the caller can defer the installation safely.
 #[cfg(target_os = "macos")]
 pub fn swap_dirs_atomically(first: &Path, second: &Path) -> std::io::Result<bool> {
     use std::ffi::CString;
@@ -800,35 +802,12 @@ mod tests {
         );
         assert!(MACOS_PRIVILEGED_INSTALL_SCRIPT
             .contains("/bin/mv -f \\\"$BAK/Contents\\\" \\\"$SRC/Contents\\\""));
-        assert!(
-            MACOS_PRIVILEGED_INSTALL_SCRIPT.contains(concat!(
-                "/bin/rm -rf \\\"$SRC/Contents\\\"; fi; ",
-                "/bin/mv -f \\\"$BAK/Contents\\\" \\\"$SRC/Contents\\\""
-            )),
-            "failed swap must remove the incomplete new Contents before restoring the backup"
-        );
-        assert!(
-            !MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("/bin/mv -f \\\"$SRC\\\" \\\"$BAK\\\"")
-                && !MACOS_PRIVILEGED_INSTALL_SCRIPT
-                    .contains("/bin/mv -f \\\"$NEW\\\" \\\"$SRC\\\""),
-            "the outer app directory must never move; the Dock item points at it"
-        );
-        let swap_at = MACOS_PRIVILEGED_INSTALL_SCRIPT
-            .find("/bin/mv -f \\\"$SRC/Contents\\\" \\\"$BAK/Contents\\\"")
-            .expect("live Contents must be moved to the sibling backup first");
-        let stale_backup_rm = MACOS_PRIVILEGED_INSTALL_SCRIPT
-            .find(concat!(
-                "if /bin/test -e \\\"$BAK\\\"; then /bin/rm -rf \\\"$BAK\\\"; fi; ",
-                "/bin/mkdir \\\"$BAK\\\" || exit 1; ",
-                "/bin/mv -f \\\"$SRC/Contents\\\" \\\"$BAK/Contents\\\""
-            ))
-            .expect(
-                "stale backup may be removed only after live Contents exists and immediately before the swap",
-            );
-        assert!(
-            stale_backup_rm < swap_at,
-            "must not delete the sibling backup before the live Contents is moved"
-        );
+        assert!(!MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("/bin/mv -f \\\"$SRC"));
+        let swap = MACOS_PRIVILEGED_INSTALL_SCRIPT.find("result=$(exchange)").unwrap();
+        let valid = MACOS_PRIVILEGED_INSTALL_SCRIPT.find("valid_bundle \\\"$BAK\\\" || exit 1").unwrap();
+        assert!(valid < swap);
+        assert!(MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("renamex_np"));
+        assert!(!MACOS_PRIVILEGED_INSTALL_SCRIPT[swap..].contains("/bin/rm -rf \\\"$SRC"));
         assert!(
             !MACOS_PRIVILEGED_INSTALL_SCRIPT.contains("rm -rf \" & quoted form of srcPath"),
             "must never rm -rf the live bundle path via AppleScript concatenation"

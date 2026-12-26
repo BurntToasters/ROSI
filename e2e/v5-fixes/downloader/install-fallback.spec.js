@@ -44,20 +44,21 @@ describe("V5 fix: no-replace install fallback on exFAT", () => {
       const existingName = "fallback.mp4";
       const existingBytes = Buffer.from("USER DATA MUST SURVIVE");
       fs.writeFileSync(path.join(mount, existingName), existingBytes);
+      const url = `${server.baseUrl}/fallback.mp4`;
       const response = await api("downloadVideo", {
-        url: `${server.baseUrl}/fallback.mp4`,
+        url,
         outputPath: mount,
         convertEnabled: false,
         hookBrowser: false,
         gpuAcceleration: false,
       });
       assert.equal(response.ok, true, JSON.stringify(response));
+      let completion;
       await browser.waitUntil(
         async () => {
           const activity = await api("getDownloadActivity");
-          return activity.data.entries.some(
-            (item) => item.outcome === "success",
-          );
+          completion = activity.data.entries.find((item) => item.url === url);
+          return Boolean(completion);
         },
         {
           timeout: 120_000,
@@ -65,6 +66,15 @@ describe("V5 fix: no-replace install fallback on exFAT", () => {
           timeoutMsg: "Download did not finish",
         },
       );
+      record("test download completed", {
+        invariantPassed: completion.outcome === "success",
+        outcome: completion.outcome,
+        error: completion.error,
+        outputPaths: completion.outputPaths,
+        entries: fs.readdirSync(mount, {
+          recursive: process.platform === "darwin",
+        }),
+      });
       const preserved = fs.readFileSync(path.join(mount, existingName));
       record("existing same-named file is untouched", {
         invariantPassed: sha256(preserved) === sha256(existingBytes),

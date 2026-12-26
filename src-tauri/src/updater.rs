@@ -17,11 +17,12 @@ use crate::platform;
 use crate::settings;
 use crate::types::{
     CheckOrigin, CheckRefusal, CheckRefusalReason, DownloadOutcome, SettingsChanges,
-    SettingsTicket, UpdateChannel, UpdaterErrorKind, UpdaterProgressEvent, UpdaterStatusEvent,
+    SettingsTicket, UpdateChannel, UpdateTransfer, UpdaterErrorKind, UpdaterProgressEvent,
+    UpdaterStatusEvent,
 };
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
 use tauri_plugin_updater::{Update, Updater, UpdaterExt};
@@ -46,6 +47,22 @@ const DEV_MODE_MESSAGE: &str = "Update checking is not available in development 
 const MSSTORE_MESSAGE: &str =
     "Updates for the Microsoft Store version are managed through the Microsoft Store app.";
 const CHECK_BUSY_MESSAGE: &str = "Another update action is running. Check again when it finishes.";
+/// A mutation holds a read permit until its native owner has accepted it.
+/// The install worker drains those permits before the plugin's last settle
+/// and keeps the write guard through direct Windows exit. A refusal or a
+/// failed launch drops the guard. Shutdown itself must still be able to stop
+/// sessions, record completions and flush the queue.
+static INSTALL_ADMISSION: RwLock<()> = RwLock::new(());
+
+pub(crate) fn admit_change() -> Result<RwLockReadGuard<'static, ()>, crate::ipc::IpcError> {
+    INSTALL_ADMISSION.try_read().map_err(|_| {
+        crate::ipc::IpcError::new(
+            crate::ipc::NOT_AVAILABLE,
+            "ROSI is installing an update. Try again after installation.",
+        )
+    })
+}
+
 /// Ticket source for channel changes. Each call takes the next ticket on arrival.
 static CHANNEL_TICKETS: AtomicU64 = AtomicU64::new(0);
 /// The newest channel ticket that was saved and handed to the state thread.
@@ -73,7 +90,7 @@ impl ChannelTurn {
         (ticket > *committed).then_some(Self { ticket, committed })
     }
 
-    fn commit(mut self, channel: UpdateChannel, saved: Result<(), String>) {
+    pub(crate) fn commit(mut self, channel: UpdateChannel, saved: Result<(), String>) {
         *self.committed = self.ticket;
         submit(Command::ChannelChanged { channel, saved });
     }
@@ -108,6 +125,7 @@ struct ActiveDownload {
     generation: u64,
     started_at: Instant,
     last_emit: Option<Instant>,
+    progress: Option<UpdaterProgressEvent>,
     /// Wakes the transfer worker, which drops its download future and so closes
     /// the connection. Sent once, by a cancel or a channel change.
     stop: oneshot::Sender<()>,
@@ -247,7 +265,13 @@ enum Command {
         confirmed: Option<Result<Option<String>, String>>,
         reply: Sender<DownloadOutcome>,
     },
-    CancelDownload,
+    Transfer {
+        reply: Sender<Option<UpdateTransfer>>,
+    },
+    CancelDownload {
+        candidate_id: Option<u64>,
+        generation: Option<u64>,
+    },
     ChannelChanged {
         channel: UpdateChannel,
         saved: Result<(), String>,
@@ -457,7 +481,20 @@ impl State {
             } => {
                 let _ = reply.send(self.finish_download(generation, result, confirmed));
             }
-            Command::CancelDownload => self.cancel_download(),
+            Command::Transfer { reply } => {
+                let _ = reply.send(self.transfer());
+            }
+            Command::CancelDownload {
+                candidate_id,
+                generation,
+            } => {
+                if self.active.as_ref().is_some_and(|active| {
+                    candidate_id.is_none_or(|id| active.candidate == id)
+                        && generation.is_none_or(|id| active.generation == id)
+                }) {
+                    self.cancel_download();
+                }
+            }
             Command::ChannelChanged { channel, saved } => self.channel_changed(channel, saved),
             Command::BeginInstall {
                 candidate_id,
@@ -750,6 +787,25 @@ impl State {
         false
     }
 
+    fn transfer(&self) -> Option<UpdateTransfer> {
+        let pending = self.pending.as_ref()?;
+        if let Some(active) = &self.active {
+            return Some(UpdateTransfer::Downloading {
+                generation: active.generation,
+                candidate_id: active.candidate,
+                version: pending.version.clone(),
+                progress: active.progress.clone(),
+            });
+        }
+        (pending.bytes.is_some() && !self.installing && self.installed.is_none()).then(|| {
+            UpdateTransfer::Downloaded {
+                generation: self.downloads,
+                candidate_id: pending.sequence,
+                version: pending.version.clone(),
+            }
+        })
+    }
+
     fn begin_download(&mut self, candidate_id: u64) -> DownloadStart {
         if self.flatpak {
             return DownloadStart::Refused(DownloadOutcome::error(FLATPAK_MANUAL_INSTALL_MESSAGE));
@@ -782,6 +838,7 @@ impl State {
             generation,
             started_at: Instant::now(),
             last_emit: None,
+            progress: None,
             stop,
         });
         DownloadStart::Start {
@@ -827,12 +884,14 @@ impl State {
         };
         // `total` stays 0 when the server sent no Content-Length; the renderer
         // then shows received bytes and speed instead of a percentage.
-        emit_progress(UpdaterProgressEvent {
+        let progress = UpdaterProgressEvent {
             percent,
             bytes_per_second: transferred as f64 / elapsed,
             transferred,
             total,
-        });
+        };
+        active.progress = Some(progress.clone());
+        emit_progress(progress);
     }
 
     /// Decides the outcome of a download that finished or failed. A transfer
@@ -1122,19 +1181,55 @@ fn resolve_target(app: &AppHandle) -> Result<Option<String>, String> {
 
 fn build_updater(app: &AppHandle, target: Option<String>) -> Result<Updater, String> {
     let mut builder = app.updater_builder().timeout(check_timeout());
+    let explicit = target.is_some();
     if let Some(target) = target {
         builder = builder.target(target);
     }
-    if let Some((endpoint, pubkey)) =
-        e2e_override(|config| Some((config.endpoint.clone(), config.pubkey.clone())))
-    {
+    let fixture = e2e_override(|config| {
+        Some((
+            config.endpoint.clone(),
+            config.pubkey.clone(),
+            config.production_templates,
+        ))
+    });
+    let mut local = None;
+    if let Some((endpoint, pubkey, production_templates)) = fixture {
         let url: url::Url = endpoint
             .parse()
             .map_err(|error: url::ParseError| error.to_string())?;
+        builder = builder.pubkey(pubkey);
+        if !production_templates {
+            return builder
+                .endpoints(vec![url])
+                .and_then(|builder| builder.build())
+                .map_err(|error| error.to_string());
+        }
+        local = Some(url);
+    }
+    if explicit || local.is_some() {
+        let templates = app
+            .config()
+            .plugins
+            .0
+            .get("updater")
+            .and_then(|config| config.get("endpoints"))
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| "No update endpoints are configured.".to_string())?;
+        let mut endpoints = Vec::new();
+        for template in templates.iter().filter_map(serde_json::Value::as_str) {
+            // The explicit beta and compact keys already name their architecture.
+            if explicit && template.contains("{{arch}}") {
+                continue;
+            }
+            let url = match &local {
+                Some(base) => base.join(template.rsplit('/').next().unwrap_or(template)),
+                None => url::Url::parse(template),
+            };
+            endpoints.push(url.map_err(|error| error.to_string())?);
+        }
         builder = builder
-            .endpoints(vec![url])
-            .map_err(|error| error.to_string())?
-            .pubkey(pubkey);
+            .endpoints(endpoints)
+            .map_err(|error| error.to_string())?;
     }
     builder.build().map_err(|error| error.to_string())
 }
@@ -1456,6 +1551,9 @@ fn install_flow(candidate_id: u64) {
             Err(message) => return finish(InstallOutcome::Failed(message)),
         };
         e2e_hold(|config| config.install_write_hold_ms);
+        let _admission = INSTALL_ADMISSION
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Err(message) = install_bytes(&update, bytes.as_slice()) {
             release_install_shutdown(&mut shutdown);
             return finish(InstallOutcome::Failed(message));
@@ -1498,6 +1596,8 @@ fn install_bytes(update: &Update, bytes: &[u8]) -> Result<(), String> {
         // joins without retaining a claim, so a later failure can clear the
         // marker once the install's own claim is released.
         crate::window::join_shutdown()?;
+        #[cfg(feature = "e2e")]
+        e2e_probe::launch()?;
         e2e_record_install();
         return Ok(());
     }
@@ -1584,8 +1684,19 @@ pub async fn install_update(candidate_id: FalliblePayload<u64>, ticket: Option<S
 /// Async so the handler runs off the main thread, which the state thread's
 /// event emits also need.
 #[tauri::command]
-pub async fn cancel_update_download() {
-    submit(Command::CancelDownload);
+pub async fn get_update_transfer() -> Option<UpdateTransfer> {
+    tauri::async_runtime::spawn_blocking(|| request(|reply| Command::Transfer { reply }).flatten())
+        .await
+        .ok()
+        .flatten()
+}
+
+#[tauri::command]
+pub async fn cancel_update_download(candidate_id: Option<u64>, generation: Option<u64>) {
+    submit(Command::CancelDownload {
+        candidate_id,
+        generation,
+    });
 }
 
 /// Persists the channel, then revalidates it. A failed save refuses the next
@@ -1654,6 +1765,12 @@ pub struct E2eUpdaterConfig {
     pub install_confirm_hold_ms: Option<u64>,
     /// Pauses an install after its target is confirmed, before the bytes are written.
     pub install_write_hold_ms: Option<u64>,
+    /// Pauses after the last settle, before simulated installer launch.
+    pub install_launch_hold_ms: Option<u64>,
+    #[serde(default)]
+    pub launch_refusals: u32,
+    #[serde(default)]
+    pub production_templates: bool,
 }
 
 #[cfg(feature = "e2e")]
@@ -1663,6 +1780,9 @@ static E2E_CONFIG: std::sync::Mutex<Option<E2eUpdaterConfig>> = std::sync::Mutex
 mod e2e_probe {
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+    static LAUNCH_PENDING: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static LAUNCH_REFUSALS: AtomicU32 = AtomicU32::new(0);
     static REFUSALS: AtomicU32 = AtomicU32::new(0);
     static INSTALLS: AtomicU64 = AtomicU64::new(0);
     static INSTALL_STARTS: AtomicU64 = AtomicU64::new(0);
@@ -1684,6 +1804,7 @@ mod e2e_probe {
     #[serde(rename_all = "camelCase")]
     pub struct ProbeState {
         pub installs: u64,
+        pub launch_pending: bool,
         /// Installs that took the engine, counted before any install work.
         pub install_starts: u64,
         pub restarts: u64,
@@ -1693,8 +1814,24 @@ mod e2e_probe {
         pub shutdown_started: bool,
     }
 
-    pub fn configure(restart_refusals: u32) {
-        REFUSALS.store(restart_refusals, Ordering::SeqCst);
+    pub fn configure(config: &super::E2eUpdaterConfig) {
+        REFUSALS.store(config.restart_refusals, Ordering::SeqCst);
+        LAUNCH_REFUSALS.store(config.launch_refusals, Ordering::SeqCst);
+    }
+
+    pub fn launch() -> Result<(), String> {
+        LAUNCH_PENDING.store(true, Ordering::SeqCst);
+        super::e2e_hold(|config| config.install_launch_hold_ms);
+        LAUNCH_PENDING.store(false, Ordering::SeqCst);
+        if LAUNCH_REFUSALS
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                left.checked_sub(1)
+            })
+            .is_ok()
+        {
+            return Err("The E2E installer refused to launch.".to_string());
+        }
+        Ok(())
     }
 
     pub fn record_install() {
@@ -1722,6 +1859,7 @@ mod e2e_probe {
     pub fn snapshot() -> ProbeState {
         ProbeState {
             installs: INSTALLS.load(Ordering::SeqCst),
+            launch_pending: LAUNCH_PENDING.load(Ordering::SeqCst),
             install_starts: INSTALL_STARTS.load(Ordering::SeqCst),
             restarts: RESTARTS.load(Ordering::SeqCst),
             refused_restarts: REFUSED.load(Ordering::SeqCst),
@@ -1795,7 +1933,7 @@ pub fn e2e_configure_updater(
     if window.label() != app_state::MAIN_WINDOW {
         return Err("Only the main window may configure the E2E updater.".into());
     }
-    e2e_probe::configure(config.restart_refusals);
+    e2e_probe::configure(&config);
     let mut slot = E2E_CONFIG
         .lock()
         .map_err(|_| "The E2E updater configuration is poisoned.".to_string())?;

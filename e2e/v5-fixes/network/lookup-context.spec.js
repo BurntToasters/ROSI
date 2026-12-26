@@ -501,6 +501,69 @@ describe("V5 lookup context", () => {
     });
   });
 
+  it("targets lookup cancellations even when the commands arrive out of order", async () => {
+    const stale = client.id;
+    await openClient();
+    const pending = await startSlowSave({ theme: "dark" }, 3000);
+    clearCaptures();
+    // Deliver commands in the order a delayed worker would see them.
+    const results = await browser.executeAsync(
+      (ticket, oldClient, done) => {
+        const invoke = (name, args) => window.__TAURI__.core.invoke(name, args);
+        const checkSlot = async (slot) => {
+          const video = slot === "video";
+          const cancel = (lookupSeq, clientId = ticket.clientId) =>
+            invoke(video ? "cancel_video_info" : "cancel_formats", {
+              clientId,
+              lookupSeq,
+            });
+          const start = (lookupSeq) =>
+            invoke("look_up_" + slot, {
+              ticket,
+              lookupSeq,
+              url: "https://rosi-e2e.invalid/watch?v=" + slot + lookupSeq,
+              ...(video ? { cache: "prefer" } : {}),
+            });
+          await cancel(1);
+          const early = await start(1);
+          const latest = start(3);
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          await cancel(2);
+          await cancel(3, oldClient);
+          const late = await start(2);
+          return [early, late, await latest];
+        };
+        Promise.all(["video", "formats"].map(checkSlot)).then(
+          (value) => done(JSON.stringify(value)),
+          (error) => done(JSON.stringify(String(error))),
+        );
+      },
+      pending,
+      stale,
+    );
+    await finishSlowSave();
+    await openClient();
+    const replies = JSON.parse(results);
+    const captured = capturedUrls().sort();
+    check("cancel-out-of-order", {
+      replies,
+      captured,
+      invariantPassed:
+        Array.isArray(replies) &&
+        replies.every(([early, late, latest], index) => {
+          const message = index
+            ? "Format fetch cancelled."
+            : "Video info request cancelled.";
+          return (
+            cancelled(early, message) &&
+            cancelled(late, message) &&
+            reached(latest)
+          );
+        }) &&
+        same(captured, ["formats3", "video3"].map(captureUrl)),
+    });
+  });
+
   it("answers a cache-only read without touching the running lookup", async () => {
     const applied = ticket();
     const pending = await startSlowSave({ theme: "light" }, 2_500);
@@ -578,8 +641,9 @@ describe("V5 lookup context", () => {
     seen.otherBrowser = await lookUp(url, "only");
     await save({ hookBrowser: false });
     seen.cookiesOffAgain = await lookUp(url, "only");
+    setFixture("new anonymous answer");
+    seen.refetched = await lookUp(url, "prefer");
     await save({ upstreamProxy: PROXY });
-    seen.proxy = await lookUp(url, "only");
     await save({ upstreamProxy: "" });
     seen.proxyRemoved = await lookUp(url, "only");
     await save({ browserChoice: "firefox" });
@@ -591,9 +655,9 @@ describe("V5 lookup context", () => {
         cookiesOn: "miss",
         storedWithCookies: "stored: private",
         otherBrowser: windows ? "hit: private" : "miss",
-        cookiesOffAgain: "hit: plain",
-        proxy: "miss",
-        proxyRemoved: "hit: plain",
+        cookiesOffAgain: "miss",
+        refetched: "stored: new anonymous answer",
+        proxyRemoved: "miss",
       }),
     });
   });
@@ -818,10 +882,13 @@ describe("V5 lookup context", () => {
   it("starts nothing for malformed arguments", async () => {
     clearCaptures();
     const url = captureUrl("malformed");
+    const joined = [url, captureUrl("another")].join(" ");
     const replies = [
       await video(url, "sometimes"),
       await video("file:///etc/hosts"),
       await formats("file:///etc/hosts"),
+      await formats(joined),
+      await video(joined),
       await video(url, "prefer", { ticket: "latest" }),
       await formats(url, { ticket: { clientId: "one" } }),
     ];
@@ -833,6 +900,8 @@ describe("V5 lookup context", () => {
       invariantPassed:
         same(codes, [
           "VALIDATION_ERROR",
+          "INVALID_URL",
+          "INVALID_URL",
           "INVALID_URL",
           "INVALID_URL",
           "VALIDATION_ERROR",

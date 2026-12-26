@@ -2177,6 +2177,76 @@ describe("ROSI Wave 3 renderer and UI fixes", () => {
       }
     }));
 
+  it("presents a Deno result that settled on the next step exactly once", async () =>
+    scenario("deno-result-between-next-and-finish", ["W7"], async () => {
+      const checks = [];
+      for (const back of [false, true]) {
+        await applySettings({
+          firstLaunch: true,
+          denoReminderDismissed: false,
+        });
+        await waitFor(
+          () =>
+            document
+              .getElementById("setup-wizard")
+              .classList.contains("active"),
+          "wizard did not open",
+        );
+        await browser.execute(() => {
+          window.__denoCalls = 0;
+          window.__ROSI_E2E__.api.checkDenoInstalled = () => {
+            window.__denoCalls++;
+            return window.__denoCalls === 1
+              ? new Promise((resolve) => {
+                  window.__missingDeno = resolve;
+                })
+              : Promise.resolve(false);
+          };
+        });
+        await advanceWizardToFinish();
+        await browser.execute(() => window.__missingDeno(false));
+        await waitFor(
+          () =>
+            document.getElementById("wizard-deno-status").dataset.state ===
+            "missing",
+          "Deno result did not settle",
+        );
+        if (back) {
+          await clickById("wizard-back");
+          await clickById("wizard-back");
+          await waitFor(
+            () =>
+              !!document.querySelector(
+                ".wizard-step.active #wizard-deno-action:not([hidden])",
+              ),
+            "Back lost Deno recovery",
+          );
+          await advanceWizardToFinish();
+        }
+        await clickById("wizard-next");
+        await waitFor(
+          () =>
+            !document
+              .getElementById("setup-wizard")
+              .classList.contains("active"),
+          "Finish did not close setup",
+        );
+        if (!back) {
+          const prompt = await waitForModal(
+            "Deno Required for Full YouTube Functionality",
+          );
+          assert.ok(prompt.buttons.some((label) => label.includes("Install")));
+          await clickModalButton("Later");
+        }
+        await waitForModal(false);
+        const calls = await browser.execute(() => window.__denoCalls);
+        assert.equal(calls, back ? 1 : 2);
+        checks.push({ back, calls });
+      }
+      await applySettings({ firstLaunch: false, denoReminderDismissed: true });
+      return { checks };
+    }));
+
   it("keeps Deno installation recovery visible after onboarding finishes", async () =>
     scenario("audit-r5-deno-feedback-survives-finish", [32], async () => {
       const { platform } = await api("getAppInfo");

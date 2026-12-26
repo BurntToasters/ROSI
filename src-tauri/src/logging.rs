@@ -133,20 +133,14 @@ fn defer_line(level: &'static str, message: &str) {
     if cfg!(debug_assertions) {
         eprintln!("[{level}] {line}");
     }
-    let started = *LOGGER_THREAD.get_or_init(|| {
+    LOGGER_THREAD.get_or_init(|| {
         std::thread::Builder::new()
             .name("rosi-logger".into())
             .spawn(run_logger_thread)
             .is_ok()
     });
-    if !started {
-        // No logger thread; fall back to a direct write.
-        if let Ok(_guard) = LOG_LOCK.lock() {
-            drain_deferred(false);
-            append_line(level, &line, crate::app_state::now_ms());
-        }
-        return;
-    }
+    // If the worker could not start, a subsequent normal log or flush
+    // drains the same bounded queue. Never write on a state owner.
     if let Ok(mut queue) = DEFERRED.lock() {
         if queue.len() >= MAX_DEFERRED {
             queue.pop_front();
@@ -168,6 +162,10 @@ pub fn flush() {
 }
 
 fn append_line(level: &str, line: &str, millis: u64) {
+    #[cfg(feature = "e2e")]
+    if line == "Failed to emit download-complete (E2E)" {
+        crate::app_state::hold_load("event-log");
+    }
     let path = log_path();
     if let Some(parent) = path.parent() {
         if std::fs::create_dir_all(parent).is_err() {

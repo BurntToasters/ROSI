@@ -19,7 +19,42 @@ use crate::types::{
     SubmissionFormats, SubmissionPlaylist, SubmissionRefusal, SubmissionReply, SubmissionSource,
 };
 use crate::validation::{is_safe_http_url, normalize_queue_url};
-use std::collections::HashSet;
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+/// Retire each window's outstanding submissions before shutdown. This short
+/// lock protects cancellation bits only. No disk work, IPC or owner calls.
+static IN_FLIGHT: LazyLock<Mutex<HashMap<String, bool>>> = LazyLock::new(Default::default);
+
+pub(crate) fn invalidate_request(id: &str) {
+    if let Some(cancelled) = IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_mut(id)
+    {
+        *cancelled = true;
+    }
+}
+
+pub(crate) fn invalidate_window() {
+    for cancelled in IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .values_mut()
+    {
+        *cancelled = true;
+    }
+}
+
+pub(crate) fn invalidated(id: &str) -> bool {
+    IN_FLIGHT
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(id)
+        .copied()
+        .unwrap_or(true)
+}
 
 const MAX_REQUEST_ID_LENGTH: usize = 64;
 
@@ -109,16 +144,18 @@ impl Fields {
 
 /// The links the renderer counts for "Add N to Queue": distinct http(s) words,
 /// usable or not. A paste of several stays a queue add when only one survives.
-fn typed_link_count(text: &str) -> usize {
-    text.lines()
+pub(crate) fn has_multiple_links(text: &str) -> bool {
+    let mut links = text
+        .lines()
         .map(str::trim)
         .filter(|line| !line.starts_with('#'))
         .flat_map(str::split_whitespace)
         .filter(|word| {
             url::Url::parse(word).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
-        })
-        .collect::<HashSet<_>>()
-        .len()
+        });
+    links
+        .next()
+        .is_some_and(|first| links.any(|next| next != first))
 }
 
 /// The playlist controls as a selection, or `None` for a range that is not two
@@ -195,8 +232,10 @@ fn choose<'a>(settings: &'a Settings, fields: &Fields, on_screen: bool) -> Optio
         Some(id) if !id.is_empty() => Some(find_preset(settings, id)?),
         _ => None,
     };
-    // The pickers are shown, and count, only in Custom mode.
-    let custom = settings.download_mode == DownloadProfile::Custom;
+    // An unapplied preset can select another profile while Custom is still
+    // visible. Its job must not inherit a Custom format from the screen.
+    let custom = settings.download_mode == DownloadProfile::Custom
+        && preset.is_none_or(|preset| fields.preset_applied || preset.profile == "custom");
     let formats = fields
         .formats
         .as_ref()
@@ -268,8 +307,7 @@ fn choose<'a>(settings: &'a Settings, fields: &Fields, on_screen: bool) -> Optio
 }
 
 fn non_empty(value: &str) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_string())
+    (!value.trim().is_empty()).then(|| value.to_string())
 }
 
 /// The folder a download names when the dialog is not asked. A queue add names
@@ -303,9 +341,18 @@ struct Submission {
     ticket: SettingsTicket,
 }
 
+impl Drop for Submission {
+    fn drop(&mut self) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.id);
+    }
+}
+
 impl Submission {
     fn not_cancelled(&self) -> Step {
-        if downloader::request_cancelled(&self.id) {
+        if invalidated(&self.id) || downloader::request_cancelled(&self.id) {
             return Err(cancelled(CancelReason::Request));
         }
         Ok(())
@@ -327,8 +374,28 @@ impl Submission {
     /// With "Ask every time" on, one folder for the whole submission. Returns
     /// the settings to use from here on, which a second barrier reads after the
     /// dialog: a cookie or proxy edit refused or changed meanwhile stops here.
-    fn ask_folder(&self, settings: Settings) -> Step<(Settings, Option<String>)> {
-        if !settings.ask_download_location {
+    fn ask_folder(
+        &self,
+        settings: Settings,
+        replay: Option<&str>,
+    ) -> Step<(Settings, Option<String>)> {
+        let needs_grant = || {
+            if !crate::validation::requires_folder_grant() {
+                return false;
+            }
+            let configured = replay.unwrap_or(&settings.download_folder);
+            let default;
+            let path = if configured.is_empty() {
+                default = crate::app_state::downloads_dir()
+                    .to_string_lossy()
+                    .into_owned();
+                default.as_str()
+            } else {
+                configured
+            };
+            crate::validation::validate_download_path(path).is_err()
+        };
+        if !settings.ask_download_location && !needs_grant() {
             return Ok((settings, None));
         }
         let pick = pick_download_folder(&self.app);
@@ -352,7 +419,7 @@ impl Submission {
                     .map_err(|error| refused(SubmissionRefusal::Links, error.message))?;
                 if action == SubmissionAction::Queue
                     || links.urls.len() > 1
-                    || typed_link_count(&fields.text) > 1
+                    || has_multiple_links(&fields.text)
                 {
                     self.queue(&fields, links.urls, links.rejected_count, settings)
                 } else {
@@ -397,7 +464,7 @@ impl Submission {
             Ok(())
         };
         check(&settings)?;
-        let (settings, picked) = self.ask_folder(settings)?;
+        let (settings, picked) = self.ask_folder(settings, None)?;
         check(&settings)?;
         let Some(choice) = choose(&settings, fields, on_screen) else {
             return Err(refused(
@@ -407,13 +474,19 @@ impl Submission {
         };
         self.not_cancelled()?;
         let strict = choice.has_options() || picked.is_some();
-        let added = crate::queue::add_links(urls, strict, |url| {
+        let added = crate::queue::add_links(urls, strict, self.id.clone(), |url| {
             choice
                 .resolve(&settings, url, picked.as_deref())
                 .map(|resolved| resolved.request)
         })
         .into_result()
-        .map_err(failed)?;
+        .map_err(|error| {
+            if invalidated(&self.id) {
+                cancelled(CancelReason::Request)
+            } else {
+                failed(error)
+            }
+        })?;
         Ok(SubmissionReply::Queued {
             added: added.added,
             skipped: added.skipped,
@@ -449,7 +522,7 @@ impl Submission {
         };
         check(&settings)?;
         no_manual_download()?;
-        let (settings, picked) = self.ask_folder(settings)?;
+        let (settings, picked) = self.ask_folder(settings, None)?;
         check(&settings)?;
         let Some(choice) = choose(&settings, fields, on_screen) else {
             return Err(refused(
@@ -472,22 +545,22 @@ impl Submission {
         let record = crate::activity::find(record_id)
             .ok_or_else(|| refused(SubmissionRefusal::NotFound, NOT_FOUND))?;
         no_manual_download()?;
-        let (settings, picked) = self.ask_folder(settings)?;
+        let (settings, picked) = self.ask_folder(settings, Some(&record.request.output_path))?;
         queue_free()?;
         let mut request = record.request;
-        if request.url.trim().is_empty() {
-            request.url = record.url;
+        if let Some(folder) = picked {
+            request.output_path = folder;
         }
-        let output = picked
-            .or_else(|| non_empty(&request.output_path))
-            .or_else(|| saved_folder(&settings));
-        let mut overrides = serde_json::to_value(&request)
-            .map_err(|error| IpcError::new(INTERNAL_ERROR, error.to_string()))
-            .and_then(RawDownloadRequest::from_json)
-            .map_err(failed)?;
-        overrides.output_path = output.map(typed);
-        let resolved = resolve_over(&settings, None, overrides, None).map_err(failed)?;
-        Ok(self.start(resolved))
+        // Loading history checks path syntax only. Revalidate here and fall
+        // back to the current tool if the recorded FFmpeg disappeared.
+        let stored = serde_json::to_value(request).ok();
+        let request = crate::activity::normalize_stored_request(stored.as_ref(), Some(&record.url))
+            .ok_or_else(|| {
+                refused(SubmissionRefusal::Failed,
+                "The saved download options are unavailable. Check the destination and try again.")
+            })?;
+        self.not_cancelled()?;
+        Ok(self.start(crate::download_options::resolve_stored(&settings, request)))
     }
 
     fn start(&self, resolved: ResolvedDownloadOptions) -> SubmissionReply {
@@ -530,6 +603,14 @@ pub async fn submit_download(
             return Err(IpcError::new(VALIDATION_ERROR, invalid));
         }
         let ticket = ticket.into_typed(VALIDATION_ERROR, "The settings ticket is invalid.")?;
+        let mut requests = IN_FLIGHT.lock().unwrap_or_else(|p| p.into_inner());
+        if requests.contains_key(&id) {
+            return Err(IpcError::new(
+                VALIDATION_ERROR,
+                "This request is already pending.",
+            ));
+        }
+        requests.insert(id.clone(), crate::window::closing());
         Ok((Submission { app, id, ticket }, source, action))
     };
     let (submission, source, action) = match payload() {

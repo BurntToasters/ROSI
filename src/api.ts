@@ -9,18 +9,19 @@ export interface RosiRendererApi {
   restartApp: (ticket?: import('./generated/ipc-types').SettingsTicket) => Promise<void>;
   cancelVideoInfo: () => void;
   lookUpFormats: (
-    request: Commands['look_up_formats']['args']
+    request: Omit<Commands['look_up_formats']['args'], 'lookupSeq'>
   ) => Promise<RosiIpcResult<import('./generated/ipc-types').FormatList>>;
   /** Null when `cache` is `only` and no preview is stored. */
   lookUpVideo: (
-    request: Commands['look_up_video']['args']
+    request: Omit<Commands['look_up_video']['args'], 'lookupSeq'>
   ) => Promise<RosiIpcResult<import('./generated/ipc-types').VideoLookup | null>>;
   selectDownloadLocation: () => Promise<string | null>;
   openSettings: () => Promise<import('./generated/ipc-types').SettingsSnapshot>;
   updateSettings: (
     clientId: number,
     seq: number,
-    change: import('./generated/ipc-types').SettingsChange
+    change: import('./generated/ipc-types').SettingsChange,
+    forMedia?: boolean
   ) => Promise<RosiIpcResult<import('./generated/ipc-types').SaveSettingsOutcome>>;
   onSettingsChanged: (
     callback: (snapshot: import('./generated/ipc-types').SettingsSnapshot) => void
@@ -35,7 +36,7 @@ export interface RosiRendererApi {
     submission: Commands['submit_download']['args']
   ) => Promise<RosiIpcResult<import('./generated/ipc-types').SubmissionReply>>;
   describeSubmission: (
-    source: import('./generated/ipc-types').SubmissionSource
+    source: Commands['describe_submission']['args']['source']
   ) => Promise<RosiIpcResult<import('./generated/ipc-types').SubmissionDescription>>;
   cancelFormats: () => void;
   getAppInfo: () => Promise<import('./generated/ipc-types').AppInfo>;
@@ -52,9 +53,9 @@ export interface RosiRendererApi {
   onDownloadComplete: (callback: (completion: RosiDownloadCompletion) => void) => () => void;
   openFileLocation: (filePath: string) => Promise<RosiIpcResult<{ opened: boolean }>>;
   exportSettings: () => Promise<RosiIpcResult<{ exported: boolean }>>;
-  importSettings: () => Promise<RosiIpcResult<{ imported: boolean }>>;
+  importSettings: () => Promise<Commands['import_settings']['result']>;
   getStats: () => Promise<RosiDownloadStats>;
-  resetStats: () => Promise<RosiIpcResult<void>>;
+  resetStats: () => Promise<RosiIpcResult<null>>;
   getDownloadActivity: () => Promise<
     RosiIpcResult<import('./generated/ipc-types').DownloadActivitySnapshot>
   >;
@@ -70,26 +71,33 @@ export interface RosiRendererApi {
     generation: number,
     ticket?: import('./generated/ipc-types').SettingsTicket
   ) => Promise<void>;
-  removeFromQueue: (id: string) => Promise<RosiIpcResult<void>>;
-  retryQueueItem: (id: string) => Promise<RosiIpcResult<void>>;
-  reorderQueueItem: (request: {
-    id: string;
-    direction: 'up' | 'down';
-  }) => Promise<RosiIpcResult<void>>;
-  clearQueue: () => Promise<RosiIpcResult<void>>;
+  removeFromQueue: (id: string) => Promise<RosiIpcResult<null>>;
+  retryQueueItem: (id: string, outputPath?: string) => Promise<RosiIpcResult<null>>;
+  reorderQueueItem: (
+    request: Commands['reorder_queue_item']['args']['request']
+  ) => Promise<RosiIpcResult<null>>;
+  clearQueue: () => Promise<RosiIpcResult<null>>;
   clearFinishedQueue: () => Promise<RosiIpcResult<{ removed: number }>>;
   getQueue: () => Promise<RosiQueueItem[]>;
+  getQueueSnapshot: () => Promise<RosiQueueSnapshot>;
+  getManualDownload: () => Promise<import('./generated/ipc-types').ManualDownloadSnapshot>;
   startQueue: (
-    ticket?: import('./generated/ipc-types').SettingsTicket
+    ticket: import('./generated/ipc-types').SettingsTicket
   ) => Promise<RosiIpcResult<{ started: boolean }>>;
   queueItemReport: (id: string) => Promise<RosiIpcResult<string>>;
-  cancelQueue: () => Promise<RosiIpcResult<void>>;
+  cancelQueue: () => Promise<RosiIpcResult<null>>;
   onPrepareForClose: (callback: (generation: number) => void | Promise<void>) => () => void;
   onQueueUpdate: (callback: (snapshot: RosiQueueSnapshot) => void) => () => void;
   onSettingsImported: (callback: (settings: RosiSettings) => void) => () => void;
 }
 
-let prepareForCloseRegistration: Promise<void> = Promise.resolve();
+const requiredListeners = new Set([
+  'prepare-for-close',
+  'download-complete',
+  'job-progress',
+  'menu-action',
+]);
+const startupRegistrations = new Map<string, Promise<void>>();
 
 function reportBridgeError(context: string, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
@@ -99,23 +107,35 @@ function reportBridgeError(context: string, error: unknown): void {
 function subscribe<T>(event: string, callback: (payload: T) => void): () => void {
   let disposed = false;
   let unlisten: UnlistenFn | null = null;
-  const registration = listen<T>(event, (message) => {
-    if (!disposed) callback(message.payload);
-  })
-    .then((stop) => {
-      if (disposed) stop();
-      else unlisten = stop;
-    })
-    .catch((error: unknown) => {
-      reportBridgeError(`listen ${event}`, error);
-      throw error;
-    });
-  if (event === 'prepare-for-close') {
-    prepareForCloseRegistration = registration.then(() => undefined);
-    void prepareForCloseRegistration.catch(() => {});
-  } else {
-    void registration.catch(() => {});
-  }
+  const required = requiredListeners.has(event) && !startupRegistrations.has(event);
+  const register = async () => {
+    let delay = 100;
+    let warning: HTMLElement | null = null;
+    while (!disposed) {
+      try {
+        const stop = await listen<T>(event, (message) => {
+          if (!disposed) callback(message.payload);
+        });
+        if (disposed) stop();
+        else unlisten = stop;
+        break;
+      } catch (error) {
+        reportBridgeError(`listen ${event}`, error);
+        if (!required) return;
+        if (delay >= 800 && !warning) {
+          warning = document.createElement('div');
+          warning.setAttribute('role', 'alert');
+          warning.textContent = 'Some app controls are unavailable. Reconnecting to ROSI…';
+          document.body.prepend(warning);
+        }
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        delay = Math.min(2000, delay * 2);
+      }
+    }
+    warning?.remove();
+  };
+  const registration = register();
+  if (required) startupRegistrations.set(event, registration);
   return () => {
     disposed = true;
     unlisten?.();
@@ -124,17 +144,35 @@ function subscribe<T>(event: string, callback: (payload: T) => void): () => void
 }
 
 export function waitForPrepareForCloseListener(): Promise<void> {
-  return prepareForCloseRegistration;
+  return Promise.all(startupRegistrations.values()).then(() => undefined);
 }
+
+// Allocate the sequence before dispatch. A late native cancel must still name
+// the lookup that was current when the user clicked. Cache reads are passive.
+let lookupSeq = 0;
+let currentVideo: Commands['cancel_video_info']['args'] | null = null;
+let currentFormats: Commands['cancel_formats']['args'] | null = null;
 
 export const api: RosiRendererApi = {
   restartApp: (ticket) => call('restart_app', ticket && { ticket }),
-  cancelVideoInfo: () => fire('cancel_video_info'),
-  lookUpFormats: (request) => call('look_up_formats', request),
-  lookUpVideo: (request) => call('look_up_video', request),
+  cancelVideoInfo: () => {
+    if (currentVideo) fire('cancel_video_info', currentVideo);
+    currentVideo = null;
+  },
+  lookUpFormats: (request) => {
+    currentFormats = { clientId: request.ticket?.clientId, lookupSeq: ++lookupSeq };
+    return call('look_up_formats', { ...request, lookupSeq });
+  },
+  lookUpVideo: (request) => {
+    if (request.cache !== 'only') {
+      currentVideo = { clientId: request.ticket?.clientId, lookupSeq: ++lookupSeq };
+    }
+    return call('look_up_video', { ...request, lookupSeq });
+  },
   selectDownloadLocation: () => call('select_download_location'),
   openSettings: () => call('open_settings'),
-  updateSettings: (clientId, seq, change) => call('update_settings', { clientId, seq, change }),
+  updateSettings: (clientId, seq, change, forMedia) =>
+    call('update_settings', { clientId, seq, change, forMedia }),
   onSettingsChanged: (callback) => subscribe('settings-changed', callback),
   getDefaultSettings: () => call('get_default_settings'),
   resetSettings: () => call('reset_settings'),
@@ -148,7 +186,10 @@ export const api: RosiRendererApi = {
     ),
   submitDownload: (submission) => call('submit_download', submission),
   describeSubmission: (source) => call('describe_submission', { source }),
-  cancelFormats: () => fire('cancel_formats'),
+  cancelFormats: () => {
+    if (currentFormats) fire('cancel_formats', currentFormats);
+    currentFormats = null;
+  },
   getAppInfo: () => call('get_app_info'),
   checkDenoInstalled: () => call('check_deno_installed'),
   installDeno: () => call('install_deno'),
@@ -174,12 +215,15 @@ export const api: RosiRendererApi = {
   notifySettingsFlushed: (generation, ticket) =>
     call('notify_settings_flushed', ticket ? { generation, ticket } : { generation }),
   removeFromQueue: (id) => call('remove_from_queue', { id }),
-  retryQueueItem: (id) => call('retry_queue_item', { id }),
+  retryQueueItem: (id, outputPath) =>
+    call('retry_queue_item', outputPath ? { id, outputPath } : { id }),
   reorderQueueItem: (request) => call('reorder_queue_item', { request }),
   clearQueue: () => call('clear_queue'),
   clearFinishedQueue: () => call('clear_finished_queue'),
   getQueue: () => call('get_queue'),
-  startQueue: (ticket) => call('start_queue', ticket && { ticket }),
+  getQueueSnapshot: () => call('get_queue_snapshot'),
+  getManualDownload: () => call('get_manual_download'),
+  startQueue: (ticket) => call('start_queue', { ticket }),
   queueItemReport: (id) => call('queue_item_report', { id }),
   cancelQueue: () => call('cancel_queue'),
   onPrepareForClose: (callback) =>

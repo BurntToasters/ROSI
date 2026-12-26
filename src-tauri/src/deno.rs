@@ -362,7 +362,18 @@ fn install(app: tauri::AppHandle) -> InstallResult {
     if let Some(window) = crate::app_state::main_window() {
         dialog = dialog.parent(&window);
     }
-    if !dialog.blocking_show() {
+    // The E2E suite runs its own dummy package manager inside the temporary
+    // profile. Never grant an unattended install to a system package manager.
+    #[cfg(all(feature = "e2e", target_os = "macos"))]
+    let fixture = crate::app_state::data_dir()
+        .parent()
+        .is_some_and(|profile| {
+            program == profile.join("deno-installer-empty/brew")
+                && program.symlink_metadata().is_ok_and(|meta| meta.is_file())
+        });
+    #[cfg(not(all(feature = "e2e", target_os = "macos")))]
+    let fixture = false;
+    if !fixture && !dialog.blocking_show() {
         return InstallResult {
             cancelled: Some(true),
             ..InstallResult::default()
@@ -397,7 +408,22 @@ fn install(app: tauri::AppHandle) -> InstallResult {
             // winget links a portable package under WinGet\Links and Homebrew
             // can replace a symlink target, so discard the pre-install result
             // and retain the executable the new installation provides.
-            let _ = refresh_runtime();
+            if refresh_runtime().is_none() {
+                // A new package-manager link can take time to appear. Do not
+                // let this failed probe suppress the next on-demand check.
+                if let Ok(mut cache) = RUNTIME.lock() {
+                    if cache.as_ref().is_some_and(|runtime| runtime.path.is_none()) {
+                        *cache = None;
+                    }
+                }
+                return InstallResult {
+                    success: Some(false),
+                    error: Some(format!(
+                        "{manager} finished, but ROSI could not verify Deno 2.3.0 or later. Check the installation and restart ROSI."
+                    )),
+                    ..InstallResult::default()
+                };
+            }
             InstallResult {
                 success: Some(true),
                 output: Some(output.stdout),

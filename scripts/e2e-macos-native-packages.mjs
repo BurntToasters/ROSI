@@ -24,17 +24,20 @@ import {
 } from "./zip-macos.js";
 import {
   artifactMatchesVersion,
+  buildUploadList,
   checksumGroupsForArtifacts,
   checksumTargetKeysForArtifactName,
   cleanArtifactName,
   isArtifact,
   isSignable,
   pickNewestByBasename,
+  prepareChecksumInputs,
   resolveUpdaterTargets,
 } from "./gpg-sign.js";
 import {
   assertDraftReleaseShape,
   requiredDraftAssetNames,
+  requiredDraftBetaManifestNames,
   requiredDraftInstallerNames,
   requiredDraftSidecarNames,
 } from "./verify-release-draft.js";
@@ -813,27 +816,80 @@ async function main() {
           assert(requiredDraftInstallerNames().includes(name));
           assert(requiredDraftSidecarNames([name]).includes(`${name}.asc`));
         }
-        // Cover both channels so the result does not depend on package.json.
+        // Rehearse the actual signer-to-draft handoff for both channels.
+        const feedInventories = [];
         for (const { version, prerelease } of [
           { version: "5.1.0-beta.1", prerelease: true },
           { version: "5.1.0", prerelease: false },
         ]) {
           const release = { draft: true, prerelease };
-          assertDraftReleaseShape({ release, assetNames: required, version });
-          expectFailure(
-            () =>
-              assertDraftReleaseShape({
-                release,
-                assetNames: required.filter(
-                  (name) => name !== "ROSI-MacOS-arm64.zip",
+          for (const requireLinuxAarch64 of [false, true]) {
+            const options = { requireLinuxAarch64 };
+            const aliases = requiredDraftBetaManifestNames(options);
+            const files = aliases.map((name) => {
+              const file = path.join(scratch, name);
+              fs.writeFileSync(file, JSON.stringify({ version }));
+              return file;
+            });
+            const { snapshots, inputs } = prepareChecksumInputs(
+              files,
+              prerelease,
+            );
+            assert.deepEqual(
+              inputs.map((file) => path.basename(file)),
+              aliases.map((name) => (prerelease ? name : "initial-" + name)),
+            );
+            const staged = buildUploadList({
+              stagingDirectory: scratch,
+              artifacts: [...files, ...snapshots],
+              checksumFiles: [],
+              signatureFiles: [],
+            });
+            const inventory = [
+              ...requiredDraftAssetNames(options).filter(
+                (n) => !aliases.includes(n),
+              ),
+              ...staged.map((file) => path.basename(file)),
+            ];
+            const check = (assetNames) =>
+              assertDraftReleaseShape({ release, assetNames, version });
+            assert.equal(
+              check(inventory).requireLinuxAarch64,
+              requireLinuxAarch64,
+            );
+            const original = "initial-" + aliases[0];
+            if (!prerelease) {
+              expectFailure(
+                () => check(inventory.filter((n) => n !== original)),
+                /missing required assets.*initial-/,
+              );
+            }
+            expectFailure(
+              () =>
+                check([
+                  ...inventory,
+                  prerelease ? original : "initial-latest-unknown.json",
+                ]),
+              /unmanaged.*initial-/,
+            );
+            expectFailure(
+              () =>
+                check(
+                  inventory.filter((name) => name !== "ROSI-MacOS-arm64.zip"),
                 ),
-                version,
-              }),
-            /ROSI-MacOS-arm64\.zip/,
-          );
+              /ROSI-MacOS-arm64\.zip/,
+            );
+            feedInventories.push({
+              version,
+              requireLinuxAarch64,
+              snapshots: snapshots.length,
+              count: inventory.length,
+            });
+          }
         }
         return {
           requiredAssetCount: required.length,
+          feedInventories,
           missingAssetRejected: "ROSI-MacOS-arm64.zip",
         };
       },

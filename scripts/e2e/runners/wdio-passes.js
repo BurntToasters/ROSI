@@ -17,7 +17,10 @@ import {
   waitForPortFree,
 } from "../common.js";
 import { companionFfprobe } from "../fixtures.js";
-import { round2RendererResultProblems } from "../manifest.js";
+import {
+  ALLOWED_E2E_SKIPS,
+  round2RendererResultProblems,
+} from "../manifest.js";
 
 export function round2RendererScenario(pass, runnerFailure = null) {
   const scenario = {
@@ -123,6 +126,70 @@ export function buildSharedWdioEnv({ ffmpeg, ffprobe, server, fixtures }) {
   };
 }
 
+export function checkExecutedCases(records, specs, titles = []) {
+  const root = path.join(REPO_ROOT, "e2e");
+  const normalize = (file) =>
+    path.relative(root, path.resolve(root, file)).split(path.sep).join("/");
+  if (records.length === 0)
+    throw new Error(
+      "WebdriverIO executed no passing cases in " +
+        specs +
+        (titles.length ? " matching " + titles.join(", ") : ""),
+    );
+  if (new Set(titles).size !== titles.length)
+    throw new Error("duplicate selected case");
+  const keys = new Set(),
+    files = new Set(),
+    selected = new Set();
+  for (const row of records) {
+    if (!row.file || !row.title)
+      throw new Error("WebdriverIO case has no file or title");
+    const file = normalize(row.file);
+    const key = file + " / " + row.title;
+    if (keys.has(key)) throw new Error("duplicate case: " + key);
+    keys.add(key);
+    // Each legacy launch selects one variant. The scenario manifest separately
+    // requires all three results and validates platform-specific XDG skips.
+    if (
+      row.skipped === true &&
+      !titles.length &&
+      (file === "specs/legacy-import.spec.js" ||
+        (file === "specs/main.spec.js" &&
+          row.title ===
+            "ROSI main window accepts the OS Downloads folder outside the home directory" &&
+          ALLOWED_E2E_SKIPS["xdg-download-dir"].some(
+            (entry) => entry.platform === process.platform,
+          )))
+    )
+      continue;
+    if (row.passed !== true || row.skipped)
+      throw new Error("WebdriverIO failed case: " + key);
+    files.add(file);
+  }
+  for (const pattern of specs
+    .split(",")
+    .map((v) => v.trim())
+    .filter(Boolean)) {
+    const wanted = /[*?{}[\]]/.test(pattern)
+      ? fs.globSync(pattern, { cwd: root })
+      : [pattern];
+    if (wanted.length === 0) throw new Error("No file matched " + pattern);
+    for (const file of wanted) {
+      selected.add(normalize(file));
+      if (!files.has(normalize(file)))
+        throw new Error("No passing test in " + file);
+    }
+  }
+  for (const file of files)
+    if (!selected.has(file)) throw new Error("Unexpected test file " + file);
+  for (const title of titles)
+    if (!records.some((r) => r.title === title))
+      throw new Error("Missing selected case " + title);
+  for (const row of records)
+    if (titles.length && !titles.includes(row.title))
+      throw new Error("Unexpected selected case " + row.title);
+}
+
 async function runWdioPass(pass, env, sharedEnv) {
   // The app listens on a fixed port. Launching while an orphan holds it would
   // attach this pass to that stale app, so fail here instead.
@@ -145,9 +212,37 @@ async function runWdioPass(pass, env, sharedEnv) {
 
 // Records the pass outcome on the pass object and never throws, so the gate
 // runs every later pass and fails once at the end with all results.
-export async function runRecordedWdioPass(pass, env, sharedEnv) {
+export async function runRecordedWdioPass(
+  pass,
+  env,
+  sharedEnv,
+  launch = runWdioPass,
+) {
   try {
-    await runWdioPass(pass, env, sharedEnv);
+    pass.executedPath ??= path.join(
+      pass.profile.profileDir,
+      "executed-tests.jsonl",
+    );
+    fs.rmSync(pass.executedPath, { force: true });
+    pass.executed = [];
+    try {
+      await launch(pass, env, sharedEnv);
+    } finally {
+      if (fs.existsSync(pass.executedPath)) {
+        for (const line of fs
+          .readFileSync(pass.executedPath, "utf8")
+          .split("\n")) {
+          if (line.trim()) pass.executed.push(JSON.parse(line));
+        }
+      }
+    }
+    const titles =
+      env.ROSI_E2E_MOCHA_TITLES || process.env.ROSI_E2E_MOCHA_TITLES;
+    checkExecutedCases(
+      pass.executed,
+      env.ROSI_E2E_SPECS,
+      titles ? JSON.parse(titles) : [],
+    );
     pass.status = "passed";
   } catch (error) {
     pass.status = "failed";

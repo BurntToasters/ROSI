@@ -477,6 +477,17 @@ fn e2e_dns_cancellation_probe() -> Result<serde_json::Value, String> {
 pub fn e2e_pipelining_probe() -> Result<serde_json::Value, String> {
     use std::net::TcpListener;
 
+    let mut starts = 0;
+    super::start_with_retry(|| {
+        starts += 1;
+        if starts == 1 {
+            return Err("E2E temporary resolver startup failure".into());
+        }
+        shared_dns_resolver().ok_or_else(|| "DNS pool unavailable".to_string())
+    })
+    .ok_or("DNS did not recover after a transient start error")?;
+    async_proxy::FAIL_NEXT_ACCEPT.store(true, Ordering::SeqCst);
+
     let guard = NetworkSecurityGuard::start()?;
     let origin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .map_err(|error| format!("could not bind pipeline fixture: {error}"))?;
@@ -597,6 +608,10 @@ pub fn e2e_pipelining_probe() -> Result<serde_json::Value, String> {
         "secondTargetForwarded": requests.iter().any(|line| line.contains("/blocked") || line.contains("private.test")),
         "asyncProxy": async_proxy,
         "dnsResolution": dns_resolution,
+        "recovery": {
+            "dnsStartRetries": starts - 1,
+            "acceptRetries": usize::from(!async_proxy::FAIL_NEXT_ACCEPT.load(Ordering::SeqCst))
+        },
         "ipv6Classification": ipv6_classification,
         "policyMatrix": policy_matrix,
         "malformedHeaderStatuses": malformed_header_statuses,

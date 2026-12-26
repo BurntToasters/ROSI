@@ -247,6 +247,8 @@ macro_rules! generate_app_handler {
             queue::clear_queue,
             queue::clear_finished_queue,
             queue::get_queue,
+            queue::get_queue_snapshot,
+            downloader::get_manual_download,
             queue::queue_item_report,
             queue::start_queue,
             queue::cancel_queue,
@@ -260,6 +262,7 @@ macro_rules! generate_app_handler {
             updater::download_update,
             updater::install_update,
             updater::cancel_update_download,
+            updater::get_update_transfer,
             updater::set_update_channel,
             window::restart_app,
             logging::log_error,
@@ -293,6 +296,12 @@ fn main() {
         std::process::exit(exit_code);
     }
 
+    #[cfg(feature = "e2e")]
+    if app_state::test_data_dir().is_none() {
+        eprintln!("ROSI E2E needs an isolated absolute ROSI_E2E_DATA_DIR.");
+        std::process::exit(2);
+    }
+
     #[cfg(target_os = "linux")]
     let repaired_gdk_backend = platform::repair_appimage_gdk_backend();
     let mut builder = tauri::Builder::default()
@@ -316,6 +325,9 @@ fn main() {
     {
         if production_integrations_enabled() {
             builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+                if app_state::app().is_none() {
+                    return;
+                }
                 // Window work from the single-instance callback can deadlock
                 // WebView2 on Windows; dispatch after the callback returns.
                 let handle = app.clone();
@@ -354,6 +366,7 @@ fn main() {
             updater::e2e_configure_updater,
             updater::e2e_updater_probe,
             window::e2e_cancel_close_request,
+            app_menu::e2e_macos_lifecycle,
             notices::e2e_native_notices,
             notifications::e2e_notifications,
             activity::e2e_record_activity,
@@ -376,8 +389,21 @@ fn main() {
                 // No Dock icon and no activation, so E2E launches never steal focus.
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
             }
-            app_state::init(app.handle())
-                .map_err(|error| -> Box<dyn std::error::Error> { error.into() })?;
+            if let Err(error) = app_state::init(app.handle()) {
+                // No state has been opened. Never run recovery, logging, or a
+                // shutdown flush from the instance that failed to acquire it.
+                eprintln!("{error}");
+                #[cfg(feature = "e2e")]
+                std::process::exit(1);
+                #[cfg(not(feature = "e2e"))]
+                {
+                    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    app.dialog().message(error).title("Could Not Open ROSI")
+                        .kind(MessageDialogKind::Error)
+                        .show(|_| std::process::exit(1));
+                    return Ok(());
+                }
+            }
             logging::info(&format!(
                 "ROSI {} starting ({} {})",
                 env!("CARGO_PKG_VERSION"),
@@ -406,7 +432,9 @@ fn main() {
             if report_missing_ytdlp(app.handle()) {
                 return Ok(());
             }
-            queue::init();
+            // Queue commands wait on coordinator construction. Never make the
+            // UI thread or the reveal timer wait for restored destinations.
+            std::thread::spawn(queue::init);
             std::thread::spawn(staging::sweep_orphans_on_startup);
             std::thread::spawn(ffmpeg_guard::sweep_stale_launchers);
             #[cfg(target_os = "linux")]
@@ -451,7 +479,7 @@ fn main() {
                 api.prevent_exit();
             }
         }
-        tauri::RunEvent::Exit => match window::join_shutdown() {
+        tauri::RunEvent::Exit if app_state::app().is_some() => match window::join_shutdown() {
             // After a failed shutdown no marker is sent, so the watchdog stops
             // anything still running. A completed shutdown (for example the
             // close flow) is joined here instead of being flushed twice.

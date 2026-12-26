@@ -38,7 +38,7 @@ describe('renderer wiring and accessibility contracts', () => {
 
   it('loads queue once on startup to avoid duplicate bootstrap fetches', () => {
     const engine = readEngineSources();
-    const getQueueCalls = engine.match(/\.getQueue\(\)/g) || [];
+    const getQueueCalls = engine.match(/\.getQueue(?:Snapshot)?\(\)/g) || [];
     expect(getQueueCalls).toHaveLength(1);
   });
 

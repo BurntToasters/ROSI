@@ -1,3 +1,4 @@
+import { e2eBinaryIsFresh } from "../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -5,7 +6,6 @@ import { spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   e2eSettings,
   REPO_ROOT,
 } from "./helpers/profile.js";
@@ -19,11 +19,7 @@ const artifactRoot = path.resolve(
     `e2e/artifacts/long-term-persistence/${new Date().toISOString().replaceAll(":", "-")}-${process.pid}`,
 );
 const binary = e2eBinaryPath();
-const stamp = e2eStampPath();
-if (
-  !fs.existsSync(stamp) ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running these probes.",
   );

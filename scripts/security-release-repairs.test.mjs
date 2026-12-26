@@ -499,6 +499,43 @@ test("full E2E proof checks the canonical suite, successful outcomes, and exact 
   }
 });
 
+test("a full release proof keeps the original report and evidence across later runs", async (t) => {
+  const { retainFullE2eEvidence } = await import("./release-session.js");
+  const directory = fs.mkdtempSync(
+    path.join(os.tmpdir(), "rosi-proof-repeat-"),
+  );
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const subordinate = "e2e/artifacts/probe.json";
+  const fixture = writeFullE2eFixture(directory, (body) => {
+    body.scenarios[0].reports = [{ reportPath: subordinate }];
+  });
+  const { proof, identity, reportPath, binaryPath } = fixture;
+  fs.writeFileSync(path.join(directory, subordinate), "{}");
+  const report = JSON.parse(fs.readFileSync(reportPath));
+  proof.e2e = retainFullE2eEvidence(directory, proof.e2e, report);
+  const verify = () => verifyFullE2eEvidence(proof, directory, identity);
+  const shot = report.screenshots[0].path;
+  for (const file of [
+    reportPath,
+    path.join(directory, shot),
+    path.join(directory, subordinate),
+  ])
+    fs.writeFileSync(file, "later run");
+  assert.doesNotThrow(verify);
+  const retained = path.dirname(path.join(directory, proof.e2e.reportPath));
+  for (const file of [
+    path.join(retained, subordinate),
+    path.join(retained, shot),
+    binaryPath,
+  ]) {
+    const bytes = fs.readFileSync(file);
+    fs.writeFileSync(file, "changed");
+    assert.throws(verify);
+    fs.writeFileSync(file, bytes);
+  }
+  assert.doesNotThrow(verify);
+});
+
 test("V3: full E2E proof rejects a stale or missing installed build tool", () => {
   const directory = fs.mkdtempSync(
     path.join(os.tmpdir(), "rosi-full-e2e-npm-"),
@@ -1657,4 +1694,42 @@ test("GPG release downloads are time-bounded through the shared fetch helper", (
   assert.doesNotMatch(source, /(?<![\w.])fetch\(/u);
   assert.match(source, /githubCli\.fetchWithTimeout\(\s*url,/u);
   assert.match(source, /timeoutMs: 10 \* 60 \* 1000/u);
+});
+
+test("partial build proof also rejects direct and nested installed tool drift", async (t) => {
+  const { checkedNpmInstallHash } = await import("./release-session.js");
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-resume-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  for (const [where, name] of [
+    ["node_modules/vite", "vite"],
+    ["node_modules/vite/node_modules/isexe", "isexe"],
+  ]) {
+    writeNpmInstallFixture(directory);
+    assert.match(checkedNpmInstallHash(directory), /^[a-f0-9]{64}$/);
+    writeInstalledPackage(directory, where, name, "1.0.0");
+    assert.throws(() => checkedNpmInstallHash(directory), /package lock pins/);
+  }
+});
+
+test("AppImage report replaces earlier success even on missing and malformed input", async (t) => {
+  const { checkAppImage } = await import("./check-appimage-compression.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-image-report-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const reportFile = path.join(dir, "report.json");
+  const file = path.join(dir, "missing.AppImage");
+  fs.writeFileSync(reportFile, JSON.stringify({ ok: true, sha256: "stale" }));
+  assert.throws(() => checkAppImage(() => file, reportFile));
+  const first = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+  assert.equal(first.ok, false);
+  assert.ok(first.runId);
+  assert.equal(first.sha256, null);
+  fs.writeFileSync(file, "not an image");
+  assert.throws(() => checkAppImage(() => file, reportFile));
+  const second = JSON.parse(fs.readFileSync(reportFile, "utf8"));
+  assert.equal(second.ok, false);
+  assert.notEqual(second.runId, first.runId);
+  assert.equal(
+    second.sha256,
+    crypto.createHash("sha256").update("not an image").digest("hex"),
+  );
 });

@@ -103,11 +103,16 @@ Tauri ships three `externalBin` sidecars next to the ROSI executable:
   fetches only the missing host targets, so each release VM that bootstraps
   needs `FFMPEG_DL_SERVER` in `.env` and 7-Zip (`7zz`/`7z` on PATH, or the
   default 7-Zip install on Windows).
-  When the FFmpeg builder publishes new binaries, run
-  `npm run get:ffmpeg:update`: it backs up `resources/ffmpeg/`, downloads all
-  six targets, regenerates and re-verifies the checksums, prints the hash diff,
-  and restores the backup on any failure or Ctrl+C. Cross-check a few hashes,
-  then commit `resources/ffmpeg/checksums.json`.
+  To repair a checksum mismatch, restore the trusted committed manifest
+  and run `npm run get:ffmpeg:all`. A local tool cannot replace a pin.
+
+  To upgrade FFmpeg, update `NOTICE.txt` and `SOURCE_OFFER.txt` for the new
+  release and ensure the GitHub CLI can verify builder attestations. Run
+  `npm run get:ffmpeg:update -- --version X.Y.Z`. It stages all six targets,
+  checks each binary against the builder's `ffmpeg-vX.Y.Z` attestations and
+  checks both host tools' versions before replacing the live tree. Review
+  the hash changes and matching notices together. If promotion or cleanup
+  reports a retained backup, inspect that path before retrying.
 
 `npm run prepare:rust-tests` (development and CI) writes non-functional FFmpeg
 stubs when FFmpeg is absent. `build.rs` re-hashes the prepared sidecars and
@@ -246,6 +251,40 @@ Windows creates the draft release (`release:draft`); macOS and Linux wait for it
 
 ## Beta updater sync and recovery
 
+Stable releases sign the original beta manifests as
+`initial-latest-*-beta-*.json`. Draft verification compares every moving
+alias to its signed original. A later beta replaces only the moving files.
+The beta release signs its own immutable manifests and updater payloads.
+
+### One-time migration for v5.1.0
+
+Before the first Beta 2 sync, use the trusted signing VM to archive the
+original 5.1.0 manifests. Save the old signed lists first. With the stable
+tag still latest, run this separately from a platform upload.
+
+```sh
+npm run release:archive-stable -- --migrate-stable-archive=v5.1.0
+```
+
+This command changes published release assets. It holds the sync lock,
+checks each old signature against the configured release signer, reconstructs
+each original from the stable payload records and checks its exact digest.
+It re-signs the lists with only the alias filenames changed. It stages all
+replacements before changing live names and preserves the moving feeds.
+A missing original or signature mismatch stops the migration. Verify the
+new signatures and checksum lists before uploading a beta.
+
+If the operation stops, confirm that no writer is active. Save the release
+asset inventory and the files named `rosi-pending-*`, `rosi-previous-*`
+or `rosi-rollback-*` before clearing a stale lock. Match the original asset
+names after each transaction token. Restore any missing feed and any
+incomplete list/signature pair from the previous set. Compare them with the
+saved lists and verify the signatures before removing temporary assets.
+Retry the archive command. A snapshot alone cannot complete migration while
+the signed list still names the moving alias.
+
+### Platform sync
+
 **Per-platform sync during draft upload is by design.** Run `npm run b` on
 each disposable VM, then its `npm run release:win`, `npm run release:mac`, or
 `npm run release:linux:x64` command. `b` selects the beta source. The platform
@@ -279,6 +318,17 @@ checks the referenced downloads and signatures before replacing any feeds.
 An incomplete platform fails the sync. Once all platforms are published, run
 the two commands above for full verification.
 
+A delayed VM cannot overwrite a newer target. For a deliberate recovery to
+an earlier **published** beta, use the verified checkout for that version and
+pass the exact live version, for example
+`npm run release:sync-beta-manifests -- --rollback-from=5.2.0-beta.3`.
+Only targets at that higher version may move backwards. No recovery can
+publish a beta at or below the current stable release. Recheck both feeds.
+These checks run on the writer. Retire older release VMs before migration.
+For a beta predating the guards, use a disposable copy of its checkout with
+the reviewed Beta 2 release scripts, preserving its version and updater
+public key. Never run the unguarded writer from that tag.
+
 ## ROSI 4 update feed
 
 ROSI 4's electron-updater reads `latest.yml`, `latest-mac.yml`,
@@ -297,6 +347,12 @@ that every referenced v4 file exists with the listed size.
   it and refresh the current latest v5 release:
   `npm run release:legacy-v4-feed -- --release vX.Y.Z --allow-published`. This
   replaces only the four feed files.
+- The uploader verifies staged bytes and records original asset IDs before
+  switching platforms. If interrupted, first confirm the previous uploader
+  has stopped. Use `npm run release:legacy-v4-feed -- --release vX.Y.Z --allow-published --recover-interrupted`
+  to restore the original set on that tag. Omit `--allow-published` for a draft.
+  Inspect the restored YAML before retrying the normal upload. A conflicting
+  change preserves the recovery journal for review.
 - Publish any v4 release made after v5 is live with "Set as the latest
   release" turned off. Otherwise `/releases/latest` points at v4 and ROSI 5's
   own updater endpoints break.
@@ -333,30 +389,41 @@ Setup (Windows release machine with the Windows SDK, which provides
 
 Commands:
 
-- `npm run build:msstore`: builds both architectures and writes
-  `msstore/ROSI_<X.Y.Z>.0.msixbundle`.
-- `npm run build:msstore:x64` or `npm run build:msstore:arm64`: one
-  architecture, writes only its `.msix`. Use these for local testing.
-- `npm run build:msstore:win:x64` (or `:arm64`, `:win`): only the Store exe, no
-  packaging.
+- `npm run build:msstore` builds both architectures and writes
+  `msstore/ROSI_X.Y.Z.0/ROSI_X.Y.Z.0.msixbundle` and its verification report.
+- `npm run build:msstore:x64` or `npm run build:msstore:arm64` creates a
+  single local package in `msstore/local/<full-version>/<arch>/`.
+- `npm run build:msstore:win:x64` (or `:arm64`, `:win`) builds the Store
+  executable without packaging.
 
 The top-level `build:msstore*` commands run `sync-version`, `release:licenses`
 (the strict notice step) and `prepare:sidecars` first. The exe is built with
 `ROSI_DISTRIBUTION_CHANNEL=msstore` and no bundle, which hides the in-app updater
-and "check for updates" menu item. The packaging script (`scripts/msstore-pack.js`)
-copies the exe, the three sidecars (`rosi-yt-dlp.exe`, `rosi-ffmpeg.exe`,
-`rosi-ffprobe.exe`) and the `bundle.resources` notices into a pack folder,
-renders `src-tauri/msstore-assets/AppxManifest.xml`, and runs `makeappx`. It
-refuses to pack when a sidecar is missing, is a development stub, or does not
-match the prepared sidecar manifest. It also refuses an exe whose Cargo build
-records a channel other than `msstore` in rustc's dep-info, so the exe must be
-built by `npm run build:msstore:win`.
+and "check for updates" menu item. Each build records the Cargo executable,
+its final SHA-256, target, channel, full version, Git revision and working
+tree identity. Keep the source unchanged between builds and packing. If a
+record is stale or missing, rebuild both targets with `npm run build:msstore:win`.
+
+Store builds sign only `rosi.exe` with the project certificate. The three
+helpers retain their upstream bytes. The packer checks their hashes against
+the prepared manifest and the yt-dlp and FFmpeg pins. It extracts the
+finished bundle and each MSIX with [MakeAppx](https://learn.microsoft.com/en-us/windows/msix/package/create-app-package-with-makeappx-tool),
+checks the manifests and all four executable hashes, and verifies the app's
+version and timestamped Authenticode signature. Keep `package-report.json`
+with the bundle. It records the source, extracted manifests and hashes.
+Each attempt retires the previous output for that version and mode before
+preflight. The complete set appears only after verification succeeds.
+
+The NSIS build signs the four runtime executables and checks them alongside
+the current installer that Tauri signed. Other files left in the build
+directory are outside this inventory.
 
 Version rules:
 
 - Store packages are stable only. A prerelease such as `5.0.0-beta.4` is
   refused. `--allow-prerelease` (`node scripts/msstore-pack.js --allow-prerelease`)
-  is for local packaging tests only, and its output says so. Never submit it.
+  always creates local output under `msstore/local/<full-version>/`. Never
+  submit a `LOCAL-ONLY-` file, even when its numeric version matches stable.
 - The Store version is `X.Y.Z.0`. The revision must be `0`.
 - The version must be greater than ROSI 4's last Store version, `4.4.1.0`.
 
@@ -368,6 +435,8 @@ Submission:
    prove the v4 to v5 data import from the Store package folder
    (`%LOCALAPPDATA%\Packages\burnttoasters.rosi_*\LocalCache\Roaming\rosi`,
    and the redirected `%APPDATA%\rosi`; see `src-tauri/src/legacy.rs`).
+   Record both installed app versions, hashes, publishers, Store channel
+   and a successful conversion on x64 and ARM64.
 3. The Store release is a low-priority follow-up after the GitHub stable
    release. It does not block the stable release. See `docs/RELEASE-STABLE.md`.
 

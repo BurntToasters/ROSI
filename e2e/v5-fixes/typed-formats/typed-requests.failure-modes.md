@@ -1,5 +1,16 @@
 # Typed request, preset, settings-patch and metadata failure modes
 
+An older Audio preset may carry both a video ID and an audio ID. Preview,
+manual resolution and queue admission must all discard the stale video ID
+while preserving the audio ID, codec and other fields. A switch to another
+profile must still honor that profile's explicit format selection.
+
+Activity must parse a syntactically valid tool path without probing an old
+mount at startup. A wrong basename or type must still be discarded. Replay
+the restored record against the local media server. Require a successful
+transfer using the default tool, the stored output folder and the normalized
+profile once the previous tool no longer exists.
+
 Rust moved download requests, presets, settings patches and yt-dlp metadata
 from string-keyed JSON to typed structs. Nothing observable may change: the
 same inputs are accepted and refused, with the same codes, message text, field

@@ -3,6 +3,7 @@
 //   node e2e/deep-probes/run.mjs [--only <mode>[,<mode>...]]
 // Exit zero means every observation completed. Inspect each mode's
 // `invariantPassed`; false is a reproduced product defect.
+import { e2eBinaryIsFresh } from "../../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import https from "node:https";
@@ -11,7 +12,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "../helpers/profile.js";
 
@@ -35,13 +35,7 @@ for (const mode of modes) {
 }
 
 const binary = e2eBinaryPath();
-const stamp = e2eStampPath();
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(stamp) ||
-  fs.readFileSync(stamp, "utf8") !== "e2e-feature-1\n" ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary (npm run test:e2e) before running these probes.",
   );

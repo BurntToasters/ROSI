@@ -13,7 +13,7 @@ fn send(title: &str, body: &str) {
     let Some(app) = crate::app_state::app() else {
         return;
     };
-    if !crate::settings::load().notifications {
+    if !crate::settings::notifications_enabled() {
         return;
     }
     #[cfg(feature = "e2e")]
@@ -69,6 +69,7 @@ fn failure_body(error: Option<&str>, status_message: &str) -> String {
     else {
         return "The download could not be completed.".to_string();
     };
+    let line = crate::validation::redact_urls_in_text(&line);
     if line.chars().count() <= FAILURE_BODY_MAX {
         return line;
     }
@@ -171,6 +172,9 @@ pub async fn e2e_notifications(
                 output_path: finished.output_path,
                 output_paths: None,
                 failed_paths: None,
+                saved_count: None,
+                failed_count: None,
+                partial_playlist: None,
                 size_bytes: None,
                 format: None,
                 error: finished.error,

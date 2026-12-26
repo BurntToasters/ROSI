@@ -2,14 +2,55 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
+import { gitSourceSnapshot } from "./e2e/common.js";
 
 const IDENTITY_FILE = ".rosi-msstore-build.json";
 
-function sha256File(file) {
-  return crypto
-    .createHash("sha256")
-    .update(fs.readFileSync(file))
-    .digest("hex");
+export function sha256File(file) {
+  const hash = crypto.createHash("sha256");
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  const fd = fs.openSync(file, "r");
+  try {
+    let count;
+    while ((count = fs.readSync(fd, buffer)) > 0)
+      hash.update(buffer.subarray(0, count));
+    return hash.digest("hex");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function storeBuildSource(root) {
+  const read = (...names) => fs.readFileSync(path.join(root, ...names), "utf8");
+  const { version } = JSON.parse(read("package.json"));
+  const tauri = JSON.parse(read("src-tauri", "tauri.conf.json"));
+  const cargo = read("src-tauri", "Cargo.toml")
+    .split(/^\s*\[package\]\s*$/mu)[1]
+    ?.split(/^\s*\[/mu)[0];
+  const cargoVersion = cargo?.match(/^version\s*=\s*"([^"]+)"/mu)?.[1];
+  if (!version || version !== tauri.version || version !== cargoVersion)
+    throw new Error(
+      "Store package, Tauri and Cargo versions must agree. Run npm run sync-version.",
+    );
+  const source = gitSourceSnapshot(root);
+  if (!source.commit || !source.sourceTree || !source.worktreeStatusSha256)
+    throw new Error(
+      "Could not establish the Store build source revision and working tree.",
+    );
+  return { version, source };
+}
+
+export function assertStoreSource(expected, actual) {
+  if (
+    !expected?.version ||
+    expected.version !== actual.version ||
+    !expected.source?.commit ||
+    !isDeepStrictEqual(expected.source, actual.source)
+  )
+    throw new Error(
+      "Store version or source changed. Rebuild both architectures from the same checkout.",
+    );
 }
 
 export function resolveCargoTargetDirectory(root, env = process.env) {
@@ -48,7 +89,13 @@ export function storeBuildIdentityPath(executable) {
   return path.join(path.dirname(executable), IDENTITY_FILE);
 }
 
-export function createStoreBuildIdentity({ stdout, rustTarget, channel }) {
+export function createStoreBuildIdentity({
+  stdout,
+  rustTarget,
+  channel,
+  version,
+  source,
+}) {
   if (channel !== "msstore") {
     throw new Error(
       `Store build channel must be msstore, received ${channel || "(unset)"}.`,
@@ -106,8 +153,17 @@ export function createStoreBuildIdentity({ stdout, rustTarget, channel }) {
       `Cargo reported a ROSI executable that is not a file: ${executable}`,
     );
   }
+  if (
+    !version ||
+    !source?.commit ||
+    !source.sourceTree ||
+    !source.worktreeStatusSha256
+  )
+    throw new Error("Missing Store build version or source identity.");
   return {
-    schema: 1,
+    schema: 2,
+    version,
+    source,
     executable,
     rustTarget,
     channel,
@@ -137,14 +193,20 @@ export function readStoreBuildIdentity(executable) {
   return identity;
 }
 
-export function assertStoreBuildIdentity({ identity, exe, rustTarget }) {
+export function assertStoreBuildIdentity({
+  identity,
+  exe,
+  rustTarget,
+  version,
+  source,
+}) {
   const expectedExe = path.resolve(exe);
   if (
-    identity?.schema !== 1 ||
+    identity?.schema !== 2 ||
     path.resolve(identity.executable || "") !== expectedExe
   ) {
     throw new Error(
-      `${path.basename(exe)} build identity does not name this executable.`,
+      `${path.basename(exe)} build identity is outdated or names another executable. Rebuild the Store binaries.`,
     );
   }
   if (identity.rustTarget !== rustTarget) {
@@ -157,6 +219,7 @@ export function assertStoreBuildIdentity({ identity, exe, rustTarget }) {
       `${path.basename(exe)} was compiled with channel ${identity.channel || "(unset)"}, not msstore.`,
     );
   }
+  assertStoreSource({ version, source }, identity);
   const currentHash = sha256File(expectedExe);
   if (
     !/^[a-f0-9]{64}$/i.test(identity.sha256 || "") ||

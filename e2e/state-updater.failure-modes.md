@@ -302,3 +302,10 @@ that fault is removed.
    the download reads settings. `settings-corrupt-defaults` runs the renderer's
    media flush before reloading. It must fail and preserve the exact damaged
    bytes. A media waiter can have token zero, which still requires this guard.
+
+## E2E profile isolation
+
+With the real app running in its isolated profile, launch the same binary
+without an override, with an empty one and with a relative one. Require exit
+code 2 before Tauri initialization. Check a temporary home profile sentinel
+for changed bytes, and ensure it acquired no sibling files.

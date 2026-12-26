@@ -43,9 +43,9 @@ fn apply_request_to_settings(settings: &Settings, options: &DownloadRequestOptio
     if let Some(value) = options.advanced_options {
         effective.advanced_options = value;
     }
-    if let Some(value) = options.audio_only {
-        effective.audio_only = value;
-    }
+    // Old snapshots can pair the Audio profile with a contradictory flag.
+    effective.audio_only =
+        effective.download_mode == DownloadProfile::Audio || options.audio_only == Some(true);
     if let Some(value) = options.best_quality {
         effective.best_quality = value;
     }
@@ -119,7 +119,13 @@ fn snapshot(options: &DownloadRequestOptions, effective: &Settings) -> DownloadR
         convert_enabled: Some(effective.convert_enabled),
         convert_format: Some(effective.convert_format.clone()),
         keep_original: Some(effective.keep_original_after_convert),
-        video_format: options.video_format.clone(),
+        // A video selector would disable extraction, including on replay of
+        // a legacy Custom selection saved with an Audio preset.
+        video_format: if effective.audio_only {
+            None
+        } else {
+            options.video_format.clone()
+        },
         audio_format: options.audio_format.clone(),
         playlist: Some(options.playlist.clone().unwrap_or(PlaylistSelection {
             mode: "current".into(),
@@ -157,15 +163,28 @@ fn finish_resolution(
 }
 
 /// Resolve a request that has already passed `validate_download_request`.
-/// Resolve an already validated stored request. No preset is consulted: the
-/// stored values are authoritative, and any field the snapshot left absent
-/// falls back to current settings only.
 pub fn resolve_validated(
     settings: &Settings,
     options: DownloadRequestOptions,
 ) -> ResolvedDownloadOptions {
     let effective = apply_request_to_settings(settings, &options);
     finish_resolution(options, effective)
+}
+
+/// A saved request preserves media choices but cannot grant browser access.
+/// Reuse only a browser that was explicitly selected then and is still
+/// authorized now. This also keeps legacy rows without a choice anonymous.
+pub(crate) fn resolve_stored(
+    settings: &Settings,
+    mut request: DownloadRequestOptions,
+) -> ResolvedDownloadOptions {
+    request.hook_browser = Some(
+        settings.hook_browser
+            && request.hook_browser == Some(true)
+            && request.browser_choice.as_deref() == Some(settings.browser_choice.as_str()),
+    );
+    request.browser_choice = Some(settings.browser_choice.clone());
+    resolve_validated(settings, request)
 }
 
 /// Gives every field the request left out the preset's value, if it has one.
@@ -323,8 +342,13 @@ pub fn resolve_preset_preview(
 }
 
 fn resolve_output_path(settings: &Settings) -> String {
-    let configured = settings.download_folder.trim();
+    let configured = &settings.download_folder;
     if !configured.is_empty() {
+        if crate::validation::requires_folder_grant() {
+            // A revoked grant must pause a queued job at validation instead
+            // of silently changing its destination to the default.
+            return configured.clone();
+        }
         if let Ok(path) = validate_download_path(configured) {
             if !path.is_empty() {
                 return path;

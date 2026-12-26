@@ -41,6 +41,27 @@ describe("V5 fix: orphaned staging sweep", () => {
   it("sweeps stale entries and never follows symlinks", async () => {
     await waitForAppReady();
     const report = { finding: 5, auditFindings: ["M1", "M7"], checks: [] };
+    const drive = manifest.drive;
+    if (process.env.ROSI_ORPHAN_REMOUNTED === "1") {
+      const file = path.join(drive.mount, "drive (recovered).mp4");
+      await browser.waitUntil(
+        () => fs.existsSync(file) && !fs.existsSync(drive.marker),
+        { timeout: 30_000 },
+      );
+      const digest = sha(fs.readFileSync(file));
+      report.checks.push({
+        name: "restored first-use destination swept and marker retired",
+        invariantPassed:
+          digest === drive.hash && !fs.existsSync(drive.stagePath),
+        digest,
+      });
+      fs.writeFileSync(
+        path.join(directory, "report.json"),
+        JSON.stringify(report, null, 2),
+      );
+      assert.equal(report.checks[0].invariantPassed, true);
+      return;
+    }
     // Wait for the sweep to remove the stale dirs. A timeout falls through so
     // the checks below record which invariant failed.
     try {
@@ -107,6 +128,44 @@ describe("V5 fix: orphaned staging sweep", () => {
     const staleMedia = Buffer.from(manifest.staleMediaText);
     const outsideBytes = Buffer.from(manifest.outsideText);
     report.checks.push(
+      {
+        name: "empty mount point and uncertain legacy marker survive",
+        invariantPassed:
+          fs.existsSync(drive.marker) &&
+          fs.existsSync(manifest.uncertainRecord) &&
+          fs.readdirSync(drive.mount).length === 0 &&
+          sha(
+            fs.readFileSync(
+              path.join(
+                drive.original,
+                path.basename(drive.stagePath),
+                "drive.mp4",
+              ),
+            ),
+          ) === drive.hash,
+      },
+      {
+        name: "caption recovery preserves visible names, bytes and collisions",
+        invariantPassed:
+          names.includes(manifest.caption.name) &&
+          fs.readFileSync(
+            path.join(downloads, manifest.caption.name),
+            "utf8",
+          ) === manifest.caption.bytes &&
+          fs.readFileSync(path.join(downloads, "Day.one.fr.srt"), "utf8") ===
+            "Occupied" &&
+          names.some(
+            (name) =>
+              name.startsWith("Day.one") &&
+              name.endsWith(".srt") &&
+              fs.readFileSync(path.join(downloads, name), "utf8") === "French",
+          ) &&
+          names.some(
+            (name) =>
+              name.startsWith("Caption (recovered") &&
+              fs.readFileSync(path.join(downloads, name), "utf8") === "Legacy",
+          ),
+      },
       {
         name: "stale staging dir removed",
         invariantPassed: !names.includes(base(manifest.staleDir)),
@@ -252,7 +311,7 @@ describe("V5 fix: orphaned staging sweep", () => {
         record: base(manifest.missingOldRecord),
       },
       {
-        name: "record with missing stage in an existing folder removed",
+        name: "expired record with missing stage in an existing folder removed",
         invariantPassed: !fs.existsSync(manifest.goneStageRecord),
         record: base(manifest.goneStageRecord),
       },

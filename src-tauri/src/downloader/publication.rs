@@ -1,8 +1,8 @@
 //! Publication of downloaded and converted outputs: no-replace installs,
 //! caption sidecars, and retirement of staged originals.
 
-use super::conversion::ConversionFailure;
-use super::{active_not_cancelled, send_progress, with_session};
+use super::conversion::{ConversionFailure, FailureDetails, PublishedPaths};
+use super::{active_not_cancelled, send_progress};
 use crate::staging::{
     bounded_file_name, create_private_dir, entry_matches, install_no_replace, remove_dir_retrying,
     remove_file_retrying, sync_staged_file, DownloadStage, OwnedEntry, MAX_FILE_NAME_BYTES,
@@ -99,25 +99,33 @@ fn caption_sidecar_paths(
             parent.display()
         )
     })?;
+    let relative_parent = parent
+        .strip_prefix(&stage.directory)
+        .map_err(|_| format!("Caption source is outside staging: {}", input.display()))?;
     let mut paths = Vec::new();
-    for (relative, expected_entry) in owned_entries {
-        let path = stage.directory.join(relative);
-        if path.parent() != Some(parent) {
-            continue;
-        }
-        let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
-            continue;
+    // Seek to this parent and stem. A nested directory with the same prefix
+    // may sort between two matching captions, so skip its children.
+    for (relative, expected_entry) in owned_entries.range(relative_parent.join(&prefix)..) {
+        let Ok(suffix) = relative.strip_prefix(relative_parent) else {
+            break;
         };
-        let extension = path
-            .extension()
-            .map(|extension| extension.to_string_lossy().to_ascii_lowercase());
-        if !name.starts_with(&prefix)
-            || !extension
-                .as_deref()
-                .is_some_and(|extension| CAPTION_EXTENSIONS.contains(&extension))
+        if !suffix
+            .iter()
+            .next()
+            .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+        {
+            break;
+        }
+        if relative.parent() != Some(relative_parent)
+            || !relative.extension().is_some_and(|extension| {
+                CAPTION_EXTENSIONS
+                    .iter()
+                    .any(|ext| extension.eq_ignore_ascii_case(std::ffi::OsStr::new(ext)))
+            })
         {
             continue;
         }
+        let path = stage.directory.join(relative);
         let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
             format!(
                 "Could not inspect staged caption {}: {error}",
@@ -138,7 +146,6 @@ fn caption_sidecar_paths(
         }
         paths.push((path, *expected_entry));
     }
-    paths.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(paths)
 }
 
@@ -156,37 +163,38 @@ fn publish_owned_caption_sidecar(
             sidecar.display()
         ));
     }
-    let mut quarantined = None;
-    for _ in 0..32 {
-        let quarantine = sidecar
-            .parent()
-            .ok_or_else(|| format!("Staged caption has no parent: {}", sidecar.display()))?
-            .join(format!(
-                ".rosi-caption-publish-{}",
-                crate::fs_util::uuid_v4()
-            ));
-        match install_no_replace(sidecar, &quarantine) {
-            Ok(()) => {
-                quarantined = Some(quarantine);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => {
-                stage.preserve_on_drop = true;
-                return Err(format!(
-                    "Could not quarantine staged caption {} for identity verification: {error}",
-                    sidecar.display()
-                ));
-            }
+    let parent = sidecar
+        .parent()
+        .ok_or_else(|| format!("Staged caption has no parent: {}", sidecar.display()))?;
+    let file_name = sidecar
+        .file_name()
+        .ok_or_else(|| format!("Staged caption has no filename: {}", sidecar.display()))?;
+    // Keep the basename inside a private directory so a crash cannot strand
+    // the caption under a hidden, extensionless name. Remove only empty dirs.
+    struct CaptionDirectory(PathBuf);
+    impl Drop for CaptionDirectory {
+        fn drop(&mut self) {
+            let _ = remove_dir_retrying(&self.0);
         }
     }
-    let Some(quarantine) = quarantined else {
-        stage.preserve_on_drop = true;
-        return Err(format!(
-            "Could not reserve a caption identity-check path for {}.",
+    let directory = parent.join(format!(
+        ".rosi-caption-publish-{}",
+        crate::fs_util::uuid_v4()
+    ));
+    create_private_dir(&directory).map_err(|error| {
+        format!(
+            "Could not reserve a private directory for {}: {error}",
             sidecar.display()
-        ));
-    };
+        )
+    })?;
+    let directory = CaptionDirectory(directory);
+    let quarantine = directory.0.join(file_name);
+    install_no_replace(sidecar, &quarantine).map_err(|error| {
+        format!(
+            "Could not quarantine staged caption {} for identity verification: {error}",
+            sidecar.display()
+        )
+    })?;
     if !stage.same_entry(&quarantine, &expected) {
         stage.preserve_on_drop = true;
         let restore = install_no_replace(&quarantine, sidecar);
@@ -358,16 +366,9 @@ pub(super) fn publish_staged_source_with_captions(
     Ok(published)
 }
 
-pub(super) fn push_completed_path(paths: &mut Vec<PathBuf>, path: PathBuf) {
-    if !paths.contains(&path) {
-        paths.push(path);
-    }
-}
-
 pub(super) fn publish_same_extension_for_session(
     id: u64,
     input: &Path,
-    target: &str,
     download_dir: &Path,
     stage: &mut DownloadStage,
     write_subtitles: bool,
@@ -378,19 +379,9 @@ pub(super) fn publish_same_extension_for_session(
     // Publication runs without the session lock; see
     // install_conversion_output_for_session.
     match publish_staged_source_with_captions(input, download_dir, stage, write_subtitles) {
-        Ok(published) => {
-            let target = target.to_string();
-            let recorded = published.clone();
-            with_session(id, move |session| {
-                session.conversion_format = Some(target);
-                session.completed_paths.push(recorded);
-            });
-            Ok(published)
-        }
+        Ok(published) => Ok(published),
         Err(failure) => {
             if let Some(path) = failure.media_path {
-                let recorded = path.clone();
-                with_session(id, move |session| session.completed_paths.push(recorded));
                 return Err(ConversionFailure::SetupPublished {
                     message: failure.detail,
                     path,
@@ -544,9 +535,9 @@ pub(super) struct PendingSourcePublication<'a> {
     pub(super) download_dir: &'a Path,
     pub(super) stage: &'a mut DownloadStage,
     pub(super) write_subtitles: bool,
-    pub(super) completed: &'a mut Vec<PathBuf>,
+    pub(super) completed: &'a mut PublishedPaths,
     pub(super) failed: &'a mut Vec<PathBuf>,
-    pub(super) failures: &'a mut Vec<String>,
+    pub(super) failures: &'a mut FailureDetails,
 }
 
 pub(super) fn publish_pending_sources(publication: PendingSourcePublication<'_>) {
@@ -565,9 +556,7 @@ pub(super) fn publish_pending_sources(publication: PendingSourcePublication<'_>)
                     publication.id,
                     format!("ℹ️ Preserved original download: {}", path.display()),
                 );
-                if !publication.completed.contains(&path) {
-                    publication.completed.push(path);
-                }
+                publication.completed.push(path);
             }
             Err(error) => {
                 let failed_path = error.media_path.unwrap_or_else(|| input.clone());
@@ -576,10 +565,7 @@ pub(super) fn publish_pending_sources(publication: PendingSourcePublication<'_>)
                     input.display(),
                     error.detail
                 ));
-                if !publication.completed.contains(&failed_path)
-                    && failed_path != *input
-                    && failed_path.exists()
-                {
+                if failed_path != *input && failed_path.exists() {
                     publication.completed.push(failed_path.clone());
                 }
                 publication.failed.push(failed_path.clone());

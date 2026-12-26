@@ -737,3 +737,101 @@ test("stable metadata checks reject option-like refs and allow large git output"
   assert.equal(result.status, 1);
   assert.match(result.stderr, /must not start with "-"/);
 });
+
+test("beta validation and stable promotion require the same single callout", () => {
+  const version = "1.2.3-beta.2";
+  const valid = betaChangelogFixture(version);
+  const note = "> [!NOTE]\n> 🅱️ This is a Beta build.\n";
+  for (const text of [valid, valid.replaceAll("\n", "\r\n")]) {
+    assert.deepEqual(validateChangelogForVersion(text, version), []);
+  }
+  for (const broken of [
+    valid.replace(note, ""),
+    note + valid,
+    valid.replace("NOTE", "TIP"),
+    valid + "this IS a beta build",
+  ]) {
+    assert.match(
+      validateChangelogForVersion(broken, version).join(" "),
+      /exactly one Beta callout/,
+    );
+  }
+});
+
+test("a failed app or image notary submission discards tool output and credentials", async (t) => {
+  const { notarizationArgs, submitForNotarization } =
+    await import("./macos-notary.mjs");
+  const password = "test-fixture-password";
+  const env = {
+    APPLE_ID: "nobody@example.invalid",
+    APPLE_TEAM_ID: "team",
+    APPLE_PASSWORD: password,
+  };
+  assert.equal(notarizationArgs(env), null);
+  const profile = notarizationArgs({
+    ...env,
+    APPLE_NOTARY_PROFILE: "ROSI-test",
+  });
+  assert.deepEqual(profile, ["--keychain-profile", "ROSI-test"]);
+  const api = notarizationArgs({
+    APPLE_API_KEY: "id",
+    APPLE_API_ISSUER: "issuer",
+    APPLE_API_KEY_PATH: "test.p8",
+  });
+  assert.deepEqual(api, [
+    "--key",
+    "test.p8",
+    "--key-id",
+    "id",
+    "--issuer",
+    "issuer",
+  ]);
+  if (process.platform === "win32") return;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-notary-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const probe = path.join(dir, "xcrun");
+  fs.writeFileSync(
+    probe,
+    '#!/bin/sh\n[ -z "$APPLE_PASSWORD" ] || exit 66\ncase "$*" in *password*) exit 67;; esac\necho test-fixture-password\necho test-fixture-password >&2\nexit 17\n',
+    { mode: 0o755 },
+  );
+  for (const [asset, args] of [
+    ["ROSI.zip", profile],
+    ["ROSI.dmg", api],
+  ]) {
+    assert.throws(
+      () => submitForNotarization(asset, args, { ...env, PATH: dir }),
+      (error) => {
+        assert.match(error.message, /notarytool.*17/);
+        assert.doesNotMatch(
+          error.stack + JSON.stringify(error),
+          /test-fixture-password|ROSI-test|test\.p8/,
+        );
+        assert.equal(error.cause, undefined);
+        return true;
+      },
+    );
+  }
+});
+
+test("live aliases of one artifact agree on its signature in both orders", async () => {
+  const { collectManifestArtifactRefs } =
+    await import("./validate-updater-live.js");
+  const ref = (name, signature) =>
+    JSON.stringify({
+      platforms: {
+        [name]: { url: "https://example.invalid/ROSI.exe", signature },
+      },
+    });
+  const a = ref("a", "abc"),
+    b = ref("b", "def");
+  for (const pair of [
+    [a, b],
+    [b, a],
+  ])
+    assert.throws(
+      () => collectManifestArtifactRefs(pair),
+      /conflicting signatures/,
+    );
+  assert.equal(collectManifestArtifactRefs([a, ref("b", "abc")]).size, 1);
+});

@@ -3,7 +3,9 @@
 import { PREVIEW_DEBOUNCE_MS } from './constants';
 import { batchHintUrls, isValidUrl, logError } from './core';
 import { invalidateFormatRequest, isLookupRefusal } from './formats';
+import { refreshEffectiveOptionsSummary } from './messages';
 import { resetPlaylistScope, showPlaylistScope } from './playlist';
+import { getSelectedPreset } from './presets';
 import { hideVideoPreview, previewState, renderVideoPreview, showPreviewLoading } from './preview';
 import { refs } from './refs';
 import { settingsTicket } from './settings-store';
@@ -28,6 +30,7 @@ export function restorePreviewButtonLabel() {
 }
 
 export function cancelScheduledPreview() {
+  pendingProbe = null;
   if (previewController.previewDebounceTimer) {
     clearTimeout(previewController.previewDebounceTimer);
     previewController.previewDebounceTimer = null;
@@ -57,6 +60,7 @@ export function invalidatePreviewCookieContext(options: { reschedule?: boolean }
   cancelScheduledPreview();
   hideVideoPreview();
   invalidateFormatRequest();
+  refreshEffectiveOptionsSummary();
   previewController.lastPreviewUrl = null;
   const url = refs.urlInput?.value.trim() ?? '';
   if (options.reschedule === false) {
@@ -77,12 +81,18 @@ export function invalidatePreviewCookieContext(options: { reschedule?: boolean }
 export function prepareCookieContextPreview(): () => void {
   const ticket = settingsTicket();
   const generation = previewController.cookieContextGeneration;
+  const request = previewController.previewRequestToken;
+  const url = refs.urlInput?.value.trim() ?? '';
   return () => {
-    // A newer change owns the next preview.
-    if (generation !== previewController.cookieContextGeneration) return;
+    // A manual preview, Cancel, Hide, URL change or newer edit retires this callback.
+    if (
+      generation !== previewController.cookieContextGeneration ||
+      request !== previewController.previewRequestToken ||
+      url !== refs.urlInput?.value.trim()
+    )
+      return;
     previewController.lastPreviewUrl = null;
     if (previewState.isFetchingPreview) return;
-    const url = refs.urlInput?.value.trim() ?? '';
     if (!url || !isValidUrl(url)) return;
     const targetIsForThisContext =
       previewController.previewTargetUrl === url &&
@@ -96,11 +106,39 @@ export function applyPreviewResult(url: string, info: VideoInfo) {
   previewController.lastPreviewUrl = url;
   renderVideoPreview(info);
   if (info.isPlaylist) {
-    showPlaylistScope(info.playlistCount ?? null);
+    showPlaylistScope(info.playlistCount ?? null, getSelectedPreset()?.playlist);
   } else {
     resetPlaylistScope();
   }
+  refreshEffectiveOptionsSummary();
   setPreviewButtonLabel('Refresh');
+}
+
+// A probe crosses the native settings barrier even on an empty cache. Keep
+// only the most recent pending target while one is still reading settings.
+let probing = false;
+let pendingProbe: { url: string; ticket: SettingsTicket } | null = null;
+
+function probeStoredPreview(url: string, ticket: SettingsTicket) {
+  if (probing) {
+    pendingProbe = { url, ticket };
+    return;
+  }
+  probing = true;
+  showStoredPreview(url, ticket)
+    .catch((error: unknown) => logError('Video preview failed', error))
+    .finally(() => {
+      probing = false;
+      const next = pendingProbe;
+      pendingProbe = null;
+      if (
+        next &&
+        previewController.previewDebounceTimer &&
+        next.url === previewController.previewTargetUrl
+      ) {
+        probeStoredPreview(next.url, next.ticket);
+      }
+    });
 }
 
 /** Shows a stored preview before the typing delay is over. */
@@ -141,13 +179,13 @@ export function schedulePreview(url: string, ticket?: SettingsTicket) {
     previewController.previewDebounceTimer = null;
     void runVideoPreview(true, scheduled);
   }, PREVIEW_DEBOUNCE_MS);
-  showStoredPreview(url, scheduled).catch((e: unknown) => logError('Video preview failed', e));
+  probeStoredPreview(url, scheduled);
 }
 
 export async function runVideoPreview(auto = false, scheduled?: SettingsTicket) {
   if (!refs.urlInput || !refs.previewBtn) return;
   const url = refs.urlInput.value.trim();
-  if (!url || !isValidUrl(url)) {
+  if (!url || batchHintUrls(url).length > 1 || !isValidUrl(url)) {
     if (!auto) showToast('Enter a valid URL first.', { type: 'warning' });
     return;
   }
@@ -189,6 +227,7 @@ export async function runVideoPreview(auto = false, scheduled?: SettingsTicket) 
     refs.previewBtn,
     true,
     () => {
+      previewController.previewRequestToken += 1;
       if (api.cancelVideoInfo) api.cancelVideoInfo();
       previewController.pendingPreviewUrl = null;
       previewController.pendingPreviewTicket = null;
@@ -209,8 +248,8 @@ export async function runVideoPreview(auto = false, scheduled?: SettingsTicket) 
       const refused = isLookupRefusal(result?.error?.details);
       // Only the backend's NOT_AVAILABLE marks a cancel. Matching the message text
       // would also hide real failures whose message happens to contain "cancel".
-      if (!refused && result?.error?.code === 'NOT_AVAILABLE') return;
       hideVideoPreview();
+      if (!refused && result?.error?.code === 'NOT_AVAILABLE') return;
       if (auto) {
         setPreviewButtonLabel('Retry Preview');
       } else {

@@ -106,3 +106,24 @@ is owned by its runner. Areas without one keep the generic wdio pass.
 28. **Evidence written outside e2e/artifacts.** Check: verify-ci-vendor writes to
     `e2e/artifacts/v5-fixes-ci-vendor/<timestamp>/`, and the stray
     `e2e/v5-fixes/ci-vendor/artifacts/` directory is removed.
+
+## Evidence across local and release builds
+
+1. A debug E2E binary started with no data directory, a blank one or a relative one must exit before Tauri setup. Preserve ordinary profiles. Launch with an explicit absolute fixture directory as the control.
+2. A clean same-version checkout change after the first quality check, a source edit, a changed local Cargo configuration, or a direct or nested npm package change must invalidate both release proof scopes. A stale install must also fail at resume.
+3. A previous full run's report, shots or helper identity can change during a repeat. Re-read every saved set at the end. Reject changed sources even when both runs are dirty at the same commit.
+4. FFmpeg fallback can select a development stub despite a healthy custom path. Authenticate installed release sidecars normally. If only stubs exist, stage a verified working test pair beside the debug binary. Record the actual hashes before any session, including a warm build. If either executable is absent, stop the gate.
+5. A positive WebdriverIO exit alone can hide zero selected tests or a silently dropped spec. Require positive execution records and reject missed files or duplicate cases.
+6. A timestamp alone cannot identify an E2E application. Changing a renderer source, executable, installed package, sidecar or target directory must invalidate reuse. Never launch a stale default executable after an out-of-tree build.
+7. Another process can mention barrier. The submit cancellation probe must only match a unique token from its own URL. Keep an unrelated process alive as a control.
+8. A good AppImage report can survive a later failed input read. Require an invocation ID and current failure state even when no input hash is available.
+
+For the license viewer, compare both the yt-dlp source and standalone binary labels with the bundled notice. A missing combined-work clause or an old cached source label must not identify the standalone package as Unlicense alone.
+
+### Failure controls for the retained proof and runner
+
+- A later stability series can replace a successful full gate's canonical report and PNGs. Save the original full report and every referenced artifact before recording a proof. Replacing the canonical copies must preserve verification. Changing a retained screenshot or a subordinate report must fail it. A copied report must never substitute for the recorded executable.
+- The debug target directory alone cannot guard against a configured target triple. Reject missing, ambiguous, non-E2E or alternate compiler artifacts even if an older binary is present in the expected directory. Keep the compiler identity in the reuse stamp.
+- WebdriverIO can exit with a failure after some tests ran. Keep the per-file inventory even on failure. Reject a failed case in a file with other passing cases, repeated selected titles and cases from the wrong file.
+- A skipped test also reports a false pass flag. Exercise the three legacy import profiles with their unselected cases and the OS Downloads scenario on each host. A skip must never satisfy a selected title or a file's required passing case. An explicit failure must still reject the pass even if another test succeeded.
+- A checkout change during the aggregate gate must name the old and new revisions. A dirty checkout cannot earn a proof by becoming clean. An unchanged dirty checkout may still produce development diagnostics.

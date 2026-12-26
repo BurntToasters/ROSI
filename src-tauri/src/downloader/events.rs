@@ -41,6 +41,7 @@ pub(super) fn apply_taskbar(event: &JobProgressEvent) {
 fn emit_job_progress_locked(session: &mut Session, mut event: JobProgressEvent) {
     session.reporter.hold_indeterminate(&mut event);
     if session.reporter.should_emit(&event) {
+        super::session_owner::manual_progress(&event);
         crate::app_state::emit("job-progress", event.clone());
         if session.reporter.show_taskbar {
             apply_taskbar(&event);
@@ -50,6 +51,31 @@ fn emit_job_progress_locked(session: &mut Session, mut event: JobProgressEvent) 
 
 fn emit_job_progress(id: u64, event: JobProgressEvent) {
     with_session(id, move |session| emit_job_progress_locked(session, event));
+}
+
+/// A split download has already used the merge span when publication ends.
+/// Complete the item without reporting another first-stream tick.
+pub(super) fn emit_published(id: u64) {
+    with_session(id, |session| {
+        let phase = if session.reporter.plan.expect_merge {
+            Phase::Merge
+        } else {
+            Phase::Download
+        };
+        let mut event = build_for(
+            session,
+            phase,
+            100.0,
+            "Download complete",
+            None,
+            Some(false),
+            Metrics::default(),
+        );
+        event.item_overall_percent = 100.0;
+        event.overall_percent =
+            progress::apply_queue_weighting(100.0, session.reporter.queue.as_ref());
+        emit_job_progress_locked(session, event);
+    });
 }
 
 fn build_for(
@@ -120,6 +146,12 @@ fn handle_progress_line(id: u64, line: &str) -> bool {
 /// it should emit. Returns whether the line was progress output. Runs on the
 /// owner.
 fn progress_event_locked(session: &mut Session, line: &str) -> (Option<JobProgressEvent>, bool) {
+    if matches!(line, "rosi-split:1" | "rosi-split:0") {
+        session.reporter.plan.expect_merge = line == "rosi-split:1";
+        session.ytdlp_download_finished = false;
+        session.ytdlp_postprocess = false;
+        return (None, true);
+    }
     if let Some(json) = progress::try_parse_json(line) {
         // A new playlist entry starts its own download; clear the flags the
         // previous entry left set, so it is not reported as merging.
@@ -152,24 +184,16 @@ fn progress_event_locked(session: &mut Session, line: &str) -> (Option<JobProgre
                 true,
             );
         }
-        let finished = json.status.as_deref() == Some("finished");
-        let mut phase = if session.ytdlp_postprocess {
+        // A short second stream may emit only its own finished event.
+        let phase = if session.ytdlp_postprocess || session.ytdlp_download_finished {
             Phase::Merge
         } else {
             Phase::Download
         };
-        if !session.ytdlp_postprocess && finished {
+        if json.status.as_deref() == Some("finished") {
             session.ytdlp_download_finished = true;
-            phase = Phase::Download;
-        } else if session.ytdlp_download_finished && !session.ytdlp_postprocess {
-            session.ytdlp_postprocess = true;
-            phase = Phase::Merge;
         }
-        let percent = if finished && phase == Phase::Download {
-            100.0
-        } else {
-            progress::json_to_phase_percent(&json)
-        };
+        let percent = progress::json_to_phase_percent(&json);
         let (status, details) = progress::format_summary(&json);
         // A second format (bestvideo+bestaudio) downloads inside the merge
         // span so overall progress keeps moving forward.

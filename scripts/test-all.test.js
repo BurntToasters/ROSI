@@ -49,6 +49,7 @@ test("main prevents quality-gate proof recording when cargoSafeUpdate fails", ()
   const calls = [];
   const exitCode = main({
     root: repoRoot,
+    captureInputs: () => ({ commit: "fixture" }),
     clearProof: () => calls.push("clearProof"),
     recordProof: () => {
       calls.push("recordProof");
@@ -78,6 +79,7 @@ test("main prevents quality-gate proof recording when cargoUpdatePolicy fails", 
   const calls = [];
   const exitCode = main({
     root: repoRoot,
+    captureInputs: () => ({ commit: "fixture" }),
     clearProof: () => calls.push("clearProof"),
     recordProof: () => {
       calls.push("recordProof");
@@ -107,6 +109,7 @@ test("main records quality-gate proof when all checks pass", () => {
   const calls = [];
   const exitCode = main({
     root: repoRoot,
+    captureInputs: () => ({ commit: "fixture" }),
     clearProof: () => calls.push("clearProof"),
     recordProof: () => {
       calls.push("recordProof");
@@ -134,6 +137,7 @@ test("main skips e2e and still records quality-gate proof for --skip-e2e", () =>
   const resultsSeen = [];
   const exitCode = main({
     root: repoRoot,
+    captureInputs: () => ({ commit: "fixture" }),
     skipE2e: true,
     clearProof: () => calls.push("clearProof"),
     recordProof: () => {
@@ -161,6 +165,7 @@ test("main skips e2e and still records quality-gate proof for --skip-e2e", () =>
 test("main keeps generic test:all green when proof cannot be recorded", () => {
   const exitCode = main({
     root: repoRoot,
+    captureInputs: () => ({ commit: "fixture" }),
     clearProof: () => {},
     recordProof: () => ({ recorded: false, dirtyFiles: " M source.ts" }),
     parseCoverage: (results) => {
@@ -179,6 +184,7 @@ test("main keeps generic test:all green when proof cannot be recorded", () => {
 test("main fails release proof mode when proof cannot be recorded", () => {
   const exitCode = main({
     root: repoRoot,
+    captureInputs: () => ({ commit: "fixture" }),
     clearProof: () => {},
     recordProof: () => ({ recorded: false, dirtyFiles: " M source.ts" }),
     requireCleanProof: true,
@@ -237,6 +243,7 @@ test("main refuses partial E2E selectors left in the environment", () => {
     try {
       const exitCode = main({
         root: repoRoot,
+        captureInputs: () => ({ commit: "fixture" }),
         clearProof: () => calls.push("clearProof"),
         recordProof: () => {
           calls.push("recordProof");
@@ -267,6 +274,7 @@ test("blank partial E2E selectors count as unset", () => {
   try {
     main({
       root: repoRoot,
+      captureInputs: () => ({ commit: "fixture" }),
       clearProof: () => {},
       recordProof: () => ({ recorded: false }),
       parseCoverage: (results) => {
@@ -292,6 +300,7 @@ test("--skip-e2e keeps working when a partial E2E selector is set", () => {
   try {
     const exitCode = main({
       root: repoRoot,
+      captureInputs: () => ({ commit: "fixture" }),
       skipE2e: true,
       clearProof: () => {},
       recordProof: () => {
@@ -313,5 +322,61 @@ test("--skip-e2e keeps working when a partial E2E selector is set", () => {
   } finally {
     if (previous === undefined) delete process.env.ROSI_E2E_ONLY;
     else process.env.ROSI_E2E_ONLY = previous;
+  }
+});
+
+test("quality checks cannot be credited to a different clean checkout at the same version", () => {
+  for (const skipE2e of [true, false]) {
+    let changed = false;
+    let proof = false;
+    const exitCode = main({
+      root: repoRoot,
+      skipE2e,
+      requireCleanProof: true,
+      clearProof() {},
+      captureInputs: () => ({
+        commit: changed ? "new" : "old",
+        version: "1.0.0",
+      }),
+      recordProof() {
+        proof = true;
+        return { recorded: true };
+      },
+      parseCoverage(results) {
+        results.coverage.status = "passed";
+      },
+      runner(name, cmd, args, parser, results) {
+        results[name].status = "passed";
+        if (name === "typecheck") changed = true;
+        return true;
+      },
+    });
+    assert.equal(exitCode, 1);
+    assert.equal(proof, false);
+  }
+});
+
+test("a checkout which starts dirty stays diagnostic even when cleaned before proof", () => {
+  for (const requireCleanProof of [true, false]) {
+    let proof = false;
+    const exitCode = main({
+      root: repoRoot,
+      requireCleanProof,
+      clearProof() {},
+      captureInputs: () => ({ commit: "unchanged", worktreeDirty: true }),
+      recordProof() {
+        proof = true;
+        return { recorded: true };
+      },
+      parseCoverage(results) {
+        results.coverage.status = "passed";
+      },
+      runner(name, cmd, args, parser, results) {
+        results[name].status = "passed";
+        return true;
+      },
+    });
+    assert.equal(exitCode, requireCleanProof ? 1 : 0);
+    assert.equal(proof, false);
   }
 });

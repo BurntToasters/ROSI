@@ -1,11 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 
-export const storedUrl = (name) => `https://example.com/stored-${name}`;
+export const storedUrl = (name) =>
+  name === "legacy"
+    ? new URL("/clip-one.mp4?stored=legacy", process.env.ROSI_E2E_MEDIA_URL)
+        .href
+    : `https://example.com/stored-${name}`;
 
 /** Stored request snapshots, each with what a fresh start must make of it. */
 export function storedCases(downloads, dataDir) {
   const output = { outputPath: downloads };
+  const missingTool = path.join(dataDir, "gone", "ffmpeg");
   return [
     {
       name: "legacy",
@@ -14,12 +19,22 @@ export function storedCases(downloads, dataDir) {
         url: "https://example.com/replaced-by-the-row-url",
         profile: "audio",
         profileEnabled: false,
-        ffmpegPath: path.join(dataDir, "gone", "ffmpeg"),
+        ffmpegPath: missingTool,
         playlist: { mode: "all", start: null },
         bestQuality: null,
         unknown: 1,
       },
-      kept: { ...output, profile: "compatible", playlist: { mode: "all" } },
+      kept: {
+        ...output,
+        profile: "compatible",
+        playlist: { mode: "all" },
+        ffmpegPath: missingTool,
+      },
+    },
+    {
+      name: "ffmpeg-bad-name",
+      request: { ...output, ffmpegPath: path.join(dataDir, "wrong-tool") },
+      kept: output,
     },
     {
       name: "ffmpeg-type",

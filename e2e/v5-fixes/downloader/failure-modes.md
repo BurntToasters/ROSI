@@ -91,6 +91,12 @@ attributes in its normal evidence report.
 
 ## Finding 1: no-replace install on filesystems without rename flags
 
+Treat any terminal result for the test URL as completion. A failure must
+retain its native diagnostic and the directory inventory. A previous success
+for another URL must never satisfy the check. macOS may add AppleDouble
+metadata on exFAT. Its presence must not mask a completed download or
+authorize the deletion of a real, unreported media file.
+
 Fallback is used only when the flagged rename reports Unsupported. ENOTSUP,
 EOPNOTSUPP and ENOSYS are unsupported on their own. EINVAL is not: renameat2
 and renamex_np also return it for unrelated errors, so EINVAL falls back only
@@ -862,3 +868,37 @@ punctuated, multiple, malformed, and idempotent apostrophe lines. The spec also
 fails a download whose path is `/o'brien.html` and asserts the log and console
 lose the unique markers while keeping the path and redaction markers. The
 report records whether yt-dlp echoed `o'brien.html` raw or percent-encoded.
+
+## First-use destination and interrupted caption recovery
+
+- D7. An existing directory may be the empty mount point of another
+  filesystem. Keep a missing-stage marker for the 30-day grace period
+  unless the destination identity agrees. Legacy markers lack identity
+  and need the same grace. An expired missing-stage record remains
+  removable. Move a one-time folder aside, launch at its empty replacement,
+  restore the folder and launch again. Check the stage hash and marker at
+  both launches. The 32-record cap must not block new downloads.
+- D8. A crash after quarantine must leave the subtitle title, language and
+  extension recoverable next to the published media. Recover the exact name
+  if free, resolve collisions without replacing existing bytes, and assign
+  a visible name to any old nameless caption. Keep nested recovery shallow
+  and never follow links.
+
+## Activity for a partial playlist (H5)
+
+- A missing playlist entry has no failed path, so the saved sibling can look
+  wholly failed or the failed count can look like zero. Exercise actual direct
+  and converted partial downloads. Require a partial row with a revealable
+  output and unknown failed total, also visible under Failed.
+- Multiple stderr lines for one failed entry can produce a false count. Only
+  independently known counts should be numeric. Path compaction must retain
+  original totals, including after reload.
+
+- W5. Compatible fallback to separate video and audio can report 100% before audio or move back during conversion. Capture the phase percentages of an actual two-stream HLS conversion and verify that none of the determinate values regress or reach 100% before conversion.
+
+### 5.2 Beta 2 U3
+
+Newer abandoned work must never evict a completed Linux recovery copy. Seed
+empty, next-only, truncated, corrupted, foreign-installation and unmarked
+directories alongside two completed captures. Record the SHA-256 of the newest
+usable capture and require the prior completed capture to be pruned.

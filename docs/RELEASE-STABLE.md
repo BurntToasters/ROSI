@@ -172,6 +172,17 @@ There are two routes. If the `next-X.Y.Z` head already has the stable version
 the post-merge `main` CI run to pass, and go to step 4. If the head still has a
 beta version, use both pull requests described below.
 
+Before the first merge, run `npm run validate:changelog` on the candidate.
+A beta must carry exactly one two-line notice in `CHANGELOG.md`.
+
+```markdown
+> [!NOTE]
+> 🅱️ This is a Beta build.
+```
+
+Remove that notice during the stable metadata change. Preserve the history
+of the beta sections.
+
 Merge the exact accepted `next-X.Y.Z` pull-request head into protected `main`
 through the normal GitHub merge flow. Do not merge it through `beta` first and
 do not force push either release branch. Require the post-merge `main` CI run to
@@ -253,6 +264,13 @@ the re-run result in the release record.
 
 ## 5. Build and sign on isolated platform VMs
 
+For the Mac app and DMG finalization steps, set `APPLE_NOTARY_PROFILE` to an
+existing Keychain profile. To create one, run
+`xcrun notarytool store-credentials ROSI` interactively and use `ROSI` for
+the profile name. Alternatively set `APPLE_API_KEY`, `APPLE_API_ISSUER` and
+`APPLE_API_KEY_PATH` for App Store Connect. The finalizers no longer accept a
+password on the command line. Tauri has its own signing configuration.
+
 Use clean, isolated release VMs. Load their signing secrets for the session
 only and delete `.env` afterwards, as [KEY-COMPROMISE.md](KEY-COMPROMISE.md)
 describes. The normal entry points run release preflight,
@@ -294,9 +312,32 @@ and Linux desktop integration (AppImage/Flatpak launchers).
 
 ### Updater gate
 
-Test the update path from the accepted beta to the stable candidate on each
-platform. If the soak gate was waived, use the last published beta. Install that
-beta's artifact, then update in-app to the stable candidate's signed artifacts:
+A draft cannot appear on the public latest feed. Rehearse the installed
+upgrade on isolated machines before publication. Use the accepted beta tag
+or the last published beta if the soak gate was waived.
+
+1. In a disposable checkout at that tag, build and sign a QA copy of the beta
+   with the local platform packaging scripts. Use the corresponding
+   `build:win`, `build:mac:native` or `build:linux:x64` workflow, keeping the
+   QA build separate from release uploads and public feed sync. Change only the two
+   `plugins.updater.endpoints` URL prefixes in `src-tauri/tauri.conf.json` to a
+   private HTTPS staging service. Keep both target templates, production
+   public key, signed version requirement, app identity and install location.
+   Build without the E2E feature. Save the diff and never distribute this copy.
+2. Download the draft manifests, signatures, checksum lists and exact updater
+   payloads in an authenticated release workspace. Verify the draft as in
+   step 7. Serve byte-identical payloads on the isolated service. In copies
+   of both channels' manifests change only the payload URL to that service.
+   Compare served hashes to the verified draft. Never copy credentials into
+   manifests. Keep version, target and signature data intact.
+3. Install the QA beta, save a queue and settings, and take a machine snapshot.
+   Select Stable, check in-app, accept the update and run the real installer.
+   Confirm version, identity, retained state, signed payload hash and relaunch.
+   Restore the snapshot and repeat with Beta. Save the requested manifest
+   path, served bytes and installer result for each run. A simulated installer
+   or an unpacked build cannot establish this result.
+
+Apply the following checks to each architecture shipped.
 
 - **macOS, user-owned app location:** the update replaces the app, and the app
   relaunches as `X.Y.Z`.
@@ -309,7 +350,10 @@ beta's artifact, then update in-app to the stable candidate's signed artifacts:
 - **Flatpak:** the in-app updater does not apply. Reinstall the stable Flatpak
   asset manually, then confirm the installed version.
 
-Record each result with the artifact name and its SHA-256 checksum.
+Label these records **draft / QA beta**. Record OS, architecture, install
+ownership, beta tag and binary hash, QA diff, channel, endpoint, manifest
+hash, target version, artifact name, SHA-256, result and installer logs.
+Retain a separate result for the manual Flatpak installation.
 
 Fix and rebuild any failing artifact. Do not publish a draft that has not
 passed this matrix.
@@ -342,6 +386,16 @@ The second command must prove the live updater feed and signatures for `X.Y.Z`.
 Verify GitHub shows `vX.Y.Z` as the latest non-prerelease release and that the
 tag resolves to the exact stable `main` commit.
 
+### Public installed upgrade
+
+Repeat step 6 on clean machines with the unmodified published beta and its
+public endpoints. Use separate starting snapshots for each channel. Confirm
+the returned target and installed payload match the published asset. Record
+the same fields under **public / published beta**, including the actual feed
+URL and starting artifact hash. Check the manual Flatpak upgrade separately.
+If the public path fails, preserve both sets of evidence and start release
+recovery. Draft rehearsal alone cannot close this verification.
+
 ## 9. Post-release checks
 
 Install or update to `X.Y.Z` through each supported distribution path and perform
@@ -353,29 +407,19 @@ release metadata or assets. Do not create a second same-version stable release.
 
 ## 10. Recovering an interrupted macOS update
 
-The macOS in-app updater replaces only the `Contents` directory of the installed
-app, so the outer `ROSI.app` directory and its Dock identity stay in place. Where
-the disk supports it, `swap_macos_app_contents` in
-`src-tauri/vendor/tauri-plugin-updater/src/updater.rs` exchanges the old and new
-`Contents` in one step, so an interruption cannot leave the app without
-`Contents`.
+Since 5.2 Beta 2 both the ordinary installer and the administrator script
+stage the replacement in a hidden sibling directory on the installation volume.
+They exchange `Contents` in one operation so the outer `ROSI.app` keeps its
+Dock identity. An unsupported exchange defers installation. If the installer
+cannot confirm rollback it reports the recovery directory. Keep both copies
+for inspection.
 
-The recovery below is for the two cases that still use two renames: a disk that
-does not support the exchange, and an update that needs an administrator
-password. Those renames are:
-
-1. `ROSI.app/Contents` moves into a hidden sibling backup directory named
-   `.ROSI-app.rosi-update-backup-<hash>`, where `<hash>` is 16 lowercase hex
-   digits. The app name's `.` becomes `-` in that name, so the old `Contents` is
-   at `/Applications/.ROSI-app.rosi-update-backup-<hash>/Contents`.
-2. The staged `Contents` moves into `ROSI.app/Contents`, and the bundle identity
-   is checked.
-
-A crash or power loss between the two renames leaves `ROSI.app` with no
-`Contents`. macOS cannot launch that bundle, and the updater's recovery
-(`recover_macos_live_bundle`) runs inside an update install, so ROSI cannot
-start to trigger it. Restore the app by hand. The paths below assume
-`/Applications`; substitute the folder that contains `ROSI.app`.
+The following recovery procedure applies to earlier updaters interrupted
+between two renames. The hidden sibling is named
+`.ROSI-app.rosi-update-backup-<hash>`, with 16 lowercase hexadecimal digits.
+A missing `Contents` prevents macOS from launching ROSI to run its own
+recovery. These steps assume `/Applications`. Substitute the folder containing
+the installed app.
 
 1. Quit ROSI if it is running.
 2. Check the state. `ls -la /Applications/ROSI.app` must show no `Contents`

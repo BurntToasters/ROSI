@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { browser } from "@wdio/globals";
 import {
@@ -136,6 +137,46 @@ async function engineProbe() {
 
 describe("state and updater repair E2E", () => {
   before(waitForAppReady);
+
+  it("refuses to start a second E2E instance without an isolated profile", () => {
+    const home = fs.mkdtempSync(path.join(DATA_DIR, "invalid-profile-"));
+    const data = path.join(home, "data");
+    const nativeProfile = path.join(
+      process.platform === "darwin"
+        ? path.join(home, "Library", "Application Support")
+        : data,
+      "run.rosie.rosi",
+    );
+    fs.mkdirSync(nativeProfile, { recursive: true });
+    const sentinel = path.join(nativeProfile, "settings.json");
+    fs.writeFileSync(sentinel, "isolated sentinel");
+    try {
+      const env = {
+        ...process.env,
+        HOME: home,
+        USERPROFILE: home,
+        APPDATA: data,
+        XDG_DATA_HOME: data,
+      };
+      for (const dir of [undefined, "", "relative-profile"]) {
+        if (dir === undefined) delete env.ROSI_E2E_DATA_DIR;
+        else env.ROSI_E2E_DATA_DIR = dir;
+        const result = spawnSync(process.env.ROSI_E2E_BINARY, [], {
+          cwd: home,
+          env,
+          encoding: "utf8",
+          timeout: 15000,
+          windowsHide: true,
+        });
+        assert.equal(result.status, 2, result.error?.message ?? result.stderr);
+        assert.equal(fs.readFileSync(sentinel, "utf8"), "isolated sentinel");
+        assert.deepEqual(fs.readdirSync(nativeProfile), ["settings.json"]);
+        assert.equal(fs.existsSync(path.join(home, "relative-profile")), false);
+      }
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
 
   it("keeps a newer settings revision after an older response returns", async () => {
     const initial = await api("getSettings");
@@ -413,6 +454,7 @@ describe("state and updater repair E2E", () => {
         return window.auditOriginalSaveSettings(clientId, seq, change);
       };
       window.__ROSI_E2E__.api.notifySettingsFlushed = async (generation) => {
+        window.auditCloseInert = document.body.inert;
         window.auditLifecycleAckGenerations.push(generation);
         return window.__TAURI__.core.invoke("e2e_cancel_close_request", {
           generation,
@@ -429,6 +471,12 @@ describe("state and updater repair E2E", () => {
       const toggle = document.getElementById("notificationsToggle");
       toggle.checked = !toggle.checked;
       toggle.dispatchEvent(new Event("change", { bubbles: true }));
+      // Keep the real settings field focused across the native close request.
+      const proxy = document.getElementById("upstreamProxyInput");
+      document.body.append(proxy);
+      proxy.focus();
+      proxy.value = "http://127.0.0.1:18089";
+      proxy.dispatchEvent(new Event("input", { bubbles: true }));
       void window.__TAURI__.window.getCurrentWindow().close();
     });
 
@@ -493,7 +541,14 @@ describe("state and updater repair E2E", () => {
       );
       const persisted = JSON.parse(fs.readFileSync(settingsFile, "utf8"));
       assert.equal(persisted.theme, desiredTheme);
+      assert.equal(persisted.upstreamProxy, "http://127.0.0.1:18089");
+      assert.equal(await browser.execute(() => window.auditCloseInert), true);
+      await browser.waitUntil(() =>
+        browser.execute(() => !document.body.inert),
+      );
       record("settings-lifecycle-latest-revision", {
+        persistedProxy: persisted.upstreamProxy,
+        inertAtAcknowledgement: true,
         initialTheme: original.theme,
         desiredTheme,
         saveRevisions: await browser.execute(() =>

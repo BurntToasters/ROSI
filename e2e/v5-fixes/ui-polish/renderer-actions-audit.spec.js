@@ -961,10 +961,14 @@ describe("ROSI renderer actions audit: toasts, replay, presets, links, formats",
       ]);
       assert.equal(queued.data.added, 1, "the queue refused the test link");
       await waitFor(
-        (label) => Boolean(document.querySelector(`[aria-label="${label}"]`)),
+        (label) =>
+          document
+            .querySelector(".queue-item-remove")
+            ?.getAttribute("aria-label")
+            ?.includes(label),
         "the queue row shows no host label",
         15_000,
-        `Remove ${host} from queue`,
+        host,
       );
       return { bad: bad.split("\n").pop(), good: good.split("\n").pop(), host };
     });

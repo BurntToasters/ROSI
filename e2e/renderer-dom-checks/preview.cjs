@@ -56,6 +56,7 @@ const snapshot = () => ({
   settings: JSON.parse(JSON.stringify(s)),
   revision: ++revision,
   privacyEpoch: 0,
+  available: true,
   clientId: 1,
 });
 const api = new Proxy(
@@ -77,7 +78,18 @@ const api = new Proxy(
         packaged: false,
       }),
     checkDenoInstalled: () => Promise.resolve(true),
+    getManualDownload: () => Promise.resolve({
+      revision: 0, sessionId: null, requestId: null,
+      expectMerge: false, expectConvert: false, progress: null, completion: null,
+    }),
     getQueue: () => Promise.resolve([]),
+    getQueueSnapshot: () =>
+      Promise.resolve({
+        revision: 0,
+        items: [],
+        running: false,
+        pauseReason: null,
+      }),
     lookUpFormats: () =>
       ok(formatList([videoFormat("137", "1920x1080"), audioFormat("140")])),
     lookUpVideo: ({ url, cache }) => {

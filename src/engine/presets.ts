@@ -1,16 +1,16 @@
 // Download presets: listing, building, and applying.
 import { RosiDownloadPreset, RosiPlaylistSelection, RosiSettings } from './core';
+import { formatState, invalidateFormatRequest, syncFormatSelectionConstraints } from './formats';
+import { refreshEffectiveOptionsSummary } from './messages';
 import {
-  clearAdvancedFormatSelections,
-  formatState,
-  invalidateFormatRequest,
-  syncFormatSelectionConstraints,
-} from './formats';
-import { applyPlaylistSelectionToRadios, capturePlaylistScope } from './playlist';
+  applyPlaylistSelectionToRadios,
+  capturePlaylistScope,
+  syncPlaylistPreset,
+} from './playlist';
 import { refs } from './refs';
 import { flushSettings, getPresets, settingsStore, submitSettings } from './settings-store';
 import { updateUIFromSettings } from './settings-view';
-import type { SubmissionSource } from '../generated/ipc-types';
+import type { SubmissionFields } from '../commands';
 import { api } from '../api';
 
 export function getSelectedPreset(): RosiDownloadPreset | null {
@@ -45,6 +45,8 @@ export function renderPresetOptions(selectedId = refs.downloadPresetSelect?.valu
   select.disabled = presets.length === 0;
   if (refs.applyPresetBtn) refs.applyPresetBtn.disabled = !select.value;
   if (refs.deletePresetBtn) refs.deletePresetBtn.disabled = !select.value;
+  syncPlaylistPreset(getSelectedPreset()?.playlist);
+  refreshEffectiveOptionsSummary();
 }
 
 export function readAdvancedFormatSelections(targetUrl?: string): {
@@ -95,21 +97,27 @@ const SETTINGS_KEY_FOR_REQUEST_FIELD: Record<string, string> = {
 };
 
 /**
- * The preset Apply copied into the settings. Rust then treats the settings as the
- * options and the preset as the label. Cleared when the selection or the saved
- * presets change.
+ * Apply copies a preset into settings. Save copies settings into a preset.
+ * In both cases the controls own subsequent edits until another selection.
  */
 let appliedPreset: string | null = null;
 
 export function clearAppliedPreset() {
+  presetApplyGeneration++;
   appliedPreset = null;
 }
 
+export function selectSavedPreset(id: string) {
+  // A newer edit may already be queued behind the preset write.
+  presetApplyGeneration++;
+  appliedPreset = id || null;
+  renderPresetOptions(id);
+}
+
 /** What `submit_download` and `describe_submission` read from the screen. */
-export function readSubmissionSource(text: string): SubmissionSource {
+export function readSubmissionSource(text: string): SubmissionFields {
   const mainUrl = refs.urlInput?.value ?? '';
-  const chosen = (id: string) =>
-    (document.getElementById(id) as HTMLSelectElement | null)?.value || undefined;
+  const formats = currentRequestProfile() === 'custom' ? readAdvancedFormatSelections() : {};
   const presetId = refs.downloadPresetSelect?.value || undefined;
   const scope = capturePlaylistScope();
   return {
@@ -120,8 +128,8 @@ export function readSubmissionSource(text: string): SubmissionSource {
     presetApplied: presetId !== undefined && presetId === appliedPreset,
     formats: {
       listed: formatState.formatSelectionsUrl === mainUrl.trim(),
-      video: chosen('videoFormat'),
-      audio: chosen('audioFormat'),
+      video: formats.videoFormat,
+      audio: formats.audioFormat,
     },
     playlist: !scope.visible
       ? undefined
@@ -168,8 +176,7 @@ export async function applyPresetToControls(preset: RosiDownloadPreset): Promise
   const { saved } = await submitSettings({ type: 'patch', patch }, { once: true });
   if (!isCurrent() || !saved) return false;
 
-  invalidateFormatRequest();
-  clearAdvancedFormatSelections();
+  invalidateFormatRequest({ preserveDiscovery: true });
   updateUIFromSettings();
   const videoFormat = typeof data.videoFormat === 'string' ? data.videoFormat : undefined;
   const audioFormat = typeof data.audioFormat === 'string' ? data.audioFormat : undefined;
@@ -183,6 +190,7 @@ export async function applyPresetToControls(preset: RosiDownloadPreset): Promise
 
   syncFormatSelectionConstraints();
   appliedPreset = preset.id;
+  refreshEffectiveOptionsSummary();
   return true;
 }
 

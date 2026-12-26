@@ -68,7 +68,7 @@ const WINDOWS_BROWSER_CHOICE: &str = "firefox";
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(10);
 /// Settings that decide which private browser context or route media work uses.
 const PRIVACY_KEYS: [&str; 3] = ["hookBrowser", "browserChoice", "upstreamProxy"];
-const STALE_CLIENT: &str = "These settings come from an earlier window. Try again.";
+pub(crate) const STALE_CLIENT: &str = "These settings come from an earlier window. Try again.";
 const PRIVACY_CHANGED: &str =
     "Your saved cookie or proxy settings changed. Review them before retrying.";
 
@@ -201,6 +201,7 @@ impl SettingsState {
     fn raise_privacy_epoch(&mut self) {
         self.privacy_epoch += 1;
         self.revision += 1;
+        crate::preview_cache::invalidate(self.revision);
     }
 
     /// Records the stored privacy values. A difference from the last published
@@ -216,6 +217,7 @@ impl SettingsState {
     fn snapshot(&self, settings: Settings) -> SettingsSnapshot {
         SettingsSnapshot {
             settings,
+            available: true,
             revision: self.revision,
             privacy_epoch: self.privacy_epoch,
             client_id: self.client_id,
@@ -237,11 +239,22 @@ fn finish<T>(
     let before = state.revision;
     let value = step(&mut state);
     let event = (state.revision != before)
-        .then(|| settings_snapshot().ok())
+        .then(|| snapshot_from(read_settings_file(), true).ok())
         .flatten()
         .map(|settings| state.snapshot(settings));
     drop(state);
     if let Some(event) = event {
+        // The renderer must also handle a successful import reply arriving first.
+        #[cfg(feature = "e2e")]
+        if std::fs::remove_file(crate::app_state::data_dir().join("e2e-delay-settings-event"))
+            .is_ok()
+        {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(800));
+                crate::app_state::emit("settings-changed", event);
+            });
+            return value;
+        }
         crate::app_state::emit("settings-changed", event);
     }
     value
@@ -256,6 +269,20 @@ pub fn load() -> Settings {
     load_unlocked()
 }
 
+/// Notification contents leave ROSI. Only an explicit choice from a readable,
+/// supported file authorizes a send. UI defaults are not consent.
+pub fn notifications_enabled() -> bool {
+    let _guard = lock_state();
+    let Ok(SettingsFile::Value(value)) = read_settings_file() else {
+        return false;
+    };
+    value.get("settingsVersion").is_none_or(|version| {
+        version
+            .as_u64()
+            .is_some_and(|v| (1..=u64::from(CURRENT_SETTINGS_VERSION)).contains(&v))
+    }) && value.get("notifications").and_then(Value::as_bool) == Some(true)
+}
+
 /// Settings for a network operation. A missing file keeps the documented
 /// defaults. An unreadable or damaged file fails closed: the saved proxy and
 /// browser choices are unknown, so continuing with defaults could connect
@@ -266,6 +293,7 @@ pub fn load_for_network() -> Result<Settings, String> {
 }
 
 fn write_locked(state: &mut SettingsState, settings: &Settings) -> Result<(), String> {
+    let _admission = crate::updater::admit_change().map_err(|error| error.message)?;
     protect_existing_settings()?;
     crate::fs_util::write_json(&settings_path(), settings)?;
     state.revision += 1;
@@ -347,6 +375,14 @@ fn commit_locked(
         crate::gpu::clear_cache();
     }
     write_locked(state, &complete)?;
+    // A successful edit by this client keeps its queued tickets valid. It
+    // still retires previews, including lookups finishing after a switch back.
+    if complete.upstream_proxy != existing.upstream_proxy
+        || complete.hook_browser != existing.hook_browser
+        || (complete.hook_browser && complete.browser_choice != existing.browser_choice)
+    {
+        crate::preview_cache::invalidate(state.revision);
+    }
     // Any other writer's change raises the epoch, and so does a client edit that
     // stored something else than asked, such as Firefox on Windows.
     if expected.is_some() {
@@ -456,6 +492,7 @@ pub async fn open_settings() -> SettingsSnapshot {
         // No client was opened, so every edit from this answer is refused.
         SettingsSnapshot {
             settings: default_settings(),
+            available: false,
             revision: 0,
             privacy_epoch: 0,
             client_id: 0,
@@ -465,15 +502,22 @@ pub async fn open_settings() -> SettingsSnapshot {
 
 fn open_client(state: &mut SettingsState) -> SettingsSnapshot {
     state.client_id += 1;
+    crate::media_info::open_client(state.client_id);
     state.last_seq = 0;
     state.failure = None;
     EDIT_APPLIED.notify_all();
-    let read = settings_snapshot();
-    // Defaults standing in for an unreadable file are not what is stored.
-    if let Ok(settings) = &read {
-        state.publish(settings);
+    match snapshot_from(read_settings_file(), true) {
+        Ok(settings) => {
+            state.publish(&settings);
+            state.snapshot(settings)
+        }
+        // A missing file is first launch. A damaged or inaccessible one is
+        // only a temporary view, never authorization to run setup.
+        Err(_) => SettingsSnapshot {
+            available: false,
+            ..state.snapshot(default_settings())
+        },
     }
-    state.snapshot(read.unwrap_or_else(|_| default_settings()))
 }
 
 #[tauri::command(async)]
@@ -581,16 +625,22 @@ pub async fn update_settings(
     client_id: u64,
     seq: u64,
     change: FalliblePayload<SettingsChange>,
+    for_media: Option<bool>,
 ) -> IpcResult<SaveSettingsOutcome> {
     let change = match change.into_typed(VALIDATION_ERROR, "The settings change is invalid.") {
         Ok(change) => change,
         Err(error) => return ipc::from_error(error),
     };
     // Taken on arrival, as `set_update_channel` does, so the newest choice wins.
-    let channel_ticket =
-        sections::resets_channel(&change).then(crate::updater::next_channel_ticket);
+    let channel_ticket = sections::names_channel(&change).then(crate::updater::next_channel_ticket);
     crate::queue::run_blocking(move || {
-        update_settings_blocking(client_id, seq, change, channel_ticket)
+        update_settings_blocking(
+            client_id,
+            seq,
+            change,
+            channel_ticket,
+            for_media.unwrap_or(false),
+        )
     })
     .await
 }
@@ -600,6 +650,7 @@ fn update_settings_blocking(
     seq: u64,
     change: SettingsChange,
     channel_ticket: Option<u64>,
+    for_media: bool,
 ) -> IpcResult<SaveSettingsOutcome> {
     #[cfg(feature = "e2e")]
     if let SettingsChange::E2eBarrier { ticket, lifecycle } = change {
@@ -614,6 +665,7 @@ fn update_settings_blocking(
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let turn = channel_ticket.and_then(ChannelTurn::claim);
     let writes_channel = turn.is_some();
+    let selected_channel = sections::selected_channel(&change);
     let applied = locked(|state| {
         apply_edit(
             state,
@@ -622,12 +674,16 @@ fn update_settings_blocking(
             change,
             writes_channel,
             forced_failure,
+            for_media,
         )
     });
     match applied {
         Ok(applied) => {
             log_rejected(&applied.outcome.rejected);
             if let Some(error) = applied.newer_file {
+                if let (Some(turn), Some(channel)) = (turn, selected_channel) {
+                    turn.commit(channel, Err(error.clone()));
+                }
                 report_newer_file(&error);
             } else if let Some(turn) = turn {
                 turn.saved(
@@ -639,6 +695,9 @@ fn update_settings_blocking(
         }
         Err(error) => {
             if error.code == INTERNAL_ERROR {
+                if let (Some(turn), Some(channel)) = (turn, selected_channel) {
+                    turn.commit(channel, Err(error.message.clone()));
+                }
                 report_save_failure(&error.message);
             }
             ipc::from_error(error)
@@ -660,6 +719,7 @@ fn apply_edit(
     change: SettingsChange,
     writes_channel: bool,
     forced_failure: Option<String>,
+    for_media: bool,
 ) -> Result<Applied, IpcError> {
     if client_id == 0 || client_id != state.client_id {
         return Err(IpcError::new(NOT_AVAILABLE, STALE_CLIENT));
@@ -675,6 +735,18 @@ fn apply_edit(
     state.last_seq = seq;
     EDIT_APPLIED.notify_all();
 
+    #[cfg(feature = "e2e")]
+    {
+        let hold = crate::app_state::data_dir().join("e2e-hold-settings-lock");
+        if hold.is_file() {
+            let _ = std::fs::write(&hold, "held");
+            let deadline = std::time::Instant::now() + Duration::from_secs(20);
+            while hold.is_file() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+
     let names_privacy = sections::names_privacy(&change);
     let failed = |state: &mut SettingsState, error: &str| {
         state.failure = Some(error.to_string());
@@ -682,13 +754,37 @@ fn apply_edit(
             state.raise_privacy_epoch();
         }
     };
-    let existing = match settings_snapshot() {
+    // A lookup can retry a visible edit, but must never replace damaged settings
+    // with defaults before the media barrier has a chance to reject them.
+    let setup = matches!(
+        change,
+        SettingsChange::SkipSetup | SettingsChange::CompleteSetup { .. }
+    );
+    let existing = match snapshot_from(read_settings_file(), for_media || setup) {
         Ok(existing) => existing,
         Err(error) => {
             failed(state, &error);
             return Err(IpcError::new(INTERNAL_ERROR, error));
         }
     };
+    // Storage can recover, or another writer can finish setup, while the
+    // wizard is open. Publish the recovered profile and dismiss the wizard
+    // without replacing even one of its preferences.
+    if setup && !existing.first_launch {
+        state.publish(&existing);
+        state.revision += 1;
+        return Ok(Applied {
+            previous_channel: existing.update_channel,
+            outcome: SaveSettingsOutcome {
+                snapshot: state.snapshot(existing),
+                seq,
+                rejected: Vec::new(),
+                status: SettingsSaveStatus::Saved,
+                preset_id: None,
+            },
+            newer_file: None,
+        });
+    }
     let plan = sections::plan(change, &existing, writes_channel)?;
     if refuses_privacy(&plan.rejected) {
         state.raise_privacy_epoch();
@@ -757,10 +853,27 @@ fn failed_save(error: &str) -> IpcError {
     )
 }
 
+/// Older test drivers start a run without a renderer ticket. Bind that run to
+/// the current client and epoch too, with all the normal media checks.
+#[cfg(feature = "e2e")]
+pub(crate) fn current_ticket() -> SettingsTicket {
+    let state = lock_state();
+    SettingsTicket {
+        client_id: state.client_id,
+        seq: state.last_seq,
+        privacy_epoch: state.privacy_epoch,
+    }
+}
+
 /// The settings media work may use: every edit up to the ticket is on disk, and
 /// the cookie and proxy settings are still the ones the ticket was issued under.
 /// Run it on the blocking pool only, and never while holding `SAVE_FENCE`.
 pub fn barrier_for_media(ticket: &SettingsTicket) -> Result<Settings, IpcError> {
+    barrier_for_lookup(ticket).map(|(settings, _)| settings)
+}
+
+/// A lookup must capture its revision in the same locked read as its settings.
+pub(crate) fn barrier_for_lookup(ticket: &SettingsTicket) -> Result<(Settings, u64), IpcError> {
     finish(wait_for_edit(ticket)?, |state| {
         let file = read_settings_file();
         if let Ok(SettingsFile::Value(value)) = &file {
@@ -775,7 +888,7 @@ pub fn barrier_for_media(ticket: &SettingsTicket) -> Result<Settings, IpcError> 
         if state.privacy_epoch != ticket.privacy_epoch {
             return Err(IpcError::new(VALIDATION_ERROR, PRIVACY_CHANGED));
         }
-        Ok(settings)
+        Ok((settings, state.revision))
     })
 }
 

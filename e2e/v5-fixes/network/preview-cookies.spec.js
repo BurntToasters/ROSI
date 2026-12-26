@@ -5,6 +5,8 @@ import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 import {
   clickById,
+  clickModalButton,
+  waitForModal,
   setControl,
   waitFor,
   waitForBackendSetting,
@@ -493,6 +495,440 @@ describe("V5 preview and format cookie choice", () => {
     } finally {
       fs.rmSync(fixture, { force: true });
       await restoreCookieControls(original);
+    }
+  });
+
+  it("does not restart a withdrawn preview when a delayed proxy save finishes", async () => {
+    const original = await api("getSettings");
+    const save = path.join(dataDir, "e2e-settings-save.json");
+    const results = [];
+    try {
+      for (const close of ["previewBtn", "previewClose"]) {
+        const proxy =
+          "http://proxy.example.invalid:" +
+          (close === "previewBtn" ? "8080" : "8081");
+        const url = URL_UNDER_TEST + "&withdraw=" + close;
+        clearCaptures();
+        fs.writeFileSync(save, JSON.stringify({ delayMs: 1500 }));
+        const loading = await browser.execute(
+          (url, proxy, close) => {
+            const input = document.getElementById("url");
+            input.value = url;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+            const route = document.getElementById("upstreamProxyInput");
+            route.value = proxy;
+            route.dispatchEvent(new Event("change", { bubbles: true }));
+            const preview = document.getElementById("previewBtn");
+            preview.click();
+            const busy = preview.classList.contains("loading");
+            document.getElementById(close).click();
+            return busy;
+          },
+          url,
+          proxy,
+          close,
+        );
+        await waitForBackendSetting(
+          "upstreamProxy",
+          proxy,
+          "the delayed proxy save did not settle",
+        );
+        await browser.pause(900);
+        const withdrawn = await previewCard();
+        const unwanted = readCaptures().filter(
+          (entry) => entry.args.at(-1) === url,
+        ).length;
+        await clickById("previewBtn");
+        await previewSettled("manual retry did not settle");
+        const retries = readCaptures().filter(
+          (entry) => entry.args.at(-1) === url,
+        ).length;
+        results.push({ close, loading, withdrawn, unwanted, retries });
+      }
+      checkRenderer("withdraw-during-proxy-save", {
+        results,
+        invariantPassed: results.every(
+          ({ loading, withdrawn, unwanted, retries }) =>
+            loading &&
+            !withdrawn.visible &&
+            !withdrawn.loading &&
+            unwanted === 0 &&
+            retries === 1,
+        ),
+      });
+    } finally {
+      fs.rmSync(save, { force: true });
+      await setControl("url", "", { input: true });
+      await setControl("upstreamProxyInput", original.upstreamProxy);
+      await waitForBackendSetting(
+        "upstreamProxy",
+        original.upstreamProxy,
+        "proxy restore failed",
+      );
+    }
+  });
+
+  it("coalesces cache probes while the user types through a pending save", async () => {
+    const fixture = path.join(dataDir, "e2e-metadata-fixture.json");
+    const save = path.join(dataDir, "e2e-settings-save.json");
+    const final =
+      URL_UNDER_TEST + "&rosi-e2e-metadata-fixture=1&query=" + "x".repeat(100);
+    const original = await api("getSettings");
+    fs.writeFileSync(fixture, JSON.stringify({ title: "Final target" }));
+    fs.writeFileSync(save, JSON.stringify({ delayMs: 1200 }));
+    try {
+      await browser.execute((target) => {
+        const bridge = window.__ROSI_E2E__.api;
+        const state = (window.__probeStats = {
+          calls: [],
+          active: 0,
+          peak: 0,
+          original: bridge.lookUpVideo,
+        });
+        bridge.lookUpVideo = async (request) => {
+          if (request.cache !== "only") return state.original(request);
+          state.calls.push(request.url);
+          state.peak = Math.max(state.peak, ++state.active);
+          try {
+            return await state.original(request);
+          } finally {
+            state.active--;
+          }
+        };
+        document.getElementById("notificationsToggle").click();
+        const input = document.getElementById("url");
+        for (
+          let length = target.length - 100;
+          length <= target.length;
+          length++
+        ) {
+          input.value = target.slice(0, length);
+          input.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }, final);
+      await waitForPreviewTitle("Final target");
+      await waitFor(
+        () => window.__probeStats.active === 0,
+        "cache probe did not settle",
+      );
+      const { peak, calls } = await browser.execute(() => {
+        const { peak, calls } = window.__probeStats;
+        return { peak, calls };
+      });
+      checkRenderer("typing-bounds-cache-probes", {
+        peak,
+        calls,
+        invariantPassed:
+          peak === 1 &&
+          calls.length <= 2 &&
+          calls.every((url) => url === final || url === final.slice(0, -100)),
+      });
+    } finally {
+      await browser.execute(() => {
+        window.__ROSI_E2E__.api.lookUpVideo = window.__probeStats.original;
+        delete window.__probeStats;
+      });
+      await setControl("url", "", { input: true });
+      await setControl("notificationsToggle", original.notifications);
+      fs.rmSync(save, { force: true });
+      fs.rmSync(fixture, { force: true });
+    }
+  });
+
+  it("drops completed formats with a changed route and keeps batches out of single-link checks", async () => {
+    const original = await api("getSettings");
+    const url = URL_UNDER_TEST + "&rosi-e2e-protocol-fixture=1";
+    const second = URL_UNDER_TEST + "&second=1";
+    try {
+      await setControl("askDownloadLocationToggle", false);
+      await clickById("profileCustomBtn");
+      await waitForBackendSetting(
+        "downloadMode",
+        "custom",
+        "Custom was not selected",
+      );
+      await setControl("url", url, { input: true });
+      const fetch = async () => {
+        await clickById("fetchFormatsBtn");
+        await waitFor(
+          () => !!document.querySelector('#videoFormat option[value="18"]'),
+          "combined stream missing",
+        );
+        await setControl("videoFormat", "18");
+      };
+      await fetch();
+      const proxy = "http://proxy.example.invalid:8082";
+      await setControl("upstreamProxyInput", proxy);
+      await waitForBackendSetting(
+        "upstreamProxy",
+        proxy,
+        "proxy was not saved",
+      );
+      await waitFor(
+        () =>
+          document.getElementById("downloadOutputSummary").dataset.state ===
+          "formats",
+        "summary retained old stream",
+      );
+      const cleared = await browser.execute(() =>
+        ["audioFormat", "videoFormat"].every((id) => {
+          const picker = document.getElementById(id);
+          return (
+            !picker.disabled &&
+            ![...picker.options].some((option) => option.value)
+          );
+        }),
+      );
+      await setControl("queueUrlInput", url, { input: true });
+      await clickById("addToQueueBtn");
+      await browser.waitUntil(async () =>
+        (await api("getQueue")).some((row) => row.url === url),
+      );
+      const request = (await api("getQueue")).find(
+        (row) => row.url === url,
+      ).request;
+      await api("clearQueue");
+      const batch = [url, second, url].join(" ");
+      await setControl("url", batch, { input: true });
+      await waitFor(
+        () =>
+          document.getElementById("downloadOutputSummary").dataset.state ===
+          "batch",
+        "a batch still requests single-link format choices",
+      );
+      const controls = await browser.execute(() => ({
+        formats: document.getElementById("fetchFormatsBtn").disabled,
+        preview: document.getElementById("previewBtn").disabled,
+        state: document.getElementById("downloadOutputSummary").dataset.state,
+      }));
+      await clickById("downloadBtn");
+      await browser.waitUntil(async () => (await api("getQueue")).length === 2);
+      const queued = (await api("getQueue")).map((row) => row.url);
+      await setControl("url", url, { input: true });
+      await fetch();
+      checkRenderer("completed-formats-and-batches", {
+        controls,
+        queued,
+        cleared,
+        invariantPassed:
+          cleared &&
+          !request.audioFormat &&
+          !request.videoFormat &&
+          controls.formats &&
+          controls.preview &&
+          controls.state === "batch" &&
+          queued[0] === url &&
+          queued[1] === second,
+      });
+    } finally {
+      await setControl("url", "", { input: true });
+      await api("clearQueue");
+      await setControl("upstreamProxyInput", original.upstreamProxy);
+      await waitForBackendSetting(
+        "upstreamProxy",
+        original.upstreamProxy,
+        "proxy restore failed",
+      );
+      await api("saveSettings", {
+        downloadMode: original.downloadMode,
+        askDownloadLocation: original.askDownloadLocation,
+      });
+    }
+  });
+
+  it("reveals the effective preset range, preserves user edits and resets for another URL", async () => {
+    const original = await api("getSettings");
+    const fixture = path.join(dataDir, "e2e-metadata-fixture.json");
+    const preset = {
+      id: "ranges",
+      name: "Ranges",
+      profile: "compatible",
+      playlist: { mode: "range", start: 8, end: 9 },
+    };
+    const url = URL_UNDER_TEST + "&list=abc&rosi-e2e-metadata-fixture=1";
+    const write = (title, count) =>
+      fs.writeFileSync(
+        fixture,
+        JSON.stringify({
+          title,
+          _type: "playlist",
+          entries: Array(count).fill({}),
+        }),
+      );
+    const scope = () =>
+      browser.execute(() => [
+        document.querySelector('input[name="playlist-scope"]:checked').value,
+        document.getElementById("playlistRangeStart").value,
+        document.getElementById("playlistRangeEnd").value,
+      ]);
+    try {
+      await api("saveSettings", {
+        askDownloadLocation: false,
+        downloadPresets: [preset],
+      });
+      await waitFor(
+        () =>
+          !!document.querySelector(
+            '#downloadPresetSelect option[value="ranges"]',
+          ),
+        "range preset missing",
+      );
+      await setControl("downloadPresetSelect", preset.id);
+      write("Long playlist", 12);
+      await browser.execute(() => {
+        const bridge = window.__ROSI_E2E__.api;
+        window.__realVideo = bridge.lookUpVideo;
+        bridge.lookUpVideo = async (request) => {
+          if (request.cache === "prefer")
+            await new Promise((release) => {
+              window.__releasePreview = release;
+            });
+          return window.__realVideo(request);
+        };
+      });
+      await setControl("url", url, { input: true });
+      await waitFor(
+        () =>
+          window.__releasePreview &&
+          document
+            .getElementById("downloadOutputSummary")
+            .textContent.includes("Playlist entries 8–9"),
+        "summary failed to resolve the hidden preset range",
+      );
+      await browser.execute(() => window.__releasePreview());
+      await waitForPreviewTitle("Long playlist");
+      const revealed = await scope();
+      await setControl("queueUrlInput", url, { input: true });
+      await clickById("addToQueueBtn");
+      await browser.waitUntil(async () =>
+        (await api("getQueue")).some((row) => row.url === url),
+      );
+      const queued = (await api("getQueue")).find((row) => row.url === url)
+        .request.playlist;
+      await browser.execute(() => {
+        window.__ROSI_E2E__.api.lookUpVideo = window.__realVideo;
+        document
+          .querySelector('input[name="playlist-scope"][value="current"]')
+          .click();
+      });
+      write("Refreshed playlist", 12);
+      await clickById("previewBtn");
+      await waitForPreviewTitle("Refreshed playlist");
+      const override = await scope();
+      await setControl("downloadPresetSelect", "");
+      write("Short playlist", 3);
+      await setControl("url", url + "&short=1", { input: true });
+      await waitForPreviewTitle("Short playlist");
+      const short = await scope();
+      await setControl("playlistRangeStart", "2", { input: true });
+      await setControl("playlistRangeEnd", "3", { input: true });
+      write("Truncated playlist", 500);
+      await setControl("url", url + "&truncated=1", { input: true });
+      await waitForPreviewTitle("Truncated playlist");
+      const truncated = await scope();
+      checkRenderer("playlist-defaults-and-edits", {
+        revealed,
+        override,
+        short,
+        truncated,
+        queued,
+        invariantPassed:
+          revealed.join() === "range,8,9" &&
+          override.join() === "current,8,9" &&
+          short.join() === "current,1,3" &&
+          truncated.join() === "current,1,10" &&
+          queued.mode === "range" &&
+          queued.start === 8 &&
+          queued.end === 9,
+      });
+    } finally {
+      await browser.execute(() => {
+        if (window.__realVideo)
+          window.__ROSI_E2E__.api.lookUpVideo = window.__realVideo;
+        delete window.__realVideo;
+        delete window.__releasePreview;
+      });
+      await setControl("url", "", { input: true });
+      await api("clearQueue");
+      await api("saveSettings", {
+        askDownloadLocation: original.askDownloadLocation,
+        downloadPresets: original.downloadPresets,
+      });
+      fs.rmSync(fixture, { force: true });
+    }
+  });
+
+  it("refreshes the preview and summary on the imported revision", async () => {
+    const original = await api("getSettings");
+    const fixture = path.join(dataDir, "e2e-metadata-fixture.json");
+    const backup = path.join(dataDir, "import-lookup.json");
+    const seam = path.join(dataDir, "e2e-settings-dialog.json");
+    const delayEvent = path.join(dataDir, "e2e-delay-settings-event");
+    const url = URL_UNDER_TEST + "&import=1&rosi-e2e-metadata-fixture=1";
+    const observations = [];
+    try {
+      fs.writeFileSync(fixture, JSON.stringify({ title: "Before import" }));
+      await setControl("url", url, { input: true });
+      await waitForPreviewTitle("Before import");
+      for (const [profile, proxy] of [
+        ["audio", "http://proxy.example.invalid:8083"],
+        ["compatible", ""],
+      ]) {
+        const title = "Imported " + profile;
+        const replyFirst = profile === "compatible";
+        fs.writeFileSync(fixture, JSON.stringify({ title }));
+        fs.writeFileSync(
+          backup,
+          JSON.stringify({
+            ...original,
+            firstLaunch: false,
+            askDownloadLocation: false,
+            downloadMode: profile,
+            audioOnly: profile === "audio",
+            upstreamProxy: proxy,
+          }),
+        );
+        fs.writeFileSync(seam, JSON.stringify({ path: backup }));
+        await clickById("importSettingsBtn");
+        await waitForModal("Import Settings");
+        if (replyFirst) fs.writeFileSync(delayEvent, "1");
+        await clickModalButton("Import");
+        await waitForPreviewTitle(title);
+        await waitFor(
+          (mode) =>
+            document.getElementById("downloadOutputSummary").dataset.profile ===
+            mode,
+          "the imported profile was not described",
+          10_000,
+          profile,
+        );
+        await browser.pause(750);
+        const card = await previewCard();
+        observations.push({
+          profile,
+          replyFirst,
+          card,
+          eventDelayUsed: !fs.existsSync(delayEvent),
+          expected: title,
+        });
+      }
+      checkRenderer("import-on-adopted-revision", {
+        observations,
+        invariantPassed: observations.every(
+          ({ card, expected, eventDelayUsed }) =>
+            card.visible && card.title === expected && eventDelayUsed,
+        ),
+      });
+    } finally {
+      await setControl("url", "", { input: true });
+      for (const file of [fixture, backup, seam, delayEvent])
+        fs.rmSync(file, { force: true });
+      const { askDownloadLocation, downloadMode, upstreamProxy } = original;
+      await api("saveSettings", {
+        askDownloadLocation,
+        downloadMode,
+        upstreamProxy,
+      });
     }
   });
 });

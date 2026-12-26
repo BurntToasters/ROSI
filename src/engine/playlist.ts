@@ -4,6 +4,12 @@ import { RosiPlaylistSelection } from './core';
 import { refs } from './refs';
 import { showToast } from './ui-helpers';
 
+let userSelectedScope = false;
+
+export function markPlaylistEdited() {
+  userSelectedScope = true;
+}
+
 export function getPlaylistMode(): 'current' | 'all' | 'range' {
   const selected = document.querySelector<HTMLInputElement>('input[name="playlist-scope"]:checked');
   const value = selected?.value;
@@ -25,7 +31,11 @@ export function syncPlaylistRangeVisibility() {
 }
 
 export function resetPlaylistScope() {
+  userSelectedScope = false;
   refs.playlistScope?.classList.add('hidden');
+  for (const input of [refs.playlistRangeStart, refs.playlistRangeEnd]) {
+    if (input) input.value = input.defaultValue;
+  }
   if (refs.playlistScopeError) refs.playlistScopeError.textContent = '';
   setRangeInvalid(false);
   const currentRadio = document.querySelector<HTMLInputElement>(
@@ -35,15 +45,18 @@ export function resetPlaylistScope() {
   syncPlaylistRangeVisibility();
 }
 
-export function showPlaylistScope(itemCount: number | null) {
-  const wasHidden = !refs.playlistScope || refs.playlistScope.classList.contains('hidden');
+export function showPlaylistScope(itemCount: number | null, preset?: RosiPlaylistSelection | null) {
+  if (isPlaylistScopeVisible()) return;
   refs.playlistScope?.classList.remove('hidden');
-  // Only seed the range on first reveal so a typed value is never clobbered
-  // by a repeated preview of the same URL.
-  if (wasHidden && refs.playlistRangeEnd && itemCount && itemCount > 0) {
+  if (refs.playlistRangeEnd && itemCount && itemCount > 0) {
     refs.playlistRangeEnd.value = String(Math.min(itemCount, MAX_PLAYLIST_INDEX));
   }
-  syncPlaylistRangeVisibility();
+  syncPlaylistPreset(preset);
+}
+
+/** A newly visible radio reflects the selected preset until the user overrides it. */
+export function syncPlaylistPreset(preset?: RosiPlaylistSelection | null) {
+  if (isPlaylistScopeVisible() && !userSelectedScope) applyPlaylistSelectionToRadios(preset);
 }
 
 /** The playlist controls at one instant, captured before an async request. */
@@ -149,6 +162,7 @@ export function resolvePlaylistSelection(): RosiPlaylistSelection | null {
 }
 
 export function applyPlaylistSelectionToRadios(playlist: RosiPlaylistSelection | null | undefined) {
+  userSelectedScope = false;
   const mode = playlist?.mode === 'all' || playlist?.mode === 'range' ? playlist.mode : 'current';
   const radio = document.querySelector<HTMLInputElement>(
     `input[name="playlist-scope"][value="${mode}"]`

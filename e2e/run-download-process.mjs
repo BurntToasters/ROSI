@@ -1,3 +1,4 @@
+import { e2eBinaryIsFresh } from "../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -7,7 +8,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "./helpers/profile.js";
 import {
@@ -37,13 +37,7 @@ const artifactDir = path.resolve(
 );
 const proxyTracePath = path.join(artifactDir, "proxy-decisions.jsonl");
 const binary = e2eBinaryPath();
-const stamp = e2eStampPath();
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(stamp) ||
-  fs.readFileSync(stamp, "utf8") !== "e2e-feature-1\n" ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running this probe.",
   );
@@ -206,6 +200,7 @@ const tone = path.join(fixtureDir, "tone.mp4");
 const vp8 = path.join(fixtureDir, "vp8.webm");
 const audioOnly = path.join(fixtureDir, "audio-only.m4a");
 const plainMatroska = path.join(fixtureDir, "plain-source.mkv");
+const bilingual = path.join(fixtureDir, "bilingual.mkv");
 const subtitledMatroska = path.join(fixtureDir, "subtitled-source.mkv");
 const mixedTracksMatroska = path.join(fixtureDir, "mixed-video-tracks.mkv");
 const coverArtJpeg = path.join(fixtureDir, "cover-art.jpg");
@@ -335,6 +330,30 @@ const matroskaResult = spawnSync(
   { encoding: "utf8" },
 );
 if (matroskaResult.status !== 0) throw new Error(matroskaResult.stderr);
+const multilingual = spawnSync(
+  ffmpeg,
+  [
+    "-v",
+    "error",
+    "-i",
+    plainMatroska,
+    "-map",
+    "0:v",
+    "-map",
+    "0:a",
+    "-map",
+    "0:a",
+    "-c",
+    "copy",
+    "-metadata:s:a:0",
+    "language=eng",
+    "-metadata:s:a:1",
+    "language=fra",
+    bilingual,
+  ],
+  { encoding: "utf8" },
+);
+if (multilingual.status !== 0) throw new Error(multilingual.stderr);
 const subtitledResult = spawnSync(
   ffmpeg,
   [
@@ -391,6 +410,30 @@ const coverArtResult = spawnSync(
   { encoding: "utf8" },
 );
 if (coverArtResult.status !== 0) throw new Error(coverArtResult.stderr);
+const audioArt = path.join(fixtureDir, "audio-art.m4a");
+const audioArtResult = spawnSync(
+  ffmpeg,
+  [
+    "-loglevel",
+    "error",
+    "-i",
+    audioOnly,
+    "-i",
+    coverArtJpeg,
+    "-map",
+    "0:a:0",
+    "-map",
+    "1:v:0",
+    "-c",
+    "copy",
+    "-disposition:v:0",
+    "attached_pic",
+    "-y",
+    audioArt,
+  ],
+  { encoding: "utf8" },
+);
+if (audioArtResult.status !== 0) throw new Error(audioArtResult.stderr);
 const mixedTracksResult = spawnSync(
   ffmpeg,
   [
@@ -508,6 +551,49 @@ else:
     except (ValueError, IndexError):
         input_path = ""
 input_name = os.path.basename(input_path)
+batch_control = ${JSON.stringify(path.join(fixtureDir, "stage-batch"))}
+if TOOL_KIND == "ffmpeg" and "-progress" not in args and "stage-batch" in input_name and os.path.isfile(batch_control):
+    with open(batch_control, encoding="utf-8") as file:
+        batch = json.load(file)
+    os.unlink(batch_control)
+    parent = os.path.dirname(input_path.split("file:", 1)[-1])
+    report, = [name for name in os.listdir(parent) if name.startswith(".rosi-path-")]
+    with open(os.path.join(parent, report), "a", encoding="utf-8") as paths:
+        for index in range(batch["count"]):
+            name = batch["kind"] + "." + str(index)
+            output = os.path.join(parent, name + ".mp4")
+            if batch["kind"] == "noisy":
+                with open(${JSON.stringify(tone)}, "rb") as source, open(output, "wb") as dest:
+                    dest.write(source.read())
+            else:
+                with open(output, "wb") as dest:
+                    dest.write(name.encode("utf-8"))
+                if index == batch["count"] - 1:
+                    with open(os.path.join(parent, name + ".en.srt"), "wb") as caption:
+                        caption.write(b"last caption")
+            print(output, file=paths)
+if TOOL_KIND == "ffmpeg" and "-progress" in args and input_name.startswith("noisy."):
+    for index in range(8):
+        print("noisy failure " + ("é" * 4096), file=sys.stderr)
+    sys.exit(42)
+metadata_hold = ${JSON.stringify(path.join(fixtureDir, "metadata-hold"))}
+if TOOL_KIND == "ffmpeg" and os.path.isfile(metadata_hold):
+    with open(metadata_hold, encoding="utf-8") as file:
+        held_entry = file.read()
+    if held_entry and held_entry in input_name:
+        with open(metadata_hold + ".ready", "w", encoding="utf-8") as file:
+            file.write(input_name)
+        time.sleep(60)
+if TOOL_KIND == "ffmpeg" and "postprocess-active" in input_name:
+    heartbeat = os.path.join(os.path.dirname(input_path.split("file:", 1)[-1]), ".active.part")
+    started = time.monotonic()
+    for index in range(40):
+        with open(heartbeat, "ab") as file:
+            file.write(b".")
+        time.sleep(0.5)
+    os.unlink(heartbeat)
+    with open(metadata_hold + ".active", "w", encoding="utf-8") as file:
+        file.write(str((time.monotonic() - started) * 1000))
 if TOOL_KIND == "ffmpeg" and "kill-parent-hold" in input_path:
     # Started by yt-dlp through the private launcher. Ignore SIGTERM so the
     # watchdog must escalate to SIGKILL after ROSI is killed.
@@ -516,24 +602,46 @@ if TOOL_KIND == "ffmpeg" and "kill-parent-hold" in input_path:
         json.dump({"pid": os.getpid(), "parentPid": os.getppid(), "pgid": os.getpgid(0)}, file)
     while True:
         time.sleep(1)
-if TOOL_KIND == "ffmpeg" and "-progress" not in args and "probe-unknown-caption" in input_name:
+codec_probe = TOOL_KIND == "ffprobe" and "-show_entries" in args and any("nb_streams" in arg for arg in args)
+if codec_probe and "bilingual" in input_name:
+    result = json.loads(subprocess.check_output([REAL_TOOL] + args))
+    assert len(result["streams"]) == 3
+    result["streams"].pop()
+    if "interrupted" in input_name:
+        result["format"]["nb_streams"] = 2
+    print(json.dumps(result), flush=True)
+    with open(${JSON.stringify(path.join(fixtureDir, "incomplete-probes"))}, "a", encoding="utf-8") as file:
+        file.write(input_name + "\\n")
+    if "interrupted" in input_name:
+        os.kill(os.getpid(), signal.SIGKILL)
+    sys.exit(0)
+if codec_probe and "probe-unknown-caption" in input_name:
     sys.stderr.write("ROSI_FORCED_INCOMPLETE_CODEC_PROBE\\n")
     sys.exit(1)
-if TOOL_KIND == "ffmpeg" and "-progress" not in args and "cancel-between-2" in input_name:
+if codec_probe and "cancel-between-2" in input_name:
     with open(CANCEL_BETWEEN_READY, "w", encoding="utf-8") as file:
         file.write(input_name)
     while True:
         time.sleep(1)
-if TOOL_KIND == "ffmpeg" and "-progress" not in args and (
+if codec_probe and (
     "cancel-probe" in input_name or "cancel-same-extension-list-2" in input_name
 ):
     with open(CODEC_PROBE_READY, "w", encoding="utf-8") as file:
         file.write(input_name)
     while True:
         time.sleep(1)
-if TOOL_KIND == "ffmpeg" and "-c:v" in args and args[args.index("-c:v") + 1] == "h264_nvenc":
+if TOOL_KIND == "ffmpeg" and "-encoders" in args:
+    print(" V..... h264_nvenc NVIDIA")
+    print(" V..... h264_vaapi VA-API")
+    sys.exit(0)
+if TOOL_KIND == "ffmpeg" and "-c:v" in args and args[args.index("-c:v") + 1] in ("h264_nvenc", "h264_videotoolbox", "h264_vaapi"):
+    encoder = args[args.index("-c:v") + 1]
+    if "lavfi" in args:
+        with open(GPU_FAILURE + ".probes", "a", encoding="utf-8") as file:
+            file.write(json.dumps(args) + "\\n")
+        sys.exit(0)
     with open(GPU_FAILURE, "w", encoding="utf-8") as file:
-        file.write(input_name)
+        file.write(json.dumps(args))
     sys.stderr.write("ROSI_FORCED_GPU_INIT_FAILURE\\n")
     sys.exit(1)
 if TOOL_KIND == "ffmpeg" and "-progress" in args and (
@@ -560,7 +668,7 @@ if TOOL_KIND == "ffmpeg" and "-progress" in args:
         while True:
             time.sleep(1)
     if os.path.basename(input_path).startswith("large-output"):
-        line = b"AUDIT_LARGE_LINE_HEAD:" + ("é" * 524288).encode("utf-8") + b":AUDIT_LARGE_LINE_TAIL\\n"
+        line = b"AUDIT_LARGE_LINE_HEAD: https://example.invalid/?" + ("é" * 524288).encode("utf-8") + b"AUDIT_SPLIT_TOKEN AUDIT_LARGE_LINE_TAIL\\n"
         for descriptor in (1, 2):
             view = memoryview(line)
             while view:
@@ -636,6 +744,9 @@ RELEASE = ${JSON.stringify(releasePath)}
 TRACE = ${JSON.stringify(tracePath)}
 VENDOR = ${JSON.stringify(vendor)}
 args = sys.argv[1:]
+if "-encoders" in args:
+    print(" V..... h264_nvenc NVIDIA")
+    sys.exit(0)
 try:
     encoder = args[args.index("-c:v") + 1]
 except (ValueError, IndexError):
@@ -715,6 +826,9 @@ const mediaRoutes = {
   "/same-title.mp4": { file: tone },
   "/same-title.webm": { file: vp8, contentType: "video/webm" },
   "/a.mp4": { file: tone },
+  "/stage-batch.mp4": { file: tone },
+  "/postprocess-stalled.mp4": { file: tone },
+  "/postprocess-active.mp4": { file: tone },
   "/b.mp4": { file: tone },
   "/cancel-between-first.mp4": { file: tone },
   "/cancel-between-second.mp4": { file: tone },
@@ -739,6 +853,18 @@ const mediaRoutes = {
   },
   "/probe-unknown-caption.mkv": {
     file: subtitledMatroska,
+    contentType: "video/x-matroska",
+  },
+  "/bilingual-interrupted.mkv": {
+    file: bilingual,
+    contentType: "video/x-matroska",
+  },
+  "/bilingual-missing.mkv": {
+    file: bilingual,
+    contentType: "video/x-matroska",
+  },
+  "/probe-control.mkv": {
+    file: plainMatroska,
     contentType: "video/x-matroska",
   },
   "/caption-enumeration-failure.mkv": {
@@ -864,6 +990,14 @@ mediaRoutes["/ffprobe-escape.m4a"] = {
   slow: true,
 };
 mediaRoutes["/audio-ok.m4a"] = { file: audioOnly, contentType: "audio/mp4" };
+mediaRoutes["/custom-audio.m4a"] = {
+  file: audioOnly,
+  contentType: "audio/mp4",
+};
+mediaRoutes["/custom-audio-art.m4a"] = {
+  file: audioArt,
+  contentType: "audio/mp4",
+};
 
 const authRequests = [];
 const authServer = http.createServer((request, response) => {
@@ -939,6 +1073,7 @@ try {
           ROSI_AUDIT3_CAPTION_RACE_READY: captionRaceReady,
           ROSI_AUDIT3_CAPTION_RACE_RELEASE: captionRaceRelease,
           ROSI_REPAIRS_GPU_FAILURE_MARKER: gpuFailureMarker,
+          ROSI_E2E_DRM_VENDOR_FIXTURE: "0x1002",
           ROSI_AUDIT3_GPU_PROBE_A: gpuProbeA,
           ROSI_AUDIT3_GPU_PROBE_B: gpuProbeB,
           ROSI_AUDIT3_GPU_PROBE_A_READY: gpuProbeAReady,

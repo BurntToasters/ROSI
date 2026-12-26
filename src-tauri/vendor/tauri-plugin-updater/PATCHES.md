@@ -68,12 +68,12 @@ patch -p1 -d <pristine-2.14.1-dir> -i ROSI.patch
   is extracted with the confined extractor (`extract_macos_app_archive`), verified to support
   the host CPU architecture (`macos_bundle_executable_supports_host_arch` for the main executable
   and bundled sidecars, including Rosetta 2 migration to native Apple Silicon). Then
-  `swap_macos_app_contents` moves the live `Contents` into the sibling backup directory and the
-  new `Contents` into the live `.app`, and removes the backup only after the identity check passes.
-  The new `Contents` and the live one are exchanged with `renamex_np(RENAME_SWAP)`
-  (`install_safety::swap_dirs_atomically`), so no crash leaves the app without `Contents`. The old
-  `Contents` then moves to the backup. ENOTSUP, EINVAL and EXDEV fall back to the two-step move
-  (U1-1 to U1-3 in `e2e/v5-fixes/updater-engine/failure-modes.md`).
+  `swap_macos_app_contents` stages the new Contents at the sibling backup
+  path before `renamex_np(RENAME_SWAP)`. The old copy lands directly in the
+  recovery directory. The administrator script uses the upstream JXA exchange
+  on Contents after staging with ditto on the install volume. If exchange
+  is unsupported the update defers. If rollback cannot be confirmed, the
+  recovery path survives and the installer reports it.
   The outer `.app` directory never moves, so the Dock tile keeps pointing at it (upstream renames
   the whole bundle, which leaves a second Dock icon after restart; failure modes:
   `e2e/macos-update-dock.failure-modes.md`). `restore_macos_live_bundle` and
@@ -112,7 +112,10 @@ patch -p1 -d <pristine-2.14.1-dir> -i ROSI.patch
   beside the installed image and fsyncs it. The recovery copy is a hard link, or a synced copy when
   linking fails. A single `rename(stage, live)` replaces the image, so the live path is never
   removed first. A failed rename keeps the old image. A failed post-rename validation restores the
-  recovery copy with one more rename.
+  recovery copy with one more rename. Beta 2 publishes `recovery.complete`
+  after validating and syncing the capture. Startup prunes only validated
+  captures for this installation, using the executable and filesystem checks
+  exposed by `appimage_recovery_matches`.
 - Rebased onto 2.14.1 (2026-11-18). 2.14.1 changes only `Cargo.toml`: `base64` 0.22 to 0.23
   and `zip` 4 to 9, which clears RUSTSEC-2026-0429, -0545 and -0548 against zip 4.6.1. Its `src/`
   is byte-identical to 2.14.0. `extract_zip` uses only `ZipArchive::new`, `extract` and
@@ -169,11 +172,10 @@ more in test code (`appimage_install.rs`, `appimage_archive.rs`, `install_safety
   `https://rustsec.org/packages/tauri-plugin-updater.html` by hand when rebasing.
 - Only the macOS clippy result was checked locally. Linux-only code paths are covered
   by the `rust-check` and `smoke-build` CI jobs, not by a local run.
-- The U1 changes (macOS `renamex_np` swap, AppImage single-rename replacement) were written
-  on Windows, where only the x86_64 MSVC target is installed. Their macOS and Linux code is
-  uncompiled and unrun. The existing `appimage_install` and `updater` tests on macOS and Linux
-  need a run on those platforms. The `swap_macos_app_contents` tests pass `|_, _| Ok(false)`
-  so they keep the two-step path. The privileged AppleScript path still moves `Contents` in two steps.
+- Beta 2 adds disposable-bundle checks for unsupported exchange,
+  unconfirmed rollback and interrupted administrator-script replacement.
+  The script runs without elevation in the test harness. Verify administrator
+  approval on a protected installation during the release rehearsal.
 - The 2.14.0 rebase was checked on Windows only. Cross-target checks for Linux and macOS
   need a C toolchain (`ring`, `libdbus-sys`, `objc2-exception-helper`), which the rebase host
   lacked. The Linux and macOS code was merged by hand and needs CI (`rust-check`, `smoke-build`).

@@ -635,6 +635,43 @@ fn retain_recovery_copy(extract_path: &Path, backup_path: &Path, mode: u32) -> i
     fs::set_permissions(backup_path, fs::Permissions::from_mode(mode))
 }
 
+/// The absolute installation path is stored losslessly, including non-UTF8
+/// names. A truncated marker cannot match a different shorter path because the
+/// marker is published by rename only after the capture and marker are synced.
+fn capture_marker(live: &Path, length: u64) -> Vec<u8> {
+    let mut bytes = format!("{length}\n").into_bytes();
+    bytes.extend_from_slice(live.as_os_str().as_encoded_bytes());
+    bytes
+}
+
+fn mark_recovery_copy(live: &Path, directory: &Path, length: u64) -> io::Result<()> {
+    let image = directory.join("current_app.AppImage");
+    if validate_appimage_file(&image)?.len() != length {
+        return Err(invalid_appimage("AppImage backup length changed during capture"));
+    }
+    let temporary = directory.join("recovery.pending");
+    let mut marker = OpenOptions::new().create_new(true).write(true).open(&temporary)?;
+    marker.write_all(&capture_marker(live, length))?;
+    marker.sync_all()?;
+    fs::rename(temporary, directory.join("recovery.complete"))?;
+    fs::File::open(directory)?.sync_all()
+}
+
+/// Startup may retire older captures only after checking their installation
+/// identity and the actual executable that would remain available for recovery.
+pub fn appimage_recovery_matches(live: &Path, directory: &Path) -> bool {
+    let image = directory.join("current_app.AppImage");
+    let marker = directory.join("recovery.complete");
+    let Ok(metadata) = fs::symlink_metadata(&image) else { return false };
+    if !metadata.is_file() || metadata.len() > super::MAX_UPDATE_PACKAGE_BYTES {
+        return false;
+    }
+    let expected = capture_marker(live, metadata.len());
+    fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file() && m.len() == expected.len() as u64)
+        && fs::read(marker).is_ok_and(|actual| actual == expected)
+        && validate_appimage_file(&image).is_ok()
+}
+
 /// Stage and validate the payload before touching the current executable. The
 /// stage is written beside the live image, so the replacement is one rename.
 /// The returned path names the retained previous AppImage on successful replacement.
@@ -713,7 +750,14 @@ pub(crate) fn replace_appimage_with_backup(
             "private AppImage recovery path already exists",
         ));
     }
-    retain_recovery_copy(extract_path, &backup_path, live_mode)?;
+    if let Err(error) = retain_recovery_copy(extract_path, &backup_path, live_mode)
+        .and_then(|()| mark_recovery_copy(extract_path, work_directory, live_metadata.len()))
+    {
+        // The live file has not been touched. Do not leave a failed copy
+        // looking like an old unmarked recovery image.
+        let _ = fs::remove_file(&backup_path);
+        return Err(error);
+    }
 
     if let Err(swap_error) = rename(staged_path, extract_path) {
         // The live path was not touched, so the old image is still in place.

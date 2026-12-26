@@ -177,3 +177,13 @@ variant playlists, as the existing typed-formats master does), so the
    not the truncation message. If yt-dlp is slower than 60 s on the test host,
    the check fails with the timeout text; that is reported, not retried.
 8. Windows: the same code path; no Windows run here.
+
+## Beta 2 profile conflict (L1)
+
+1. An unapplied Audio preset can inherit a displayed Custom video ID. The
+   resolved request and same-link queue row must drop the incompatible ID.
+2. A stale video-only choice can produce a silent video, while a combined
+   choice can bypass extraction. Submit both against the DASH fixture,
+   manually and through the queue, and probe each output for MP3 audio alone.
+3. Saved requests may carry an older conflict. Normalize them before replay.
+   Valid Custom pairs and compatible audio-only IDs keep their existing behavior.

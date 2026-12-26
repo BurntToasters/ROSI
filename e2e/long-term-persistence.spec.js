@@ -193,6 +193,9 @@ describe("long-term V5 observational audit", () => {
           ),
         { timeout: 10000 },
       );
+      observation.statistics = await browser.execute(
+        () => document.getElementById("modal-message").textContent,
+      );
       await browser.execute(() => {
         Array.from(document.querySelectorAll("#modal-buttons button"))
           .find((button) => button.textContent.includes("Reset Stats"))
@@ -234,6 +237,8 @@ describe("long-term V5 observational audit", () => {
           ? observation.backend?.ok === true &&
             observation.toast.includes("Statistics reset.")
           : observation.backend?.ok === false &&
+            /unavailable/i.test(observation.statistics) &&
+            !observation.statistics.includes("Total downloads: 0") &&
             !observation.toast.includes("Statistics reset.") &&
             observation.toast.includes("Could not reset statistics");
     } else if (mode === "queue-reload") {

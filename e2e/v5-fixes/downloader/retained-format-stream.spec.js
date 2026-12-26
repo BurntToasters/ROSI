@@ -169,6 +169,27 @@ function buildVideoVariant() {
       `Could not build the partial-playlist entry: ${direct.error?.message ?? direct.stderr}`,
     );
   }
+  const audio = path.join(root, "present-audio");
+  fs.mkdirSync(audio);
+  const encoded = spawnSync(
+    ffmpeg,
+    [
+      "-loglevel",
+      "error",
+      "-i",
+      path.join(root, "entry.mp4"),
+      "-vn",
+      "-c:a",
+      "copy",
+      "-f",
+      "hls",
+      "-hls_playlist_type",
+      "vod",
+      path.join(audio, "index.m3u8"),
+    ],
+    { encoding: "utf8" },
+  );
+  assert.equal(encoded.status, 0, encoded.stderr);
   return root;
 }
 
@@ -176,6 +197,14 @@ function startFixtureServer() {
   const mediaRoot = buildVideoVariant();
   const server = http.createServer((request, response) => {
     const pathname = request.url?.split("?")[0] ?? "";
+    if (pathname === "/split.m3u8") {
+      response
+        .writeHead(200, { "content-type": "application/vnd.apple.mpegurl" })
+        .end(
+          HLS_MASTER.replace("audio/index.m3u8", "present-audio/index.m3u8"),
+        );
+      return;
+    }
     if (pathname === "/master.m3u8") {
       response
         .writeHead(200, { "content-type": "application/vnd.apple.mpegurl" })
@@ -204,7 +233,10 @@ function startFixtureServer() {
             ? "video/mp4"
             : "video/mp2t";
       response.writeHead(200, { "content-type": type });
-      response.end(fs.readFileSync(file));
+      if (pathname.startsWith("/present-audio/") && extension === ".ts") {
+        const body = fs.readFileSync(file);
+        setTimeout(() => response.end(body), 350);
+      } else response.end(fs.readFileSync(file));
       return;
     }
     response.writeHead(404).end("not found");
@@ -263,6 +295,32 @@ async function downloadPartialPlaylist(baseUrl, caseName, options = {}) {
     "the partial playlist did not finish",
   );
   assert.equal(entry.outcome, "failed", JSON.stringify(entry));
+  const row = (await api("getDownloadActivity")).data.rows.find(
+    (item) => item.id === entry.id,
+  );
+  assert.equal(entry.partialPlaylist, true);
+  assert.equal(row.class, "partial");
+  assert.equal(row.savedCount, 1);
+  assert.equal(row.failedCount, null);
+  assert.equal(row.revealPath, entry.outputPath);
+  await browser.waitUntil(
+    () =>
+      browser.execute((id) => {
+        document.querySelector('[data-activity-filter="failed"]')?.click();
+        const row = [...document.querySelectorAll(".history-item")].find(
+          (element) => element.dataset.activityId === id,
+        );
+        return (
+          row?.querySelector(".history-status.partial")?.textContent ===
+            "Partially Completed" &&
+          row
+            .querySelector(".history-time")
+            .textContent.includes("1 file saved") &&
+          !!row.querySelector('[data-activity-action="reveal"]')
+        );
+      }, entry.id),
+    { timeout: 10000, timeoutMsg: "the partial row is absent under Failed" },
+  );
   assert.match(
     entry.statusMessage ?? "",
     /Playlist partially downloaded/i,
@@ -368,6 +426,64 @@ describe("V5 fix N4: a failed merge retains completed format streams", () => {
 
   after(async () => {
     await server?.close();
+  });
+
+  it("reserves progress for both Compatible streams before conversion", async () => {
+    await check("split Compatible progress", async () => {
+      const url = `${server.baseUrl}/split.m3u8`;
+      await browser.execute(() => {
+        window.__split = [];
+        window.__stopSplit = window.__ROSI_E2E__.api.onJobProgress((event) => {
+          if (event.phase !== "idle" && !event.indeterminate)
+            window.__split.push({
+              phase: event.phase,
+              value: event.itemOverallPercent,
+              expectMerge: event.expectMerge,
+            });
+        });
+      });
+      try {
+        const start = await api("downloadVideo", {
+          url,
+          outputPath: downloads,
+          profile: "compatible",
+          convertEnabled: true,
+          convertFormat: "mp3",
+          keepOriginal: false,
+          hookBrowser: false,
+          gpuAcceleration: false,
+        });
+        assert.ok(start.ok, JSON.stringify(start));
+        const entry = await waitForActivity(
+          url,
+          120_000,
+          "split conversion did not finish",
+        );
+        assert.equal(entry.outcome, "success", JSON.stringify(entry));
+        const ticks = await browser.execute(() => window.__split);
+        for (const phase of ["download", "merge", "convert"]) {
+          assert.ok(
+            ticks.some((tick) => tick.phase === phase),
+            JSON.stringify(ticks),
+          );
+        }
+        assert.ok(
+          ticks.every(
+            (tick, index) =>
+              (!index || tick.value >= ticks[index - 1].value) &&
+              (tick.phase === "convert" || tick.value < 100),
+          ),
+          JSON.stringify(ticks),
+        );
+        return { ticks };
+      } finally {
+        await browser.execute(() => {
+          window.__stopSplit();
+          delete window.__split;
+          delete window.__stopSplit;
+        });
+      }
+    });
   });
 
   it("keeps the stage and record when a completed video stream has no merged output", async () => {

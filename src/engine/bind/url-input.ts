@@ -2,7 +2,7 @@
 import { getModifierKeyName, isValidUrl } from '../core';
 import { refreshEffectiveOptionsSummary } from '../messages';
 import { clearDownloadResult } from '../manual-download';
-import { hideVideoPreview, previewState } from '../preview';
+import { hideVideoPreview } from '../preview';
 import {
   cancelScheduledPreview,
   previewController,
@@ -17,7 +17,6 @@ import {
   updateUrlButtons,
   urlActionState,
 } from '../url-actions';
-import { api } from '../../api';
 
 type ExtractedLinks = Awaited<ReturnType<typeof extractQueueLinks>>;
 
@@ -209,9 +208,7 @@ export function bindUrlInput() {
   }
   if (previewCloseBtn) {
     previewCloseBtn.addEventListener('click', () => {
-      if (api.cancelVideoInfo) api.cancelVideoInfo();
       cancelScheduledPreview();
-      previewState.previewAbort?.();
       hideVideoPreview();
       previewController.lastPreviewUrl = null;
       // The URL did not change, so a later sync must not treat it as new: that

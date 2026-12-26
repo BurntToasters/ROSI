@@ -77,9 +77,18 @@ test("D7: Store build identity binds Cargo output, target, channel, and current 
       target: { name: "rosi", kind: ["bin"] },
       executable: customExe,
     })}\n${JSON.stringify({ reason: "build-finished", success: true })}\n`;
+    const build = {
+      version: "5.2.0-beta.2",
+      source: {
+        commit: "a".repeat(40),
+        sourceTree: "c".repeat(40),
+        worktreeStatusSha256: "b".repeat(64),
+      },
+    };
     const identity = createStoreBuildIdentity({
       stdout,
       rustTarget: RUST_X64,
+      ...build,
       channel: "msstore",
     });
     assert.equal(identity.executable, customExe);
@@ -89,6 +98,7 @@ test("D7: Store build identity binds Cargo output, target, channel, and current 
         identity,
         exe: customExe,
         rustTarget: RUST_X64,
+        ...build,
       }),
     );
     assert.throws(
@@ -97,6 +107,7 @@ test("D7: Store build identity binds Cargo output, target, channel, and current 
           identity: { ...identity, rustTarget: "aarch64-pc-windows-msvc" },
           exe: customExe,
           rustTarget: RUST_X64,
+          ...build,
         }),
       /target/,
     );
@@ -107,6 +118,7 @@ test("D7: Store build identity binds Cargo output, target, channel, and current 
           identity,
           exe: customExe,
           rustTarget: RUST_X64,
+          ...build,
         }),
       /SHA-256|hash/i,
     );
@@ -115,6 +127,7 @@ test("D7: Store build identity binds Cargo output, target, channel, and current 
         createStoreBuildIdentity({
           stdout: "",
           rustTarget: RUST_X64,
+          ...build,
           channel: "msstore",
         }),
       /compiler-artifact|executable/i,
@@ -642,4 +655,295 @@ test("the Cargo package name is the exe name (rosi)", () => {
     pack.cargoPackageName(fs.readFileSync(CARGO_TOML, "utf8")),
     "rosi",
   );
+});
+
+// Run both CLIs end to end, including the handoff on disk between separate
+// architecture builds and the packer. Only the OS and external tools are fake.
+function withWindowsBuild(run) {
+  withTemp((dir) => {
+    // Node resolves the macOS /var alias when importing the entry point.
+    const cwd = fs.realpathSync(dir);
+    const at = (...parts) => path.join(cwd, ...parts);
+    for (const file of [
+      "scripts/tauri-windows-build.js",
+      "scripts/store-build-identity.js",
+      "scripts/windows-signing-artifacts.js",
+      "scripts/release-policy.cjs",
+      "scripts/prepare-sidecars.js",
+      "scripts/msstore-pack.js",
+      "scripts/e2e/common.js",
+      "scripts/e2e/process-tree.js",
+      "scripts/npm-cli.cjs",
+      "scripts/npm-safe-update.mjs",
+      "scripts/rust-toolchain.mjs",
+      "e2e/helpers/profile.js",
+      "e2e/helpers/media-server.js",
+      "src-tauri/msstore-assets",
+    ])
+      fs.cpSync(path.join(root, file), at(file), { recursive: true });
+    const json = (file, value) =>
+      fs.writeFileSync(at(file), JSON.stringify(value));
+    function version(value) {
+      json("package.json", { name: "rosi", version: value, type: "module" });
+      json("src-tauri/tauri.conf.json", {
+        productName: "ROSI",
+        version: value,
+        bundle: { resources: {}, shortDescription: "Fixture" },
+      });
+      fs.writeFileSync(
+        at("src-tauri/Cargo.toml"),
+        '[package]\nname = "rosi"\nversion = "' + value + '"\n',
+      );
+    }
+    version("5.2.0");
+    fs.writeFileSync(at("source.txt"), "source");
+    const binaries = at("src-tauri/binaries");
+    fs.mkdirSync(binaries);
+    const manifest = {},
+      ffmpeg = {},
+      files = {};
+    for (const [name, { rustTarget }] of Object.entries(pack.ARCHES)) {
+      const contents = Object.fromEntries(
+        pack.SIDECAR_NAMES.map((tool) => [tool, name + " " + tool]),
+      );
+      Object.assign(
+        manifest,
+        sidecarFixture(binaries, { rustTarget, contents }).manifest,
+      );
+      files[name === "x64" ? "yt-dlp.exe" : "yt-dlp_arm64.exe"] = sha256(
+        contents["rosi-yt-dlp"],
+      );
+      ffmpeg["win:" + name] = {
+        binaries: Object.fromEntries(
+          ["ffmpeg", "ffprobe"].map((tool) => [
+            tool,
+            { sha256: sha256(contents["rosi-" + tool]) },
+          ]),
+        ),
+      };
+    }
+    fs.mkdirSync(at("assets"));
+    fs.mkdirSync(at("resources/ffmpeg"), { recursive: true });
+    json("src-tauri/binaries/.sidecar-manifest.json", manifest);
+    json("assets/ytdlp-checksums.json", { files });
+    json("resources/ffmpeg/checksums.json", ffmpeg);
+    const env = {
+      SystemRoot: process.env.SystemRoot,
+      REVISION: "a".repeat(40),
+      MSSTORE_IDENTITY_NAME: "Fixture.ROSI",
+      MSSTORE_PUBLISHER: "CN=Fixture",
+      MSSTORE_PUBLISHER_DISPLAY_NAME: "Fixture",
+    };
+    for (const name of [
+      "CLIENT_ID",
+      "TENANT_ID",
+      "CLIENT_SECRET",
+      "ARTIFACT_SIGNING_ENDPOINT",
+      "ARTIFACT_SIGNING_ACCOUNT",
+      "ARTIFACT_SIGNING_PROFILE",
+      "ARTIFACT_SIGNING_PUBLISHER",
+      "ARTIFACT_SIGNING_PUBLISHER_DN",
+    ])
+      env["AZURE_" + name] = "fixture";
+    function cli(script, args, fail) {
+      const trace = at("trace.jsonl");
+      fs.writeFileSync(trace, "");
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--require",
+          path.join(root, "testdata/windows-tools.cjs"),
+          at("scripts", script),
+          ...args,
+        ],
+        {
+          cwd,
+          env: { ...env, FAIL: fail ?? "" },
+          encoding: "utf8",
+          timeout: 15000,
+        },
+      );
+      assert.ifError(result.error);
+      if (fail) assert.equal(result.status, 1, result.stdout + result.stderr);
+      else assert.equal(result.status, 0, result.stderr);
+      const calls = fs
+        .readFileSync(trace, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line));
+      return {
+        calls,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        names: (action) =>
+          calls
+            .filter(([op]) => op === action)
+            .map(([, file]) => path.basename(file)),
+      };
+    }
+    const build = (name, fail, store = true) =>
+      cli(
+        "tauri-windows-build.js",
+        [
+          "--target",
+          pack.ARCHES[name].rustTarget,
+          ...(store ? ["--msstore", "--no-bundle"] : ["--bundles", "nsis"]),
+        ],
+        fail,
+      );
+    const bundle = (fail, ...args) => cli("msstore-pack.js", args, fail);
+    run({ at, version, env, build, bundle });
+  });
+}
+
+test("B5 rejects split builds with stale version, commit or working files before MakeAppx", () => {
+  withWindowsBuild(({ at, version, env, build, bundle }) => {
+    version("5.2.0-beta.2");
+    build("arm64");
+    build("x64");
+    const local = bundle(null, "--allow-prerelease");
+    assert.doesNotMatch(local.stdout, /upload/i);
+    const localDir = at("msstore/local/5.2.0-beta.2/bundle");
+    assert.equal(
+      readJson(path.join(localDir, "package-report.json")).localOnly,
+      true,
+    );
+    assert.ok(
+      fs
+        .readdirSync(localDir)
+        .some((name) => /^LOCAL-ONLY.*\.msixbundle$/.test(name)),
+    );
+    version("5.2.0");
+    build("x64");
+    const rejected = () => {
+      const result = bundle("stale");
+      assert.deepEqual(result.calls, []);
+      assert.match(result.stderr, /source|version/i);
+    };
+    rejected();
+    build("arm64");
+    env.REVISION = "b".repeat(40);
+    rejected();
+    env.REVISION = "a".repeat(40);
+    fs.writeFileSync(at("source.txt"), "edited");
+    rejected();
+    assert.match(build("arm64", "edit-during-build").stderr, /source/i);
+    fs.writeFileSync(
+      at("src-tauri/Cargo.toml"),
+      '[package]\nname = "rosi"\nversion = "5.2.0-beta.2"\n',
+    );
+    assert.match(build("x64", "wrong-version").stderr, /version/i);
+  });
+});
+
+test("B5/B6 verifies the final distributed pair and publishes a complete stable set only", (t) => {
+  withWindowsBuild(({ at, build, bundle }) => {
+    for (const arch of ["x64", "arm64"]) {
+      const result = build(arch);
+      assert.deepEqual(result.names("sign"), ["rosi.exe"]);
+      assert.deepEqual(result.names("verify"), ["rosi.exe"]);
+    }
+    const stable = at("msstore/ROSI_5.2.0.0");
+    const result = bundle();
+    assert.match(result.stdout, /upload/i);
+    assert.deepEqual(
+      result.calls.map(([op]) => op),
+      [
+        "pack",
+        "pack",
+        "bundle",
+        "unbundle",
+        "unpack",
+        "verify",
+        "unpack",
+        "verify",
+      ],
+    );
+    assert.equal(result.calls[2][2], "5.2.0.0");
+    const report = readJson(path.join(stable, "package-report.json"));
+    assert.equal(report.localOnly, false);
+    assert.equal(report.version, "5.2.0");
+    assert.equal(report.source.commit, "a".repeat(40));
+    assert.equal(
+      report.bundle.sha256,
+      sha256(fs.readFileSync(path.join(stable, report.bundle.file))),
+    );
+    for (const arch of ["x64", "arm64"]) {
+      const pkg = report.packages[arch];
+      assert.equal(
+        pkg.sha256,
+        sha256(fs.readFileSync(path.join(stable, pkg.file))),
+      );
+      assert.ok(pkg.manifest.includes('ProcessorArchitecture="' + arch + '"'));
+      assert.ok(pkg.manifest.includes('Version="5.2.0.0"'));
+      assert.equal(
+        pkg.executables["rosi.exe"],
+        sha256("msstore-" + arch + "-5.2.0-" + "a".repeat(40) + "-signed"),
+      );
+      for (const tool of pack.SIDECAR_NAMES)
+        assert.equal(pkg.executables[tool + ".exe"], sha256(arch + " " + tool));
+      const check = result.calls.find(
+        ([action, file]) => action === "verify" && file.includes(arch),
+      );
+      assert.ok(check && check[1].startsWith(at("msstore")));
+    }
+    t.diagnostic("Windows fixture package evidence " + JSON.stringify(report));
+    for (const args of [["x64"], ["--allow-prerelease"]]) {
+      assert.doesNotMatch(bundle(null, ...args).stdout, /upload/i);
+      assert.deepEqual(
+        readJson(path.join(stable, "package-report.json")),
+        report,
+      );
+    }
+    fs.writeFileSync(at("msstore/unrelated.txt"), "keep");
+    fs.writeFileSync(at("msstore/ROSI_5.2.0.0.msixbundle"), "legacy");
+    fs.writeFileSync(at("source.txt"), "edited");
+    assert.deepEqual(bundle("stale").calls, []);
+    assert.ok(!fs.existsSync(at("msstore/ROSI_5.2.0.0.msixbundle")));
+    assert.ok(!fs.existsSync(stable));
+    fs.writeFileSync(at("source.txt"), "source");
+    for (const failure of [
+      "pack",
+      "bundle",
+      "missing-bundle",
+      "extra-package",
+      "changed-package",
+      "changed-app",
+      "changed-helper",
+      "changed-manifest",
+      "bad-signature",
+    ]) {
+      const failureRun = bundle(failure);
+      assert.doesNotMatch(failureRun.stdout, /upload/i);
+      assert.ok(!fs.existsSync(stable), failure);
+      assert.deepEqual(fs.readdirSync(at("msstore")).sort(), [
+        "local",
+        "unrelated.txt",
+      ]);
+    }
+    assert.match(bundle().stdout, /upload/i);
+  });
+});
+
+test("B7 warm NSIS builds verify only current required files and never re-sign the installer", () => {
+  withWindowsBuild(({ build }) => {
+    for (const arch of ["x64", "arm64"]) {
+      const approved = [
+        "rosi.exe",
+        ...pack.SIDECAR_NAMES.map((name) => name + ".exe"),
+      ];
+      const result = build(arch, null, false);
+      assert.deepEqual(result.names("sign"), approved);
+      assert.deepEqual(result.names("verify"), [
+        ...approved,
+        "ROSI_5.2.0_" + arch + "-setup.exe",
+      ]);
+      for (const failure of ["no-runtime", "no-installer"]) {
+        const failed = build(arch, failure, false);
+        assert.deepEqual(failed.calls, []);
+        assert.match(failed.stderr, /missing/i);
+      }
+    }
+  });
 });

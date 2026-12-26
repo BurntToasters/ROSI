@@ -31,10 +31,11 @@ const V5_RETAINED_RUN_FOLDERS = 20;
 // (async-proxy, deno-installer, downloader, network), so one launch fits well
 // inside it.
 export const V5_RUNNER_TIMEOUT_MS = 1_200_000;
-// The persistence runner launches WebdriverIO 24 times (22 seed modes and two
+// The persistence runner launches WebdriverIO 30 times (22 seed modes, six records
+// phases and two
 // settings-authority phases in e2e/v5-fixes/persistence/run.mjs), each with a
 // 180 s budget, plus 120 s of setup.
-export const PERSISTENCE_RUNNER_TIMEOUT_MS = 24 * 180_000 + 120_000;
+export const PERSISTENCE_RUNNER_TIMEOUT_MS = 30 * 180_000 + 120_000;
 
 /**
  * Lists each e2e/v5-fixes/<area>/ with a *.spec.js file or a run.mjs runner.

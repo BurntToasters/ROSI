@@ -208,9 +208,9 @@ vendored crate's own `cargo test` run on the target platform, not by E2E.
 
 | ID    | Failure mode                                                                                                                                                 | Guard                                                                                                                                                                  | Proof                                                                                                              |
 | ----- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| U1-1  | macOS: a crash between moving the installed `Contents` out and moving the staged `Contents` in leaves the `.app` with no `Contents`, so nothing launches     | `renamex_np(staged, installed, RENAME_SWAP)` swaps both in one step; the old `Contents` then moves to the backup (`install_safety::swap_dirs_atomically`)              | Not in E2E (probe skips the swap). Vendored `updater.rs` tests on macOS keep the two-step path via `\|_, _\| Ok(false)`. |
-| U1-2  | macOS: `renamex_np` is unsupported (ENOTSUP/EINVAL) or the staged copy is on another volume (EXDEV), and the update fails                                    | Those three errors fall back to the existing two-step sequence; any other error fails the install                                                                     | Not in E2E. Code review plus the vendored macOS tests.                                                             |
-| U1-3  | macOS: the swap succeeds but the old `Contents` cannot reach the backup, so an update is left with an unrecoverable old copy                                  | The old `Contents` is moved back with a second swap; the backup stays empty and is removed; the install reports an error                                              | Not in E2E. Code review.                                                                                           |
+| U1-1  | macOS loses Contents on interruption | Exchange Contents with the sibling recovery bundle atomically | macOS Dock tests, including interrupted administrator script |
+| U1-2  | macOS exchange unsupported | Defer installation with live Contents unchanged | `macos_unsupported_exchange_defers_installation` |
+| U1-3  | macOS rollback is unconfirmed | The old Contents land in the recovery directory in the initial exchange | `macos_failed_rollback_keeps_backup` |
 | U1-4  | Linux AppImage: the installed path is absent between the two renames of the old implementation (`rename(live, backup)` then `rename(stage, live)`)          | Temp file beside the live image, fsync, recovery copy (hard link, else copy and fsync), then one `rename(temp, live)`. The live path is never removed                  | Not in E2E (probe skips replacement). Vendored `appimage_install` test `validates_replacement_...` on Linux.       |
 | U1-5  | Linux AppImage: a failed rename leaves the temp file behind or loses the old image                                                                           | A failed rename removes the temp file and keeps the live image untouched; a failed post-rename validation restores the recovery copy with one more rename               | Not in E2E. Vendored `appimage_install` swap-failure test on Linux.                                                |
 | U1-6  | macOS and Linux: the install path stops being reached after the change (the probe never records the install)                                                 | `install_bytes` still verifies, runs the before-exit flush, and records the install                                                                                    | `transfer-stop.spec.js` U1 case: one install recorded with a candidate that was downloaded (macOS and Linux only). |
@@ -357,3 +357,32 @@ it cannot settle that wait either.
    it, and releasing the flush adds no `install_update` call and opens no
    prompt. With the candidate fence alone the same diagnostic records one
    extra install.
+
+## 5.2 Beta 2 audit regressions
+
+- U1. A pending add or manual start can reach its native owner after the
+  install's last settle. A concurrent remove, retry, reorder, clear, cancel,
+  queue start or settings write can be acknowledged and lost at direct exit.
+  Keep G36's earlier hold, then pause after the last join, assert refusals and
+  compare queue, Activity and settings bytes. Simulate launch refusal, confirm
+  admission resumes and retry the same verified package.
+- U2. A failed channel patch must block checks against the old channel. Retry
+  must clear that fence only on commit. A redundant save or import echo can
+  fail independently, overwrite a newer reset or leave the updater blocked.
+  Exercise the real selector, Retry and Check controls. Trap any second IPC.
+- U3. An empty, next-only, partial, non-executable, corrupt or unrelated
+  recovery entry can displace the only usable AppImage. The downloader sweep
+  fixture checks the surviving image hash and pruning of an older completed
+  capture. Ambiguous legacy backups must survive.
+- U4. A new renderer can miss a transfer or its completion. Restore after
+  subscribing, even with zero new chunks, ignore stale snapshots and scope
+  cancellation to the observed transfer. Check disconnect and reuse the
+  engine. A verified completion during the listener gap must restore Restart.
+- U5. An explicit target already includes its architecture. Running both
+  production templates duplicates it. Assert request order for compact,
+  no-update, fallback, generic stable and beta feeds against the local server.
+- U6. A two-step fallback or privileged move can leave Contents absent.
+  Exercise unavailable exchange and interrupted replacement on disposable
+  bundles. Failure to confirm the reverse exchange must retain the previous
+  Contents and report its path. Check the Dock file reference in the existing
+  macOS integration harness, including the privileged script without elevation.

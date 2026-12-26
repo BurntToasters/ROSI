@@ -3,7 +3,7 @@
 //! five minutes. Concurrent callers for one path share a single probe.
 
 use crate::constants::GPU_DETECT_TIMEOUT;
-use crate::types::{GpuDetectionResult, GpuType, Settings};
+use crate::types::{GpuType, Settings};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,7 +19,7 @@ static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 struct CacheEntry {
     at: Instant,
     generation: u64,
-    result: GpuDetectionResult,
+    result: Capabilities,
 }
 
 static CACHE: Mutex<Option<HashMap<PathBuf, CacheEntry>>> = Mutex::new(None);
@@ -42,15 +42,58 @@ fn ffmpeg_identity(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn cached(identity: &Path) -> Option<GpuDetectionResult> {
+fn cached(identity: &Path) -> Option<Capabilities> {
     let current = CACHE_GENERATION.load(Ordering::Acquire);
     let cache = lock_recovering(&CACHE);
     let entry = cache.as_ref()?.get(identity)?;
     (entry.generation == current && entry.at.elapsed() < CACHE_TTL).then_some(entry.result)
 }
 
-fn probe_encoder(ffmpeg: &Path, encoder: &str) -> bool {
-    let args: Vec<String> = [
+/// A VA-API encoder is usable only with the same render node and upload
+/// filter used by its successful probe.
+#[derive(Clone, Copy)]
+pub struct HardwareEncoder {
+    pub name: &'static str,
+    render_node: Option<u32>,
+}
+
+impl HardwareEncoder {
+    fn named(name: &'static str) -> Self {
+        Self {
+            name,
+            render_node: None,
+        }
+    }
+
+    pub fn configure(self, args: &mut Vec<String>) {
+        if let Some(node) = self.render_node {
+            args.splice(
+                0..0,
+                [
+                    "-vaapi_device".to_owned(),
+                    format!("/dev/dri/renderD{node}"),
+                ],
+            );
+            if let Some(index) = args.iter().position(|arg| arg == "-c:v") {
+                args.splice(
+                    index..index,
+                    ["-vf".to_owned(), "format=nv12,hwupload".to_owned()],
+                );
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Capabilities {
+    nvidia: Option<HardwareEncoder>,
+    amd: Option<HardwareEncoder>,
+    intel: Option<HardwareEncoder>,
+    other: Option<HardwareEncoder>,
+}
+
+fn probe_encoder(ffmpeg: &Path, encoder: HardwareEncoder) -> bool {
+    let mut args: Vec<String> = [
         "-hide_banner",
         "-loglevel",
         "error",
@@ -60,7 +103,7 @@ fn probe_encoder(ffmpeg: &Path, encoder: &str) -> bool {
         // NVENC and AMF reject very small frames; probe a common size.
         "nullsrc=s=256x256:d=0.1",
         "-c:v",
-        encoder,
+        encoder.name,
         "-f",
         "null",
         "-",
@@ -68,37 +111,133 @@ fn probe_encoder(ffmpeg: &Path, encoder: &str) -> bool {
     .iter()
     .map(|arg| arg.to_string())
     .collect();
+    encoder.configure(&mut args);
     let mut command = crate::process_util::command(ffmpeg, &args, &[], true);
     match crate::process_util::run_with_timeout(&mut command, GPU_DETECT_TIMEOUT, 4096, 4096) {
         Ok(output) => !output.timed_out && output.code == Some(0),
         Err(error) => {
-            crate::logging::warn(&format!("Failed to spawn GPU probe ({encoder}): {error}"));
+            crate::logging::warn(&format!(
+                "Failed to spawn GPU probe ({}): {error}",
+                encoder.name
+            ));
             false
         }
     }
 }
 
-fn probe_all(ffmpeg: &Path) -> GpuDetectionResult {
-    let probes: Vec<_> = ["h264_nvenc", "h264_amf", "h264_qsv"]
-        .into_iter()
-        .map(|encoder| {
-            let ffmpeg = ffmpeg.to_path_buf();
-            std::thread::spawn(move || probe_encoder(&ffmpeg, encoder))
+/// Match Linux render nodes to the vendor preference. Unknown devices can
+/// still be tried in Auto, without silently overriding an explicit choice.
+fn render_nodes() -> Vec<(u32, GpuType)> {
+    fn vendor(value: &str) -> GpuType {
+        match value.trim() {
+            "0x1002" => GpuType::Amd,
+            "0x8086" => GpuType::Intel,
+            _ => GpuType::Auto,
+        }
+    }
+    #[cfg(feature = "e2e")]
+    if let Ok(value) = std::env::var("ROSI_E2E_DRM_VENDOR_FIXTURE") {
+        return vec![(128, vendor(&value))];
+    }
+    let Ok(entries) = std::fs::read_dir("/dev/dri") else {
+        return Vec::new();
+    };
+    let mut devices: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let node = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix("renderD")?
+                .parse::<u32>()
+                .ok()?;
+            let id = std::fs::read_to_string(format!("/sys/class/drm/renderD{node}/device/vendor"))
+                .unwrap_or_default();
+            Some((node, vendor(&id)))
         })
         .collect();
-    let mut results = probes
-        .into_iter()
-        .map(|probe| probe.join().unwrap_or(false));
-    GpuDetectionResult {
-        nvidia: results.next().unwrap_or(false),
-        amd: results.next().unwrap_or(false),
-        intel: results.next().unwrap_or(false),
+    devices.sort_by_key(|(node, _)| *node);
+    devices.truncate(8);
+    devices
+}
+
+fn candidates(ffmpeg: &Path) -> Vec<(GpuType, HardwareEncoder)> {
+    let native = [
+        (GpuType::Nvidia, HardwareEncoder::named("h264_nvenc")),
+        (GpuType::Amd, HardwareEncoder::named("h264_amf")),
+        (GpuType::Intel, HardwareEncoder::named("h264_qsv")),
+    ];
+    if !cfg!(target_os = "linux") {
+        return native.to_vec();
     }
+    // Ask this request's binary, including custom builds. Never start even a
+    // synthetic encode with an encoder omitted from its Linux inventory.
+    let args = ["-hide_banner".to_string(), "-encoders".to_string()];
+    let mut command = crate::process_util::command(ffmpeg, &args, &[], true);
+    let Ok(listing) =
+        crate::process_util::run_with_timeout(&mut command, GPU_DETECT_TIMEOUT, 256 * 1024, 4096)
+    else {
+        return Vec::new();
+    };
+    if listing.timed_out || listing.code != Some(0) {
+        return Vec::new();
+    }
+    let listed = |name| {
+        listing
+            .stdout
+            .lines()
+            .any(|line| line.split_whitespace().nth(1) == Some(name))
+    };
+    let mut available = Vec::new();
+    if listed("h264_vaapi") {
+        available.extend(render_nodes().into_iter().map(|(node, vendor)| {
+            (
+                vendor,
+                HardwareEncoder {
+                    name: "h264_vaapi",
+                    render_node: Some(node),
+                },
+            )
+        }));
+    }
+    available.extend(
+        native
+            .into_iter()
+            .filter(|(_, encoder)| listed(encoder.name)),
+    );
+    available
+}
+
+fn probe_all(ffmpeg: &Path) -> Capabilities {
+    let probes: Vec<_> = candidates(ffmpeg)
+        .into_iter()
+        .map(|(vendor, encoder)| {
+            let ffmpeg = ffmpeg.to_path_buf();
+            (
+                vendor,
+                encoder,
+                std::thread::spawn(move || probe_encoder(&ffmpeg, encoder)),
+            )
+        })
+        .collect();
+    let mut found = Capabilities::default();
+    for (vendor, encoder, probe) in probes {
+        if probe.join().unwrap_or(false) {
+            let slot = match vendor {
+                GpuType::Nvidia => &mut found.nvidia,
+                GpuType::Amd => &mut found.amd,
+                GpuType::Intel => &mut found.intel,
+                GpuType::Auto => &mut found.other,
+            };
+            slot.get_or_insert(encoder);
+        }
+    }
+    found
 }
 
 /// Detection for one FFmpeg path, such as the path a request will run. The
 /// result is cached per resolved path, and one probe runs per path at a time.
-pub fn detect_for(ffmpeg: &Path) -> GpuDetectionResult {
+fn capabilities(ffmpeg: &Path) -> Capabilities {
     let identity = ffmpeg_identity(ffmpeg);
     if let Some(result) = cached(&identity) {
         return result;
@@ -136,30 +275,27 @@ pub fn detect_for(ffmpeg: &Path) -> GpuDetectionResult {
     result
 }
 
-/// The H.264 encoder for a video encode with `settings`, probing `ffmpeg`
-/// (this request's FFmpeg) only when the type is Auto. Callers use it only for
-/// a planned video encode.
-pub fn video_encoder_for(settings: &Settings, ffmpeg: &Path) -> &'static str {
-    if cfg!(target_os = "macos") && settings.gpu_type == GpuType::Auto {
-        // Every supported Mac has a VideoToolbox H.264 encoder. A failed
-        // attempt still falls back to libx264.
-        return "h264_videotoolbox";
+#[cfg(feature = "e2e")]
+pub fn detect_for(ffmpeg: &Path) -> crate::types::GpuDetectionResult {
+    let found = capabilities(ffmpeg);
+    crate::types::GpuDetectionResult {
+        nvidia: found.nvidia.is_some(),
+        amd: found.amd.is_some(),
+        intel: found.intel.is_some(),
     }
+}
+
+/// Resolve a portable preference at conversion time. On macOS the hidden
+/// vendor choice must never displace VideoToolbox, even on a replay.
+pub fn video_encoder_for(settings: &Settings, ffmpeg: &Path) -> Option<HardwareEncoder> {
+    if cfg!(target_os = "macos") {
+        return Some(HardwareEncoder::named("h264_videotoolbox"));
+    }
+    let found = capabilities(ffmpeg);
     match settings.gpu_type {
-        GpuType::Nvidia => "h264_nvenc",
-        GpuType::Amd => "h264_amf",
-        GpuType::Intel => "h264_qsv",
-        GpuType::Auto => {
-            let detected = detect_for(ffmpeg);
-            if detected.nvidia {
-                "h264_nvenc"
-            } else if detected.amd {
-                "h264_amf"
-            } else if detected.intel {
-                "h264_qsv"
-            } else {
-                "libx264"
-            }
-        }
+        GpuType::Nvidia => found.nvidia,
+        GpuType::Amd => found.amd,
+        GpuType::Intel => found.intel,
+        GpuType::Auto => found.nvidia.or(found.amd).or(found.intel).or(found.other),
     }
 }

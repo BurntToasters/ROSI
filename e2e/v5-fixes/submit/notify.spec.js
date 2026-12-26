@@ -17,6 +17,7 @@ import {
   openClient,
   ready,
   rows,
+  saveSeam,
   settingsPath,
   startClips,
   submit,
@@ -77,7 +78,7 @@ describe("V5 notifications", () => {
     assert.equal(reply.data.added, urls.length, JSON.stringify(reply));
   };
   const start = async () => {
-    const reply = await api("startQueue");
+    const reply = await api("startQueue", client.ticket());
     assert.equal(reply.ok, true, JSON.stringify(reply));
   };
   const settled = () =>
@@ -146,6 +147,79 @@ describe("V5 notifications", () => {
     );
   });
 
+  it("redacts source queries before clipping a failure notification", async () => {
+    const url = at("page.html", "private-source-query");
+    const from = await mark();
+    const done = await download(url);
+    assert.equal(done.outcome, "failed");
+    assert.equal(done.request.url, url);
+    assert.match(done.error, /private-source-query/);
+    const sanitized = done.error.replace(
+      "?n=private-source-query",
+      "?<redacted>",
+    );
+    await expectSent(
+      from,
+      [{ title: "Download Failed", body: reasonLine(sanitized) }],
+      "query redaction",
+    );
+  });
+
+  it("drops split URL tokens in the helper line and stderr tail buffers", async () => {
+    const extra = path.join(DATA_DIR, "e2e-stderr-suffix");
+    const url = at("page.html", "long-diagnostics");
+    const marker = "PRIVATE_DIAGNOSTIC_SUFFIX";
+    const diagnostics = [
+      "",
+      ...Array(5).fill(
+        `ERROR: https://example.invalid/a?${"d".repeat(27000)}${marker}`,
+      ),
+      `ERROR: Clipped https://example.invalid/b?${"x".repeat(41000)}${marker} still visible`,
+      "",
+    ].join("\n");
+    fs.writeFileSync(extra, diagnostics);
+    try {
+      const from = await mark();
+      const done = await download(url);
+      assert.equal(done.outcome, "failed");
+      assert.match(done.error, /Clipped.*truncated.*still visible/);
+      await expectSent(
+        from,
+        [{ title: "Download Failed", body: reasonLine(done.error) }],
+        "safe retained error",
+      );
+      fs.writeFileSync(extra, diagnostics);
+      await add(url);
+      await start();
+      await settled();
+      const report = await api("queueItemReport", (await rows())[0].id);
+      assert.equal(report.ok, true);
+      const consoleSafe = await browser.execute((secret) => {
+        const output = document.getElementById("output").textContent;
+        return output.includes("still visible") && !output.includes(secret);
+      }, marker);
+      assert.ok(consoleSafe);
+      const log = fs.readFileSync(
+        path.join(DATA_DIR, "logs", "rosi.log"),
+        "utf8",
+      );
+      for (const text of [report.data, log]) {
+        assert.ok(text.includes("still visible"));
+        assert.equal(text.includes(marker), false);
+      }
+      await expectSent(
+        from,
+        [
+          { title: "Download Failed", body: reasonLine(done.error) },
+          queueDone("0 completed, 1 failed."),
+        ],
+        "clipped queue error",
+      );
+    } finally {
+      fs.rmSync(extra, { force: true });
+    }
+  });
+
   it("shortens the reason to one line of 160 characters", async () => {
     const failed = (error, statusMessage = "Status line") => ({
       outcome: "failed",
@@ -162,6 +236,10 @@ describe("V5 notifications", () => {
       ],
       [failed("\n  \r\n  first line  \nsecond line"), "first line"],
       [failed(wide), `${[...wide].slice(0, 159).join("")}\u2026`],
+      [
+        failed(`Link https://host.invalid/?private=${"x".repeat(200)} end`),
+        "Link https://host.invalid/?<redacted> end",
+      ],
       [failed(""), "Status line"],
       [failed("  \n ", "\n Second status "), "Second status"],
       [failed(undefined), "Status line"],
@@ -216,6 +294,76 @@ describe("V5 notifications", () => {
     await expectSilence(from, "setting off");
   });
 
+  it("requires readable, confirmed settings at manual and final queue completion", async () => {
+    await client.save({ notifications: false });
+    const saved = fs.readFileSync(settingsPath);
+    const from = await mark();
+    try {
+      for (const owner of ["manual", "queue"]) {
+        const url = at("medium.mp4", owner);
+        const requestId = newRequestId();
+        if (owner === "manual") {
+          assert.equal(
+            (await submit(client, fields(url), { requestId })).status,
+            "started",
+          );
+        } else {
+          await add(url);
+          await start();
+          await waitForRow(url, "downloading");
+        }
+        fs.writeFileSync(settingsPath, "{damaged");
+        if (owner === "manual")
+          assert.equal((await completion(requestId)).outcome, "success");
+        else await settled();
+        await expectSilence(from, owner);
+        fs.writeFileSync(settingsPath, saved);
+      }
+      for (const text of [
+        "{damaged",
+        "{}",
+        '{"notifications":"true"}',
+        '{"settingsVersion":999,"notifications":true}',
+        null,
+      ]) {
+        if (text === null) fs.rmSync(settingsPath);
+        else fs.writeFileSync(settingsPath, text);
+        await command("e2e_notifications", {
+          finished: { outcome: "failed", error: "failure" },
+        });
+      }
+      fs.mkdirSync(settingsPath);
+      await command("e2e_notifications", {
+        finished: { outcome: "failed", error: "failure" },
+      });
+      assert.deepEqual(await since(from), []);
+    } finally {
+      if (fs.statSync(settingsPath, { throwIfNoEntry: false })?.isDirectory())
+        fs.rmdirSync(settingsPath);
+      fs.writeFileSync(settingsPath, saved);
+    }
+  });
+
+  it("uses the latest valid notification toggle during a transfer", async () => {
+    for (const notifications of [false, true]) {
+      const requestId = newRequestId();
+      const from = await mark();
+      await submit(client, fields(at("medium.mp4", String(notifications))), {
+        requestId,
+      });
+      await client.save({ notifications });
+      const done = await completion(requestId);
+      assert.equal(done.outcome, "success");
+      if (!notifications) await expectSilence(from, "toggled off");
+      else
+        await expectSent(
+          from,
+          [{ title: "Download Complete!", body: `Saved: ${done.filename}` }],
+          "toggled on",
+        );
+    }
+  });
+
   it("notifies once when a run drains, counting only that run", async () => {
     let from = await mark();
     await add(
@@ -245,6 +393,52 @@ describe("V5 notifications", () => {
     assert.equal((await api("retryQueueItem", failed.id)).ok, true);
     await settled();
     await expectSent(from, [queueDone("1 completed, 1 failed.")], "retry");
+  });
+
+  it("retires removed IDs without losing results between items", async () => {
+    const from = await mark();
+    const hold = path.join(DATA_DIR, "e2e-hold-after-queue-item");
+    const first = at("clip.mp4", "retired");
+    const second = at("medium.mp4", "retired");
+    await add(first, second);
+    fs.writeFileSync(hold, "");
+    try {
+      await start();
+      await waitForRow(first, "completed");
+      const snapshot = await api("getQueueSnapshot");
+      assert.equal(snapshot.running, true);
+      assert.equal(snapshot.liveOutcomeCount, 1);
+      assert.equal(snapshot.items[1].status, "pending");
+      await browser.waitUntil(
+        () =>
+          browser.execute(
+            () =>
+              document.getElementById("startQueueBtn").disabled &&
+              !document.getElementById("cancelQueueBtn").disabled &&
+              !!document.querySelector(".queue-item.queue-completed"),
+          ),
+        {
+          timeout: 10_000,
+          timeoutMsg: "queue controls became idle between items",
+        },
+      );
+      assert.equal(
+        (await api("removeFromQueue", snapshot.items[0].id)).ok,
+        true,
+      );
+      assert.equal((await api("getQueueSnapshot")).liveOutcomeCount, 0);
+      await add(at("clip.mp4", "refill"));
+    } finally {
+      fs.rmSync(hold, { force: true });
+    }
+    await waitForRow(second, "downloading");
+    const last = at("medium.mp4", "refill");
+    await add(last);
+    await waitForRow(last, "downloading");
+    assert.equal((await api("clearFinishedQueue")).data.removed, 2);
+    assert.equal((await api("getQueueSnapshot")).liveOutcomeCount, 0);
+    await settled();
+    await expectSent(from, [queueDone("4 completed, 0 failed.")], "retirement");
   });
 
   it("stays silent for a cancelled run", async () => {
@@ -278,28 +472,95 @@ describe("V5 notifications", () => {
     await expectSilence(from, "stopped run");
   });
 
-  it("stays silent for a paused run and drops its outcomes", async () => {
-    const first = at("medium.mp4", "p-first");
-    const second = at("clip.mp4", "p-second");
-    const from = await mark();
-    await add(first, second);
-    await start();
-    await waitForRow(first, "downloading");
-    const saved = fs.readFileSync(settingsPath, "utf8");
-    try {
-      // Unreadable settings pause the run before the next item.
-      fs.writeFileSync(settingsPath, "{ damaged");
-      await waitForRow(first, "completed");
-      await browser.pause(1_000);
-      await waitForRow(second, "pending");
-    } finally {
-      fs.writeFileSync(settingsPath, saved);
-    }
-    await expectSilence(from, "paused run");
-    await start();
-    await settled();
-    await expectSent(from, [queueDone("1 completed, 0 failed.")], "resumed");
-  });
+  for (const change of [
+    "damaged",
+    "future",
+    "external",
+    "failed",
+    "refused",
+    "accepted",
+  ]) {
+    it(`checks the next row after a ${change} settings change`, async () => {
+      const first = at("medium.mp4", "p-first");
+      const second = at("clip.mp4", "p-second");
+      const from = await mark();
+      const proxy = await startClips();
+      const count = (server) =>
+        server.requests.filter((r) => r.path === "/clip.mp4").length;
+      const before = count(clips);
+      const saved = fs.readFileSync(settingsPath, "utf8");
+      try {
+        await add(first, second);
+        const id = (await rows())[1].id;
+        await start();
+        await waitForRow(first, "downloading");
+        const patch = { upstreamProxy: proxy.baseUrl };
+        if (change === "failed" || change === "refused") {
+          if (change === "failed")
+            fs.writeFileSync(saveSeam, JSON.stringify({ fail: true }));
+          const reply = await client.send({
+            type: "patch",
+            patch:
+              change === "failed" ? patch : { upstreamProxy: "not a proxy" },
+          });
+          if (change === "failed") assert.equal(reply.ok, false);
+          else assert.equal(reply.data.rejected[0].key, "upstreamProxy");
+        } else if (change === "accepted") {
+          await client.save(patch);
+        } else {
+          const edit = change === "future" ? { settingsVersion: 999 } : patch;
+          fs.writeFileSync(
+            settingsPath,
+            change === "damaged"
+              ? "{ damaged"
+              : JSON.stringify({ ...JSON.parse(saved), ...edit }),
+          );
+        }
+        await waitForRow(first, "completed");
+        await browser.waitUntil(
+          async () => !(await api("getQueueSnapshot")).running,
+          { timeout: 60_000, timeoutMsg: "queue did not pause or drain" },
+        );
+        const snapshot = await api("getQueueSnapshot");
+        assert.equal(snapshot.items[1].id, id);
+        assert.equal(count(clips), before);
+        checks.push({
+          name: change,
+          passed: true,
+          direct: count(clips) - before,
+          proxy: count(proxy),
+          id,
+        });
+        if (change === "accepted") {
+          assert.equal(snapshot.items[1].status, "completed");
+          assert.ok(count(proxy) > 0);
+          await expectSent(from, [queueDone("2 completed, 0 failed.")], change);
+          return;
+        }
+        assert.equal(count(proxy), 0);
+        assert.equal(snapshot.items[1].status, "pending");
+        assert.match(snapshot.pauseReason, /settings/i);
+        await browser.waitUntil(() =>
+          browser.execute(() =>
+            /paused.*settings/i.test(
+              document.getElementById("queueStatusMessage").textContent,
+            ),
+          ),
+        );
+        await expectSilence(from, "paused run");
+      } finally {
+        fs.writeFileSync(settingsPath, saved);
+        await client.save({
+          upstreamProxy: "",
+          theme: JSON.parse(saved).theme === "dark" ? "light" : "dark",
+        });
+        await proxy.close();
+      }
+      await start();
+      await settled();
+      await expectSent(from, [queueDone("1 completed, 0 failed.")], "resumed");
+    });
+  }
 
   it("still notifies after a refused cancel", async () => {
     const active = at("medium.mp4", "refused");

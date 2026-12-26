@@ -130,6 +130,7 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
   let revision = 0;
   const snapshot = () => ({
     settings: stored,
+    available: true,
     revision: ++revision,
     privacyEpoch: 0,
     clientId: 1,
@@ -151,6 +152,9 @@ function buildMockApi(overrides: Partial<MockApi> = {}): MockApi {
     getAppInfo: vi.fn(() => Promise.resolve(appInfo())),
     checkDenoInstalled: vi.fn(() => Promise.resolve(true)),
     getQueue: vi.fn(() => Promise.resolve([])),
+    getQueueSnapshot: vi.fn(() =>
+      Promise.resolve({ revision: 0, items: [], running: false, pauseReason: null })
+    ),
     lookUpFormats: vi.fn(() => ok({ formats: [] })),
     lookUpVideo: vi.fn(() => ok(null)),
     cancelVideoInfo: vi.fn(),
@@ -324,10 +328,15 @@ describe('rosiEngine DOM wiring', () => {
     notifications.checked = false;
     notifications.dispatchEvent(new Event('change', { bubbles: true }));
     await flush();
-    expect(api.updateSettings).toHaveBeenCalledWith(1, expect.any(Number), {
-      type: 'patch',
-      patch: { notifications: false },
-    });
+    expect(api.updateSettings).toHaveBeenCalledWith(
+      1,
+      expect.any(Number),
+      {
+        type: 'patch',
+        patch: { notifications: false },
+      },
+      false
+    );
   });
 
   it('switches profiles and exposes Audio format choice', async () => {
@@ -349,10 +358,15 @@ describe('rosiEngine DOM wiring', () => {
       document.getElementById('profileAudioFormatContainer')?.classList.contains('hidden')
     ).toBe(false);
     // Rust derives the profile flags, so the renderer sends the chosen profile only.
-    expect(api.updateSettings).toHaveBeenLastCalledWith(1, expect.any(Number), {
-      type: 'setProfile',
-      mode: 'audio',
-    });
+    expect(api.updateSettings).toHaveBeenLastCalledWith(
+      1,
+      expect.any(Number),
+      {
+        type: 'setProfile',
+        mode: 'audio',
+      },
+      false
+    );
   });
 
   it('sends a pasted batch as one submission and leaves the folder to Rust', async () => {
@@ -574,7 +588,8 @@ describe('rosiEngine DOM wiring', () => {
         name: 'Custom 1080',
         videoFormat: '137',
         audioFormatId: '140',
-      })
+      }),
+      false
     );
   });
 
@@ -848,10 +863,15 @@ describe('rosiEngine DOM wiring', () => {
 
     expect(document.documentElement.dataset.flatUi).toBe('true');
     expect(localStorage.getItem('rosi-flat-ui')).toBe('true');
-    expect(api.updateSettings).toHaveBeenLastCalledWith(1, expect.any(Number), {
-      type: 'patch',
-      patch: { flatUi: true },
-    });
+    expect(api.updateSettings).toHaveBeenLastCalledWith(
+      1,
+      expect.any(Number),
+      {
+        type: 'patch',
+        patch: { flatUi: true },
+      },
+      false
+    );
   });
 
   it('sends a direct download as one submission and leaves the folder to Rust', async () => {

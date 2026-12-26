@@ -138,6 +138,10 @@ describe("V5 bounded asynchronous proxy", () => {
   it("retains HTTP pipeline blocking and bounded DNS resolution", async () => {
     const requests = outcome.value?.requests ?? [];
     const dns = outcome.value?.dnsResolution;
+    assert.deepEqual(outcome.value?.recovery, {
+      dnsStartRetries: 1,
+      acceptRetries: 1,
+    });
     const invariantPassed =
       outcome.ok === true &&
       outcome.value?.responseStatus === 200 &&
@@ -157,6 +161,7 @@ describe("V5 bounded asynchronous proxy", () => {
       responseStatus: outcome.value?.responseStatus ?? null,
       secondTargetForwarded: outcome.value?.secondTargetForwarded ?? null,
       dns: dns ?? null,
+      recovery: outcome.value?.recovery,
       invariantPassed,
     });
     assert.ok(outcome.ok, JSON.stringify(outcome));

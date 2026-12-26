@@ -3,11 +3,13 @@
 mod rows;
 
 use crate::constants::{MAX_DOWNLOAD_ACTIVITY, MAX_PLAYLIST_ITEM_INDEX};
-use crate::ipc::{self, FalliblePayload, IpcResult, RawDownloadRequest, INTERNAL_ERROR};
+use crate::ipc::{self, FalliblePayload, IpcError, IpcResult, RawDownloadRequest, INTERNAL_ERROR};
 use crate::types::{
     DownloadActivitySnapshot, DownloadCompletion, DownloadRequestOptions, Outcome, Owner,
 };
-use crate::validation::{normalize_queue_url, validate_download_request, validate_file_location};
+use crate::validation::{
+    history_file_location, history_request, normalize_queue_url, validate_download_request,
+};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -16,10 +18,32 @@ static ACTIVITY: OnceLock<Mutex<Vec<DownloadCompletion>>> = OnceLock::new();
 /// True while the in-memory list is newer than the file because a save failed.
 /// Written only under the `ACTIVITY` lock, so `flush_pending` sees it exactly.
 static PENDING: AtomicBool = AtomicBool::new(false);
+
+// Count writers before they can wait on initialization. Idle readers (the
+// panel and orphan sweep) have no bearing on shutdown durability.
+static WRITERS: AtomicU64 = AtomicU64::new(0);
+static FLUSHING: AtomicBool = AtomicBool::new(false);
+
+struct Writer;
+impl Writer {
+    fn enter() -> Self {
+        WRITERS.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 /// True while the initial read failed, so the file may hold history that is not
 /// in memory. Set once at initialization, then read and written under the
 /// `ACTIVITY` lock.
 static RELOAD_REQUIRED: AtomicBool = AtomicBool::new(false);
+/// A mixed-validity file must have a verified copy before its first rewrite.
+/// Keep its exact bytes and one private destination for retries. An idle
+/// launch never creates a recovery file.
+static RECOVERY: Mutex<Option<(String, std::path::PathBuf)>> = Mutex::new(None);
 /// Rises on every history change. It is bumped and read under the `ACTIVITY`
 /// lock, so a snapshot always carries the revision of the list it copies.
 static REVISION: AtomicU64 = AtomicU64::new(0);
@@ -40,15 +64,31 @@ pub fn normalize_stored_request(
     value: Option<&Value>,
     authoritative_url: Option<&str>,
 ) -> Option<DownloadRequestOptions> {
+    normalize_request(value, authoritative_url, validate_download_request)
+}
+
+pub(crate) fn request_for_folder_retry(raw: &Value, url: &str) -> Option<DownloadRequestOptions> {
+    normalize_request(
+        Some(raw),
+        Some(url),
+        crate::validation::request_for_folder_retry,
+    )
+}
+
+fn normalize_request(
+    value: Option<&Value>,
+    authoritative_url: Option<&str>,
+    validate: fn(&RawDownloadRequest) -> Result<DownloadRequestOptions, IpcError>,
+) -> Option<DownloadRequestOptions> {
     let mut candidate = RawDownloadRequest::from_json(value?.clone()).ok()?;
     if let Some(url) = authoritative_url {
         candidate.url = Some(FalliblePayload::Typed(url.to_string()));
     }
-    match validate_download_request(&candidate) {
+    match validate(&candidate) {
         Ok(request) => Some(request),
         Err(_) if candidate.ffmpeg_path.is_some() => {
             candidate.ffmpeg_path = None;
-            validate_download_request(&candidate).ok()
+            validate(&candidate).ok()
         }
         Err(_) => None,
     }
@@ -74,7 +114,7 @@ pub fn normalize_record(value: &Value) -> Option<DownloadCompletion> {
         _ => return None,
     };
     let url = normalize_queue_url(object.get("url").and_then(Value::as_str)?)?;
-    let request = normalize_stored_request(object.get("request"), Some(&url))?;
+    let request = normalize_request(object.get("request"), Some(&url), history_request)?;
     let now = crate::app_state::now_ms();
     let started_at = positive_ms(object.get("startedAt")).unwrap_or(now);
     let completed_at = positive_ms(object.get("completedAt"))
@@ -92,23 +132,47 @@ pub fn normalize_record(value: &Value) -> Option<DownloadCompletion> {
             }
             .to_string()
         });
-    let output_path = object
-        .get("outputPath")
-        .filter(|value| value.is_string())
-        .and_then(|value| validate_file_location(value).ok());
-    let paths = |key: &str| {
+    let output_path = object.get("outputPath").and_then(history_file_location);
+    // A converted item can produce an original and a converted file. Count
+    // unique successes before bounding the path detail, including a final
+    // path outside the list and excluding retained failed originals.
+    let per_list = MAX_PLAYLIST_ITEM_INDEX as usize;
+    let paths = |key: &str, limit: usize| {
         object
             .get(key)
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .take(MAX_PLAYLIST_ITEM_INDEX as usize)
-            .filter_map(|value| validate_file_location(value).ok())
+            .take(limit)
+            .filter_map(history_file_location)
             .collect::<Vec<_>>()
     };
-    let output_paths = paths("outputPaths");
+    let mut output_paths = paths("outputPaths", 2 * per_list);
+    let failed_paths = paths("failedPaths", per_list);
+    let mut seen: std::collections::HashSet<_> = failed_paths.iter().collect();
+    let failed = seen.len();
+    seen.extend(output_paths.iter().chain(&output_path));
+    let saved = seen.len() - failed;
+    let count = |key: &str, observed: usize, limit: usize| {
+        object
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|n| *n >= observed && *n <= limit)
+            .unwrap_or(observed)
+    };
+    let saved_count = Some(count("savedCount", saved, 2 * per_list));
+    let partial_playlist = (outcome == Outcome::Failed
+        && (object.get("partialPlaylist").and_then(Value::as_bool) == Some(true)
+            // Older partial results have output paths, but no failed paths.
+            || (saved > 0 && failed == 0 && !output_paths.is_empty()
+                && object.get("failedCount").and_then(Value::as_u64).unwrap_or(0) == 0)))
+        .then_some(true);
+    let failed_count = partial_playlist
+        .is_none()
+        .then(|| count("failedCount", failed, per_list));
+    output_paths.truncate(per_list);
     let output_paths = (!output_paths.is_empty()).then_some(output_paths);
-    let failed_paths = paths("failedPaths");
     let failed_paths = (!failed_paths.is_empty()).then_some(failed_paths);
     let filename = object
         .get("filename")
@@ -129,12 +193,15 @@ pub fn normalize_record(value: &Value) -> Option<DownloadCompletion> {
             .and_then(Value::as_str)
             .map(|value| truncate(value, max))
     };
-    let profile = object
-        .get("profile")
-        .and_then(Value::as_str)
-        .filter(|profile| matches!(*profile, "compatible" | "best-video" | "audio" | "custom"))
-        .map(str::to_string)
-        .or_else(|| request.profile.clone());
+    // v4 could retain a dormant profile when profiles were disabled. The
+    // normalized request is what Download Again will actually use.
+    let profile = request.profile.clone().or_else(|| {
+        object
+            .get("profile")
+            .and_then(Value::as_str)
+            .filter(|profile| matches!(*profile, "compatible" | "best-video" | "audio" | "custom"))
+            .map(str::to_string)
+    });
     let error = match outcome {
         Outcome::Failed => Some(string("error", 2000).unwrap_or_else(|| status_message.clone())),
         // A cancelled entry keeps its own error, such as the retained staging location.
@@ -157,6 +224,9 @@ pub fn normalize_record(value: &Value) -> Option<DownloadCompletion> {
         output_path,
         output_paths,
         failed_paths,
+        saved_count,
+        failed_count,
+        partial_playlist,
         size_bytes: object
             .get("sizeBytes")
             .and_then(Value::as_f64)
@@ -228,25 +298,24 @@ fn load() -> (Vec<DownloadCompletion>, bool) {
     let Some(list) = crate::fs_util::list_items(value) else {
         return (Vec::new(), false);
     };
-    let records: Vec<DownloadCompletion> = list.iter().filter_map(normalize_record).collect();
+    let mut records: Vec<DownloadCompletion> = list.iter().filter_map(normalize_record).collect();
+    let mut used = std::collections::HashSet::new();
+    for record in &mut records {
+        // Keep every valid row. The renderer replays by this normalized ID.
+        while !used.insert(record.id.clone()) {
+            record.id = crate::fs_util::uuid_v4();
+        }
+    }
     let dropped = list.len() - records.len();
     if dropped > 0 {
         crate::logging::warn(&format!(
             "Dropped {dropped} download activity record(s) that failed validation on load."
         ));
-        // The next save rewrites this file without the dropped records,
-        // so keep the original bytes first.
-        match crate::fs_util::copy_to_recovery(&path, ACTIVITY_READ_LIMIT_BYTES as u64) {
-            Ok(recovery) => crate::logging::warn(&format!(
-                "Download activity file {} preserved at {} before it was rewritten.",
-                path.display(),
-                recovery.display()
-            )),
-            Err(error) => crate::logging::error(&format!(
-                "Could not preserve the original download activity file {}: {error}",
-                path.display()
-            )),
-        }
+        let dest = path.with_file_name(format!(
+            "download-activity.recovery-{}.json",
+            crate::fs_util::uuid_v4()
+        ));
+        *RECOVERY.lock().unwrap_or_else(|p| p.into_inner()) = Some((raw, dest));
     }
     (
         records.into_iter().take(MAX_DOWNLOAD_ACTIVITY).collect(),
@@ -256,6 +325,8 @@ fn load() -> (Vec<DownloadCompletion>, bool) {
 
 fn state() -> &'static Mutex<Vec<DownloadCompletion>> {
     ACTIVITY.get_or_init(|| {
+        #[cfg(feature = "e2e")]
+        crate::app_state::hold_load("activity");
         let (entries, unavailable) = load();
         RELOAD_REQUIRED.store(unavailable, Ordering::SeqCst);
         if unavailable {
@@ -426,7 +497,29 @@ fn persist(entries: &[DownloadCompletion]) -> Result<Vec<DownloadCompletion>, St
         crate::fs_util::is_list_file,
         |value| crate::fs_util::ensure_schema_not_newer(value, "Download activity"),
     )?;
+    let mut recovery = RECOVERY.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((original, dest)) = recovery.as_ref() {
+        #[cfg(feature = "e2e")]
+        if crate::app_state::data_dir()
+            .join("e2e-fail-activity-recovery")
+            .exists()
+        {
+            return Err("Injected activity recovery failure".into());
+        }
+        let limit = ACTIVITY_READ_LIMIT_BYTES as u64;
+        if !dest.try_exists().map_err(|error| error.to_string())? {
+            crate::fs_util::atomic_write(dest, original.as_bytes())?;
+        }
+        if !std::fs::symlink_metadata(dest).is_ok_and(|meta| meta.file_type().is_file())
+            || crate::fs_util::read_bounded_bytes(dest, limit)?.as_deref()
+                != Some(original.as_bytes())
+        {
+            return Err("Could not verify the download activity recovery copy.".into());
+        }
+        crate::fs_util::sync_directory(&crate::app_state::data_dir())?;
+    }
     crate::fs_util::atomic_write(&path, &serialized)?;
+    *recovery = None;
     Ok(bounded)
 }
 
@@ -441,6 +534,7 @@ pub fn record(completion: &DownloadCompletion) {
 /// already stored or appeared earlier in the batch is skipped, invalid entries
 /// are logged and skipped, and accepted entries end up newest first.
 pub fn record_batch(completions: &[DownloadCompletion]) {
+    let _writer = Writer::enter();
     let snapshot = {
         let mut entries = state().lock().unwrap_or_else(|p| p.into_inner());
         let reloaded = merge_unread_activity(&mut entries);
@@ -510,6 +604,43 @@ pub fn record_batch(completions: &[DownloadCompletion]) {
 /// kept, and close goes ahead, as the queue flush does: this session's records
 /// are not saved.
 pub fn flush_pending() -> Result<(), String> {
+    use std::time::{Duration, Instant};
+    let timeout = Duration::from_secs(10);
+    let deadline = Instant::now() + timeout;
+    let waiting =
+        "Download activity is still being saved. Check the profile drive and try closing again.";
+    while WRITERS.load(Ordering::SeqCst) > 0 || FLUSHING.load(Ordering::SeqCst) {
+        if Instant::now() >= deadline {
+            return Err(waiting.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !PENDING.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    if FLUSHING.swap(true, Ordering::SeqCst) {
+        return Err(waiting.into());
+    }
+    let (done, result) = std::sync::mpsc::channel();
+    // The OS may never finish a write. Leave just one retry in flight, and
+    // allow the user to stay open or explicitly abandon that write.
+    std::thread::Builder::new()
+        .name("rosi-activity-flush".into())
+        .spawn(move || {
+            let outcome = retry_pending();
+            FLUSHING.store(false, Ordering::SeqCst);
+            let _ = done.send(outcome);
+        })
+        .map_err(|error| {
+            FLUSHING.store(false, Ordering::SeqCst);
+            format!("Could not start the Activity save: {error}")
+        })?;
+    result
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| waiting.to_string())?
+}
+
+fn retry_pending() -> Result<(), String> {
     let mut entries = state().lock().unwrap_or_else(|p| p.into_inner());
     let reloaded = merge_unread_activity(&mut entries);
     if reloaded {
@@ -595,7 +726,14 @@ pub async fn clear_download_activity() -> IpcResult<DownloadActivitySnapshot> {
 }
 
 fn clear_download_activity_blocking() -> IpcResult<DownloadActivitySnapshot> {
+    let _writer = Writer::enter();
     let mut entries = state().lock().unwrap_or_else(|p| p.into_inner());
+    if merge_unread_activity(&mut entries) {
+        bump_revision();
+    }
+    if RELOAD_REQUIRED.load(Ordering::SeqCst) {
+        return ipc::err(INTERNAL_ERROR, "Failed to load download activity.");
+    }
     if let Err(error) = persist(&[]) {
         crate::logging::error(&format!("Failed to clear download activity: {error}"));
         return ipc::err(INTERNAL_ERROR, "Failed to clear download activity.");

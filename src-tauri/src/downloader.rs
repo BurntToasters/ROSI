@@ -78,10 +78,6 @@ struct Session {
     ytdlp_download_finished: bool,
     /// Playlist entry the progress flags above belong to.
     ytdlp_playlist_index: Option<f64>,
-    conversion_format: Option<String>,
-    completed_paths: Vec<PathBuf>,
-    failed_paths: Vec<PathBuf>,
-    conversion_failures: Vec<String>,
     /// Set when a playlist run lost some entries but produced others.
     partial_error: Option<String>,
     reporter: Reporter,
@@ -127,51 +123,6 @@ struct CompletionMeta {
     suppress_legacy_complete: bool,
 }
 
-/// A session's partial results, copied on the owner. Sizes are read later on
-/// the caller by `partial_completion_meta`, so no disk work runs on the owner.
-struct PartialResults {
-    completed: Vec<PathBuf>,
-    failed: Vec<PathBuf>,
-    conversion_format: Option<String>,
-    conversion_failures: Vec<String>,
-}
-
-fn partial_results(session: &Session) -> PartialResults {
-    PartialResults {
-        completed: session.completed_paths.clone(),
-        failed: session.failed_paths.clone(),
-        conversion_format: session.conversion_format.clone(),
-        conversion_failures: session.conversion_failures.clone(),
-    }
-}
-
-/// Runs on the caller. Stats the completed files outside the owner.
-fn partial_completion_meta(partial: PartialResults) -> CompletionMeta {
-    let PartialResults {
-        completed,
-        failed,
-        conversion_format,
-        conversion_failures,
-    } = partial;
-    let final_path = completed.last().cloned();
-    let bytes = completed
-        .iter()
-        .filter_map(|path| crate::fs_util::file_size(path))
-        .fold(0u64, u64::saturating_add);
-    CompletionMeta {
-        format: final_path
-            .as_deref()
-            .and_then(output_format_from_path)
-            .or(conversion_format),
-        bytes: (!completed.is_empty()).then_some(bytes),
-        file_path: final_path,
-        output_paths: (!completed.is_empty()).then_some(completed),
-        failed_paths: (!failed.is_empty()).then_some(failed),
-        error: (!conversion_failures.is_empty()).then(|| conversion_failures.join("; ")),
-        ..CompletionMeta::default()
-    }
-}
-
 fn output_format_from_path(path: &Path) -> Option<String> {
     path.extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
@@ -194,8 +145,17 @@ fn finish_locked(
     let mut session = slot.take()?;
     let mut outcome = outcome;
     let mut meta = meta;
-    let partial_status;
     let mut status_message = status_message;
+    // Only the owner knows whether cancel arrived during final file work.
+    // Keep published paths and recovery diagnostics if cancellation won.
+    if session.cancelled {
+        outcome = Outcome::Cancelled;
+        status_message = CANCELLED_STATUS;
+        meta = with_cancel_notice(meta, session.cancel_notify);
+    }
+    let partial_status;
+    let partial_playlist =
+        (outcome != Outcome::Cancelled && session.partial_error.is_some()).then_some(true);
     if let Some(partial) = session.partial_error.take() {
         if outcome == Outcome::Success || outcome == Outcome::Failed {
             outcome = Outcome::Failed;
@@ -245,6 +205,9 @@ fn finish_locked(
                 .map(|path| resolve_path(path).to_string_lossy().into_owned())
                 .collect()
         }),
+        saved_count: None,
+        failed_count: None,
+        partial_playlist,
         size_bytes,
         format: meta.format.clone(),
         error: meta
@@ -261,7 +224,8 @@ fn finish_locked(
     if !meta.suppress_legacy_complete {
         crate::app_state::emit("complete", status_message.to_string());
     }
-    // Only the event names the request; the stored records do not.
+    session_owner::manual_finished(&completion);
+    // Only the event and live snapshot name the request; stored records do not.
     crate::app_state::emit(
         "download-complete",
         DownloadCompletion {
@@ -282,6 +246,16 @@ fn finish_locked(
 /// Finalize a session and route its terminal result. Only the first call for a
 /// session gets its completion, so the coordinator sees each session once.
 fn complete_session(id: u64, status_message: &str, outcome: Outcome, mut meta: CompletionMeta) {
+    #[cfg(feature = "e2e")]
+    {
+        if std::fs::remove_file(crate::app_state::data_dir().join("e2e-delay-finalization")).is_ok()
+        {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        if std::fs::remove_file(crate::app_state::data_dir().join("e2e-lose-completion")).is_ok() {
+            crate::app_state::LOSE_COMPLETION.store(true, Ordering::SeqCst);
+        }
+    }
     // Disk work stays on the caller: the size of the final file is read here
     // when no partial sizes were already summed.
     if meta.bytes.is_none() {
@@ -299,14 +273,7 @@ fn complete_session(id: u64, status_message: &str, outcome: Outcome, mut meta: C
     let Some(completion) = finished else {
         return;
     };
-    match completion.outcome {
-        Outcome::Success => crate::stats::record(
-            Outcome::Success,
-            completion.format.as_deref(),
-            completion.size_bytes,
-        ),
-        other => crate::stats::record(other, None, None),
-    }
+    crate::stats::record(&completion);
     if completion.owner == Owner::Manual {
         // Written on the caller, after the owner returned the completion, so
         // shutdown's activity flush covers it. Disk work stays off the owner.
@@ -326,7 +293,6 @@ struct CancelPlan {
     id: u64,
     wait: bool,
     children: Vec<Arc<crate::process_util::ManagedChild>>,
-    partial: PartialResults,
     show: bool,
 }
 
@@ -393,6 +359,7 @@ fn cancel_session(
 /// cancelled; otherwise the ID is remembered, so the submission never installs.
 /// One owner task, so the cancel cannot fall between the two.
 pub fn cancel_request(request_id: String) {
+    crate::submit::invalidate_request(&request_id);
     let plan = session_owner::run(move |slot| {
         let installed = slot.as_ref().is_some_and(|session| {
             session.owner == Owner::Manual
@@ -433,12 +400,13 @@ fn finish_cancel(plan: CancelPlan) {
         crate::process_util::terminate_tree(&child);
     }
     if plan.wait {
-        // The reader thread finalizes the session once yt-dlp has exited.
+        // The exit watcher or conversion batch owns all published paths
+        // and diagnostics until it reports the terminal result.
         crate::coordinator::await_finalized(Some(plan.id));
         return;
     }
-    let meta = with_cancel_notice(partial_completion_meta(plan.partial), plan.show);
-    complete_session(plan.id, CANCELLED_STATUS, Outcome::Cancelled, meta);
+    // Only a cancellation before spawn can finish here.
+    complete_cancelled(plan.id, CompletionMeta::default(), plan.show);
 }
 
 /// Owner side of a cancel: mark the session and hand its children to the caller.
@@ -474,7 +442,6 @@ fn cancel_locked(
         id: session.id,
         wait,
         children,
-        partial: partial_results(session),
         show,
     })
 }
@@ -504,9 +471,15 @@ fn read_lines<R: Read + Send + 'static>(
                       on_line: &mut dyn FnMut(&str)| {
             if *truncated {
                 let mut bounded = Vec::with_capacity(prefix.len() + marker.len() + tail.len());
-                bounded.extend_from_slice(prefix);
+                // Drop both tokens crossing the gap. A URL suffix without
+                // its scheme would otherwise bypass diagnostic redaction.
+                if let Some(end) = prefix.iter().rposition(u8::is_ascii_whitespace) {
+                    bounded.extend_from_slice(&prefix[..end]);
+                }
                 bounded.extend_from_slice(marker);
-                bounded.extend(tail.iter().copied());
+                if let Some(start) = tail.iter().position(u8::is_ascii_whitespace) {
+                    bounded.extend(tail.iter().skip(start + 1).copied());
+                }
                 let text = String::from_utf8_lossy(&bounded);
                 on_line(text.as_ref());
             } else {
@@ -577,47 +550,27 @@ fn wait_for_readers(readers: [std::sync::mpsc::Receiver<()>; 2]) -> bool {
     })
 }
 
-/// Append one line within `limit` bytes. Returns whether older text was dropped
-/// to make room, which leaves a partial first line in the buffer.
-fn append_bounded(buffer: &Mutex<String>, line: &str, limit: usize, keep_tail: bool) -> bool {
+/// Keep only whole lines. A byte cutoff could expose a query without its
+/// URL scheme or turn a path fragment into an apparent stdout result.
+fn append_bounded(buffer: &Mutex<String>, line: &str, limit: usize) {
     let Ok(mut text) = buffer.lock() else {
-        return false;
+        return;
     };
-    let mut cut_text = false;
-    let marker = "[truncated]";
-    let max_line = limit.saturating_sub(1);
-    let bounded_line = if line.len() > max_line {
-        let edge = max_line.saturating_sub(marker.len()) / 2;
-        let mut start = line.len().saturating_sub(edge);
-        while start < line.len() && !line.is_char_boundary(start) {
-            start += 1;
-        }
-        let mut end = edge.min(line.len());
-        while end > 0 && !line.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}{}{}", &line[..end], marker, &line[start..])
+    let line = if line.len() >= limit {
+        "[truncated]"
     } else {
-        line.to_string()
+        line
     };
-    let addition_len = bounded_line.len().saturating_add(1);
-    if text.len() + addition_len > limit {
-        if !keep_tail {
-            return false;
-        }
-        let mut cut = text
-            .len()
-            .saturating_add(addition_len)
-            .saturating_sub(limit);
-        while cut < text.len() && !text.is_char_boundary(cut) {
-            cut += 1;
-        }
+    let excess = (text.len() + line.len() + 1).saturating_sub(limit);
+    if excess > 0 {
+        let cut = text.as_bytes()[excess - 1..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(text.len(), |offset| excess + offset);
         text.drain(..cut);
-        cut_text = true;
     }
-    text.push_str(&bounded_line);
+    text.push_str(line);
     text.push('\n');
-    cut_text
 }
 
 /// Why no session was installed.
@@ -775,10 +728,6 @@ fn new_session(
         ytdlp_postprocess: false,
         ytdlp_download_finished: false,
         ytdlp_playlist_index: None,
-        conversion_format: None,
-        completed_paths: Vec::new(),
-        failed_paths: Vec::new(),
-        conversion_failures: Vec::new(),
         partial_error: None,
         reporter: Reporter::new(plan, queue_progress, effective.show_taskbar_progress),
     });
@@ -854,67 +803,55 @@ fn error_meta(error: String) -> CompletionMeta {
     }
 }
 
-/// Staged entries that the startup recovery sweep would return to the user: a
-/// non-empty regular file that is not a yt-dlp intermediate or a ROSI
-/// bookkeeping/probe name. An entry that cannot be inspected is kept: a
-/// transient stat failure must not let `DownloadStage::drop` delete it.
-fn recoverable_stage_entries(
-    stage: &DownloadStage,
-    path_output_file: Option<&Path>,
-) -> Vec<PathBuf> {
-    let Some(entries) = stage.owned_entries.as_ref() else {
-        return Vec::new();
-    };
-    let mut recoverable = entries
-        .keys()
-        .map(|relative| stage.directory.join(relative))
-        .filter(|path| {
-            if path_output_file.is_some_and(|output| output == path) {
-                return false;
-            }
-            let Some(name) = path.file_name().map(|name| name.to_string_lossy()) else {
-                return false;
-            };
-            if is_bookkeeping_name(&name) {
-                return false;
-            }
-            match std::fs::symlink_metadata(path) {
-                Ok(metadata) => {
-                    metadata.file_type().is_file()
-                        && metadata.len() > 0
-                        && !is_ytdlp_intermediate(&name)
-                        && !(is_rename_probe_name(&name) && metadata.len() <= 1)
-                }
-                // The observed entry is gone, not awaiting recovery.
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(_) => true,
-            }
-        })
-        .collect::<Vec<_>>();
-    recoverable.sort();
-    recoverable
-}
-
-/// Keep a stage that still holds completed media or sidecars after the files
-/// yt-dlp reported were published. `DownloadStage::drop` otherwise verifies and
-/// removes the whole stage, which would discard a failed entry's completed
-/// format streams (audit H1). Returns the recovery note for the completion.
+/// Reconcile every publication with the stage, even after a clean exit or
+/// cancellation. A path list can be nonempty but incomplete. Only a drained
+/// cancellation can also discard isolated format streams and embed sidecars.
 fn retain_recoverable_leftovers(
     id: u64,
     stage: &mut DownloadStage,
-    path_output_file: Option<&Path>,
+    discard_cancelled_parts: bool,
 ) -> Option<String> {
-    let leftovers = recoverable_stage_entries(stage, path_output_file);
-    if leftovers.is_empty() {
-        return None;
-    }
+    let note = if let Some(entries) = &stage.owned_entries {
+        let count = entries
+            .iter()
+            .filter(|(relative, entry)| {
+                if entry.is_dir {
+                    return false;
+                }
+                let Some(name) = relative.file_name().map(|name| name.to_string_lossy()) else {
+                    return true;
+                };
+                if is_bookkeeping_name(&name)
+                    || is_ytdlp_intermediate(&name)
+                    || (discard_cancelled_parts
+                        && (crate::staging::format_stream_stem(&name).is_some()
+                            || exit::is_embed_sidecar(&name)))
+                {
+                    return false;
+                }
+                match std::fs::symlink_metadata(stage.directory.join(relative)) {
+                    Ok(metadata) => {
+                        metadata.len() > 0 && !(is_rename_probe_name(&name) && metadata.len() <= 1)
+                    }
+                    Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+                }
+            })
+            .count();
+        if count == 0 {
+            return None;
+        }
+        format!(
+            "Kept {count} unpublished completed file{} in recovery staging at {}.",
+            if count == 1 { "" } else { "s" },
+            stage.directory.display()
+        )
+    } else {
+        format!(
+            "Could not verify all files. Kept recovery staging at {}.",
+            stage.directory.display()
+        )
+    };
     stage.preserve_on_drop = true;
-    let note = format!(
-        "Kept {} unpublished completed file{} in recovery staging at {}.",
-        leftovers.len(),
-        if leftovers.len() == 1 { "" } else { "s" },
-        stage.directory.display()
-    );
     crate::logging::warn(&note);
     send_progress(id, format!("⚠️ {note}"));
     Some(note)
@@ -1011,10 +948,6 @@ mod audit4_tests {
             ytdlp_postprocess: false,
             ytdlp_download_finished: false,
             ytdlp_playlist_index: None,
-            conversion_format: None,
-            completed_paths: vec![],
-            failed_paths: vec![],
-            conversion_failures: vec![],
             partial_error: None,
             reporter: Reporter::new(progress::Plan::default(), None, false),
         }

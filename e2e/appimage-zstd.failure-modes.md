@@ -29,3 +29,5 @@ Proof:
 - Release: `node scripts/check-appimage-compression.js --target
 x86_64-unknown-linux-gnu` in `release:linux:x64:continue`, after the build
   and the glibc check. It writes `e2e/artifacts/appimage-compression-report.json`.
+
+A second run with a missing or malformed file must replace any earlier success before resolving its target. Compare invocation IDs, timestamps and SHA-256 against the actual bytes. Missing data must carry no old digest. Failure and interruption leave a non-success report.

@@ -698,7 +698,7 @@ function syncDirectory(directory) {
   }
 }
 
-function writeBytesAtomically(targetPath, bytes) {
+function writeBytesAtomically(targetPath, bytes, expected) {
   const temporaryPath = path.join(
     path.dirname(targetPath),
     `.${path.basename(targetPath)}.${process.pid}.${randomUUID()}.tmp`,
@@ -710,6 +710,8 @@ function writeBytesAtomically(targetPath, bytes) {
     fsyncSync(descriptor);
     closeSync(descriptor);
     descriptor = undefined;
+    if (expected)
+      assertOriginalLockUnchanged(targetPath, expected.existed, expected.bytes);
     renameSync(temporaryPath, targetPath);
     syncDirectory(path.dirname(targetPath));
   } finally {
@@ -807,13 +809,18 @@ export function installValidatedLock(
         ? readFileSync(targetPath)
         : null;
 
-  assertOriginalLockUnchanged(targetPath, existed, previousBytes);
-  writeBytesAtomically(targetPath, readFileSync(candidateLock));
+  const approved = readFileSync(candidateLock);
+  writeBytesAtomically(targetPath, approved, { existed, bytes: previousBytes });
   try {
     finalMetadata(cargoArgs, cwd, env);
+    assertOriginalLockUnchanged(targetPath, true, approved);
   } catch (error) {
+    assertOriginalLockUnchanged(targetPath, true, approved);
     if (existed && previousBytes !== null) {
-      writeBytesAtomically(targetPath, previousBytes);
+      writeBytesAtomically(targetPath, previousBytes, {
+        existed: true,
+        bytes: approved,
+      });
     } else {
       rmSync(targetPath, { force: true });
     }
@@ -871,83 +878,72 @@ async function main() {
       existed: existsSync(destinationLock),
       bytes: existsSync(destinationLock) ? readFileSync(destinationLock) : null,
     };
-    const baselineMetadata = originalLock.existed
-      ? cargoMetadata(parsed.cargoArgs, cwd, cargoEnv)
-      : null;
-    const baseline = baselineMetadata ? selectedPackages(baselineMetadata) : [];
-
-    const candidate = prepareCandidate({
-      cargoArgs: parsed.cargoArgs,
-      cwd,
-      realLock: originalLock.existed ? originalLock.path : null,
-      baselineMetadata,
-      tempRoot,
-      workspaceRoot,
-      cargoEnv,
-    });
-
-    let updateResult;
-    const ageFilter = await startCratesIoAgeFilter({
-      baseline,
-      overrides: parsed,
-      tempRoot,
-    });
-    try {
-      updateResult = await runAsync(
-        "cargo",
-        ["update", ...ageFilter.cargoArgs, ...candidate.args],
-        {
-          cwd: candidate.cwd,
-          env: candidate.env,
-        },
+    const ensureUnchanged = () =>
+      assertOriginalLockUnchanged(
+        destinationLock,
+        originalLock.existed,
+        originalLock.bytes,
       );
-    } catch (error) {
-      restoreRealLock(originalLock.path, originalLock);
-      throw error;
-    } finally {
-      await ageFilter.close();
-    }
-    if (updateResult.stdout) process.stdout.write(updateResult.stdout);
-    if (updateResult.stderr) process.stderr.write(updateResult.stderr);
-
-    // Verify real workspace lock was not created or modified before approval
-    if (!originalLock.existed) {
-      if (existsSync(originalLock.path)) {
-        restoreRealLock(originalLock.path, originalLock);
-        throw new Error("Cargo created real Cargo.lock before age approval");
-      }
-    } else {
-      if (
-        !existsSync(originalLock.path) ||
-        !readFileSync(originalLock.path).equals(originalLock.bytes)
-      ) {
-        restoreRealLock(originalLock.path, originalLock);
-        throw new Error(
-          "Cargo modified real Cargo.lock despite temporary-lockfile policy",
-        );
-      }
-    }
-
-    const candidateMetadata = cargoMetadata(
-      candidate.args,
-      candidate.cwd,
-      candidate.env,
-    );
-    const candidateLock = candidate.candidateLock;
-    if (!existsSync(candidateLock)) {
-      throw new Error(`Candidate Cargo.lock not found: ${candidateLock}`);
-    }
-
-    let validation;
+    let candidate, validation;
+    // Cargo resolves against an isolated lock. Until promotion, we own no live bytes.
     try {
+      const baselineMetadata = originalLock.existed
+        ? cargoMetadata(parsed.cargoArgs, cwd, cargoEnv)
+        : null;
+      const baseline = baselineMetadata
+        ? selectedPackages(baselineMetadata)
+        : [];
+
+      candidate = prepareCandidate({
+        cargoArgs: parsed.cargoArgs,
+        cwd,
+        realLock: originalLock.existed ? originalLock.path : null,
+        baselineMetadata,
+        tempRoot,
+        workspaceRoot,
+        cargoEnv,
+      });
+
+      let updateResult;
+      const ageFilter = await startCratesIoAgeFilter({
+        baseline,
+        overrides: parsed,
+        tempRoot,
+      });
+      try {
+        updateResult = await runAsync(
+          "cargo",
+          ["update", ...ageFilter.cargoArgs, ...candidate.args],
+          {
+            cwd: candidate.cwd,
+            env: candidate.env,
+          },
+        );
+      } finally {
+        await ageFilter.close();
+      }
+      if (updateResult.stdout) process.stdout.write(updateResult.stdout);
+      if (updateResult.stderr) process.stderr.write(updateResult.stderr);
+
+      // Verify real workspace lock was not created or modified before approval
+      ensureUnchanged();
+      const candidateMetadata = cargoMetadata(
+        candidate.args,
+        candidate.cwd,
+        candidate.env,
+      );
+      const candidateLock = candidate.candidateLock;
+      if (!existsSync(candidateLock)) {
+        throw new Error(`Candidate Cargo.lock not found: ${candidateLock}`);
+      }
+
       validation = await validateCandidate(
         baseline,
         selectedPackages(candidateMetadata),
         parsed,
       );
-    } catch (validationError) {
-      restoreRealLock(originalLock.path, originalLock);
-      throw validationError;
+    } finally {
+      ensureUnchanged();
     }
 
     if (validation.newlySelected.length === 0) {
@@ -962,7 +958,7 @@ async function main() {
     }
 
     installValidatedLock(
-      candidateLock,
+      candidate.candidateLock,
       originalLock,
       parsed.cargoArgs,
       cwd,

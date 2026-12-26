@@ -1,163 +1,236 @@
 //! Lifetime download statistics (`download-stats.json`).
+//! The caller records each terminal session once. Keep a bounded aggregate
+//! during a storage outage and checkpoint the last included completion UUID
+//! with the totals so retrying a failed directory sync cannot count it twice.
 
 use crate::constants::{CURRENT_PERSISTED_SCHEMA_VERSION, MAX_FORMAT_COUNTS};
+use crate::fs_util;
 use crate::ipc::{self, IpcResult, INTERNAL_ERROR};
-use crate::types::{DownloadStats, Outcome};
-use serde::Serialize;
+use crate::types::{DownloadCompletion, DownloadStats, Outcome};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 const MAX_STATS_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Serialize)]
+#[derive(Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct StatsFile<'a> {
+struct StatsFile {
+    #[serde(default)]
     schema_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_completion_id: Option<String>,
     #[serde(flatten)]
-    stats: &'a DownloadStats,
+    stats: DownloadStats,
 }
 
-static STATS_LOCK: Mutex<()> = Mutex::new(());
+#[derive(Default)]
+struct Batch {
+    through: String,
+    totals: DownloadStats,
+}
+
+/// Keep new increments separate until an ambiguous previous write has been
+/// reconciled. At most two aggregates survive even a prolonged outage.
+#[derive(Default)]
+struct Pending {
+    attempted: Option<Batch>,
+    queued: Option<Batch>,
+}
+
+static PENDING: Mutex<Pending> = Mutex::new(Pending {
+    attempted: None,
+    queued: None,
+});
 
 fn stats_path() -> std::path::PathBuf {
     crate::app_state::data_dir().join("download-stats.json")
 }
 
-fn number(value: Option<&Value>) -> Option<u64> {
-    value
-        .and_then(Value::as_f64)
-        .filter(|n| n.is_finite() && *n >= 0.0)
-        .map(|n| n as u64)
-}
-
-/// Loads the stats file. A missing file is zero counters. An unreadable or
-/// unparsable file is an error, so callers never treat it as zero and save over it.
-fn load_checked() -> Result<DownloadStats, String> {
-    let raw = match crate::fs_util::read_bounded(&stats_path(), MAX_STATS_FILE_BYTES)? {
-        Some(raw) => raw,
-        None => return Ok(DownloadStats::default()),
-    };
-    match serde_json::from_str::<Value>(&raw) {
-        Ok(Value::Object(raw)) => Ok(parse_stats(&raw)),
-        Ok(_) => Err("the file is not a JSON object".to_string()),
-        Err(error) => Err(format!("the file could not be parsed: {error}")),
+fn parse_stats(value: Value) -> Result<StatsFile, String> {
+    if !value.is_object() {
+        return Err("Download statistics must be a JSON object.".into());
     }
-}
-
-/// Counters for display. A failed load shows zeros but never reaches a save.
-fn load_for_display() -> DownloadStats {
-    load_checked().unwrap_or_else(|error| {
-        crate::logging::warn(&format!(
-            "Could not read download stats at {}: {error}",
-            stats_path().display()
-        ));
-        DownloadStats::default()
-    })
-}
-
-fn parse_stats(raw: &serde_json::Map<String, Value>) -> DownloadStats {
-    let mut stats = DownloadStats {
-        total_downloads: number(raw.get("totalDownloads")).unwrap_or(0),
-        successful_downloads: number(raw.get("successfulDownloads")).unwrap_or(0),
-        failed_downloads: number(raw.get("failedDownloads")).unwrap_or(0),
-        cancelled_downloads: number(raw.get("cancelledDownloads")).unwrap_or(0),
-        total_bytes_downloaded: number(raw.get("totalBytesDownloaded")).unwrap_or(0),
-        first_download_at: number(raw.get("firstDownloadAt")),
-        last_download_at: number(raw.get("lastDownloadAt")),
-        ..DownloadStats::default()
-    };
-    if let Some(Value::Object(counts)) = raw.get("formatCounts") {
-        for (format, count) in counts.iter().take(MAX_FORMAT_COUNTS) {
-            if let Some(count) = number(Some(count)) {
-                stats.format_counts.insert(format.clone(), count);
-            }
-        }
+    let file: StatsFile = serde_json::from_value(value).map_err(|error| error.to_string())?;
+    if file.stats.format_counts.len() > MAX_FORMAT_COUNTS {
+        return Err("Too many download formats in statistics.".into());
     }
-    stats
+    Ok(file)
 }
 
-fn save_unlocked(stats: &DownloadStats) -> Result<(), String> {
+fn load_checked() -> Result<StatsFile, String> {
+    let Some(raw) = fs_util::read_bounded(&stats_path(), MAX_STATS_FILE_BYTES)? else {
+        return Ok(StatsFile::default());
+    };
+    let value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
+    fs_util::ensure_schema_not_newer(&value, "Download stats")?;
+    parse_stats(value)
+}
+
+fn save(file: &StatsFile) -> Result<(), String> {
     let path = stats_path();
-    crate::fs_util::guard_before_replace(&path, MAX_STATS_FILE_BYTES, Value::is_object, |value| {
-        crate::fs_util::ensure_schema_not_newer(value, "Download stats")
-    })?;
-    crate::fs_util::write_json(
+    fs_util::guard_before_replace(
         &path,
-        &StatsFile {
-            schema_version: CURRENT_PERSISTED_SCHEMA_VERSION,
-            stats,
-        },
-    )
+        MAX_STATS_FILE_BYTES,
+        |value| parse_stats(value.clone()).is_ok(),
+        |value| fs_util::ensure_schema_not_newer(value, "Download stats"),
+    )?;
+    let bytes = serde_json::to_vec_pretty(file).map_err(|error| error.to_string())?;
+    if bytes.len() as u64 > MAX_STATS_FILE_BYTES {
+        return Err("Download statistics exceed the file size limit.".into());
+    }
+    #[cfg(feature = "e2e")]
+    let fault = {
+        let fault = crate::app_state::data_dir().join("e2e-stats-write-fault");
+        std::fs::read_to_string(&fault).ok().inspect(|_| {
+            let _ = std::fs::remove_file(fault);
+        })
+    };
+    #[cfg(feature = "e2e")]
+    if fault.as_deref() == Some("before") {
+        return Err("Injected statistics write failure".into());
+    }
+    fs_util::atomic_write(&path, &bytes)?;
+    #[cfg(feature = "e2e")]
+    if fault.as_deref() == Some("after") {
+        return Err("Injected failure after statistics replacement".into());
+    }
+    Ok(())
 }
 
-pub fn record(outcome: Outcome, format: Option<&str>, bytes: Option<u64>) {
-    let _guard = STATS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    let mut stats = match load_checked() {
-        Ok(stats) => stats,
-        Err(error) => {
-            // Leave the unreadable file untouched so the user's totals survive.
-            static WARNED: AtomicBool = AtomicBool::new(false);
-            if !WARNED.swap(true, Ordering::Relaxed) {
-                crate::logging::warn(&format!(
-                    "Download stats were not updated because {} could not be loaded: {error}. The file was left unchanged.",
-                    stats_path().display()
-                ));
-            }
-            return;
+fn merge(stats: &mut DownloadStats, delta: &DownloadStats) {
+    stats.total_downloads = stats.total_downloads.saturating_add(delta.total_downloads);
+    stats.successful_downloads = stats
+        .successful_downloads
+        .saturating_add(delta.successful_downloads);
+    stats.failed_downloads = stats
+        .failed_downloads
+        .saturating_add(delta.failed_downloads);
+    stats.cancelled_downloads = stats
+        .cancelled_downloads
+        .saturating_add(delta.cancelled_downloads);
+    stats.total_bytes_downloaded = stats
+        .total_bytes_downloaded
+        .saturating_add(delta.total_bytes_downloaded);
+    stats.first_download_at = stats.first_download_at.or(delta.first_download_at);
+    stats.last_download_at = delta.last_download_at.or(stats.last_download_at);
+    for (format, count) in &delta.format_counts {
+        if stats.format_counts.contains_key(format) || stats.format_counts.len() < MAX_FORMAT_COUNTS
+        {
+            let total = stats.format_counts.entry(format.clone()).or_default();
+            *total = total.saturating_add(*count);
         }
-    };
-    let now = crate::app_state::now_ms();
-    stats.total_downloads = stats.total_downloads.saturating_add(1);
-    if stats.first_download_at.is_none() {
-        stats.first_download_at = Some(now);
     }
-    stats.last_download_at = Some(now);
-    match outcome {
-        Outcome::Success => {
-            stats.successful_downloads = stats.successful_downloads.saturating_add(1);
-            if let Some(format) = format.filter(|format| !format.is_empty()) {
-                if stats.format_counts.contains_key(format)
-                    || stats.format_counts.len() < MAX_FORMAT_COUNTS
+}
+
+impl Pending {
+    fn push(&mut self, completion: &DownloadCompletion) {
+        let mut delta = DownloadStats {
+            total_downloads: 1,
+            first_download_at: Some(completion.completed_at),
+            last_download_at: Some(completion.completed_at),
+            ..DownloadStats::default()
+        };
+        match completion.outcome {
+            Outcome::Success => {
+                delta.successful_downloads = 1;
+                delta.total_bytes_downloaded = completion.size_bytes.unwrap_or(0);
+                if let Some(format) = completion
+                    .format
+                    .as_ref()
+                    .filter(|format| !format.is_empty())
                 {
-                    let count = stats.format_counts.entry(format.to_string()).or_insert(0);
-                    *count = count.saturating_add(1);
+                    delta.format_counts.insert(format.clone(), 1);
                 }
             }
-            if let Some(bytes) = bytes.filter(|bytes| *bytes > 0) {
-                stats.total_bytes_downloaded = stats.total_bytes_downloaded.saturating_add(bytes);
-            }
+            Outcome::Cancelled => delta.cancelled_downloads = 1,
+            Outcome::Failed => delta.failed_downloads = 1,
         }
-        Outcome::Failed => stats.failed_downloads = stats.failed_downloads.saturating_add(1),
-        Outcome::Cancelled => {
-            stats.cancelled_downloads = stats.cancelled_downloads.saturating_add(1)
+        let queued = self.queued.get_or_insert_with(Batch::default);
+        queued.through.clone_from(&completion.id);
+        merge(&mut queued.totals, &delta);
+    }
+
+    fn settle(&mut self) -> Result<DownloadStats, String> {
+        let mut file = load_checked()?;
+        if self
+            .attempted
+            .as_ref()
+            .is_some_and(|batch| file.last_completion_id.as_ref() == Some(&batch.through))
+        {
+            fs_util::sync_directory(&crate::app_state::data_dir())?;
+            self.attempted = None;
+        }
+        if let Some(next) = self.queued.take() {
+            let batch = self.attempted.get_or_insert_with(Batch::default);
+            merge(&mut batch.totals, &next.totals);
+            batch.through = next.through;
+        }
+        if let Some(batch) = &self.attempted {
+            merge(&mut file.stats, &batch.totals);
+            file.schema_version = CURRENT_PERSISTED_SCHEMA_VERSION;
+            file.last_completion_id = Some(batch.through.clone());
+            save(&file)?;
+            self.attempted = None;
+        }
+        Ok(file.stats)
+    }
+}
+
+pub fn record(completion: &DownloadCompletion) {
+    let mut pending = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+    let first = pending.attempted.is_none() && pending.queued.is_none();
+    pending.push(completion);
+    if let Err(error) = pending.settle() {
+        if first {
+            crate::logging::warn(&format!("Statistics update pending: {error}"));
         }
     }
-    if let Err(error) = save_unlocked(&stats) {
-        crate::logging::error(&format!("Failed to save stats: {error}"));
+}
+
+pub fn flush_pending() -> Result<(), String> {
+    let mut pending = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+    if pending.attempted.is_none() && pending.queued.is_none() {
+        return Ok(());
+    }
+    match pending.settle() {
+        Ok(_) => Ok(()),
+        Err(_) if fs_util::is_newer_schema_file(&stats_path(), MAX_STATS_FILE_BYTES) => Ok(()),
+        Err(error) => Err(format!("Could not save download statistics: {error}")),
     }
 }
 
 #[tauri::command]
-pub async fn get_stats() -> DownloadStats {
+pub async fn get_stats() -> Result<DownloadStats, String> {
     tauri::async_runtime::spawn_blocking(|| {
-        let _guard = STATS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        load_for_display()
+        PENDING.lock().unwrap_or_else(|p| p.into_inner()).settle()
     })
     .await
-    .unwrap_or_else(|error| {
-        crate::logging::error(&format!("Download stats worker failed: {error}"));
-        DownloadStats::default()
-    })
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 pub async fn reset_stats() -> IpcResult<()> {
     tauri::async_runtime::spawn_blocking(|| {
-        let _guard = STATS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-        match save_unlocked(&DownloadStats::default()) {
-            Ok(()) => ipc::ok(()),
+        let mut pending = PENDING.lock().unwrap_or_else(|p| p.into_inner());
+        let reset = StatsFile {
+            schema_version: CURRENT_PERSISTED_SCHEMA_VERSION,
+            last_completion_id: Some(fs_util::uuid_v4()),
+            ..StatsFile::default()
+        };
+        match save(&reset) {
+            Ok(()) => {
+                *pending = Pending::default();
+                ipc::ok(())
+            }
             Err(error) => {
+                // A directory sync failure after replacement still applied
+                // the reset. Do not restore older increments on the next job.
+                if load_checked()
+                    .is_ok_and(|file| file.last_completion_id == reset.last_completion_id)
+                {
+                    *pending = Pending::default();
+                }
                 crate::logging::error(&format!("Failed to reset stats: {error}"));
                 ipc::err(INTERNAL_ERROR, "Failed to reset stats.")
             }

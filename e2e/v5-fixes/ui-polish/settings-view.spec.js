@@ -14,14 +14,18 @@ import {
   restoreBridge,
   stubBridge,
   stubCalls,
+  stubReplies,
   setControl,
   clickModalButton,
   waitForModal,
   waitFor,
   waitForAppReady,
+  waitForAutoPreview,
   waitForBackendSetting,
 } from "../../helpers/ui.js";
 import { REPO_ROOT } from "../../helpers/profile.js";
+import { legacyV4Settings } from "../../helpers/legacy-v4.js";
+import { activity, startClips } from "../submit/support.js";
 
 const DATA_DIR = process.env.ROSI_E2E_DATA_DIR;
 const settingsPath = path.join(DATA_DIR ?? "", "settings.json");
@@ -176,11 +180,12 @@ const presetNames = () =>
   );
 
 /** Fills the preset list to its limit and waits for the menu to show it. */
-async function seedFullPresetList() {
+async function seedFullPresetList(options = {}) {
   const full = Array.from({ length: MAX_PRESETS }, (_, index) => ({
     id: `e2e-full-${index}`,
     name: `E2E Full ${index}`,
     profile: "best-video",
+    ...options,
   }));
   await writeElsewhere({ downloadPresets: full });
   await waitFor(
@@ -193,6 +198,104 @@ async function seedFullPresetList() {
     full.at(-1).name,
   );
   return full;
+}
+
+async function resetApplication() {
+  await browser.execute(() =>
+    document.querySelector('[data-reset-section="application"]').click(),
+  );
+  await waitForModal("Reset Application Settings?");
+  await clickModalButton("Reset Section");
+  await waitForModal(false);
+}
+
+/** A real automatic lookup, observed at both ends of the bridge. */
+async function previewLocally(clips) {
+  await stubBridge("lookUpVideo", null, { forward: true });
+  const before = (await stubReplies("lookUpVideo")).length;
+  const url = `${clips.baseUrl}/clip.mp4?preview=${Date.now()}`;
+  await setControl("url", url, { input: true });
+  await waitForAutoPreview();
+  await browser.waitUntil(
+    async () => (await stubReplies("lookUpVideo")).length > before,
+    { timeout: 30_000, timeoutMsg: "the automatic lookup did not settle" },
+  );
+  await setControl("url", "", { input: true });
+  return (await stubReplies("lookUpVideo")).at(-1);
+}
+
+async function prepareConversion() {
+  assert.equal(process.env.ROSI_E2E_HAS_FFMPEG, "1", "requires real FFmpeg");
+  const dir = fs.mkdtempSync(
+    path.join(process.env.ROSI_E2E_DOWNLOADS, "keep-"),
+  );
+  await writeElsewhere({
+    downloadFolder: dir,
+    askDownloadLocation: false,
+    upstreamProxy: "",
+    hookBrowser: false,
+    gpuAcceleration: false,
+    embedMetadata: false,
+    embedThumbnail: false,
+    writeSubtitles: false,
+    sponsorblockRemove: false,
+    convertFormat: "m4a",
+  });
+  return dir;
+}
+
+async function checkConvertedFiles(dir, queue) {
+  const url = `${process.env.ROSI_E2E_MEDIA_URL}/tone.mp4?retention=${Date.now()}`;
+  assert.equal(await controlValue("keepOriginalToggle"), true);
+  assert.equal(readStored().keepOriginalAfterConvert, true);
+  await stubBridge("submitDownload", null, { forward: true });
+  if (queue) {
+    await api("clearQueue");
+    await setControl("queueUrlInput", url, { input: true });
+    await clickById("addToQueueBtn");
+    const queued = async () =>
+      (await api("getQueue")).find((row) => row.url === url);
+    await browser.waitUntil(queued, { timeout: 15_000 });
+    assert.equal((await queued()).request.keepOriginal, true);
+    await waitFor(
+      () => !document.getElementById("startQueueBtn").disabled,
+      "queue start stayed disabled",
+    );
+    await clickById("startQueueBtn");
+  } else {
+    await setControl("url", url, { input: true });
+    await waitFor(
+      () => !document.getElementById("downloadBtn").disabled,
+      "download stayed disabled",
+    );
+    await clickById("downloadBtn");
+  }
+  const result = async () => (await activity()).find((row) => row.url === url);
+  await browser.waitUntil(result, {
+    timeout: 60_000,
+    timeoutMsg: "conversion never finished",
+  });
+  const row = await result();
+  assert.equal(row.outcome, "success", row.statusMessage);
+  assert.equal(row.request.keepOriginal, true);
+  const [{ source }] = (await stubCalls("submitDownload")).at(-1);
+  const described = await api("describeSubmission", source);
+  assert.equal(described.data.request.keepOriginal, true);
+  const files = fs.readdirSync(dir).filter((name) => /\.(mp4|m4a)$/.test(name));
+  assert.deepEqual(files.map((name) => path.extname(name)).sort(), [
+    ".m4a",
+    ".mp4",
+  ]);
+  report.outputs ??= [];
+  report.outputs.push({
+    queue,
+    presetApplied: source.presetApplied,
+    hashes: files.map((name) => ({
+      name,
+      sha256: sha256(fs.readFileSync(path.join(dir, name))),
+    })),
+  });
+  if (queue) await api("clearQueue");
 }
 
 /** Convert on and deleting originals, which turning Convert off must reset. */
@@ -631,6 +734,258 @@ describe("ROSI settings view over the Rust authority", () => {
     );
   });
 
+  for (const queue of [false, true]) {
+    it(`keeps the applied preset after a ${queue ? "failed overwrite on queue replay" : "capacity refusal on Download"}`, async () => {
+      const dir = await prepareConversion();
+      const presets = await seedFullPresetList({
+        convertEnabled: true,
+        convertFormat: "m4a",
+        keepOriginalAfterConvert: false,
+      });
+      await setControl("downloadPresetSelect", presets[0].id);
+      await clickById("applyPresetBtn");
+      await waitFor(
+        () =>
+          document
+            .getElementById("presetStatus")
+            .textContent.includes("Applied E2E Full 0"),
+        "the deleting preset was not applied",
+      );
+      assert.equal(readStored().keepOriginalAfterConvert, false);
+      await edit({ keepOriginalToggle: true });
+      await waitForSaveState("saved");
+      if (queue) armSave({ fail: true });
+      await savePreset(queue ? presets[0].name : "E2E Full Extra");
+      await waitFor(
+        (expected) =>
+          document
+            .getElementById("presetStatus")
+            .textContent.includes(expected),
+        "the refused preset save was not reported",
+        10_000,
+        queue ? "Could not save" : "Preset limit",
+      );
+      assert.equal(await controlValue("downloadPresetSelect"), presets[0].id);
+      await checkConvertedFiles(dir, queue);
+    });
+  }
+
+  it("keeps a newer retention edit during a successful preset overwrite", async () => {
+    const dir = await prepareConversion();
+    const [preset] = await seedFullPresetList({
+      convertEnabled: true,
+      convertFormat: "m4a",
+      keepOriginalAfterConvert: false,
+    });
+    await setControl("downloadPresetSelect", preset.id);
+    await clickById("applyPresetBtn");
+    await waitFor(
+      () =>
+        document
+          .getElementById("presetStatus")
+          .textContent.includes("Applied E2E Full 0"),
+      "preset not applied",
+    );
+    await waitForSaveState("saved");
+    armSave({ delayMs: 2000 });
+    await savePreset(preset.name);
+    await saveStarted();
+    await edit({ keepOriginalToggle: true });
+    await waitForSaveState("saved");
+    assert.equal(
+      readStored().downloadPresets[0].keepOriginalAfterConvert,
+      false,
+    );
+    await checkConvertedFiles(dir, false);
+  });
+
+  for (const [section, label, control, value, key, expected] of [
+    [
+      "browser",
+      "Browser Integration",
+      "hookBrowserToggle",
+      true,
+      "hookBrowser",
+      false,
+    ],
+    [
+      "application",
+      "Application",
+      "updateChannelSelect",
+      "beta",
+      "updateChannel",
+      "auto",
+    ],
+  ]) {
+    it(`retires an earlier twice-failed patch after resetting ${section}`, async () => {
+      await writeElsewhere({ [key]: expected });
+      await waitForSaveState("saved");
+      armSave({ fail: true, delayMs: 2500 });
+      await edit({ [control]: value });
+      await saveStarted();
+      armSave({ fail: true });
+      await browser.execute(
+        (name) =>
+          document.querySelector('[data-reset-section="' + name + '"]').click(),
+        section,
+      );
+      await waitForModal(`Reset ${label} Settings?`);
+      await clickModalButton("Reset Section");
+      await waitForModal(false);
+      await saveStarted();
+      await waitForSaveState("saved");
+      assert.equal(await controlValue(control), expected);
+      await edit({ notificationsToggle: !original.notifications });
+      await waitForSaveState("saved");
+      assert.equal(readStored()[key], expected);
+      await reloadRenderer();
+      assert.equal(await controlValue(control), expected);
+    });
+  }
+
+  it("overwrites at capacity without taking back a newer preset selection", async () => {
+    const presets = await seedFullPresetList();
+    await setControl("downloadPresetSelect", presets[0].id);
+    armSave({ delayMs: 1500 });
+    await savePreset(presets[0].name);
+    await saveStarted();
+    await setControl("downloadPresetSelect", presets[1].id);
+    await waitForSaveState("saved");
+    assert.equal(await controlValue("downloadPresetSelect"), presets[1].id);
+    assert.equal(readStored().downloadPresets[0].id, presets[0].id);
+    assert.equal(
+      readStored().downloadPresets[0].profile,
+      readStored().downloadMode,
+    );
+    assert.equal(readStored().downloadPresets.length, MAX_PRESETS);
+  });
+
+  it("never retries a failed Application reset on URL entry or over a newer route", async () => {
+    const clips = await startClips();
+    const firstProxy = await startClips();
+    const nextProxy = await startClips();
+    const proxy = firstProxy.baseUrl;
+    const next = nextProxy.baseUrl;
+    try {
+      await edit({ upstreamProxyInput: proxy });
+      await waitForSaveState("saved");
+      armSave({ fail: true });
+      await resetApplication();
+      await waitForSaveState("unsaved");
+      assert.equal((await footer()).retryHidden, false);
+      assert.equal(await controlValue("upstreamProxyInput"), proxy);
+      await previewLocally(clips);
+      assert.equal(readStored().upstreamProxy, proxy);
+      assert.equal(clips.requests.length, 0);
+      assert.ok(
+        firstProxy.requests.some((entry) => entry.path === "/clip.mp4"),
+      );
+      armSave({ fail: true, delayMs: 1500 });
+      await clickById("retrySettingsSave");
+      await saveStarted();
+      await edit({ upstreamProxyInput: next });
+      await waitForSaveState("saved");
+      assert.equal(readStored().upstreamProxy, next);
+      await previewLocally(clips);
+      assert.equal(clips.requests.length, 0);
+      assert.ok(nextProxy.requests.some((entry) => entry.path === "/clip.mp4"));
+      assert.equal(readStored().upstreamProxy, next);
+      await reloadRenderer();
+      assert.equal(await controlValue("upstreamProxyInput"), next);
+      armSave({ fail: true });
+      await resetApplication();
+      await waitForSaveState("unsaved");
+      await clickById("retrySettingsSave");
+      await waitForSaveState("saved");
+      assert.equal(readStored().upstreamProxy, "");
+      assert.equal(await controlValue("upstreamProxyInput"), "");
+    } finally {
+      await Promise.all([clips.close(), firstProxy.close(), nextProxy.close()]);
+    }
+  });
+
+  it("keeps a rejected proxy ticket stale between its event and reply", async () => {
+    const proxy = "http://user:pass@127.0.0.1:8080";
+    const clips = await startClips();
+    try {
+      await edit({ upstreamProxyInput: "" });
+      await waitForSaveState("saved");
+      const before = await takeTicket();
+      await browser.executeAsync((done) => {
+        const bridge = window.__ROSI_E2E__.api;
+        const send = bridge.updateSettings;
+        const release = new Promise((resolve) => {
+          window.__releaseSave = resolve;
+        });
+        bridge.updateSettings = async (...args) => {
+          const reply = await send(...args);
+          window.__refusedProxy = reply.data?.rejected.some(
+            (item) => item.key === "upstreamProxy",
+          );
+          await release;
+          return reply;
+        };
+        window.__TAURI__.event
+          .listen("settings-changed", ({ payload }) => {
+            window.__refusalEpoch = payload.privacyEpoch;
+          })
+          .then((stop) => {
+            window.__settingsViewStop = () => {
+              stop();
+              bridge.updateSettings = send;
+            };
+            done(true);
+          });
+      });
+      await edit({ upstreamProxyInput: proxy });
+      await waitFor(
+        (epoch) => window.__refusedProxy && window.__refusalEpoch > epoch,
+        "no refusal event before the held reply",
+        10_000,
+        before.privacyEpoch,
+      );
+      assert.equal(await controlValue("upstreamProxyInput"), proxy);
+      const ticket = await takeTicket();
+      assert.equal(await ticketAccepted(ticket), false);
+      const lookup = await api("lookUpVideo", {
+        url: clips.baseUrl + "/clip.mp4",
+        ticket,
+        cache: "refresh",
+      });
+      assert.equal(lookup.error?.details, "settings", JSON.stringify(lookup));
+      assert.equal(clips.requests.length, 0);
+    } finally {
+      await browser.execute(() => window.__releaseSave?.());
+      await clips.close();
+    }
+    await waitForSaveState("saved");
+    assert.equal(await controlValue("upstreamProxyInput"), "");
+    assert.equal(await ticketAccepted(await takeTicket()), true);
+  });
+
+  it("does not repair a damaged profile on a media retry", async () => {
+    const clips = await startClips();
+    const bytes = fs.readFileSync(settingsPath);
+    const broken = '{"theme":"dark",';
+    try {
+      armSave({ fail: true });
+      await edit({ notificationsToggle: !original.notifications });
+      await waitForSaveState("unsaved");
+      fs.writeFileSync(settingsPath, broken);
+      const reply = await previewLocally(clips);
+      assert.equal(reply.error?.details, "settings", JSON.stringify(reply));
+      assert.equal(fs.readFileSync(settingsPath, "utf8"), broken);
+      assert.equal(clips.requests.length, 0);
+      await waitForSaveState("unsaved");
+    } finally {
+      fs.writeFileSync(settingsPath, bytes);
+      await clips.close();
+    }
+    await clickById("retrySettingsSave");
+    await waitForSaveState("saved");
+    assert.equal(readStored().notifications, !original.notifications);
+  });
+
   it("keeps originals when Convert goes off and on during a slow save", async () => {
     await seedDeletingOriginals();
     armSave({ delayMs: 1_500 });
@@ -652,6 +1007,88 @@ describe("ROSI settings view over the Rust authority", () => {
     await waitForSaveState("saved");
     await assertOriginalsKept();
   });
+
+  it("restores retention through Audio and keeps both files after reload", async () => {
+    const dir = await prepareConversion();
+    await seedDeletingOriginals();
+    await clickById("profileAudioBtn");
+    await waitForSaveState("saved");
+    assert.equal(readStored().convertEnabled, false);
+    assert.equal(readStored().keepOriginalAfterConvert, true);
+    await clickById("profileBestVideoBtn");
+    await waitForSaveState("saved");
+    await edit({ convertToggle: true });
+    await waitForSaveState("saved");
+    await reloadRenderer();
+    await assertOriginalsKept();
+    await checkConvertedFiles(dir, false);
+  });
+
+  it("keeps setup closed when the live profile is unavailable", async () => {
+    await writeElsewhere({
+      firstLaunch: false,
+      notifications: false,
+      checkUpdatesOnStartup: false,
+      askDownloadLocation: true,
+    });
+    const saved = fs.readFileSync(settingsPath);
+    const fixture = settingsPath + ".unavailable";
+    fs.renameSync(settingsPath, fixture);
+    try {
+      fs.mkdirSync(settingsPath);
+      await reloadRenderer();
+      assert.equal((await wizard()).active, false);
+    } finally {
+      if (fs.existsSync(settingsPath)) fs.rmdirSync(settingsPath);
+      fs.renameSync(fixture, settingsPath);
+    }
+    await reloadRenderer();
+    assert.equal((await wizard()).active, false);
+    assert.ok(fs.readFileSync(settingsPath).equals(saved));
+  });
+
+  for (const action of ["Skip", "Finish"]) {
+    it(`respects a completed profile restored before setup ${action}`, async () => {
+      await writeElsewhere({
+        firstLaunch: false,
+        notifications: false,
+        checkUpdatesOnStartup: false,
+        askDownloadLocation: true,
+        theme: "purple",
+      });
+      const recovered = fs.readFileSync(settingsPath);
+      await writeElsewhere({
+        firstLaunch: true,
+        notifications: true,
+        checkUpdatesOnStartup: true,
+        askDownloadLocation: false,
+        theme: "light",
+      });
+      await reloadRenderer();
+      await waitForWizard(true);
+      if (action === "Finish") {
+        await stubBridge("checkDenoInstalled", true);
+        for (
+          let step = 0;
+          step < 10 && (await wizard()).nextText !== "Finish";
+          step++
+        )
+          await clickById("wizard-next");
+        assert.equal((await wizard()).nextText, "Finish");
+      }
+      fs.writeFileSync(settingsPath, recovered);
+      await clickById(action === "Skip" ? "wizard-skip" : "wizard-next");
+      await waitForWizard(false);
+      assert.ok(fs.readFileSync(settingsPath).equals(recovered));
+      for (let pass = 0; pass < 2; pass++) {
+        if (pass) await reloadRenderer();
+        assert.equal(await controlValue("notificationsToggle"), false);
+        assert.equal(await controlValue("checkUpdatesOnStartupToggle"), false);
+        assert.equal(await controlValue("askDownloadLocationToggle"), true);
+        assert.equal(await controlValue("themeSelect"), "purple");
+      }
+    });
+  }
 
   it("keeps values when setup cannot be saved", async () => {
     await writeElsewhere({ firstLaunch: true, theme: "light" });
@@ -777,6 +1214,87 @@ describe("ROSI settings view over the Rust authority", () => {
     assert.equal((await view()).theme, theme);
   });
 
+  it("refuses unrelated JSON before migration and imports a ROSI 4 backup", async () => {
+    await seedFullPresetList();
+    const bytes = fs.readFileSync(settingsPath);
+    const ticket = await takeTicket();
+    const file = path.join(DATA_DIR, "settings-candidate.json");
+    await browser.executeAsync((done) => {
+      window.__transferEvents = [];
+      Promise.all(
+        ["settings-changed", "settings-imported"].map((name) =>
+          window.__TAURI__.event.listen(name, () =>
+            window.__transferEvents.push(name),
+          ),
+        ),
+      ).then((stops) => {
+        window.__settingsViewStop = () => stops.forEach((stop) => stop());
+        done(true);
+      });
+    });
+    try {
+      for (const data of [
+        {},
+        { project: "example" },
+        { theme: "dark" },
+        { settingsVersion: 7 },
+        { settingsVersion: "7", downloadMode: "audio" },
+      ]) {
+        fs.writeFileSync(file, JSON.stringify(data));
+        fs.writeFileSync(dialogSeam, JSON.stringify({ path: file }));
+        const result = await api("importSettings");
+        assert.equal(result.ok, false, JSON.stringify(data));
+        assert.ok(fs.readFileSync(settingsPath).equals(bytes));
+        assert.equal((await presetNames()).length, MAX_PRESETS + 1);
+        assert.equal(await ticketAccepted(ticket), true);
+      }
+      assert.deepEqual(
+        await browser.execute(() => window.__transferEvents),
+        [],
+      );
+      fs.writeFileSync(
+        file,
+        JSON.stringify(
+          legacyV4Settings({
+            downloadFolder: process.env.ROSI_E2E_DOWNLOADS,
+            missingFfmpeg: "",
+          }),
+        ),
+      );
+      fs.writeFileSync(dialogSeam, JSON.stringify({ path: file }));
+      assert.equal((await api("importSettings")).data?.imported, true);
+      assert.equal(readStored().downloadPresets[0].id, "v4-podcast");
+      assert.equal(readStored().theme, "purple");
+    } finally {
+      fs.rmSync(file, { force: true });
+    }
+  });
+
+  it("never exports fallback defaults over a good backup", async () => {
+    await seedFullPresetList();
+    const bytes = fs.readFileSync(settingsPath);
+    const backup = path.join(DATA_DIR, "last-good.json");
+    fs.writeFileSync(backup, bytes);
+    try {
+      for (const bad of [
+        "{broken",
+        Buffer.alloc(2 * 1024 * 1024 + 1),
+        '{"settingsVersion":999}',
+      ]) {
+        fs.writeFileSync(settingsPath, bad);
+        fs.writeFileSync(dialogSeam, JSON.stringify({ path: backup }));
+        const result = await api("exportSettings");
+        assert.equal(result.ok, false, JSON.stringify(result));
+        assert.match(result.error?.message, /settings/i);
+        assert.equal(sha256(fs.readFileSync(backup)), sha256(bytes));
+      }
+      report.backupSha256 = sha256(bytes);
+    } finally {
+      fs.writeFileSync(settingsPath, bytes);
+      fs.rmSync(backup, { force: true });
+    }
+  });
+
   it("shows cookie or proxy settings changed elsewhere and refuses older tickets", async () => {
     const proxy =
       original.upstreamProxy === "http://127.0.0.1:9"
@@ -881,51 +1399,65 @@ describe("ROSI settings view over the Rust authority", () => {
     );
   });
 
-  it("notifies the updater of a channel change without looping", async () => {
-    const chosen = original.updateChannel === "beta" ? "stable" : "beta";
-    await browser.execute(() => {
+  it("writes each channel selection, reset and import only once in user order", async () => {
+    await writeElsewhere({ updateChannel: "auto" });
+    await waitFor(
+      () => document.getElementById("updateChannelSelect").value === "auto",
+      "channel was not Auto",
+    );
+    await browser.executeAsync((done) => {
       window.__settingsViewChannels = [];
+      window.__settingsViewExtraWrites = [];
       window.__ROSI_E2E_IPC_STUBS__ ??= {};
       window.__ROSI_E2E_IPC_STUBS__.set_update_channel = (args, next) => {
-        window.__settingsViewChannels.push(args.channel);
+        window.__settingsViewExtraWrites.push(args.channel);
         return next();
       };
-      window.__settingsViewStop = () => {
-        delete window.__ROSI_E2E_IPC_STUBS__.set_update_channel;
-      };
+      window.__TAURI__.event
+        .listen("settings-changed", ({ payload }) => {
+          window.__settingsViewChannels.push(payload.settings.updateChannel);
+        })
+        .then((stop) => {
+          window.__settingsViewStop = () => {
+            stop();
+            delete window.__ROSI_E2E_IPC_STUBS__.set_update_channel;
+          };
+          done(true);
+        });
     });
-    const announced = () =>
-      browser.execute(() => window.__settingsViewChannels);
-    const waitForAnnouncements = async (count) => {
+    const assertOrder = async (expected) => {
       await waitFor(
-        (wanted) => window.__settingsViewChannels.length >= wanted,
-        `the updater heard fewer than ${count} channel changes`,
+        (count) => window.__settingsViewChannels.length >= count,
+        "a channel change was lost",
         10_000,
-        count,
+        expected.length,
       );
-      // An echo would arrive well within this.
-      await browser.pause(1_000);
+      await waitForSaveState("saved");
+      assert.deepEqual(
+        await browser.execute(() => window.__settingsViewChannels),
+        expected,
+      );
+      assert.deepEqual(
+        await browser.execute(() => window.__settingsViewExtraWrites),
+        [],
+      );
+      assert.equal(readStored().updateChannel, expected.at(-1));
+      assert.equal(await controlValue("updateChannelSelect"), expected.at(-1));
     };
+    armSave({ delayMs: 2_200 });
+    await edit({ updateChannelSelect: "stable" });
+    await saveStarted();
+    await resetApplication();
+    await assertOrder(["stable", "auto"]);
 
-    await edit({ updateChannelSelect: chosen });
-    await waitForAnnouncements(1);
-    assert.deepEqual(await announced(), [chosen]);
+    armSave({ delayMs: 2_200 });
+    await resetApplication();
+    await saveStarted();
+    await edit({ updateChannelSelect: "beta" });
+    await assertOrder(["stable", "auto", "auto", "beta"]);
 
-    await writeElsewhere({ updateChannel: original.updateChannel });
-    await waitFor(
-      (wanted) =>
-        document.getElementById("updateChannelSelect").value === wanted,
-      "the other writer's channel never reached the control",
-      10_000,
-      original.updateChannel,
-    );
-    await browser.pause(1_000);
-    assert.deepEqual(await announced(), [chosen]);
-
-    await importWith({ updateChannel: chosen });
-    await waitForAnnouncements(2);
-    assert.deepEqual(await announced(), [chosen, chosen]);
-    assert.equal(await controlValue("updateChannelSelect"), chosen);
+    await importWith({ updateChannel: "stable" });
+    await assertOrder(["stable", "auto", "auto", "beta", "stable"]);
   });
 
   it("names edits still waiting, and a failed one, in the ticket", async () => {

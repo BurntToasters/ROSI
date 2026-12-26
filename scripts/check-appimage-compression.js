@@ -9,6 +9,7 @@
  *   node scripts/check-appimage-compression.js --appimage <path>
  *   node scripts/check-appimage-compression.js --self-test
  */
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -190,23 +191,38 @@ function main() {
     );
     return;
   }
-  const target = argValue("--target");
-  const explicit = argValue("--appimage");
-  if (!target && !explicit)
-    throw new Error("pass --target <triple> or --appimage <path>");
-  const appImage = explicit
-    ? path.resolve(explicit)
-    : appImageForTarget(target);
-  const compression = squashfsCompression(fs.readFileSync(appImage));
+  checkAppImage(() => {
+    const target = argValue("--target");
+    const explicit = argValue("--appimage");
+    if (!target && !explicit)
+      throw new Error("pass --target <triple> or --appimage <path>");
+    return explicit ? path.resolve(explicit) : appImageForTarget(target);
+  });
+}
+
+export function checkAppImage(resolveImage, destination = reportPath) {
   const report = {
+    runId: randomUUID(),
     generatedAt: new Date().toISOString(),
-    appImage: path.relative(root, appImage),
-    bytes: fs.statSync(appImage).size,
-    compression,
+    appImage: null,
+    sha256: null,
+    bytes: null,
+    compression: null,
     extracted: null,
     ok: false,
   };
+  const save = () =>
+    fs.writeFileSync(destination, JSON.stringify(report, null, 2) + "\n");
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  save();
   try {
+    const appImage = resolveImage();
+    report.appImage = path.relative(root, appImage);
+    const bytes = fs.readFileSync(appImage);
+    report.sha256 = createHash("sha256").update(bytes).digest("hex");
+    report.bytes = bytes.length;
+    const compression = squashfsCompression(bytes);
+    report.compression = compression;
     if (compression.name !== "zstd") {
       throw new Error(
         `${path.basename(appImage)} payload is ${compression.name}, expected zstd`,
@@ -220,9 +236,11 @@ function main() {
     console.log(
       `${path.basename(appImage)}: zstd SquashFS, ${report.bytes} bytes, runtime extract ok`,
     );
+  } catch (error) {
+    report.error = error.message;
+    throw error;
   } finally {
-    fs.mkdirSync(path.dirname(reportPath), { recursive: true });
-    fs.writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`);
+    save();
   }
 }
 

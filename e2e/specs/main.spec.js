@@ -1585,6 +1585,8 @@ describe("ROSI main window", () => {
               bundledLabels: bundledNotices.map(
                 (notice) => notice.querySelector("summary")?.textContent ?? "",
               ),
+              ytDlpLicense: doc.getElementById("yt-dlp-license-summary")
+                ?.textContent,
               componentTextLength: componentText.length,
               componentTextPrefix: componentText.slice(0, expectedPrefixLength),
               cargo: total("cargo-licenses-container"),
@@ -1609,6 +1611,8 @@ describe("ROSI main window", () => {
     );
     assert.equal(counts.errors, 0);
     assert.equal(counts.bundled, bundledNotices.length);
+    assert.match(counts.ytDlpLicense, /Standalone binary: GPL-3\.0-or-later/);
+    assert.match(counts.ytDlpLicense, /Source project: The Unlicense/);
     assert.deepEqual(
       counts.bundledLabels,
       bundledNotices.map((notice) => notice.label),
@@ -5106,11 +5110,13 @@ describe("ROSI main window", () => {
     );
     // Open the details as a user does. The probe marks this row node, so a
     // later full re-render is visible as a new node.
-    await browser.execute(() => {
+    const diagnostic = await browser.execute(() => {
       const row = document.querySelector(".queue-item.queue-failed");
       row.querySelector(".queue-item-details > summary").click();
       row.__probe = true;
+      return row.querySelector(".queue-item-details > p").textContent;
     });
+    assert.ok(diagnostic.trim());
     await browser.waitUntil(
       () =>
         browser.execute(
@@ -5138,13 +5144,15 @@ describe("ROSI main window", () => {
       return {
         rebuilt: row?.__probe !== true,
         open: row?.querySelector(".queue-item-details")?.open === true,
+        diagnostic: row?.querySelector(".queue-item-details > p")?.textContent,
       };
     });
     assert.equal(
       after.rebuilt,
-      true,
-      "the failed row was not re-rendered by the update",
+      false,
+      "adding a pending link replaced the unchanged failed row",
     );
+    assert.equal(after.diagnostic, diagnostic);
     assert.equal(
       after.open,
       true,

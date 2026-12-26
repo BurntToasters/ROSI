@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import assert from "node:assert/strict";
 import { waitForAppReady } from "../../helpers/ui.js";
@@ -72,7 +73,16 @@ describe("V5 C6: AppImage update backup sweep (Linux)", () => {
         fs.existsSync(path.join(manifest.newest, "current_app.AppImage")),
         "the newest recovery copy was removed",
       );
-      return { kept: manifest.newest };
+      const sha256 = createHash("sha256")
+        .update(
+          fs.readFileSync(path.join(manifest.newest, "current_app.AppImage")),
+        )
+        .digest("hex");
+      assert.equal(sha256, manifest.newestSha256);
+      for (const dir of manifest.ambiguous) {
+        assert.ok(fs.existsSync(path.join(dir, "current_app.AppImage")), dir);
+      }
+      return { kept: manifest.newest, sha256, ambiguous: manifest.ambiguous };
     });
   });
 

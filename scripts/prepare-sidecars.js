@@ -194,7 +194,7 @@ function verifiedFfmpegSource(key, binary, ffmpegChecksums) {
   const actual = sha256File(source);
   if (actual !== entry.sha256) {
     throw new Error(
-      `FFmpeg checksum mismatch for ${relative}\n  expected: ${entry.sha256}\n  actual:   ${actual}\nRe-fetch with npm run get:ffmpeg (which regenerates checksums) and review the diff.`,
+      `FFmpeg checksum mismatch for ${relative}\n  expected: ${entry.sha256}\n  actual:   ${actual}\nCheck the committed checksum manifest, then re-fetch with npm run get:ffmpeg.`,
     );
   }
   return source;

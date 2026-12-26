@@ -4,8 +4,9 @@ FFmpeg 9.0.2 Binary Distribution Notice
 This application includes FFmpeg 9.0.2 programs, ffmpeg and ffprobe, built by
 BurntToasters for macOS, Linux, and Windows on x64 and arm64. ffplay is not
 included. The binaries are built from the files pinned by SHA-256 for FFmpeg 9.0.2
-in the application build. On macOS and Windows the application build adds a
-code signature to them and changes nothing else. The corresponding source code and build recipe are
+in the application build. The macOS and Windows NSIS release builds add a
+code signature to these programs. The Microsoft Store package includes the
+original pinned files. The corresponding source code and build recipe are
 described in SOURCE_OFFER.txt.
 
 Build identity

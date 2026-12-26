@@ -1,3 +1,4 @@
+import { e2eBinaryIsFresh } from "../../../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -5,7 +6,6 @@ import { spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
 import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
@@ -20,12 +20,7 @@ const artifactRoot = path.isAbsolute(relativeArtifactRoot)
   ? relativeArtifactRoot
   : path.join(REPO_ROOT, relativeArtifactRoot);
 const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
-const stamp = e2eStampPath();
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(stamp) ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running this suite.",
   );

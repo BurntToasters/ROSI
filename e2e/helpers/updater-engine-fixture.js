@@ -24,6 +24,9 @@ export async function startUpdaterFixture({
   downloadTimeoutMs,
   installConfirmHoldMs,
   installWriteHoldMs,
+  installLaunchHoldMs,
+  launchRefusals,
+  productionTemplates,
 } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-updater-e2e-"));
   const key = generateUpdaterSigningKey(dir);
@@ -43,6 +46,9 @@ export async function startUpdaterFixture({
     downloadTimeoutMs,
     installConfirmHoldMs,
     installWriteHoldMs,
+    installLaunchHoldMs,
+    launchRefusals,
+    productionTemplates,
   };
   const outcome = await browser.executeAsync((payload, done) => {
     window.__TAURI__.core

@@ -335,3 +335,97 @@ test("ROSI 4 feed URL checks go through a bounded fetch", () => {
   assert.match(source, /fetchWithTimeout\(\s*url,/u);
   assert.match(source, /timeoutMs: 60_000/u);
 });
+
+// R7. Stage all four before renaming. Preserve the old set when a staging
+// upload is corrupt, a switch fails or the process disappears mid-switch.
+// Recover missing names and mixed generations, leave other assets untouched.
+test("ROSI 4 feed refresh rolls back each platform and recovers an interrupted switch", async () => {
+  const { uploadFeed } = await import("./legacy-v4-feed.js");
+  const { tmpdir } = await import("node:os");
+  const dir = fs.mkdtempSync(path.join(tmpdir(), "rosi-v4-"));
+  try {
+    const files = LEGACY_FEED_FILES.map((name) => {
+      const f = path.join(dir, name);
+      fs.writeFileSync(f, sources[name]);
+      return f;
+    });
+    const live = new Map();
+    let next = 0,
+      fail,
+      offline = false,
+      corrupt = false,
+      disconnect = false;
+    const add = (name, text) => {
+      assert.ok(![...live.values()].some((a) => a.name === name));
+      const entry = { id: ++next, name, text };
+      live.set(entry.id, entry);
+      return entry;
+    };
+    const byName = (name) => [...live.values()].find((a) => a.name === name);
+    const github = {
+      githubApiRaw: (_, url) => live.get(Number(url.split("/").at(-1))).text,
+      githubApi(method, url, body) {
+        if (offline) throw Error("offline");
+        if (method === "GET") return [...live.values()].map((a) => ({ ...a }));
+        const id = Number(url.split("/").at(-1));
+        if (method === "DELETE") return live.delete(id);
+        assert.equal(method, "PATCH");
+        if (body.name === fail) {
+          fail = null;
+          offline = disconnect;
+          throw Error("stopped switch");
+        }
+        assert.ok(!byName(body.name));
+        live.get(id).name = body.name;
+      },
+      uploadReleaseAsset: (_, f) => {
+        const name = path.basename(f);
+        return add(
+          name,
+          corrupt && name.endsWith(".yml")
+            ? "wrong bytes"
+            : fs.readFileSync(f, "utf8"),
+        );
+      },
+    };
+    const release = { id: 9, upload_url: "fixture" };
+    add("stable.zip", "unrelated");
+    for (const n of LEGACY_FEED_FILES) add(n, "old-" + n);
+    const intact = () => {
+      assert.equal(live.size, 5);
+      assert.equal(byName("stable.zip").text, "unrelated");
+      for (const n of LEGACY_FEED_FILES)
+        assert.equal(byName(n).text, "old-" + n);
+    };
+    corrupt = true;
+    await assert.rejects(uploadFeed(github, release, files), /verif|differ/i);
+    intact();
+    corrupt = false;
+    for (const name of LEGACY_FEED_FILES) {
+      fail = name;
+      await assert.rejects(
+        uploadFeed(github, release, files),
+        /stopped switch/,
+      );
+      intact();
+    }
+    fail = LEGACY_FEED_FILES[2];
+    disconnect = true;
+    await assert.rejects(uploadFeed(github, release, files));
+    offline = false;
+    await assert.rejects(
+      uploadFeed(github, release, files),
+      /recover-interrupted/,
+    );
+    await uploadFeed(github, release, files, { recoverInterrupted: true });
+    intact();
+    await uploadFeed(github, release, files);
+    assert.equal(live.size, 5);
+    for (const n of LEGACY_FEED_FILES) assert.equal(byName(n).text, sources[n]);
+    const before = next;
+    await uploadFeed(github, release, files);
+    assert.equal(next, before);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

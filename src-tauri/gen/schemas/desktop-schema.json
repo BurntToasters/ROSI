@@ -459,6 +459,12 @@
           "markdownDescription": "Enables the e2e_get_settings command without any pre-configured scope."
         },
         {
+          "description": "Enables the e2e_macos_lifecycle command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-e2e-macos-lifecycle",
+          "markdownDescription": "Enables the e2e_macos_lifecycle command without any pre-configured scope."
+        },
+        {
           "description": "Enables the e2e_native_notices command without any pre-configured scope.",
           "type": "string",
           "const": "allow-e2e-native-notices",
@@ -543,16 +549,34 @@
           "markdownDescription": "Enables the get_download_activity command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_manual_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-manual-download",
+          "markdownDescription": "Enables the get_manual_download command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_queue command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-queue",
           "markdownDescription": "Enables the get_queue command without any pre-configured scope."
         },
         {
+          "description": "Enables the get_queue_snapshot command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-queue-snapshot",
+          "markdownDescription": "Enables the get_queue_snapshot command without any pre-configured scope."
+        },
+        {
           "description": "Enables the get_stats command without any pre-configured scope.",
           "type": "string",
           "const": "allow-get-stats",
           "markdownDescription": "Enables the get_stats command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the get_update_transfer command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-get-update-transfer",
+          "markdownDescription": "Enables the get_update_transfer command without any pre-configured scope."
         },
         {
           "description": "Enables the import_settings command without any pre-configured scope.",
@@ -813,6 +837,12 @@
           "markdownDescription": "Denies the e2e_get_settings command without any pre-configured scope."
         },
         {
+          "description": "Denies the e2e_macos_lifecycle command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-e2e-macos-lifecycle",
+          "markdownDescription": "Denies the e2e_macos_lifecycle command without any pre-configured scope."
+        },
+        {
           "description": "Denies the e2e_native_notices command without any pre-configured scope.",
           "type": "string",
           "const": "deny-e2e-native-notices",
@@ -897,16 +927,34 @@
           "markdownDescription": "Denies the get_download_activity command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_manual_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-manual-download",
+          "markdownDescription": "Denies the get_manual_download command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_queue command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-queue",
           "markdownDescription": "Denies the get_queue command without any pre-configured scope."
         },
         {
+          "description": "Denies the get_queue_snapshot command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-queue-snapshot",
+          "markdownDescription": "Denies the get_queue_snapshot command without any pre-configured scope."
+        },
+        {
           "description": "Denies the get_stats command without any pre-configured scope.",
           "type": "string",
           "const": "deny-get-stats",
           "markdownDescription": "Denies the get_stats command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the get_update_transfer command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-get-update-transfer",
+          "markdownDescription": "Denies the get_update_transfer command without any pre-configured scope."
         },
         {
           "description": "Denies the import_settings command without any pre-configured scope.",

@@ -531,11 +531,12 @@ describe("queue and session coordinator behaviour", () => {
     // The marker stands in for a signed token. Diagnostics must drop it; the
     // yt-dlp command line must keep it.
     const url = `${MEDIA}/slow.mp4?coord=redact&rosi_marker=blueberry`;
+    const otherUrl = `${MEDIA}/clip-two.mp4?coord=copy`;
     const outputPath = path.join(DOWNLOADS, "redact");
     fs.mkdirSync(outputPath, { recursive: true });
     assert.equal(
-      (await api("addToQueue", [url], { outputPath })).data.added,
-      1,
+      (await api("addToQueue", [url, otherUrl], { outputPath })).data.added,
+      2,
     );
     assert.equal((await api("startQueue")).ok, true);
     await waitForItemStatus(url, "downloading", "redact item never started");
@@ -642,7 +643,6 @@ describe("queue and session coordinator behaviour", () => {
           refuseText: false,
           ...refuse,
         });
-        document.getElementById("queueStatusMessage").textContent = "";
         document.querySelectorAll(".toast").forEach((node) => node.remove());
       }, refusals);
     const waitForCopied = () =>
@@ -658,12 +658,15 @@ describe("queue and session coordinator behaviour", () => {
     const waitForWarning = (timeoutMsg) =>
       browser.waitUntil(
         () =>
-          browser.execute(() =>
-            [...document.querySelectorAll(".toast-message")].some((node) =>
-              node.textContent.includes(
-                "Could not copy diagnostics to the clipboard.",
+          browser.execute(
+            () =>
+              document.getElementById("queueStatusMessage").textContent ===
+                "Could not copy diagnostics to the clipboard." &&
+              [...document.querySelectorAll(".toast-message")].some((node) =>
+                node.textContent.includes(
+                  "Could not copy diagnostics to the clipboard.",
+                ),
               ),
-            ),
           ),
         { timeout: 10_000, interval: 100, timeoutMsg },
       );
@@ -706,6 +709,45 @@ describe("queue and session coordinator behaviour", () => {
       assert.deepEqual(fallback.routes, ["write", "writeText"]);
       assert.equal(fallback.text, report.data);
 
+      // The older report resolves last, after the newer fallback succeeded.
+      const other = (await api("getQueue")).find(
+        (item) => item.url === otherUrl,
+      );
+      const otherReport = await api("queueItemReport", other.id);
+      assert.ok(otherReport.ok);
+      assert.notEqual(otherReport.data, report.data);
+      await rearm({ refuseWrite: true });
+      await stubBridge("queueItemReport", null, {
+        holdMatch: row.id,
+        forward: true,
+      });
+      await copyButton.click();
+      assert.notEqual(
+        (await captured()).status,
+        "Copied diagnostics to the clipboard.",
+      );
+      await browser.execute(
+        (id) =>
+          document
+            .querySelector(
+              `.queue-item[data-queue-id="${id}"] .queue-item-copy`,
+            )
+            .click(),
+        other.id,
+      );
+      await waitForText();
+      await waitForCopied();
+      assert.equal(await releaseHeldStubs(), 1);
+      await browser.waitUntil(() => copyButton.isEnabled(), {
+        timeout: 10_000,
+      });
+      assert.deepEqual(await captured(), {
+        routes: ["write", "write", "writeText"],
+        text: otherReport.data,
+        status: "Copied diagnostics to the clipboard.",
+      });
+      await restoreBridge();
+
       // Every route refuses: a warning, no success text, nothing thrown.
       await rearm({ refuseWrite: true, refuseText: true });
       await copyButton.click();
@@ -713,7 +755,7 @@ describe("queue and session coordinator behaviour", () => {
       assert.deepEqual(await captured(), {
         routes: ["write", "writeText", "execCommand"],
         text: null,
-        status: "",
+        status: "Could not copy diagnostics to the clipboard.",
       });
 
       await stubBridge("queueItemReport", {
@@ -727,7 +769,7 @@ describe("queue and session coordinator behaviour", () => {
       assert.deepEqual(await captured(), {
         routes: ["write"],
         text: null,
-        status: "",
+        status: "Could not copy diagnostics to the clipboard.",
       });
       assert.deepEqual(
         await browser.execute(() => window.__rosiClipboard.unhandled),

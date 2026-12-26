@@ -264,16 +264,20 @@ pub(crate) fn redact_urls_in_text(text: &str) -> String {
 // ---------------------------------------------------------------------------
 // Paths
 
-fn has_drive_prefix(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && (bytes[2] == b'\\' || bytes[2] == b'/')
-}
+#[cfg(target_os = "linux")]
+mod flatpak;
 
 pub fn is_absolute_path(value: &str) -> bool {
-    Path::new(value).is_absolute() || has_drive_prefix(value)
+    // Only the host's own path syntax can be absolute. In particular, Unix
+    // would otherwise resolve a Windows export relative to the launch folder.
+    Path::new(value).is_absolute()
+}
+
+pub(crate) fn requires_folder_grant() -> bool {
+    #[cfg(target_os = "linux")]
+    return flatpak::active();
+    #[cfg(not(target_os = "linux"))]
+    false
 }
 
 /// Lexical `path.resolve`: absolute, with `.` and `..` segments removed.
@@ -321,6 +325,10 @@ pub fn is_path_within(candidate: &Path, base: &Path) -> bool {
 /// `/Volumes/Macintosh HD/...` or a link in the home folder from reaching
 /// system folders.
 fn is_allowed_download_base(resolved: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    if flatpak::active() {
+        return flatpak::granted(resolved, true);
+    }
     if !is_allowed_download_base_lexical(resolved) {
         return false;
     }
@@ -587,11 +595,6 @@ fn canonical_bases() -> Vec<PathBuf> {
                 .filter(|dir| resolve_path(dir).parent().is_some())
                 .cloned(),
         );
-        if crate::platform::flatpak() {
-            if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-                bases.push(Path::new(&runtime).join("doc"));
-            }
-        }
     }
     bases
         .into_iter()
@@ -654,15 +657,37 @@ fn validation_error(message: impl Into<String>) -> IpcError {
 
 /// Empty input is allowed and means "use the default download folder".
 pub fn validate_download_path(value: &str) -> Result<String, IpcError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    check_download_path(value, is_allowed_download_base)
+}
+
+/// Decode a saved preference without accessing a potentially offline mount.
+/// Revalidate the actual directory before every use.
+pub(crate) fn stored_download_path(value: &str) -> Result<String, IpcError> {
+    check_download_path(value, is_allowed_download_base_lexical)
+}
+
+fn check_download_path(value: &str, allowed: fn(&Path) -> bool) -> Result<String, IpcError> {
+    if value.trim().is_empty() {
         return Ok(String::new());
     }
-    if !is_absolute_path(trimmed) {
+    if !is_absolute_path(value) {
         return Err(path_error("Download path must be an absolute path."));
     }
-    let resolved = resolve_path(trimmed);
-    if !is_allowed_download_base(&resolved) {
+    // Windows can silently direct a non-verbatim name to the same name
+    // without a trailing space or dot. Refuse ambiguous components.
+    #[cfg(windows)]
+    if Path::new(value).components().any(|component| {
+        matches!(component, Component::Normal(name) if name.to_string_lossy().ends_with([' ', '.']))
+    }) {
+        return Err(path_error("Windows folder names cannot end in spaces or dots."));
+    }
+    let resolved = resolve_path(value);
+    if !allowed(&resolved) {
+        if requires_folder_grant() {
+            return Err(path_error(
+                "Choose a writable Downloads, Videos or Music folder, or grant access with the folder picker.",
+            ));
+        }
         return Err(path_error(
             "Download path must be within your home directory or an allowed external volume.",
         ));
@@ -671,7 +696,7 @@ pub fn validate_download_path(value: &str) -> Result<String, IpcError> {
 }
 
 fn validate_output_path(value: &str) -> Result<String, IpcError> {
-    if !is_absolute_path(value.trim()) {
+    if !is_absolute_path(value) {
         return Err(path_error("Download outputPath must be an absolute path."));
     }
     validate_download_path(value)
@@ -745,18 +770,31 @@ pub fn validate_file_location(value: &Value) -> Result<String, IpcError> {
 }
 
 pub fn validate_file_path(raw: &str) -> Result<String, IpcError> {
+    #[cfg(target_os = "linux")]
+    if flatpak::active() {
+        return check_file_path(raw, |resolved| flatpak::granted(resolved, false));
+    }
+    check_file_path(raw, is_allowed_download_base)
+}
+
+/// Decode historical paths without probing potentially disconnected volumes.
+/// Reveal, replay and staging still validate real destinations independently.
+pub(crate) fn history_file_location(value: &Value) -> Option<String> {
+    check_file_path(value.as_str()?, is_allowed_download_base_lexical).ok()
+}
+
+fn check_file_path(raw: &str, allowed: fn(&Path) -> bool) -> Result<String, IpcError> {
     if raw.trim().is_empty() {
         return Err(path_error("File path must be a non-empty string."));
     }
-    let trimmed = raw.trim();
-    if trimmed.len() > 4096 {
+    if raw.len() > 4096 {
         return Err(path_error("File path exceeds maximum length."));
     }
-    if !is_absolute_path(trimmed) {
+    if !is_absolute_path(raw) {
         return Err(path_error("File path must be absolute."));
     }
-    let resolved = resolve_path(trimmed);
-    if !is_allowed_download_base(&resolved) {
+    let resolved = resolve_path(raw);
+    if !allowed(&resolved) {
         return Err(path_error("File path is outside allowed locations."));
     }
     Ok(resolved.to_string_lossy().into_owned())
@@ -1058,6 +1096,34 @@ pub fn validate_queue_reorder(
 pub fn validate_download_request(
     request: &RawDownloadRequest,
 ) -> Result<DownloadRequestOptions, IpcError> {
+    check_request(request, RequestCheck::Run)
+}
+
+/// For Activity display only. Requests must pass full validation at replay.
+pub(crate) fn history_request(
+    request: &RawDownloadRequest,
+) -> Result<DownloadRequestOptions, IpcError> {
+    check_request(request, RequestCheck::History)
+}
+
+/// Validate every other option for a queue row blocked on a new folder.
+/// The destination is display-only until the retry command replaces it.
+pub(crate) fn request_for_folder_retry(
+    request: &RawDownloadRequest,
+) -> Result<DownloadRequestOptions, IpcError> {
+    check_request(request, RequestCheck::NeedsFolder)
+}
+
+enum RequestCheck {
+    Run,
+    History,
+    NeedsFolder,
+}
+
+fn check_request(
+    request: &RawDownloadRequest,
+    check: RequestCheck,
+) -> Result<DownloadRequestOptions, IpcError> {
     let url = match request.url.as_ref().and_then(FalliblePayload::typed) {
         Some(url) if is_syntactically_safe_http_url(url) => url.trim().to_string(),
         _ => {
@@ -1072,6 +1138,12 @@ pub fn validate_download_request(
         .as_ref()
         .and_then(FalliblePayload::typed)
     {
+        Some(path) if matches!(check, RequestCheck::NeedsFolder) && path.len() <= 4096 => {
+            path.clone()
+        }
+        Some(path) if matches!(check, RequestCheck::History) && !path.trim().is_empty() => {
+            check_download_path(path, is_allowed_download_base_lexical)?
+        }
         Some(path) if !path.trim().is_empty() => validate_output_path(path)?,
         _ => {
             return Err(path_error(
@@ -1081,6 +1153,7 @@ pub fn validate_download_request(
     };
     let ffmpeg_path = match optional_string(&request.ffmpeg_path, "ffmpegPath")? {
         Some(value) if value.trim().is_empty() => Some(String::new()),
+        Some(value) if matches!(check, RequestCheck::History) => validate_ffmpeg_path_shape(value),
         value => validate_ffmpeg_path_value(value.map(str::trim))?,
     };
     let convert_format = optional_string(&request.convert_format, "convertFormat")?

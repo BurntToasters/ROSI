@@ -287,6 +287,14 @@ pub struct DownloadCompletion {
     pub output_paths: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_paths: Option<Vec<String>>,
+    /// Activity retains these totals when compacting the lists of paths.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saved_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_count: Option<usize>,
+    /// yt-dlp reported a partial playlist without an exact failed total.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub partial_playlist: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -352,7 +360,8 @@ pub struct ActivityRow {
     pub preset_name: Option<String>,
     pub size_bytes: Option<u64>,
     pub saved_count: usize,
-    pub failed_count: usize,
+    /// Null for a partial playlist whose failed entries have no paths.
+    pub failed_count: Option<usize>,
     /// Null when there is no file to offer.
     pub reveal_path: Option<String>,
     pub url: String,
@@ -458,6 +467,10 @@ pub struct QueueItem {
     pub completed_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub request: Option<DownloadRequestOptions>,
+    /// The saved destination no longer passes validation. Never execute this
+    /// request or sweep the old folder until the user chooses a valid one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub needs_folder: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -468,6 +481,30 @@ pub struct QueueItem {
     pub error: Option<String>,
 }
 
+/// Enough to reconcile a missed terminal event, without retaining the request
+/// or a playlist's output list after the session has ended.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ManualTerminal {
+    pub request_id: String,
+    pub outcome: Outcome,
+    pub output_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub struct ManualDownloadSnapshot {
+    pub revision: u64,
+    pub session_id: Option<u64>,
+    pub request_id: Option<String>,
+    pub expect_merge: bool,
+    pub expect_convert: bool,
+    pub progress: Option<JobProgressEvent>,
+    pub completion: Option<ManualTerminal>,
+}
+
 /// Payload of `queue-update`. `revision` increases with every queue change the
 /// coordinator publishes, so the renderer can drop an older snapshot.
 #[derive(Clone, Debug, Serialize)]
@@ -476,6 +513,11 @@ pub struct QueueItem {
 pub struct QueueSnapshot {
     pub revision: u64,
     pub items: Vec<QueueItem>,
+    pub running: bool,
+    pub pause_reason: Option<String>,
+    #[cfg(feature = "e2e")]
+    #[cfg_attr(test, ts(skip))]
+    pub live_outcome_count: usize,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -545,8 +587,8 @@ pub struct FormatList {
     pub formats: Vec<FormatEntry>,
 }
 
-#[derive(Clone, Debug, Default, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(optional_fields = nullable))]
 pub struct DownloadStats {
@@ -560,6 +602,7 @@ pub struct DownloadStats {
     pub last_download_at: Option<u64>,
 }
 
+#[cfg(feature = "e2e")]
 #[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
 pub struct GpuDetectionResult {
     pub nvidia: bool,
@@ -573,9 +616,9 @@ pub struct GpuDetectionResult {
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct QueueReorderInput {
-    #[cfg_attr(test, ts(type = "string", optional))]
+    #[cfg_attr(test, ts(type = "string"))]
     pub id: Option<FalliblePayload<String>>,
-    #[cfg_attr(test, ts(type = "\"up\" | \"down\"", optional))]
+    #[cfg_attr(test, ts(type = "\"up\" | \"down\""))]
     pub direction: Option<FalliblePayload<String>>,
 }
 
@@ -803,6 +846,8 @@ impl SettingsChanges {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct SettingsSnapshot {
     pub settings: Settings,
+    /// False when the controls show fallback defaults for an unreadable profile.
+    pub available: bool,
     pub revision: u64,
     pub privacy_epoch: u64,
     pub client_id: u64,
@@ -984,6 +1029,28 @@ pub struct UpdaterProgressEvent {
     pub bytes_per_second: f64,
     pub transferred: u64,
     pub total: u64,
+}
+
+/// Native transfer state read after a replacement renderer has subscribed.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(
+    tag = "phase",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+pub enum UpdateTransfer {
+    Downloading {
+        generation: u64,
+        candidate_id: u64,
+        version: String,
+        progress: Option<UpdaterProgressEvent>,
+    },
+    Downloaded {
+        generation: u64,
+        candidate_id: u64,
+        version: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
@@ -1246,6 +1313,8 @@ mod ts_bindings {
             AppInfo::decl(&cfg),
             Phase::decl(&cfg),
             JobProgressEvent::decl(&cfg),
+            ManualTerminal::decl(&cfg),
+            ManualDownloadSnapshot::decl(&cfg),
             QueueStatus::decl(&cfg),
             QueueItem::decl(&cfg),
             QueueSnapshot::decl(&cfg),
@@ -1279,6 +1348,7 @@ mod ts_bindings {
             CheckOrigin::decl(&cfg),
             UpdaterErrorKind::decl(&cfg),
             UpdaterProgressEvent::decl(&cfg),
+            UpdateTransfer::decl(&cfg),
             CheckRefusalReason::decl(&cfg),
             CheckRefusal::decl(&cfg),
             DownloadOutcome::decl(&cfg),
@@ -1288,8 +1358,11 @@ mod ts_bindings {
         );
         for decl in decls {
             out.push_str("\nexport ");
-            out.push_str(&decl);
-            out.push('\n');
+            // ts-rs inserts a space before field comments on a new line.
+            for line in decl.lines() {
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
         }
         out
     }

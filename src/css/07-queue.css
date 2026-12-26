@@ -1,4 +1,15 @@
 /* ── Queue panel ── */
+/* Keep room for the tabs, expanded input, feedback and an actionable row.
+   Longer notices can scroll with the controls inside a short dock. */
+.dock:not(.collapsed):has(.queue-section.has-items:not([hidden])) {
+  min-height: max(var(--dock-min-height), 18rem);
+  overflow-y: auto;
+}
+
+.queue-section.has-items .queue-list {
+  min-height: 8rem;
+}
+
 .queue-toolbar {
   flex-wrap: nowrap;
   align-items: flex-start;

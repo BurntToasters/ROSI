@@ -5,7 +5,7 @@ use super::{default_settings, presets};
 use crate::ipc::{FalliblePayload, IpcError, JsonObject};
 use crate::types::{
     DownloadProfile, RejectedSetting, Settings, SettingsChange, SettingsChanges,
-    SettingsPatchInput, SettingsSection,
+    SettingsPatchInput, SettingsSection, UpdateChannel,
 };
 use crate::validation::{validate_settings_patch, SettingsPatch};
 
@@ -51,13 +51,26 @@ pub(super) fn names_privacy(change: &SettingsChange) -> bool {
     }
 }
 
-pub(super) fn resets_channel(change: &SettingsChange) -> bool {
-    matches!(
-        change,
+/// Only an optimistic channel selection needs a failed-save fence. An
+/// unsuccessful section reset leaves the previous channel on screen.
+pub(super) fn selected_channel(change: &SettingsChange) -> Option<UpdateChannel> {
+    let SettingsChange::Patch { patch } = change else {
+        return None;
+    };
+    let JsonObject(input) = patch.typed()?;
+    UpdateChannel::parse(input.update_channel.as_ref()?.typed()?)
+}
+
+pub(super) fn names_channel(change: &SettingsChange) -> bool {
+    match change {
+        SettingsChange::Patch { patch } | SettingsChange::CompleteSetup { patch, .. } => patch
+            .typed()
+            .is_some_and(|JsonObject(input)| input.update_channel.is_some()),
         SettingsChange::ResetSection {
-            section: SettingsSection::Application
-        }
-    )
+            section: SettingsSection::Application,
+        } => true,
+        _ => false,
+    }
 }
 
 /// `writes_channel` is false when a newer channel choice already landed.
@@ -66,16 +79,29 @@ pub(super) fn plan(
     existing: &Settings,
     writes_channel: bool,
 ) -> Result<Plan, IpcError> {
-    Ok(match change {
-        SettingsChange::Patch { patch } => patch_plan(patch, existing)?,
+    // Validation omits unchanged values. An explicit false still counts as
+    // a deliberate choice even when the original setting was already false.
+    let gave_keep_original = match &change {
+        SettingsChange::Patch { patch } | SettingsChange::CompleteSetup { patch, .. } => patch
+            .typed()
+            .and_then(|JsonObject(input)| input.keep_original_after_convert.as_ref())
+            .is_some_and(|value| value.typed().is_some()),
+        _ => false,
+    };
+    let mut plan = match change {
+        SettingsChange::Patch { patch } => {
+            let SettingsPatch { changes, rejected } = validate_settings_patch(patch, existing)?;
+            Plan {
+                rejected,
+                ..Plan::write(changes)
+            }
+        }
         SettingsChange::SetProfile { mode } => {
             let mut changes = SettingsChanges::default();
             set_profile(&mut changes, mode);
             Plan::write(changes)
         }
-        SettingsChange::ResetSection { section } => {
-            Plan::write(section_reset(section, writes_channel))
-        }
+        SettingsChange::ResetSection { section } => Plan::write(section_reset(section)),
         SettingsChange::SavePreset {
             name,
             video_format,
@@ -122,7 +148,19 @@ pub(super) fn plan(
                 "A barrier probe is not an edit.",
             ))
         }
-    })
+    };
+    if let Some(changes) = &mut plan.changes {
+        if !writes_channel {
+            changes.update_channel = None;
+        }
+        // Derive retention last so disabling conversion through Audio has
+        // exactly the same effect as turning off Convert directly.
+        if !gave_keep_original && existing.convert_enabled && changes.convert_enabled == Some(false)
+        {
+            changes.keep_original_after_convert = Some(true);
+        }
+    }
+    Ok(plan)
 }
 
 fn preset_list(list: Vec<crate::types::DownloadPreset>) -> SettingsChanges {
@@ -130,24 +168,6 @@ fn preset_list(list: Vec<crate::types::DownloadPreset>) -> SettingsChanges {
         download_presets: Some(list),
         ..SettingsChanges::default()
     }
-}
-
-fn patch_plan(patch: PatchPayload, existing: &Settings) -> Result<Plan, IpcError> {
-    let gave_keep_original = patch
-        .typed()
-        .is_some_and(|JsonObject(input)| input.keep_original_after_convert.is_some());
-    let SettingsPatch {
-        mut changes,
-        rejected,
-    } = validate_settings_patch(patch, existing)?;
-    // Turning conversion off must not leave a later conversion set to delete originals.
-    if !gave_keep_original && existing.convert_enabled && changes.convert_enabled == Some(false) {
-        changes.keep_original_after_convert = Some(true);
-    }
-    Ok(Plan {
-        rejected,
-        ..Plan::write(changes)
-    })
 }
 
 /// The save derives the best-quality, audio-only and advanced flags from the mode.
@@ -159,7 +179,7 @@ fn set_profile(changes: &mut SettingsChanges, mode: DownloadProfile) {
     }
 }
 
-fn section_reset(section: SettingsSection, writes_channel: bool) -> SettingsChanges {
+fn section_reset(section: SettingsSection) -> SettingsChanges {
     let defaults = default_settings();
     let unchanged = SettingsChanges::default();
     match section {
@@ -195,7 +215,7 @@ fn section_reset(section: SettingsSection, writes_channel: bool) -> SettingsChan
         },
         SettingsSection::Application => SettingsChanges {
             check_updates_on_startup: Some(defaults.check_updates_on_startup),
-            update_channel: writes_channel.then_some(defaults.update_channel),
+            update_channel: Some(defaults.update_channel),
             upstream_proxy: Some(defaults.upstream_proxy),
             ..unchanged
         },

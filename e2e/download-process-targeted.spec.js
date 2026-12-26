@@ -5,6 +5,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "./helpers/app-bridge.js";
+import { executeClosing } from "./helpers/ui.js";
+import {
+  DATA_DIR,
+  cancelRequest,
+  completion as eventCompletion,
+  fields,
+  newRequestId,
+  openClient,
+  recordEvents,
+  submit,
+} from "./v5-fixes/submit/support.js";
 
 const directory = process.env.ROSI_REPAIRS_DIRECTORY;
 const downloads = process.env.ROSI_E2E_DOWNLOADS;
@@ -12,6 +23,8 @@ const media = process.env.ROSI_REPAIRS_MEDIA;
 const observations = [];
 const failures = [];
 const hash = (bytes) => crypto.createHash("sha256").update(bytes).digest("hex");
+const fixtures = path.dirname(process.env.ROSI_REPAIRS_FFMPEG);
+const hashFile = (file) => hash(fs.readFileSync(file));
 
 function record(name, details) {
   observations.push({ name, ...details });
@@ -82,7 +95,7 @@ function probeStreams(filePath) {
       "-v",
       "error",
       "-show_entries",
-      "stream=codec_type,codec_name",
+      "stream=codec_type,codec_name:stream_tags=language",
       "-of",
       "json",
       filePath,
@@ -143,7 +156,367 @@ async function sidecarDownload(url, fixturePath, format, afterStaging) {
   };
 }
 
+function verifyRecovery(out, completion) {
+  const stage = fs
+    .readdirSync(out)
+    .filter((name) => name.startsWith(".rosi-download-"));
+  assert.equal(stage.length, 1);
+  const directory = path.join(out, stage[0]);
+  const markers = filesUnder(path.join(DATA_DIR, "staging-recovery"))
+    .filter((file) => file.endsWith(".json"))
+    .map((file) => JSON.parse(fs.readFileSync(file, "utf8")))
+    .filter((marker) => marker.stagePath === directory);
+  assert.equal(markers.length, 1);
+  const { dev, ino } = fs.statSync(out, { bigint: true });
+  assert.equal(markers[0].parentIdentity, `${dev}:${ino}`);
+  assert.ok(completion.error?.includes(directory), JSON.stringify(completion));
+  const files = filesUnder(directory).filter((file) => file.endsWith(".mp4"));
+  assert.ok(files.length > 0);
+  const hashes = files.map(hashFile);
+  assert.ok(
+    hashes.every((sha) => sha === hashFile(path.join(fixtures, "tone.mp4"))),
+  );
+  return { marker: markers[0], files, hashes };
+}
+
 describe("ROSI audit 3 native targeted repairs", () => {
+  it("publishes indexed captions and limits repeated conversion diagnostics", async () => {
+    await waitForAppReady();
+    await recordEvents();
+    const client = await openClient();
+    const control = path.join(fixtures, "stage-batch");
+    try {
+      for (const [kind, count] of [
+        ["noisy", 6],
+        ["clip", 100],
+        ["clip", 1000],
+        ["clip", 10000],
+      ]) {
+        const convert = kind === "noisy";
+        const out = path.join(downloads, `${kind}-${count}`);
+        fs.mkdirSync(out);
+        await client.save({
+          downloadFolder: out,
+          embedMetadata: true,
+          writeSubtitles: !convert,
+          convertEnabled: convert,
+          convertFormat: "m4a",
+          keepOriginalAfterConvert: true,
+          gpuAcceleration: false,
+        });
+        fs.writeFileSync(control, JSON.stringify({ kind, count }));
+        const requestId = newRequestId();
+        const url = `${media}/stage-batch.mp4?count=${count}`;
+        const start = performance.now();
+        const reply = await submit(client, fields(url), { requestId });
+        assert.equal(reply.status, "started", JSON.stringify(reply));
+        const done = await eventCompletion(requestId, 180_000);
+        const elapsedMs = performance.now() - start;
+        const errorBytes = Buffer.byteLength(done.error ?? "");
+        assert.equal(fs.existsSync(control), false);
+        assert.equal(
+          done.outcome,
+          convert ? "failed" : "success",
+          done.error?.slice(0, 300),
+        );
+        assert.equal(done.outputPaths.length, count + (convert ? 2 : 1));
+        assert.equal(new Set(done.outputPaths).size, done.outputPaths.length);
+        if (convert) {
+          assert.equal(done.failedPaths.length, count);
+          assert.ok(errorBytes < 20_000, String(errorBytes));
+          assert.match(done.error, /noisy failure/);
+          assert.match(done.statusMessage, /6 of 7/);
+        } else {
+          assert.equal(
+            fs.readFileSync(path.join(out, `clip.${count - 1}.en.srt`), "utf8"),
+            "last caption",
+          );
+        }
+        const digest = crypto.createHash("sha256");
+        const tone = fs.readFileSync(path.join(fixtures, "tone.mp4"));
+        for (let i = 0; i < count; i++) {
+          const name = `${kind}.${i}`;
+          const bytes = fs.readFileSync(path.join(out, name + ".mp4"));
+          assert.deepEqual(bytes, convert ? tone : Buffer.from(name));
+          digest.update(bytes);
+        }
+        record(`batch-${kind}-${count}`, {
+          count,
+          elapsedMs,
+          errorBytes,
+          eventBytes: Buffer.byteLength(JSON.stringify(done)),
+          sha256: digest.digest("hex"),
+          invariantPassed: true,
+        });
+        await api("clearDownloadActivity");
+      }
+    } finally {
+      fs.rmSync(control, { force: true });
+      await client.save({
+        downloadFolder: downloads,
+        embedMetadata: false,
+        writeSubtitles: false,
+        convertEnabled: false,
+      });
+    }
+  });
+
+  it("retires a source only after a complete stream inventory", async () => {
+    await waitForAppReady();
+    for (const name of [
+      "bilingual-interrupted",
+      "bilingual-missing",
+      "probe-control",
+    ]) {
+      const client = await openClient();
+      await client.save({
+        convertEnabled: true,
+        convertFormat: "mp4",
+        keepOriginalAfterConvert: false,
+        gpuAcceleration: false,
+        embedMetadata: false,
+      });
+      const url = `${media}/${name}.mkv`;
+      const started = await submit(client, fields(url));
+      assert.equal(started.status, "started", JSON.stringify(started));
+      const done = await activity(url);
+      assert.equal(done.outcome, "success", JSON.stringify(done));
+      const outputs = done.outputPaths;
+      const converted = probeStreams(done.outputPath);
+      assert.equal(converted.filter((s) => s.codec_type === "audio").length, 1);
+      const control = name === "probe-control";
+      assert.equal(outputs.length, control ? 1 : 2);
+      const original = outputs.find((file) => file.endsWith(".mkv"));
+      let languages;
+      if (!control) {
+        assert.ok(
+          fs
+            .readFileSync(path.join(fixtures, "incomplete-probes"), "utf8")
+            .includes(name),
+        );
+        assert.equal(
+          hashFile(original),
+          hashFile(path.join(fixtures, "bilingual.mkv")),
+        );
+        languages = probeStreams(original)
+          .filter((s) => s.codec_type === "audio")
+          .map((s) => s.tags.language);
+        assert.deepEqual(languages, ["eng", "fra"]);
+      } else assert.equal(original, undefined);
+      record(name, {
+        outputs,
+        hashes: outputs.map(hashFile),
+        languages,
+        converted,
+        invariantPassed: true,
+      });
+      await client.save({
+        convertEnabled: false,
+        keepOriginalAfterConvert: true,
+      });
+    }
+  });
+
+  it("advances the queue after a stalled postprocessor and lets a growing output finish", async () => {
+    await waitForAppReady();
+    const client = await openClient();
+    const hold = path.join(fixtures, "metadata-hold");
+    const timeout = path.join(DATA_DIR, "e2e-ytdlp-stall-ms");
+    const urls = ["stalled", "active"].map(
+      (kind) => media + "/postprocess-" + kind + ".mp4",
+    );
+    const out = path.join(downloads, "postprocessing");
+    fs.mkdirSync(out);
+    await client.save({
+      downloadFolder: out,
+      embedMetadata: true,
+      convertEnabled: false,
+      askDownloadLocation: false,
+      gpuAcceleration: false,
+    });
+    fs.rmSync(hold + ".ready", { force: true });
+    fs.rmSync(hold + ".active", { force: true });
+    fs.writeFileSync(hold, "postprocess-stalled");
+    const inactivityMs = 15_000;
+    fs.writeFileSync(timeout, String(inactivityMs));
+    try {
+      const add = await submit(client, fields(urls.join("\n")), {
+        action: "queue",
+      });
+      assert.equal(add.added, 2, JSON.stringify(add));
+      const start = await api("startQueue", client.ticket());
+      assert.equal(start.ok, true, JSON.stringify(start));
+      const failed = await activity(urls[0]);
+      assert.ok(fs.existsSync(hold + ".ready"), JSON.stringify(failed));
+      assert.equal(failed.outcome, "failed");
+      assert.match(failed.error, /stalled/i);
+      const completed = await activity(urls[1]);
+      assert.equal(completed.outcome, "success", JSON.stringify(completed));
+      assert.ok(fs.existsSync(completed.outputPath));
+      const writingMs = Number(fs.readFileSync(hold + ".active", "utf8"));
+      assert.ok(writingMs > inactivityMs);
+      record("postprocessor-inactivity", {
+        failed,
+        completed,
+        inactivityMs,
+        writingMs,
+        invariantPassed: true,
+      });
+    } finally {
+      fs.rmSync(hold, { force: true });
+      fs.rmSync(timeout, { force: true });
+      await api("cancelQueue");
+      await api("clearQueue");
+      await client.save({ downloadFolder: downloads, embedMetadata: false });
+    }
+  });
+
+  async function unreportedMedia(modes) {
+    await waitForAppReady();
+    const client = await openClient();
+    const hold = path.join(fixtures, "metadata-hold");
+    const fault = path.join(DATA_DIR, "e2e-path-list-fault");
+    try {
+      for (const mode of modes) {
+        const out = path.join(downloads, mode);
+        fs.mkdirSync(out);
+        const url = `${media}/list.html?missing=${mode}`;
+        const shutdown = mode === "shutdown-2";
+        const index =
+          shutdown || mode.startsWith("cancel") ? Number(mode.at(-1)) : 0;
+        await client.save({
+          downloadFolder: out,
+          embedMetadata: Boolean(index),
+          convertEnabled: mode === "omit-convert",
+          convertFormat: "m4a",
+          keepOriginalAfterConvert: true,
+          gpuAcceleration: false,
+        });
+        if (index) {
+          fs.rmSync(`${hold}.ready`, { force: true });
+          fs.writeFileSync(hold, `list-${index}]`);
+        } else {
+          fs.writeFileSync(fault, mode === "stat" ? "stat" : "omit");
+        }
+        const requestId = newRequestId();
+        const reply = await submit(
+          client,
+          fields(url, { playlist: { mode: "all" } }),
+          { requestId },
+        );
+        assert.equal(reply.status, "started", JSON.stringify(reply));
+        let siblingHash;
+        let done;
+        if (index) {
+          try {
+            await browser.waitUntil(() => fs.existsSync(`${hold}.ready`), {
+              timeout: 30_000,
+            });
+            const before = filesUnder(out);
+            const paths = before.find((name) =>
+              path.basename(name).startsWith(".rosi-path-"),
+            );
+            const reported = fs
+              .readFileSync(paths, "utf8")
+              .split(/\r?\n/)
+              .filter(Boolean);
+            assert.equal(reported.length, index - 1);
+            if (reported.length) siblingHash = hashFile(reported[0]);
+            const pending = before.find((name) =>
+              name.includes(`list-${index}].mp4`),
+            );
+            assert.equal(
+              hashFile(pending),
+              hashFile(path.join(fixtures, "tone.mp4")),
+            );
+          } finally {
+            if (shutdown) {
+              const approval = path.join(DATA_DIR, "e2e-confirm-active-close");
+              fs.writeFileSync(approval, "");
+              await browser.execute((ticket) => {
+                const bridge = window.__ROSI_E2E__.api;
+                const flush = bridge.notifySettingsFlushed;
+                bridge.notifySettingsFlushed = (generation) =>
+                  flush(generation, ticket);
+              }, client.ticket());
+              globalThis.rosiMainWindowClosed = true;
+              await executeClosing(() => {
+                void window.__TAURI__.window.getCurrentWindow().close();
+              });
+              const log = path.join(DATA_DIR, "logs", "rosi.log");
+              await browser.waitUntil(
+                () =>
+                  fs.readFileSync(log, "utf8").includes("Main window closed."),
+                {
+                  timeout: 30_000,
+                  timeoutMsg: "active download did not close",
+                },
+              );
+              assert.equal(fs.existsSync(approval), false);
+              const history = path.join(DATA_DIR, "download-activity.json");
+              done = JSON.parse(fs.readFileSync(history, "utf8")).items.find(
+                (row) => row.url === url,
+              );
+              assert.ok(done, "shutdown lost the completion");
+            } else {
+              await cancelRequest(requestId);
+            }
+          }
+        }
+        done ??= await activity(url);
+        assert.equal(
+          done.outcome,
+          index ? "cancelled" : "failed",
+          JSON.stringify(done),
+        );
+        const recovered = verifyRecovery(out, done);
+        const saved = done.outputPaths ?? [];
+        if (index) {
+          assert.equal(saved.length, index - 1);
+          if (index === 2) assert.equal(hashFile(saved[0]), siblingHash);
+        } else {
+          assert.equal(fs.existsSync(fault), false);
+          if (mode === "stat") assert.match(done.error, /inspect/i);
+          else assert.equal(saved.length, mode === "omit-convert" ? 2 : 1);
+          for (const file of saved.filter((name) => name.endsWith(".mp4"))) {
+            assert.equal(
+              hashFile(file),
+              hashFile(path.join(fixtures, "tone.mp4")),
+            );
+          }
+        }
+        assert.equal(
+          saved.filter((file) => file.endsWith(".mp4")).length +
+            recovered.files.length,
+          index || 2,
+        );
+        assert.ok(saved.every((file) => path.dirname(file) === out));
+        assert.equal(
+          done.sizeBytes ?? 0,
+          saved.reduce((n, file) => n + fs.statSync(file).size, 0),
+        );
+        record(`unreported-media-${mode}`, {
+          done,
+          recovered,
+          siblingHash,
+          invariantPassed: true,
+        });
+      }
+    } finally {
+      fs.rmSync(hold, { force: true });
+      fs.rmSync(fault, { force: true });
+      if (!globalThis.rosiMainWindowClosed)
+        await client.save({
+          downloadFolder: downloads,
+          embedMetadata: false,
+          convertEnabled: false,
+        });
+    }
+  }
+
+  it("keeps completed playlist entries missing from the final path list", () =>
+    unreportedMedia(["cancel-1", "cancel-2", "stat", "omit", "omit-convert"]));
+
   it("preserves completed playlist files, captions, final paths, and GPU generations", async () => {
     await waitForAppReady();
 
@@ -804,4 +1177,8 @@ describe("ROSI audit 3 native targeted repairs", () => {
       `Repair invariants failed: ${failures.join(", ")}`,
     );
   });
+
+  // Last, since this closes the real main window and reads the flushed history.
+  it("preserves the second completed file at shutdown", () =>
+    unreportedMedia(["shutdown-2"]));
 });

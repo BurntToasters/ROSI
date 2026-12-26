@@ -2,7 +2,7 @@
 //! reboot can leave ROSI staging entries behind. Startup sweeps stale ones
 //! without following symlinks, and Windows hides new entries.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -48,6 +48,20 @@ pub fn sweep_orphans_on_startup() {
 struct RegisteredStage {
     directory: PathBuf,
     marker: PathBuf,
+    parent_identity: Option<String>,
+}
+
+/// A mount point can still exist when the download volume is unplugged.
+/// The identity only authorizes early retirement of a missing-stage marker.
+/// When the stage itself returns, its registration still works after remount.
+fn folder_identity(folder: &Path) -> Option<String> {
+    let identity = file_identity(folder)?;
+    #[cfg(unix)]
+    return Some(format!("{}:{}", identity.device, identity.inode));
+    #[cfg(windows)]
+    return Some(format!("{}:{}", identity.volume, identity.index));
+    #[cfg(not(any(unix, windows)))]
+    None
 }
 
 fn recovery_record_directory() -> Result<PathBuf, String> {
@@ -105,7 +119,11 @@ fn register_recovery_stage(directory: &Path) -> Result<PathBuf, String> {
         return Err("Too many download locations are awaiting recovery.".to_string());
     }
     let marker = record_directory.join(format!(".rosi-stage-{}.json", crate::fs_util::uuid_v4()));
-    let record = serde_json::json!({ "version": 1, "stagePath": stage_path });
+    let record = serde_json::json!({
+        "version": 1,
+        "stagePath": stage_path,
+        "parentIdentity": directory.parent().and_then(folder_identity),
+    });
     let bytes = serde_json::to_vec(&record).map_err(|error| error.to_string())?;
     if bytes.len() as u64 > MAX_RECOVERY_RECORD_BYTES {
         return Err("The staging recovery path is too long to record safely.".to_string());
@@ -219,7 +237,15 @@ fn registered_stages() -> Result<Vec<RegisteredStage>, String> {
             }
         };
         let directory = PathBuf::from(valid_parent).join(stage_name);
-        stages.push(RegisteredStage { directory, marker });
+        let parent_identity = record
+            .get("parentIdentity")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned);
+        stages.push(RegisteredStage {
+            directory,
+            marker,
+            parent_identity,
+        });
     }
     Ok(stages)
 }
@@ -239,9 +265,7 @@ fn sweep_registered_stages() {
         let Some(folder) = stage.directory.parent() else {
             continue;
         };
-        if sweep_registered_stage(folder, &stage.directory, &stage.marker)
-            && !crate::downloader::is_busy()
-        {
+        if sweep_registered_stage(folder, &stage) && !crate::downloader::is_busy() {
             remove_recovery_record(&stage.marker);
         }
     }
@@ -250,18 +274,19 @@ fn sweep_registered_stages() {
 /// Recover only the directory named by this registration. A destination may
 /// already contain another live download, so registration must not disable
 /// the normal age check for every staging directory in that folder.
-fn sweep_registered_stage(folder: &Path, directory: &Path, marker: &Path) -> bool {
+fn sweep_registered_stage(folder: &Path, stage: &RegisteredStage) -> bool {
+    let directory = &stage.directory;
     match std::fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.file_type().is_dir() => {}
         Ok(_) => return false,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            // A missing download folder (an unplugged drive, for example) may
-            // return, so its record is kept until it expires.
-            return match folder.try_exists() {
-                Ok(true) => true,
-                Ok(false) => recovery_record_expired(marker),
-                Err(_) => false,
-            };
+            // Legacy registrations and unreadable or replacement parents
+            // are uncertain. Give them the same grace as an unplugged drive.
+            return recovery_record_expired(&stage.marker)
+                || stage
+                    .parent_identity
+                    .as_ref()
+                    .is_some_and(|expected| folder_identity(folder).as_ref() == Some(expected));
         }
         Err(error) => {
             crate::logging::warn(&format!(
@@ -338,7 +363,7 @@ fn sweep_folders() -> Vec<PathBuf> {
     let recorded = crate::activity::recorded_output_folders()
         .into_iter()
         .chain(crate::queue::queued_output_folders());
-    let mut folders = vec![configured_download_folder()];
+    let mut folders: Vec<_> = configured_download_folder().into_iter().collect();
     let mut seen: HashSet<PathBuf> = folders.iter().cloned().collect();
     // Raw duplicates are skipped before validation; `seen` still drops entries
     // that differ as text but validate to the same folder.
@@ -367,14 +392,15 @@ fn sweep_folders() -> Vec<PathBuf> {
     folders
 }
 
-fn configured_download_folder() -> PathBuf {
+fn configured_download_folder() -> Option<PathBuf> {
     let configured = crate::settings::load().download_folder;
-    let configured = configured.trim();
-    if configured.is_empty() {
-        crate::app_state::downloads_dir()
-    } else {
-        PathBuf::from(configured)
-    }
+    let validated = |path: &str| {
+        crate::validation::validate_download_path(path)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    validated(&configured).or_else(|| validated(crate::app_state::downloads_dir().to_str()?))
 }
 
 fn sweep_download_folder(folder: &Path) -> std::io::Result<()> {
@@ -616,10 +642,32 @@ fn sweep_nested_scratch_dir(folder: &Path, directory: &Path, name: &str) -> bool
 /// Moves a recovered file beside the download folder's other files. The
 /// no-replace install never overwrites an existing user file.
 fn recover_file(folder: &Path, path: &Path) -> Result<PathBuf, String> {
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".to_string());
+    let caption_quarantine = |path: &Path| {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix(".rosi-caption-publish-"))
+            .is_some_and(is_uuid_like)
+    };
+    // A caption quarantined after installing its media can still use the
+    // exact language-tagged name. Never replace an existing caption.
+    if path.parent().is_some_and(caption_quarantine) {
+        if let Some(name) = path.file_name() {
+            let destination = folder.join(name);
+            match install_no_replace(path, &destination) {
+                Ok(()) => return Ok(destination),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    }
+    let stem = if caption_quarantine(path) {
+        // Older versions quarantined a bare file without its original name.
+        "Caption".to_string()
+    } else {
+        path.file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "download".to_string())
+    };
     let extension = path
         .extension()
         .map(|ext| ext.to_string_lossy().into_owned());
@@ -666,7 +714,8 @@ pub(crate) struct DownloadStage {
     recovery_marker: Option<PathBuf>,
     pub(crate) preserve_on_drop: bool,
     pub(crate) root_identity: FileIdentity,
-    pub(crate) owned_entries: Option<HashMap<PathBuf, OwnedEntry>>,
+    /// Ordered by relative path for bounded caption prefix lookups.
+    pub(crate) owned_entries: Option<BTreeMap<PathBuf, OwnedEntry>>,
     /// False when a rename on the staging filesystem changes an entry's
     /// identity (FAT32, exFAT, non-persistent FUSE). Checks then compare entry
     /// type and length, for paths ROSI itself chose.
@@ -920,8 +969,8 @@ fn is_conversion_scratch(path: &Path) -> bool {
         .is_some_and(|name| name.to_string_lossy().starts_with(".rosi-convert-"))
 }
 
-pub(crate) fn snapshot_stage_entries(root: &Path) -> Result<HashMap<PathBuf, OwnedEntry>, String> {
-    let mut entries = HashMap::new();
+pub(crate) fn snapshot_stage_entries(root: &Path) -> Result<BTreeMap<PathBuf, OwnedEntry>, String> {
+    let mut entries = BTreeMap::new();
     let mut pending = vec![root.to_path_buf()];
     while let Some(directory) = pending.pop() {
         for entry in std::fs::read_dir(&directory).map_err(|error| error.to_string())? {
@@ -946,7 +995,7 @@ pub(crate) fn snapshot_stage_entries(root: &Path) -> Result<HashMap<PathBuf, Own
 
 pub(crate) fn stage_entries_match(
     root: &Path,
-    expected: &HashMap<PathBuf, OwnedEntry>,
+    expected: &BTreeMap<PathBuf, OwnedEntry>,
     persistent: bool,
 ) -> bool {
     snapshot_stage_entries(root).is_ok_and(|current| {
@@ -968,7 +1017,7 @@ fn is_appledouble_sidecar(
     root: &Path,
     relative: &Path,
     entry: &OwnedEntry,
-    expected: &HashMap<PathBuf, OwnedEntry>,
+    expected: &BTreeMap<PathBuf, OwnedEntry>,
 ) -> bool {
     if entry.is_dir {
         return false;
@@ -991,7 +1040,7 @@ fn is_appledouble_sidecar(
     _root: &Path,
     _relative: &Path,
     _entry: &OwnedEntry,
-    _expected: &HashMap<PathBuf, OwnedEntry>,
+    _expected: &BTreeMap<PathBuf, OwnedEntry>,
 ) -> bool {
     false
 }
@@ -1094,7 +1143,7 @@ pub(crate) fn reserve_download_stage(download_dir: &Path) -> Result<DownloadStag
                     recovery_marker,
                     preserve_on_drop: false,
                     root_identity,
-                    owned_entries: Some(HashMap::new()),
+                    owned_entries: Some(BTreeMap::new()),
                     persistent_identity,
                 });
             }
@@ -1506,6 +1555,12 @@ pub fn hide_on_windows(path: &Path) {
 pub fn sweep_appimage_update_backups() {
     use std::os::unix::fs::MetadataExt;
 
+    let Some(live) = std::env::var_os("APPIMAGE")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+    else {
+        return;
+    };
     let own_pid = std::process::id();
     let mut seen: HashSet<(u64, u64)> = HashSet::new();
     let mut candidates: Vec<(SystemTime, PathBuf)> = Vec::new();
@@ -1535,14 +1590,25 @@ pub fn sweep_appimage_update_backups() {
             if recovery_files(&path).is_none() {
                 continue;
             }
-            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            candidates.push((modified, path));
+            if let Ok(modified) = metadata.modified() {
+                candidates.push((modified, path));
+            }
         }
     }
-    // Newest first. The first candidate is the recovery copy and is kept.
-    candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
-    for (_, path) in candidates.into_iter().skip(1) {
-        remove_appimage_update_dir(&path);
+    // No need to read the payload of a lone backup. Empty, unfinished or
+    // unmarked captures cannot displace a good one, even with a newer mtime.
+    if candidates.len() > 1 {
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.0));
+        let mut retained = false;
+        for (_, path) in candidates {
+            if !tauri_plugin_updater::appimage_recovery_matches(&live, &path) {
+                continue;
+            }
+            if retained {
+                remove_appimage_update_dir(&path);
+            }
+            retained = true;
+        }
     }
     sweep_appimage_stage_files();
 }
@@ -1635,17 +1701,22 @@ fn appimage_name_pid(prefix: &str, name: &str) -> Option<u32> {
     }
 }
 
-/// The files in an update directory, or None when it holds anything besides
-/// regular `current_app.AppImage` and `next_app.AppImage` files. Links count
-/// as other content. An empty directory returns an empty list.
+/// Only completed, marked captures are eligible. Legacy directories have
+/// no installation identity, so preserve them even when a newer copy exists.
 #[cfg(unix)]
 fn recovery_files(directory: &Path) -> Option<Vec<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let metadata = std::fs::symlink_metadata(directory).ok()?;
+    if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+        return None;
+    }
     let mut files = Vec::new();
     for child in std::fs::read_dir(directory).ok()? {
         let child = child.ok()?;
         let known = matches!(
             child.file_name().to_str(),
-            Some("current_app.AppImage" | "next_app.AppImage")
+            Some("current_app.AppImage" | "recovery.complete")
         );
         let path = child.path();
         if !known || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
@@ -1653,7 +1724,7 @@ fn recovery_files(directory: &Path) -> Option<Vec<PathBuf>> {
         }
         files.push(path);
     }
-    Some(files)
+    (files.len() == 2).then_some(files)
 }
 
 /// Re-checks the contents right before removal, then removes the files and the

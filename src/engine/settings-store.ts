@@ -4,6 +4,7 @@
 import { RosiDownloadPreset, RosiSettings, logError } from './core';
 import { refreshEffectiveOptionsSummary, UI_MESSAGES } from './messages';
 import { showModal } from './overlays';
+import { duringSettingsHandoff, settingsHandoffActive } from './lifecycle';
 import { downloadState } from './progress';
 import { queueController } from './queue-controller';
 import { isUpdateDownloadActive, showRestartFailure } from './updater-ui';
@@ -13,6 +14,7 @@ import type {
   SaveSettingsOutcome,
   SettingsChange,
   SettingsSnapshot,
+  SettingsSection,
   SettingsTicket,
 } from '../generated/ipc-types';
 
@@ -71,6 +73,8 @@ const NOT_SAVED: SaveResult = { saved: false, rejected: [] };
 interface Edit {
   seq: number;
   change: SettingsChange;
+  // Media-triggered recovery must never repair damaged settings with defaults.
+  forMedia: boolean;
   // Dropped instead of kept when it fails, because the caller undoes it.
   once: boolean;
   retried?: boolean;
@@ -86,8 +90,15 @@ let sentSeq = 0;
 const pending: Edit[] = [];
 // Failed, or held back by a newer file: still shown, and sent again with the next edit.
 let kept: SettingsChange[] = [];
+// Resets have no optimistic display. Only the Retry button may repeat one,
+// and a newer edit abandons it entirely.
+let failedReset: Extract<SettingsChange, { type: 'resetSection' }> | null = null;
+// A settings-changed event can announce a refusal before the save reply removes
+// the refused value from the controls. Tickets must still name the older epoch.
+let pendingPrivacyEpoch: number | null = null;
 let sending = false;
 let lastSaveFailed = false;
+let rejectedEdits = 0;
 let privacyNotice = false;
 // Set while an import the user confirmed is on its way: what it brings is no surprise.
 let importExpected = false;
@@ -174,6 +185,7 @@ function commit(mutate: () => void, own: boolean, redraw = false) {
   settingsStore.refreshSettingsControls?.(shown, privacyChanged);
   if (input && typed !== null) input.value = typed;
   if (privacyChanged && !importExpected) {
+    failedReset = null;
     privacyNotice = true;
     showSettingsSaveError(PRIVACY_CHANGED_MESSAGE, false);
   }
@@ -188,13 +200,18 @@ export async function openSettings() {
 
 /** Startup could not open the settings: show these until an edit opens them. */
 export function useFallbackSettings(settings: RosiSettings) {
-  confirmed = { settings, revision: -1, privacyEpoch: 0, clientId: 0 };
+  confirmed = { settings, available: false, revision: -1, privacyEpoch: 0, clientId: 0 };
   render();
+}
+
+export function settingsAvailable(): boolean {
+  return confirmed?.available === true;
 }
 
 /** Set before the user's import runs, and cleared once its settings have arrived. */
 export function expectImportedSettings(expected: boolean) {
   importExpected = expected;
+  if (expected) failedReset = null;
 }
 
 /** A `settings-changed` event: an own edit, or another writer. */
@@ -215,23 +232,34 @@ function mergedPatch(older: SettingsChange, newer: SettingsChange): SettingsChan
   return { type: 'patch', patch: { ...older.patch, ...newer.patch } };
 }
 
-function append(change: SettingsChange, once: boolean): Edit {
+function append(change: SettingsChange, once: boolean, forMedia: boolean): Edit {
+  if (namesPrivacy(change)) pendingPrivacyEpoch ??= confirmed?.privacyEpoch ?? 0;
   const tail = sending && pending.length === 1 ? undefined : pending[pending.length - 1];
   const merged = tail && !tail.once && !once ? mergedPatch(tail.change, change) : null;
   if (tail && merged) {
     tail.change = merged;
+    tail.forMedia ||= forMedia;
     return tail;
   }
   allocatedSeq += SEQ_STEP;
-  const edit: Edit = { seq: allocatedSeq, change, once, waiters: [] };
+  const edit: Edit = { seq: allocatedSeq, change, once, forMedia, waiters: [] };
   pending.push(edit);
   return edit;
 }
 
-function enqueue(change: SettingsChange, once = false, waiter?: (result: SaveResult) => void) {
+function enqueue(
+  change: SettingsChange,
+  once = false,
+  waiter?: (result: SaveResult) => void,
+  forMedia = false
+) {
+  if (settingsHandoffActive()) {
+    waiter?.(NOT_SAVED);
+    return;
+  }
   // Failed edits go first again, ahead of the one that brings them back.
-  if (pending.length === 0) kept.splice(0).forEach((older) => append(older, false));
-  const edit = append(change, once);
+  if (pending.length === 0) kept.splice(0).forEach((older) => append(older, false, forMedia));
+  const edit = append(change, once, forMedia);
   if (waiter) edit.waiters.push(waiter);
   render();
   setSettingsSaveFeedback('saving', UI_MESSAGES.settings.saving);
@@ -243,7 +271,13 @@ export function submitSettings(
   change: SettingsChange,
   options: { once?: boolean } = {}
 ): Promise<SaveResult> {
+  failedReset = null;
   return new Promise((resolve) => enqueue(change, options.once, resolve));
+}
+
+/** A section reset waits for a deliberate retry, never a flush or URL. */
+export function failedSettingsSection() {
+  return failedReset?.section;
 }
 
 export function editSettings(change: SettingsChange): Promise<boolean> {
@@ -270,7 +304,7 @@ async function pump() {
   try {
     if (!clientId) await openSettings();
     sentSeq = edit.seq;
-    reply = await api.updateSettings(clientId, edit.seq, edit.change);
+    reply = await api.updateSettings(clientId, edit.seq, edit.change, edit.forMedia);
   } catch (error) {
     logError('Settings save failed', error);
   }
@@ -278,12 +312,42 @@ async function pump() {
   if (!reply?.ok) fail(edit, reply ? reply.error : null);
   else if (reply.data.status === 'newerVersion') holdForNewerFile(edit, reply.data);
   else accept(edit, reply.data);
+  if (!pending.some((next) => namesPrivacy(next.change))) pendingPrivacyEpoch = null;
   refreshEffectiveOptionsSummary(true);
   void pump();
 }
 
-// A later saved patch wins over the same keys in an older kept one.
-function dropSuperseded(saved: string[]) {
+// Match section_reset in settings/sections.rs. A confirmed reset also owns
+// unchanged fields, which cannot be inferred from a before/after comparison.
+const RESET_FIELDS = {
+  download: [
+    'convertEnabled',
+    'convertFormat',
+    'keepOriginalAfterConvert',
+    'gpuAcceleration',
+    'gpuType',
+    'ffmpegPath',
+  ],
+  enhancements: [
+    'embedMetadata',
+    'embedThumbnail',
+    'sponsorblockRemove',
+    'writeSubtitles',
+    'subtitleLangs',
+  ],
+  browser: ['hookBrowser', 'browserChoice'],
+  interface: [
+    'showConsoleOutput',
+    'animateBackground',
+    'theme',
+    'notifications',
+    'showTaskbarProgress',
+  ],
+  application: ['checkUpdatesOnStartup', 'updateChannel', 'upstreamProxy'],
+} satisfies Record<SettingsSection, (keyof RosiSettings)[]>;
+
+// A later save wins over the same keys in an older kept patch.
+function dropSuperseded(saved: readonly string[]) {
   kept = kept.flatMap((older): SettingsChange[] => {
     if (older.type !== 'patch') return [older];
     const rest = Object.entries(older.patch).filter(([key]) => !saved.includes(key));
@@ -293,6 +357,7 @@ function dropSuperseded(saved: string[]) {
 
 function accept(edit: Edit, outcome: SaveSettingsOutcome) {
   const { rejected } = outcome;
+  if (rejected.length) rejectedEdits++;
   const refusedPrivacy = PRIVACY_SETTING_KEYS.filter((key) =>
     rejected.some((item) => item.key === key)
   );
@@ -304,6 +369,7 @@ function accept(edit: Edit, outcome: SaveSettingsOutcome) {
     () => {
       pending.shift();
       if (edit.change.type === 'patch') dropSuperseded(Object.keys(edit.change.patch));
+      if (edit.change.type === 'resetSection') dropSuperseded(RESET_FIELDS[edit.change.section]);
       adopt(outcome.snapshot);
     },
     true,
@@ -323,6 +389,7 @@ function accept(edit: Edit, outcome: SaveSettingsOutcome) {
     );
   } else if (!privacyNotice) {
     if (pending.length) setSettingsSaveFeedback('saving', UI_MESSAGES.settings.saving);
+    else if (failedReset) showSettingsSaveError(UI_MESSAGES.settings.resetFailed);
     else if (kept.length) showSettingsSaveError(UI_MESSAGES.settings.saveFailed);
     else if (presetRefused) setSettingsSaveFeedback('idle', '');
     else setSettingsSaveFeedback('saved', UI_MESSAGES.settings.saved);
@@ -343,15 +410,16 @@ function fail(edit: Edit, error: { code: string; message: string } | null) {
   lastSaveFailed = true;
   // Another client opened since, so open a new one before the next send.
   if (error?.code === 'NOT_AVAILABLE') clientId = 0;
-  // Patches, profiles and section resets are tried again. A change Rust calls invalid
+  // Patches and profiles are tried again. A change Rust calls invalid
   // never can be, and the other actions report to the caller that asked for them.
   const keep =
     !edit.once &&
     error?.code !== 'VALIDATION_ERROR' &&
-    ['patch', 'setProfile', 'resetSection'].includes(edit.change.type);
+    ['patch', 'setProfile'].includes(edit.change.type);
   let retrying = false;
   commit(() => {
     pending.shift();
+    if (!pending.length && edit.change.type === 'resetSection') failedReset = edit.change;
     if (!keep) return;
     const next = pending[0];
     if (!next || edit.retried) {
@@ -363,6 +431,7 @@ function fail(edit: Edit, error: { code: string; message: string } | null) {
     const merged = next.once ? null : mergedPatch(edit.change, next.change);
     if (merged) {
       next.change = merged;
+      next.forMedia ||= edit.forMedia;
       next.retried = true;
       next.waiters.push(...edit.waiters.splice(0));
     } else {
@@ -372,7 +441,10 @@ function fail(edit: Edit, error: { code: string; message: string } | null) {
     }
   }, true);
   if (!retrying) settle(edit, NOT_SAVED);
-  if (!pending.length) showSettingsSaveError(`${UI_MESSAGES.settings.saveFailed} ${message}`);
+  if (!pending.length) {
+    const reason = failedReset ? UI_MESSAGES.settings.resetFailed : UI_MESSAGES.settings.saveFailed;
+    showSettingsSaveError(`${reason} ${message}`);
+  }
 }
 
 // A newer ROSI owns settings.json. The values stay on screen for this session.
@@ -385,7 +457,7 @@ function holdForNewerFile(edit: Edit, outcome: SaveSettingsOutcome) {
     const { change } = edit;
     if (change.type === 'completeSetup' || change.type === 'skipSetup') {
       kept.push({ type: 'patch', patch: overlay({} as RosiSettings, change) });
-    } else if (!edit.once && change.type !== 'savePreset' && change.type !== 'deletePreset') {
+    } else if (!edit.once && (change.type === 'patch' || change.type === 'setProfile')) {
       kept.push(change);
     }
     adopt(outcome.snapshot);
@@ -396,7 +468,7 @@ function holdForNewerFile(edit: Edit, outcome: SaveSettingsOutcome) {
 
 export function settingsSaveState(): 'saving' | 'unsaved' | 'saved' {
   if (pending.length) return 'saving';
-  return kept.length ? 'unsaved' : 'saved';
+  return kept.length || failedReset ? 'unsaved' : 'saved';
 }
 
 /** Sends everything edited so far and waits for it. */
@@ -420,26 +492,25 @@ export async function flushSettings(): Promise<boolean> {
 export function settingsTicket(): SettingsTicket {
   const unready = kept.length > 0 || lastSaveFailed || !clientId;
   if (!pending.length && unready && !newerVersionOwnsSettings()) {
-    enqueue({ type: 'patch', patch: {} });
+    enqueue({ type: 'patch', patch: {} }, false, undefined, true);
   }
   return {
     clientId,
     seq: pending[pending.length - 1]?.seq ?? sentSeq,
-    privacyEpoch: confirmed?.privacyEpoch ?? 0,
+    privacyEpoch: pendingPrivacyEpoch ?? confirmed?.privacyEpoch ?? 0,
   };
 }
 
 /**
- * Restarts and update installs stop any active download. Ask first; an
- * interrupted queue item returns to the queue and runs again later.
+ * A running queue can still claim another item between downloads.
  */
 export function confirmInterruptActiveWork(action: string): Promise<boolean> {
-  const queueActive = queueController.currentQueue.some((item) => item.status === 'downloading');
+  const queueActive = queueController.running;
   const downloadActive = !!downloadState.isDownloading || queueActive;
   const updateActive = isUpdateDownloadActive();
   if (!downloadActive && !updateActive) return Promise.resolve(true);
   const stopped = [
-    downloadActive ? 'the active download' : null,
+    queueActive ? 'the queue' : downloadActive ? 'the active download' : null,
     updateActive ? 'the active update download' : null,
   ]
     .filter(Boolean)
@@ -448,7 +519,9 @@ export function confirmInterruptActiveWork(action: string): Promise<boolean> {
     showModal({
       title: 'Download in Progress',
       message: `${action} stops ${stopped}.${
-        queueActive ? ' The interrupted queue item goes back to the queue.' : ''
+        queueActive
+          ? ' An interrupted item returns to the queue unless it already saved files. A partially saved playlist stays cancelled to avoid duplicates.'
+          : ''
       }`,
       priority: true,
       buttons: [
@@ -461,11 +534,30 @@ export function confirmInterruptActiveWork(action: string): Promise<boolean> {
   });
 }
 
+/** Native shortcuts do not always blur the editor. Dispatch its usual
+ * validation and save before the drain, then check again if the user typed
+ * more while that drain was in flight. */
+export async function flushLifecycleSettings(): Promise<boolean> {
+  const rejectedBefore = rejectedEdits;
+  for (;;) {
+    const active = document.activeElement;
+    const input = active instanceof HTMLInputElement && TYPED_FIELDS[active.id] ? active : null;
+    const field = input && TYPED_FIELDS[input.id];
+    const value = input?.value;
+    if (input && field && value !== String(settingsStore.settings[field] ?? '')) {
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (input?.getAttribute('aria-invalid') === 'true') return false;
+    if (!(await flushSettings()) || rejectedEdits !== rejectedBefore) return false;
+    if (document.activeElement === active && input?.value === value) return true;
+  }
+}
+
 /** The ticket to restart or install with, or null when that must not happen now. */
 export async function flushBeforeRestart(action: string): Promise<SettingsTicket | null> {
   if (!(await confirmInterruptActiveWork(action))) return null;
   // Restart and update install keep going when a newer ROSI owns the file, as close does.
-  if (!(await flushSettings()) && !newerVersionOwnsSettings()) return null;
+  if (!(await flushLifecycleSettings()) && !newerVersionOwnsSettings()) return null;
   return settingsTicket();
 }
 
@@ -473,7 +565,7 @@ export async function restartAfterSettingsFlush() {
   const ticket = await flushBeforeRestart('Restarting ROSI');
   if (!ticket) return;
   try {
-    await api.restartApp(ticket);
+    await duringSettingsHandoff(() => api.restartApp(ticket));
   } catch (error) {
     showRestartFailure(error);
   }

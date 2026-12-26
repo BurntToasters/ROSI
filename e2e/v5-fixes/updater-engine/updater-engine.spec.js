@@ -5,6 +5,9 @@ import { fileURLToPath } from "node:url";
 import { browser } from "@wdio/globals";
 import {
   api,
+  clickById,
+  setControl,
+  waitFor,
   clickModalButton,
   modalState,
   reloadRenderer,
@@ -28,7 +31,7 @@ import {
 // Each scenario runs the Rust engine against a local signed update server. The
 // engine probe counts installs and restarts; scenarios read deltas because the
 // probe belongs to the app process.
-const EXPECTED_CHECKS = 32;
+const EXPECTED_CHECKS = 34;
 const BETA = "darwin-beta-aarch64-app";
 const MODAL_TIMEOUT = { timeout: 20_000 };
 const RESULT_STATUSES = ["available", "not-available", "error"];
@@ -605,8 +608,37 @@ describe("Updater engine failure modes", () => {
         timeoutMsg: "the download never started",
       },
     );
-    await invoke("cancel_update_download");
+    // Replacing the webview drops all listeners while the native engine lives.
+    // No chunk can prompt the fresh renderer to restore the banner.
+    await reloadRenderer();
+    await captureUpdaterStatuses("engineStatuses");
+    await waitFor(() => {
+      const banner = document.getElementById("update-banner");
+      return banner.classList.contains("active") && !banner.inert;
+    }, "active update did not restore its controls");
+    const transfer = (await invoke("get_update_transfer")).data;
+    assert.equal(transfer.candidateId, cancelledCandidateId);
+    assert.equal(transfer.phase, "downloading");
+    await invoke("cancel_update_download", {
+      candidateId: cancelledCandidateId + 1,
+    });
+    assert.equal(
+      (await invoke("get_update_transfer")).data.phase,
+      "downloading",
+    );
+    await clickById("update-banner-cancel");
     await waitForCancelToast();
+    await browser.waitUntil(
+      () =>
+        fixture.server.requests.some(
+          (request) =>
+            request.path.startsWith("/artifacts/") && request.disconnected,
+        ),
+      {
+        timeout: 5000,
+        timeoutMsg: "Cancel did not disconnect the held package",
+      },
+    );
     // The cancel notice is a toast, so only a late prompt can be open below.
     await waitForModal(false, MODAL_TIMEOUT);
 
@@ -628,8 +660,24 @@ describe("Updater engine failure modes", () => {
     const after = await engineProbe();
     assert.equal(after.installs - before.installs, 0);
     assert.equal(after.restarts - before.restarts, 0);
+    // A second renderer that never saw the terminal event must still find
+    // a verified package, without a fresh download or another startup check.
+    await clickManualCheck();
+    await waitForModal("Update Available!", MODAL_TIMEOUT);
+    await clickModalButton("Download & Install");
+    await waitForModal("Update Ready!", MODAL_TIMEOUT);
+    const ready = (await invoke("get_update_transfer")).data;
+    assert.equal(ready.phase, "downloaded");
+    await reloadRenderer();
+    const replay = await waitForModal("Update Ready!", MODAL_TIMEOUT);
+    assert.ok(replay.buttons.includes("Restart Now"));
+    await clickModalButton("Later");
+    assert.equal(artifactRequestCount(), 2);
     record("updater-engine-download-cancel-discards", {
       events,
+      transfer,
+      ready,
+      disconnected: true,
       installs: after.installs - before.installs,
     });
   });
@@ -809,7 +857,11 @@ describe("Updater engine failure modes", () => {
     };
 
     // Z03.1: the stable compact target is asked once and its answer is used.
-    await startScenario({ compactTarget: compact, disableCompact: false });
+    await startScenario({
+      compactTarget: compact,
+      disableCompact: false,
+      productionTemplates: true,
+    });
     fixture.server.publish({
       target: compact,
       version: "9.0.6",
@@ -842,7 +894,7 @@ describe("Updater engine failure modes", () => {
     // default target is asked once and its update is offered.
     fixture.server.unpublish(compact);
     const fallback = await manualCheck("Update Available!");
-    assert.deepEqual(fallback.feeds, [compact, osName()]);
+    assert.deepEqual(fallback.feeds, [compact, stableTarget(), osName()]);
     const offered = (await statuses("engineStatuses"))
       .filter((event) => event.status === "available")
       .at(-1);
@@ -850,16 +902,16 @@ describe("Updater engine failure modes", () => {
 
     // Z03.6: with no compact target, stable asks the default target and beta
     // asks the beta target, as before 5.1.
-    await startScenario({});
+    await startScenario({ productionTemplates: true });
     fixture.server.publish({
       target: stableTarget(),
-      route: osName(),
+      route: stableTarget(),
       version: "9.0.8",
       payload: Buffer.from("default target payload"),
       fileName: "ROSI-9.0.8.app.tar.gz",
     });
     const plain = await manualCheck("Update Available!");
-    assert.deepEqual(plain.feeds, [osName()]);
+    assert.deepEqual(plain.feeds, [stableTarget()]);
     const betaIndex = fixture.server.requests.length;
     const betaStatusIndex = (await statuses("engineStatuses")).length;
     await setUpdateChannel("beta");
@@ -1034,6 +1086,60 @@ describe("Updater engine failure modes", () => {
       await setUpdateChannel("stable");
       await settleEngine();
     }
+  });
+
+  it("unblocks the selected feed after a failed channel edit and Settings Retry", async () => {
+    await startScenario({ channel: "stable", productionTemplates: true });
+    await settleRecheck();
+    fixture.server.respond(BETA, 204);
+    const from = fixture.server.requests.length;
+    await browser.execute(() => {
+      window.extraChannelWrites = 0;
+      window.__ROSI_E2E_IPC_STUBS__ ??= {};
+      window.__ROSI_E2E_IPC_STUBS__.set_update_channel = () => {
+        window.extraChannelWrites++;
+        return Promise.reject(new Error("duplicate channel write refused"));
+      };
+    });
+    fs.writeFileSync(
+      path.join(DATA_DIR, "e2e-settings-save.json"),
+      JSON.stringify({ fail: true }),
+    );
+    await setControl("updateChannelSelect", "beta");
+    await waitFor(
+      () => !document.getElementById("retrySettingsSave").hidden,
+      "failed channel did not expose Retry",
+    );
+    await clickManualCheck();
+    const error = await waitForModal("Update Error", MODAL_TIMEOUT);
+    assert.match(error.message, /could not be saved before revalidation/);
+    await clickModalButton("OK");
+    assert.deepEqual(feedTargets(from), []);
+    await clickById("retrySettingsSave");
+    await waitFor(
+      () =>
+        document.getElementById("settingsSaveFeedback").dataset.state ===
+        "saved",
+      "Retry did not save the channel",
+    );
+    await browser.waitUntil(() => feedTargets(from).length === 2, {
+      timeout: 10000,
+      timeoutMsg: "Retry did not revalidate the beta feed",
+    });
+    const manual = fixture.server.requests.length;
+    await clickManualCheck();
+    await waitForModal("ROSI Is Up to Date!", MODAL_TIMEOUT);
+    await clickModalButton("OK");
+    assert.deepEqual(feedTargets(manual), [BETA, BETA]);
+    assert.equal(
+      JSON.parse(fs.readFileSync(settingsFile(), "utf8")).updateChannel,
+      "beta",
+    );
+    assert.equal(await browser.execute(() => window.extraChannelWrites), 0);
+    record("updater-engine-settings-retry", {
+      feeds: feedTargets(from),
+      extraWrites: 0,
+    });
   });
 
   it("retries a feed that answers no update once for an explicit target", async () => {
@@ -2035,6 +2141,89 @@ describe("Updater engine failure modes", () => {
       feeds,
       installs: after.installs - before.installs,
       sequence: seen,
+    });
+  });
+
+  it("refuses new work after the final install flush and reopens after a failed launch", async () => {
+    await startScenario({ installLaunchHoldMs: 5000, launchRefusals: 1 });
+    await settleRecheck();
+    fixture.server.publish({
+      target: stableTarget(),
+      route: osName(),
+      version: "9.14.7",
+      fileName: "ROSI-9.14.7.bin",
+      payload: Buffer.from("held installer"),
+    });
+    await clickManualCheck();
+    await waitForModal("Update Available!", MODAL_TIMEOUT);
+    const { candidateId } = await latestCandidate();
+    await clickModalButton("Download & Install");
+    await waitForModal("Update Ready!", MODAL_TIMEOUT);
+    await clickModalButton("Later");
+    const url = "https://example.com/held-update.mp4";
+    const late = url + "?late=1";
+    assert.equal((await api("clearQueue")).ok, true);
+    assert.equal((await api("addToQueue", [url])).data.added, 1);
+    const [pending] = await api("getQueue");
+    const before = await engineProbe();
+    await browser.execute((id) => {
+      void window.__TAURI__.core.invoke("install_update", { candidateId: id });
+    }, candidateId);
+    await waitForProbe(
+      (probe) => probe.launchPending,
+      "install never reached its last settle",
+    );
+    const files = [
+      settingsFile(),
+      path.join(DATA_DIR, "download-queue.json"),
+      path.join(DATA_DIR, "download-activity.json"),
+    ];
+    const disk = () =>
+      files.map((file) =>
+        fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null,
+      );
+    const saved = disk();
+    const ticket = await browser.execute(() =>
+      window.__ROSI_E2E__.modules.settings.settingsTicket(),
+    );
+    const refused = await Promise.all([
+      api("addToQueue", [late]),
+      api("removeFromQueue", pending.id),
+      api("startQueue", ticket),
+      api("clearQueue"),
+      api("cancelQueue"),
+      api("saveSettings", { theme: "dark" }),
+    ]);
+    for (const answer of refused) {
+      assert.equal(answer.ok, false, JSON.stringify(answer));
+      assert.match(answer.error.message, /install/i);
+    }
+    const manual = await api("submitDownload", {
+      requestId: "held-update-request",
+      source: { kind: "fields", text: late, mainUrl: late },
+      action: "download",
+      ticket,
+    });
+    assert.ok(
+      ["refused", "cancelled"].includes(manual.data?.status),
+      JSON.stringify(manual),
+    );
+    assert.equal((await engineProbe()).launchPending, true);
+    assert.deepEqual(await api("getQueue"), [pending]);
+    assert.deepEqual(disk(), saved);
+    await waitForModal("Update Error", MODAL_TIMEOUT);
+    await clickModalButton("OK");
+    assert.equal((await api("removeFromQueue", pending.id)).ok, true);
+    assert.equal((await invoke("install_update", { candidateId })).ok, true);
+    const after = await engineProbe();
+    assert.equal(after.installs - before.installs, 1);
+    assert.equal(after.restarts - before.restarts, 1);
+    assert.equal(artifactRequestCount(), 1);
+    record("updater-engine-last-settle", {
+      refused: refused.map((answer) => answer.error.message),
+      manual: manual.data.status,
+      before,
+      after,
     });
   });
 

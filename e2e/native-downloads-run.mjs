@@ -1,3 +1,4 @@
+import { e2eBinaryIsFresh } from "../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,14 +7,11 @@ import { spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "./helpers/profile.js";
 import { cleanupProfile } from "../scripts/e2e/common.js";
 
-const stampContents = "e2e-feature-1\n";
 const binary = e2eBinaryPath();
-const stamp = e2eStampPath();
 const expectedObservations = [
   "download-only-final-placement",
   "download-failure-cleans-staging",
@@ -28,12 +26,7 @@ const expectedObservations = [
   "close-ack-survives-async-shutdown",
   "windows-job-object-leader-exit",
 ];
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(stamp) ||
-  fs.readFileSync(stamp, "utf8") !== stampContents ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary before this probe; use the round 2 native spec in the E2E gate.",
   );

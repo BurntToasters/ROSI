@@ -1,3 +1,4 @@
+import { e2eBinaryIsFresh } from "../../../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -5,7 +6,6 @@ import { spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
 import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
@@ -21,12 +21,7 @@ const artifactRoot = path.join(
   `${new Date().toISOString().replace(/[:.]/g, "-")}-${process.pid}`,
 );
 const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
-const stamp = e2eStampPath();
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(stamp) ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running this suite.",
   );
@@ -180,9 +175,9 @@ const passed =
   observations.every((entry) => entry.invariantPassed === true) &&
   previewCookieObservations.length === 5 &&
   previewCookieObservations.every((entry) => entry.invariantPassed === true) &&
-  previewRendererObservations.length === 2 &&
+  previewRendererObservations.length === 7 &&
   previewRendererObservations.every((entry) => entry.invariantPassed === true) &&
-  lookupObservations.length === 19 &&
+  lookupObservations.length === 20 &&
   lookupObservations.every((entry) => entry.invariantPassed === true);
 // The self-hash covers `passed`, so the verdict cannot be edited after the run.
 const unsigned = { ...body, passed };

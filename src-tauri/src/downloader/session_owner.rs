@@ -16,7 +16,9 @@
 //! install task is the authoritative check.
 
 use super::Session;
-use crate::types::{DownloadCompletion, Owner};
+use crate::types::{
+    DownloadCompletion, JobProgressEvent, ManualDownloadSnapshot, ManualTerminal, Owner,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -36,10 +38,62 @@ static SLOT_OWNER: AtomicU8 = AtomicU8::new(NO_OWNER);
 type Task = Box<dyn FnOnce(&mut Option<Session>) + Send>;
 
 thread_local! {
+    static MANUAL: RefCell<ManualDownloadSnapshot> = RefCell::default();
     static ON_OWNER: Cell<bool> = const { Cell::new(false) };
     /// Owner state, oldest first. Only the owner thread's copy is ever used.
     static CANCELLED_REQUESTS: RefCell<VecDeque<String>> =
         const { RefCell::new(VecDeque::new()) };
+}
+
+/// Updated in the same owner tasks that install, emit and finish. A replacement
+/// page subscribes before reading, so a terminal transition cannot be missed.
+fn manual_started(session: &Session) {
+    if session.owner != Owner::Manual || session.request_id.is_none() {
+        return;
+    }
+    MANUAL.with_borrow_mut(|state| {
+        *state = ManualDownloadSnapshot {
+            revision: state.revision + 1,
+            session_id: Some(session.id),
+            request_id: session.request_id.clone(),
+            expect_merge: session.reporter.plan.expect_merge,
+            expect_convert: session.reporter.plan.expect_convert,
+            ..Default::default()
+        };
+    });
+}
+
+pub(super) fn manual_progress(event: &JobProgressEvent) {
+    MANUAL.with_borrow_mut(|state| {
+        if state.request_id.is_some() && state.session_id == event.session_id {
+            state.progress = Some(event.clone());
+            state.revision += 1;
+        }
+    });
+}
+
+pub(super) fn manual_finished(completion: &DownloadCompletion) {
+    MANUAL.with_borrow_mut(|state| {
+        if state.session_id == completion.session_id {
+            if let Some(request_id) = state.request_id.take() {
+                state.revision += 1;
+                state.progress = None;
+                state.completion = Some(ManualTerminal {
+                    request_id,
+                    outcome: completion.outcome,
+                    output_path: completion
+                        .output_path
+                        .clone()
+                        .or_else(|| completion.output_paths.as_ref()?.last().cloned()),
+                });
+            }
+        }
+    });
+}
+
+pub(super) fn manual_snapshot() -> Result<ManualDownloadSnapshot, String> {
+    run(|_| MANUAL.with_borrow(Clone::clone))
+        .ok_or_else(|| "Could not read the current download.".to_string())
 }
 
 /// Remember a cancel that found no session. Call it from an owner task.
@@ -142,10 +196,17 @@ pub(super) fn install(
     completion: Sender<DownloadCompletion>,
 ) -> Option<Installed> {
     run(move |slot| {
+        let Ok(_admission) = crate::updater::admit_change() else {
+            return Installed::RequestCancelled;
+        };
         // A session with a request ID is a submission: a cancel that beat it
         // here stops it, and it never replaces a running session.
         let submitted = session.request_id.is_some();
-        if session.request_id.as_deref().is_some_and(was_cancelled) {
+        if session
+            .request_id
+            .as_deref()
+            .is_some_and(|id| was_cancelled(id) || crate::submit::invalidated(id))
+        {
             return Installed::RequestCancelled;
         }
         let existing = slot
@@ -163,6 +224,7 @@ pub(super) fn install(
             },
             None => {
                 crate::coordinator::register(session.id, completion);
+                manual_started(&session);
                 *slot = Some(*session);
                 Installed::Accepted
             }

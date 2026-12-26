@@ -762,11 +762,11 @@ pub fn terminate_tree(child: &Arc<ManagedChild>) {
 fn drain<R: Read + Send + 'static>(
     reader: Option<R>,
     limit: usize,
-) -> mpsc::Receiver<(String, bool)> {
+) -> mpsc::Receiver<std::io::Result<(String, bool)>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let Some(mut reader) = reader else {
-            let _ = sender.send((String::new(), false));
+            let _ = sender.send(Ok((String::new(), false)));
             return;
         };
         let mut kept = Vec::new();
@@ -774,7 +774,12 @@ fn drain<R: Read + Send + 'static>(
         let mut chunk = [0u8; 8192];
         loop {
             match reader.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
+                Ok(0) => break,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    let _ = sender.send(Err(error));
+                    return;
+                }
                 Ok(read) => {
                     let room = limit.saturating_sub(kept.len());
                     truncated |= read > room;
@@ -782,19 +787,21 @@ fn drain<R: Read + Send + 'static>(
                 }
             }
         }
-        let _ = sender.send((String::from_utf8_lossy(&kept).into_owned(), truncated));
+        let _ = sender.send(Ok((String::from_utf8_lossy(&kept).into_owned(), truncated)));
     });
     receiver
 }
 
 fn receive_drain(
-    receiver: mpsc::Receiver<(String, bool)>,
+    receiver: mpsc::Receiver<std::io::Result<(String, bool)>>,
     deadline: std::time::Instant,
-) -> ((String, bool), bool) {
+) -> std::io::Result<Option<(String, bool)>> {
     match receiver.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
-        Ok(output) => (output, true),
-        Err(mpsc::RecvTimeoutError::Disconnected) => ((String::new(), false), true),
-        Err(mpsc::RecvTimeoutError::Timeout) => ((String::new(), false), false),
+        Ok(output) => output.map(Some),
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            Err(std::io::Error::other("Child output reader disconnected."))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
     }
 }
 
@@ -843,9 +850,11 @@ pub fn wait_with_output(
         }
     };
     let drain_deadline = std::time::Instant::now() + PIPE_DRAIN_TIMEOUT;
-    let ((stdout, stdout_truncated), stdout_drained) = receive_drain(stdout, drain_deadline);
-    let ((stderr, _), stderr_drained) = receive_drain(stderr, drain_deadline);
-    timed_out |= !stdout_drained || !stderr_drained;
+    let stdout = receive_drain(stdout, drain_deadline)?;
+    let stderr = receive_drain(stderr, drain_deadline)?;
+    timed_out |= stdout.is_none() || stderr.is_none();
+    let (stdout, stdout_truncated) = stdout.unwrap_or_default();
+    let (stderr, _) = stderr.unwrap_or_default();
     if let Some(error) = wait_error {
         return Err(error);
     }
@@ -872,13 +881,23 @@ pub struct TrackedSlot {
 
 struct TrackedState {
     generation: u64,
+    client_id: u64,
+    // A cancel can run on the blocking pool before the corresponding reserve.
+    // Remembering the highest sequence seen also rejects delayed replacements.
+    last_seq: u64,
     current: Option<TrackedOperation>,
 }
 
 struct TrackedOperation {
     generation: u64,
+    lookup: (u64, u64),
     child: Option<Arc<ManagedChild>>,
     cancelled: Arc<watch::Sender<bool>>,
+}
+
+pub enum ReservationError {
+    StaleClient,
+    Cancelled,
 }
 
 pub enum TrackedError {
@@ -887,9 +906,8 @@ pub enum TrackedError {
     TimedOut,
 }
 
-/// A single-slot reservation acquired at the IPC boundary, before validation
-/// or work can be queued. Dropping it releases the slot only if no newer
-/// request has replaced it.
+/// A single-slot reservation acquired before the settings barrier. Dropping
+/// it releases the slot only if no newer request has replaced it.
 pub struct TrackedReservation<'a> {
     slot: &'a TrackedSlot,
     generation: u64,
@@ -920,18 +938,40 @@ impl TrackedSlot {
         Self {
             state: Mutex::new(TrackedState {
                 generation: 0,
+                client_id: 0,
+                last_seq: 0,
                 current: None,
             }),
             starting: Mutex::new(()),
         }
     }
 
-    pub fn cancel(&self) {
+    pub fn open_client(&self, client_id: u64) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.client_id = client_id;
+        state.last_seq = 0;
+    }
+
+    /// A targeted cancel never takes a replacement. Shutdown owns every slot.
+    pub fn cancel(&self, lookup: Option<(u64, u64)>) {
         let operation = {
             let mut state = self
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some((client_id, seq)) = lookup {
+                if state.client_id != client_id {
+                    return;
+                }
+                state.last_seq = state.last_seq.max(seq);
+                if state
+                    .current
+                    .as_ref()
+                    .is_none_or(|op| op.lookup != (client_id, seq))
+                {
+                    return;
+                }
+            }
             state.generation = state.generation.wrapping_add(1);
             state.current.take()
         };
@@ -943,10 +983,14 @@ impl TrackedSlot {
         }
     }
 
-    /// Reserve the slot before validation, blocking-pool queueing, or secure
-    /// helper setup. Replacing a pending reservation invalidates its token;
+    /// Reserve the slot on the blocking pool in renderer sequence order.
+    /// Replacing a pending reservation invalidates its token;
     /// replacing a running one also terminates its process tree.
-    pub fn reserve(&self) -> TrackedReservation<'_> {
+    pub fn reserve(
+        &self,
+        client_id: u64,
+        seq: u64,
+    ) -> Result<TrackedReservation<'_>, ReservationError> {
         let starting = self
             .starting
             .lock()
@@ -957,11 +1001,19 @@ impl TrackedSlot {
                 .state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if client_id == 0 || state.client_id != client_id {
+                return Err(ReservationError::StaleClient);
+            }
+            if seq <= state.last_seq {
+                return Err(ReservationError::Cancelled);
+            }
+            state.last_seq = seq;
             state.generation = state.generation.wrapping_add(1);
             let generation = state.generation;
             let previous = state.current.take();
             state.current = Some(TrackedOperation {
                 generation,
+                lookup: (client_id, seq),
                 child: None,
                 cancelled: Arc::clone(&cancelled),
             });
@@ -974,11 +1026,11 @@ impl TrackedSlot {
             }
         }
         drop(starting);
-        TrackedReservation {
+        Ok(TrackedReservation {
             slot: self,
             generation,
             cancelled,
-        }
+        })
     }
 
     fn reservation_is_current(&self, reservation: &TrackedReservation<'_>) -> bool {

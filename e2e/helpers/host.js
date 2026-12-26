@@ -103,6 +103,20 @@ export function processesMatching(needle) {
     .map((entry) => entry.command);
 }
 
+// The URL identifies one request even if a child outlives its parent.
+// Keep command lines, including any unrelated arguments, out of diagnostics.
+export function downloadProcessIds(url) {
+  if (!url || !URL.canParse(url)) throw new TypeError("A test URL is required");
+  return listProcesses()
+    .filter(
+      ({ pid, command }) =>
+        pid !== process.pid &&
+        command.includes(url) &&
+        /(?:^|[\\/\s"])(?:rosi-)?yt-dlp(?:\.exe)?(?:["\s]|$)/i.test(command),
+    )
+    .map(({ pid }) => pid);
+}
+
 /** Wait until no process mentions `needle`; throws with the survivors on timeout. */
 export async function waitForNoProcess(needle, message, options) {
   const { timeout = 15_000, interval = 250 } = assertOptionsObject(

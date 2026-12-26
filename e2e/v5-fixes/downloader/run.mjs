@@ -2,6 +2,7 @@
 // Runner for the downloader v5 fixes. Owns its specs: plants fixtures, mounts
 // the exFAT image, launches one fresh profile per spec through WebDriver, and
 // writes a hashed report under e2e/artifacts/v5-fixes-downloader/<stamp>/.
+import { e2eBinaryIsFresh } from "../../../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,7 +10,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
 import {
@@ -36,12 +36,7 @@ const artifactRoot = path.join(
   stamp,
 );
 const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
-const buildStamp = e2eStampPath();
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(buildStamp) ||
-  fs.statSync(buildStamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running this suite.",
   );
@@ -62,6 +57,7 @@ const sourceFiles = [
   "e2e/v5-fixes/downloader/failure-modes.md",
   "src-tauri/src/fs_util.rs",
   "src-tauri/src/staging.rs",
+  "src-tauri/vendor/tauri-plugin-updater/src/appimage_install.rs",
   "src-tauri/src/logging.rs",
   "src-tauri/src/downloader.rs",
   "src-tauri/src/downloader/commands.rs",
@@ -311,6 +307,25 @@ function plantOrphans(profile) {
     manifest.staleMediaText,
   );
   fs.writeFileSync(manifest.collisionPath, manifest.collisionText);
+  const caption = path.join(
+    manifest.staleDir,
+    `.rosi-caption-publish-${uuid()}`,
+  );
+  fs.mkdirSync(caption);
+  manifest.caption = {
+    name: "Day.one.en.srt",
+    bytes: "1\n00:00:00,000 --> 00:00:01,000\nCaption\n",
+  };
+  fs.writeFileSync(
+    path.join(caption, manifest.caption.name),
+    manifest.caption.bytes,
+  );
+  fs.writeFileSync(path.join(caption, "Day.one.fr.srt"), "French");
+  fs.writeFileSync(path.join(downloads, "Day.one.fr.srt"), "Occupied");
+  fs.writeFileSync(
+    path.join(manifest.staleDir, `.rosi-caption-publish-${uuid()}`),
+    "Legacy",
+  );
   fs.writeFileSync(path.join(manifest.staleDir, "partial.part"), "x");
   // yt-dlp bookkeeping and merge intermediates: discarded, never recovered.
   manifest.intermediateNames = [
@@ -483,7 +498,30 @@ function plantOrphans(profile) {
   );
   // A stage that is gone from a download folder that still exists.
   manifest.goneStage = path.join(downloads, `.rosi-download-${uuid()}`);
-  manifest.goneStageRecord = writeRecord(recordFor(manifest.goneStage));
+  manifest.goneStageRecord = writeRecord(
+    recordFor(manifest.goneStage),
+    expiredRecordTime,
+  );
+  manifest.uncertainRecord = writeRecord(recordFor(manifest.goneStage));
+  const mount = path.join(profile.home, "Temporary mount");
+  const original = mount + "-away";
+  const stagePath = path.join(mount, `.rosi-download-${uuid()}`);
+  fs.mkdirSync(stagePath, { recursive: true });
+  fs.copyFileSync(media.merged, path.join(stagePath, "drive.mp4"));
+  const { dev, ino } = fs.statSync(mount, { bigint: true });
+  const parentIdentity = `${dev}:${ino}`;
+  const marker = writeRecord(
+    JSON.stringify({ version: 1, stagePath, parentIdentity }),
+  );
+  manifest.drive = {
+    mount,
+    original,
+    marker,
+    stagePath,
+    hash: hash(fs.readFileSync(media.merged)),
+  };
+  fs.renameSync(mount, original);
+  fs.mkdirSync(mount);
   // Never-recoverable records. Each one must be removed at launch.
   manifest.wrongVersionRecord = writeRecord(
     recordFor(manifest.oneTimeStage, 0),
@@ -638,6 +676,48 @@ function withExFatMount(profile, action) {
   }
 }
 
+// A host ELF and a Type 1 ISO volume with a bounded root directory, as in
+// the vendored installer's fixture. These files are validated, never launched.
+function recoveryImage(suffix) {
+  const image = Buffer.alloc(19 * 2048);
+  image.set([127, 69, 76, 70, 2, 1, 1, 0, 65, 73, 1]);
+  image.writeUInt16LE(3, 16);
+  image.writeUInt16LE(process.arch === "arm64" ? 183 : 62, 18);
+  image.writeUInt32LE(1, 20);
+  image.writeBigUInt64LE(0x400100n, 24);
+  image.writeBigUInt64LE(64n, 32);
+  image.writeUInt16LE(64, 52);
+  image.writeUInt16LE(56, 54);
+  image.writeUInt16LE(1, 56);
+  image.writeUInt32LE(1, 64);
+  image.writeUInt32LE(5, 68);
+  image.writeBigUInt64LE(0x400000n, 80);
+  for (const offset of [96, 104, 112]) image.writeBigUInt64LE(4096n, offset);
+  image[1000] = suffix;
+  const both = (value, offset) => {
+    image.writeUInt32LE(value, offset);
+    image.writeUInt32BE(value, offset + 4);
+  };
+  const root = (offset, id) => {
+    image[offset] = 34;
+    both(18, offset + 2);
+    both(2048, offset + 10);
+    image[offset + 25] = 2;
+    image[offset + 32] = 1;
+    image[offset + 33] = id;
+  };
+  const pvd = 16 * 2048;
+  image.set([1, 67, 68, 48, 48, 49, 1], pvd);
+  both(19, pvd + 80);
+  image.writeUInt16LE(2048, pvd + 128);
+  image.writeUInt16BE(2048, pvd + 130);
+  root(pvd + 156, 0);
+  image.set([255, 67, 68, 48, 48, 49, 1], 17 * 2048);
+  root(18 * 2048, 0);
+  root(18 * 2048 + 34, 1);
+  return image;
+}
+
 // AppImage update roots for the C6 sweep (src-tauri/src/staging.rs). The
 // profile's XDG_CACHE_HOME is absolute, and APPIMAGE and TMPDIR point into
 // the profile, so the sweep never reads or removes anything on the host.
@@ -678,15 +758,27 @@ function plantAppImageRoots(profile) {
       path.join(tempRoot, ".tauri-appimage-stage-900016-1"),
     ],
   };
-  fs.mkdirSync(manifest.stale);
-  fs.writeFileSync(path.join(manifest.stale, "current_app.AppImage"), "STALE");
+  const capture = (dir, bytes, install = manifest.appImage) => {
+    fs.mkdirSync(dir);
+    fs.writeFileSync(path.join(dir, "current_app.AppImage"), bytes, {mode: 0o755});
+    if (install) fs.writeFileSync(path.join(dir, "recovery.complete"), bytes.length + "\n" + install);
+  };
+  const good = recoveryImage(2);
+  fs.writeFileSync(manifest.appImage, recoveryImage(3), {mode: 0o755});
+  capture(manifest.stale, recoveryImage(1));
   fs.lutimesSync(manifest.stale, twoDaysAgo, twoDaysAgo);
-  fs.mkdirSync(manifest.newest);
-  fs.writeFileSync(
-    path.join(manifest.newest, "current_app.AppImage"),
-    "NEWEST",
-  );
+  capture(manifest.newest, good);
   fs.lutimesSync(manifest.newest, anHourAgo, anHourAgo);
+  manifest.newestSha256 = hash(good);
+  const interrupted = (pid) => path.join(cacheRoot, ".tauri-appimage-update-" + pid + "-1");
+  fs.mkdirSync(interrupted(900005));
+  fs.mkdirSync(interrupted(900006));
+  fs.writeFileSync(path.join(interrupted(900006), "next_app.AppImage"), good);
+  capture(interrupted(900007), good.subarray(0, 64), null);
+  capture(interrupted(900008), Buffer.alloc(good.length));
+  capture(interrupted(900009), good, manifest.appImage + ".other");
+  capture(interrupted(900017), good, null);
+  manifest.ambiguous = [interrupted(900009), interrupted(900017)];
   fs.mkdirSync(manifest.unexpected);
   fs.writeFileSync(path.join(manifest.unexpected, "next_app.AppImage"), "X");
   fs.writeFileSync(path.join(manifest.unexpected, "user-notes.txt"), "keep me");
@@ -776,6 +868,17 @@ try {
       dirFor("orphan-sweep"),
     ),
   );
+
+  const { drive } = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  fs.rmdirSync(drive.mount);
+  fs.renameSync(drive.original, drive.mount);
+  const remounted = runSpec(
+    "orphan-sweep",
+    orphanProfile,
+    { ROSI_V5_FIX_ORPHAN_MANIFEST: manifestPath, ROSI_ORPHAN_REMOUNTED: "1" },
+    dirFor("orphan-remount"),
+  );
+  cases.push({ ...remounted, name: "orphan-remount" });
 
   const panicProfile = createE2eProfile();
   runnerProfiles.push(panicProfile);

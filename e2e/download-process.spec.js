@@ -659,13 +659,13 @@ describe("ROSI downloader and process repairs", () => {
       );
       const probeProcessesBefore = toolProcessMatches(
         "cancel-between-2",
-        "ffmpeg",
+        "ffprobe",
       );
       await api("cancelDownload");
       const completion = await activity(url, oldId);
       const probeProcessesAfter = toolProcessMatches(
         "cancel-between-2",
-        "ffmpeg",
+        "ffprobe",
       );
       const outputPaths = completion.outputPaths ?? [];
       const firstOutput = path.join(
@@ -750,6 +750,59 @@ describe("ROSI downloader and process repairs", () => {
       });
     }
 
+    // An audio selection, including one with album art, maps no moving video.
+    for (const fixture of ["custom-audio", "custom-audio-art"]) {
+      const name = `no-gpu-${fixture}`;
+      const marker = process.env.ROSI_REPAIRS_GPU_FAILURE_MARKER;
+      fs.rmSync(marker, { force: true });
+      try {
+        const url = `${media}/${fixture}.m4a`;
+        const listed = await lookUpFormats(url);
+        const id = listed.data?.formats?.[0]?.formatId;
+        assert.ok(id, JSON.stringify(listed));
+        await browser.execute(() => {
+          window.__gpuEvents = [];
+          window.__stopGpuCapture = window.__ROSI_E2E__.api.onProgress(
+            (message) => {
+              if (String(message).includes("GPU"))
+                window.__gpuEvents.push(String(message));
+            },
+          );
+        });
+        const completion = await download(url, {
+          profile: "custom",
+          audioFormat: id,
+          convertEnabled: true,
+          convertFormat: "mp4",
+          keepOriginal: true,
+          gpuAcceleration: true,
+          gpuType: "nvidia",
+        });
+        const gpuEvents = await browser.execute(() => window.__gpuEvents);
+        const forcedFailure = fs.existsSync(marker);
+        record(name, {
+          gpuEvents,
+          forcedFailure,
+          outcome: completion.outcome,
+          outputPath: completion.outputPath,
+          invariantPassed:
+            completion.outcome === "success" &&
+            completion.outputPath?.endsWith(".mp4") &&
+            !forcedFailure &&
+            gpuEvents.length === 0,
+        });
+      } catch (error) {
+        record(name, { error: String(error), invariantPassed: false });
+      } finally {
+        fs.rmSync(marker, { force: true });
+        await browser.execute(() => {
+          window.__stopGpuCapture?.();
+          delete window.__stopGpuCapture;
+          delete window.__gpuEvents;
+        });
+      }
+    }
+
     // F10: a hardware encoder initialization failure must retry with libx264.
     try {
       const url = `${media}/force-gpu-fail.webm?repair-gpu-fallback=1`;
@@ -769,14 +822,18 @@ describe("ROSI downloader and process repairs", () => {
         : null;
       const codec =
         `${probe?.stderr ?? ""}`.match(/Video:\s*([a-zA-Z0-9_]+)/)?.[1] ?? null;
-      const forcedFailureObserved = fs.existsSync(
-        process.env.ROSI_REPAIRS_GPU_FAILURE_MARKER,
+      const args = JSON.parse(
+        fs.readFileSync(process.env.ROSI_REPAIRS_GPU_FAILURE_MARKER, "utf8"),
       );
+      const expected =
+        process.platform === "darwin" ? "h264_videotoolbox" : "h264_nvenc";
+      const forcedFailureObserved = args[args.indexOf("-c:v") + 1] === expected;
       record("gpu-encoder-fallback-to-cpu", {
         outcome: completion.outcome,
         outputPath: completion.outputPath,
         videoCodec: codec,
         forcedFailureObserved,
+        hardwareArgs: args,
         invariantPassed:
           completion.outcome === "success" &&
           codec === "h264" &&
@@ -787,6 +844,56 @@ describe("ROSI downloader and process repairs", () => {
         error: String(error),
         invariantPassed: false,
       });
+    }
+
+    if (process.platform === "linux") {
+      const name = "linux-vaapi-probe-and-upload";
+      const marker = process.env.ROSI_REPAIRS_GPU_FAILURE_MARKER;
+      try {
+        const attempts = [];
+        for (const gpuType of ["amd", "amd", "intel"]) {
+          fs.rmSync(marker, { force: true });
+          const done = await download(
+            `${media}/force-gpu-fail.webm?linux=${attempts.length}`,
+            {
+              gpuType,
+              gpuAcceleration: true,
+              convertEnabled: true,
+              convertFormat: "mp4",
+            },
+          );
+          assert.equal(done.outcome, "success");
+          const args = fs.existsSync(marker)
+            ? JSON.parse(fs.readFileSync(marker, "utf8"))
+            : [];
+          attempts.push({
+            gpuType,
+            args,
+            hash: hash(fs.readFileSync(done.outputPath)),
+          });
+        }
+        const probes = fs
+          .readFileSync(marker + ".probes", "utf8")
+          .trim()
+          .split("\n")
+          .map(JSON.parse)
+          .filter((args) => args.includes("h264_vaapi"));
+        const vaapi = (args) =>
+          args.includes("h264_vaapi") &&
+          args[args.indexOf("-vaapi_device") + 1] === "/dev/dri/renderD128" &&
+          args[args.indexOf("-vf") + 1] === "format=nv12,hwupload";
+        record(name, {
+          attempts,
+          probes,
+          invariantPassed:
+            probes.length === 1 &&
+            vaapi(probes[0]) &&
+            attempts.slice(0, 2).every(({ args }) => vaapi(args)) &&
+            attempts[2].args.length === 0,
+        });
+      } catch (error) {
+        record(name, { error: String(error), invariantPassed: false });
+      }
     }
 
     // F10: cancellation during the codec probe must terminate it without
@@ -807,12 +914,15 @@ describe("ROSI downloader and process repairs", () => {
         () => fs.existsSync(process.env.ROSI_REPAIRS_CODEC_PROBE_READY),
         { timeout: 15_000, interval: 50 },
       );
-      const probeProcessesBefore = toolProcessMatches("cancel-probe", "ffmpeg");
+      const probeProcessesBefore = toolProcessMatches(
+        "cancel-probe",
+        "ffprobe",
+      );
       const cancelStarted = performance.now();
       await api("cancelDownload");
       const completion = await activity(url, oldId);
       const elapsedMs = Math.round(performance.now() - cancelStarted);
-      const probeProcessesAfter = toolProcessMatches("cancel-probe", "ffmpeg");
+      const probeProcessesAfter = toolProcessMatches("cancel-probe", "ffprobe");
       const staging = fs
         .readdirSync(downloads)
         .filter((name) => name.startsWith(".rosi-convert-"));
@@ -1553,6 +1663,14 @@ describe("ROSI downloader and process repairs", () => {
           tailMarker: lines.some((line) =>
             line.includes("AUDIT_LARGE_LINE_TAIL"),
           ),
+          keptContext: lines.some(
+            (line) =>
+              line.includes("AUDIT_LARGE_LINE_HEAD") &&
+              line.includes("[truncated]") &&
+              line.includes("AUDIT_LARGE_LINE_TAIL") &&
+              !line.includes("\uFFFD"),
+          ),
+          splitToken: lines.some((line) => line.includes("AUDIT_SPLIT_TOKEN")),
         };
       });
       record("bounded-long-helper-line", {
@@ -1560,7 +1678,9 @@ describe("ROSI downloader and process repairs", () => {
         invariantPassed:
           rendered.longestLine <= 100_000 &&
           rendered.truncationMarker &&
-          rendered.tailMarker,
+          rendered.tailMarker &&
+          rendered.keptContext &&
+          !rendered.splitToken,
       });
     } catch (error) {
       record("bounded-long-helper-line", {

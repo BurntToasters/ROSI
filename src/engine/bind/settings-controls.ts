@@ -2,7 +2,7 @@
 import {
   RosiSettings,
   appInfo,
-  isStoreBuild,
+  batchHintUrls,
   isValidSubtitleLangs,
   isValidUrl,
   logError,
@@ -13,6 +13,7 @@ import {
   refreshEffectiveOptionsSummary,
 } from '../messages';
 import type { EffectiveOptionsReadiness } from '../messages';
+import { duringSettingsHandoff } from '../lifecycle';
 import { showModal } from '../overlays';
 import { isPlaylistScopeVisible, readPlaylistSelectionSilently } from '../playlist';
 import {
@@ -28,12 +29,12 @@ import {
   flushBeforeRestart,
   flushSettings,
   patchSettings,
+  receiveSettingsSnapshot,
   settingsSaveState,
   settingsStore,
 } from '../settings-store';
 import { bindExternalLink, updateUIFromSettings } from '../settings-view';
 import { applyFlatUi, applyTheme, updateBackgroundAnimation } from '../theme';
-import { notifyUpdateChannelChanged } from '../updater-ui';
 import { invalidatePreviewCookieContext, prepareCookieContextPreview } from '../preview-controller';
 import { showToast, updateConsoleVisibility } from '../ui-helpers';
 import { api } from '../../api';
@@ -44,12 +45,14 @@ function buildEffectiveOptionsReadiness(): EffectiveOptionsReadiness {
   if (!url) {
     return { state: 'profile-preview', profile, audioFormat: settingsStore.settings?.audioFormat };
   }
-  if (!isValidUrl(url)) return { state: 'invalid-url' };
+  const batch = batchHintUrls(url).length > 1;
+  if (!batch && !isValidUrl(url)) return { state: 'invalid-url' };
 
   const settings = settingsStore.settings;
   const saveState = settingsSaveState();
   if (saveState === 'saving') return { state: 'settings-saving' };
   if (saveState === 'unsaved') return { state: 'settings-unsaved' };
+  if (batch) return { state: 'batch' };
   // Passive refresh: validate without a toast. Download and Add to queue report.
   const playlist = readPlaylistSelectionSilently();
   if (isPlaylistScopeVisible() && !playlist) return { state: 'playlist' };
@@ -469,31 +472,8 @@ export function bindSettingsControls() {
   bindEffectiveOptionsSummary();
 }
 
-/**
- * The updater hears of a channel change only after its save, and in the order of
- * the user's changes. A notice that a newer change has overtaken is skipped.
- */
-let channelSaveChain: Promise<void> = Promise.resolve();
-let channelChangeSeq = 0;
-
-function queueUpdateChannelSave(channel: RosiSettings['updateChannel']) {
-  const seq = ++channelChangeSeq;
-  const saving = patchSettings({ updateChannel: channel });
-  channelSaveChain = channelSaveChain.then(async () => {
-    await saving;
-    // Rust saves the channel itself and retires the old update identity first.
-    if (seq === channelChangeSeq && !isStoreBuild()) {
-      notifyUpdateChannelChanged(channel);
-    }
-  });
-}
-
 /** Update channel, reset, export, import, and statistics. */
 export function bindSettingsActions() {
-  const retrySettingsSave = document.getElementById('retrySettingsSave');
-  retrySettingsSave?.addEventListener('click', () => {
-    void flushSettings();
-  });
   const {
     exportSettingsBtn,
     importSettingsBtn,
@@ -520,9 +500,10 @@ export function bindSettingsActions() {
 
   if (updateChannelSelect) {
     updateChannelSelect.addEventListener('change', (e) => {
-      queueUpdateChannelSave(
-        (e.target as HTMLSelectElement).value as RosiSettings['updateChannel']
-      );
+      // Rust notifies the updater as part of this ordered settings edit.
+      void patchSettings({
+        updateChannel: (e.target as HTMLSelectElement).value as RosiSettings['updateChannel'],
+      });
     });
   }
 
@@ -541,12 +522,8 @@ export function bindSettingsActions() {
               if (!(await flushBeforeRestart('Resetting settings'))) return;
               localStorage.removeItem('rosi-flat-ui');
               localStorage.removeItem('rosi-theme');
-              // A queued channel save must land before the reset writes the defaults.
-              // The updater does not hear about the channel here: Rust writes the default
-              // channel with the reset and restarts, which discards the old updater state.
-              await channelSaveChain;
               try {
-                await api.resetSettings();
+                await duringSettingsHandoff(() => api.resetSettings());
               } catch (error) {
                 localStorage.setItem(
                   'rosi-flat-ui',
@@ -602,8 +579,12 @@ export function bindSettingsActions() {
                 if (!(await flushSettings())) return;
                 expectImportedSettings(true);
                 const result = await api.importSettings();
-                // Imported settings arrive as events, which may follow this reply.
-                if (!result?.ok || !result.data.imported) expectImportedSettings(false);
+                // Either the event or this reply can carry the new revision first.
+                if (result?.ok && result.data.snapshot) {
+                  expectImportedSettings(true);
+                  receiveSettingsSnapshot(result.data.snapshot);
+                }
+                expectImportedSettings(false);
                 // A cancelled open dialog returns ok with imported: false; no toast.
                 if (result && result.ok) {
                   if (result.data.imported) {
@@ -630,27 +611,30 @@ export function bindSettingsActions() {
   if (viewStatsBtn) {
     viewStatsBtn.addEventListener('click', async () => {
       try {
-        const stats = await api.getStats();
-        const formatList = Object.entries(stats.formatCounts || {})
+        const stats = await api.getStats().catch(() => null);
+        const formatList = Object.entries(stats?.formatCounts || {})
           .sort((a, b) => b[1] - a[1])
           .slice(0, 5)
           .map(([fmt, count]) => `${fmt}: ${count}`)
           .join(', ');
         showModal({
           title: 'Download Statistics',
-          message: [
-            `Total downloads: ${stats.totalDownloads}`,
-            `Successful: ${stats.successfulDownloads}`,
-            `Failed: ${stats.failedDownloads}`,
-            `Cancelled: ${stats.cancelledDownloads}`,
-            `Total downloaded: ${formatBytes(stats.totalBytesDownloaded)}`,
-            formatList ? `Top formats: ${formatList}` : '',
-            stats.lastDownloadAt
-              ? `Last download: ${formatRelativeTime(stats.lastDownloadAt)}`
-              : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
+          message:
+            stats === null
+              ? 'Download statistics are unavailable. Check access to your statistics file and try again.'
+              : [
+                  `Total downloads: ${stats.totalDownloads}`,
+                  `Successful: ${stats.successfulDownloads}`,
+                  `Failed: ${stats.failedDownloads}`,
+                  `Cancelled: ${stats.cancelledDownloads}`,
+                  `Total downloaded: ${formatBytes(stats.totalBytesDownloaded)}`,
+                  formatList ? `Top formats: ${formatList}` : '',
+                  stats.lastDownloadAt
+                    ? `Last download: ${formatRelativeTime(stats.lastDownloadAt)}`
+                    : '',
+                ]
+                  .filter(Boolean)
+                  .join('\n'),
           buttons: [
             {
               label: 'Reset Stats',

@@ -1,6 +1,12 @@
 #!/usr/bin/env node
 
 import fs from "fs";
+import {
+  assertBetaAdvance,
+  betaAlias,
+  archiveInitialManifest,
+  stableArchivePlan,
+} from "./release-feed.js";
 import path from "path";
 import crypto from "crypto";
 import { execSync, spawnSync } from "child_process";
@@ -701,7 +707,7 @@ function generateUpdaterManifests(
 }
 
 function parseManifestTargetKey(name) {
-  const m = name.match(/^latest-([a-z0-9_-]+)\.json$/i);
+  const m = name.match(/^(?:initial-)?latest-([a-z0-9_-]+)\.json$/i);
   if (!m) return null;
   return m[1].toLowerCase();
 }
@@ -905,7 +911,22 @@ function sha256(filePath) {
   return hash.digest("hex");
 }
 
-function generateChecksums(files) {
+// Immutable beta releases can sign their own manifests. A stable release also
+// hosts moving aliases. Preserve its original bytes under immutable names.
+export function prepareChecksumInputs(files, prerelease = IS_PRERELEASE) {
+  const snapshots = [];
+  const inputs = files.map((file) => {
+    const name = path.basename(file);
+    if (prerelease || !betaAlias.test(name)) return file;
+    const initial = path.join(path.dirname(file), "initial-" + name);
+    fs.copyFileSync(file, initial);
+    snapshots.push(initial);
+    return initial;
+  });
+  return { inputs, snapshots };
+}
+
+export function generateChecksums(files, outputDir = releaseDir) {
   const channelVariants = updaterChannelVariants(IS_PRERELEASE);
   const buckets = checksumGroupsForArtifacts(files, channelVariants);
 
@@ -916,7 +937,7 @@ function generateChecksums(files) {
       .sort((a, b) => path.basename(a).localeCompare(path.basename(b)))
       .map((f) => `${sha256(f)}  ${path.basename(f)}`);
     const fileName = `SHA256SUMS-${targetKey}.txt`;
-    const out = path.join(releaseDir, fileName);
+    const out = path.join(outputDir, fileName);
     fs.writeFileSync(out, entries.join("\n") + "\n");
     console.log(`  + ${fileName} (${entries.length} entries)`);
     outputs.push(out);
@@ -1154,10 +1175,15 @@ async function downloadUrlToFile(url, destination) {
   fs.writeFileSync(destination, bytes);
 }
 
-async function replaceReleaseAssetsTransactionally(
+export async function replaceReleaseAssetsTransactionally(
   release,
   files,
-  { assertStillHeld = null } = {},
+  {
+    assertStillHeld = null,
+    list = listReleaseAssets,
+    upload = uploadAsset,
+    request = ghRequest,
+  } = {},
 ) {
   if (files.length === 0) return;
   const temporaryDirectory = fs.mkdtempSync(
@@ -1167,7 +1193,7 @@ async function replaceReleaseAssetsTransactionally(
   const staged = [];
   const swapped = [];
   try {
-    const assets = await listReleaseAssets(release.id);
+    const assets = await list(release.id);
     for (const filePath of files) {
       const name = path.basename(filePath);
       const existing = assets.find((asset) => asset?.name === name);
@@ -1176,7 +1202,7 @@ async function replaceReleaseAssetsTransactionally(
       const stagedName = `rosi-pending-${token}-${name}`;
       const stagedPath = path.join(temporaryDirectory, stagedName);
       fs.copyFileSync(filePath, stagedPath);
-      const uploaded = await uploadAsset(release.upload_url, stagedPath);
+      const uploaded = await upload(release.upload_url, stagedPath);
       if (!uploaded || typeof uploaded.id !== "number") {
         throw new Error(`GitHub did not identify staged asset ${stagedName}.`);
       }
@@ -1200,7 +1226,7 @@ async function replaceReleaseAssetsTransactionally(
     // possible gap; the previous implementation deleted before a full upload.
     for (const item of staged) {
       if (item.existing) {
-        await ghRequest(
+        await request(
           "PATCH",
           `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.existing.id}`,
           { name: item.backupName },
@@ -1208,14 +1234,14 @@ async function replaceReleaseAssetsTransactionally(
         item.previousRenamed = true;
       }
       try {
-        await ghRequest(
+        await request(
           "PATCH",
           `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.uploaded.id}`,
           { name: item.name },
         );
       } catch (error) {
         if (item.existing) {
-          await ghRequest(
+          await request(
             "PATCH",
             `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.existing.id}`,
             { name: item.name },
@@ -1233,7 +1259,7 @@ async function replaceReleaseAssetsTransactionally(
     for (const item of staged) {
       if (!item.existing) continue;
       try {
-        await ghRequest(
+        await request(
           "DELETE",
           `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.existing.id}`,
         );
@@ -1248,19 +1274,19 @@ async function replaceReleaseAssetsTransactionally(
     for (const item of swapped.reverse()) {
       try {
         if (item.existing) {
-          await ghRequest(
+          await request(
             "PATCH",
             `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.uploaded.id}`,
             { name: `rosi-rollback-${token}-${item.name}` },
           );
           try {
-            await ghRequest(
+            await request(
               "PATCH",
               `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.existing.id}`,
               { name: item.name },
             );
           } catch (restoreError) {
-            await ghRequest(
+            await request(
               "PATCH",
               `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.uploaded.id}`,
               { name: item.name },
@@ -1269,7 +1295,7 @@ async function replaceReleaseAssetsTransactionally(
           }
           item.previousRenamed = false;
         }
-        await ghRequest(
+        await request(
           "DELETE",
           `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.uploaded.id}`,
         );
@@ -1284,14 +1310,14 @@ async function replaceReleaseAssetsTransactionally(
       if (swappedIds.has(item.uploaded.id)) continue;
       try {
         if (item.existing && item.previousRenamed) {
-          await ghRequest(
+          await request(
             "PATCH",
             `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.existing.id}`,
             { name: item.name },
           );
           item.previousRenamed = false;
         }
-        await ghRequest(
+        await request(
           "DELETE",
           `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${item.uploaded.id}`,
         );
@@ -1506,16 +1532,94 @@ async function uploadAllAssets(
   }
 }
 
+// One-time migration for stable releases signed before aliases were separated.
+// Preserve every digest. Change only the filename that the existing digest covers.
+export async function prepareStableArchiveRepair({
+  assets,
+  read,
+  tag,
+  migrateTag,
+  tmp,
+  targets,
+}) {
+  const repairs = stableArchivePlan(assets, read, targets);
+  if (!repairs.length) return [];
+  if (!migrateTag || tag !== migrateTag || !GPG_KEY_ID || !GPG_PASSPHRASE) {
+    throw new Error(
+      `Archive the original signed beta manifests before sync: npm run release:archive-stable -- --migrate-stable-archive=${tag}`,
+    );
+  }
+  const { resolveExpectedGpgSigner, verifyGpgDetachedSignature } =
+    await import("./verify-release-draft.js");
+  const expectedFingerprint = resolveExpectedGpgSigner({ keyId: GPG_KEY_ID });
+  const files = [];
+  for (const { name, sum, text, line } of repairs) {
+    const signedPath = path.join(tmp, sum);
+    const signaturePath = signedPath + ".asc";
+    fs.writeFileSync(signedPath, text);
+    fs.writeFileSync(signaturePath, read(sum + ".asc"));
+    verifyGpgDetachedSignature({
+      signedPath,
+      signaturePath,
+      expectedFingerprint,
+    });
+    const [, osName, arch] = name.match(
+      /^latest-([a-z0-9]+)-beta-([a-z0-9_]+)/i,
+    );
+    const stable = JSON.parse(read(`latest-${osName}-${arch}.json`));
+    if ("v" + stable.version !== tag)
+      throw new Error(`Stable tag mismatch for ${name}.`);
+    const initial = archiveInitialManifest(
+      name,
+      stable,
+      JSON.parse(read(name)),
+      line.slice(0, 64),
+    );
+    const snapshotPath = path.join(tmp, "initial-" + name);
+    fs.writeFileSync(snapshotPath, initial);
+    fs.writeFileSync(
+      signedPath,
+      text.replace(line, line.replace("  " + name, "  initial-" + name)),
+    );
+    signFile(signedPath);
+    verifyGpgDetachedSignature({
+      signedPath,
+      signaturePath,
+      expectedFingerprint,
+    });
+    files.push(snapshotPath, signedPath, signaturePath);
+  }
+  return files;
+}
+
+async function archiveStableRelease() {
+  const migrateTag = process.argv
+    .find((x) => x.startsWith("--migrate-stable-archive="))
+    ?.split("=")[1];
+  if (
+    !migrateTag ||
+    !migrateTag.startsWith("v") ||
+    !STABLE_VERSION.test(migrateTag.slice(1))
+  )
+    throw new Error(
+      "Name the stable release with --migrate-stable-archive=vX.Y.Z.",
+    );
+  assertStableReleaseOverridesAllowed(process.env, migrateTag.slice(1));
+  assertGitHubCliAuthenticated();
+  await syncBetaManifestsToLatestStable([], null, { migrateTag });
+}
+
 // Both a platform upload and published-release recovery use the same locked
 // swap. Never replace stable endpoints or another VM's manifests.
 async function syncBetaManifestsToLatestStable(
   uploadedFiles,
   currentReleaseId,
+  { rollbackFrom, migrateTag } = {},
 ) {
   const betaManifests = uploadedFiles.filter((filePath) =>
     /^latest-[a-z0-9]+-beta-[a-z0-9_-]+\.json$/i.test(path.basename(filePath)),
   );
-  if (betaManifests.length === 0) {
+  if (betaManifests.length === 0 && !migrateTag) {
     throw new Error(`No beta manifests to sync for ${TAG}.`);
   }
 
@@ -1544,10 +1648,77 @@ async function syncBetaManifestsToLatestStable(
   }
 
   await withBetaManifestSyncLock(latestStable, async ({ assertStillHeld }) => {
-    await assertStillHeld();
-    await replaceReleaseAssetsTransactionally(latestStable, betaManifests, {
-      assertStillHeld,
-    });
+    const guard = async () => {
+      await assertStillHeld();
+      const latest = await ghRequest(
+        "GET",
+        `/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`,
+      );
+      if (
+        latest?.id !== latestStable.id ||
+        latest.tag_name !== latestStable.tag_name ||
+        latest.prerelease ||
+        latest.draft
+      ) {
+        throw new Error("Latest stable release changed during beta sync.");
+      }
+    };
+    await guard();
+    if (
+      migrateTag &&
+      (latestStable.tag_name !== migrateTag || betaManifests.length)
+    )
+      throw new Error(
+        "Run archive migration separately on the named latest stable tag.",
+      );
+    const assets = await listReleaseAssets(latestStable.id);
+    const read = (name) => {
+      const asset = assets.find((a) => a.name === name);
+      if (typeof asset?.id !== "number")
+        throw new Error(`Missing stable asset ${name}.`);
+      return githubCli.githubApiRaw(
+        "GET",
+        `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${asset.id}`,
+      );
+    };
+    for (const file of betaManifests) {
+      const name = path.basename(file);
+      const candidate = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (candidate.version !== VERSION)
+        throw new Error(`Unexpected candidate version in ${name}.`);
+      let current = null;
+      if (assets.some((a) => a.name === name)) {
+        current = JSON.parse(read(name)).version;
+        if (typeof current !== "string")
+          throw new Error(`Invalid live version in ${name}.`);
+      }
+      assertBetaAdvance({
+        version: VERSION,
+        stable: latestStable.tag_name.replace(/^v/, ""),
+        current,
+        rollbackFrom,
+      });
+    }
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-stable-archive-"));
+    try {
+      const migrate = await prepareStableArchiveRepair({
+        assets,
+        read,
+        tag: latestStable.tag_name,
+        migrateTag,
+        tmp,
+        targets: migrateTag
+          ? undefined
+          : new Set(betaManifests.map((file) => path.basename(file))),
+      });
+      await replaceReleaseAssetsTransactionally(
+        latestStable,
+        [...migrate, ...betaManifests],
+        { assertStillHeld: guard },
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
     await assertStillHeld();
     await cleanupTransactionalStagingAssets(latestStable);
   });
@@ -1812,7 +1983,13 @@ function buildUploadList({
     ),
   );
   const groups = [
-    [artifacts, (name) => isArtifact(name), "artifact or manifest"],
+    [
+      artifacts,
+      (name) =>
+        isArtifact(name) ||
+        (name.startsWith("initial-") && betaAlias.test(name.slice(8))),
+      "artifact or manifest",
+    ],
     [checksumFiles, (name) => isChecksumTextName(name), "checksum manifest"],
     [
       buildCommitFiles,
@@ -1885,7 +2062,9 @@ async function main() {
   const artifacts = collectArtifacts();
 
   console.log("[3/5] Generating checksums...");
-  const checksumFiles = generateChecksums(artifacts);
+  const { inputs, snapshots } = prepareChecksumInputs(artifacts);
+  const checksumFiles = generateChecksums(inputs);
+  artifacts.push(...snapshots);
   // The real checked-out commit, recorded even when FORCE_UPLOAD bypasses the
   // draft target check in getOrCreateRelease.
   const buildCommitFiles = writeBuildCommitRecords({
@@ -1972,7 +2151,13 @@ async function syncBetaManifestsAfterPublish() {
   console.log(
     `Syncing ${betaManifests.length} beta updater manifest(s) from ${TAG} onto /releases/latest…`,
   );
-  await syncBetaManifestsToLatestStable(betaManifests, currentRelease.id);
+  const option = (name) =>
+    process.argv
+      .find((arg) => arg.startsWith("--" + name + "="))
+      ?.slice(name.length + 3);
+  await syncBetaManifestsToLatestStable(betaManifests, currentRelease.id, {
+    rollbackFrom: option("rollback-from"),
+  });
   console.log("Done: beta manifests synced to latest stable release.\n");
 }
 
@@ -1982,7 +2167,11 @@ function isDirectExecution() {
 
 if (isDirectExecution()) {
   const syncOnly = process.argv.includes("--sync-beta-manifests");
-  const run = syncOnly ? syncBetaManifestsAfterPublish : main;
+  const run = process.argv.includes("--archive-stable")
+    ? archiveStableRelease
+    : syncOnly
+      ? syncBetaManifestsAfterPublish
+      : main;
   run().catch((err) => {
     console.error(err.message || err);
     process.exit(1);

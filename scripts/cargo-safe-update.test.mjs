@@ -1988,3 +1988,96 @@ test("rust toolchain CLI --print matches the bare pin and never combines with an
     assert.equal(result.stdout, "", `${label} must not print or act`);
   }
 });
+
+// B4. Resolver failure, late validation or final verification may race another
+// writer. Preserve its replacement, creation or deletion. Only roll back our own bytes.
+for (const manager of ["cargo", "npm"]) {
+  test(
+    `B4 ${manager} resolver failure leaves an external writer's edit intact`,
+    { skip: process.platform === "win32" },
+    () => {
+      const workspace = mkdtempSync(path.join(os.tmpdir(), "rosi-drift-"));
+      try {
+        const lock = path.join(
+          workspace,
+          manager === "cargo" ? "Cargo.lock" : "package-lock.json",
+        );
+        writeFileSync(
+          path.join(workspace, "package.json"),
+          '{"name":"fixture","version":"1.0.0"}',
+        );
+        writeFileSync(path.join(workspace, "Cargo.toml"), "[workspace]\n");
+        writeFileSync(
+          path.join(workspace, manager),
+          `#!/bin/sh
+case "$1" in
+ --version) echo "${manager === "cargo" ? "cargo 1.100.1" : "12.2.3"}";;
+ locate-project) echo "$LIVE/Cargo.toml";;
+ metadata) echo '{}';;
+ update) echo sentinel > "$DESTINATION"; exit 9;;
+ *) exit 10;;
+esac
+`,
+          { mode: 0o755 },
+        );
+        for (const existing of [true, false]) {
+          if (existing) writeFileSync(lock, "{}\n");
+          else rmSync(lock, { force: true });
+          const result = spawnSync(
+            process.execPath,
+            [
+              fileURLToPath(
+                new URL(`./${manager}-safe-update.mjs`, import.meta.url),
+              ),
+            ],
+            {
+              cwd: workspace,
+              env: {
+                ...process.env,
+                LIVE: workspace,
+                DESTINATION: lock,
+                PATH: workspace + path.delimiter + process.env.PATH,
+              },
+              encoding: "utf8",
+              timeout: 20_000,
+            },
+          );
+          assert.notEqual(result.status, 0);
+          assert.equal(readFileSync(lock, "utf8"), "sentinel\n");
+          assert.match(result.stderr, /changed since|concurrent/i);
+        }
+      } finally {
+        rmSync(workspace, { recursive: true, force: true });
+      }
+    },
+  );
+}
+test(
+  "B4 Cargo final verification conflict preserves the other writer",
+  { skip: process.platform === "win32" },
+  () => {
+    const workspace = mkdtempSync(path.join(os.tmpdir(), "rosi-check-"));
+    try {
+      const lock = path.join(workspace, "Cargo.lock");
+      const candidate = path.join(workspace, "candidate");
+      writeFileSync(lock, "original");
+      writeFileSync(candidate, "proposed");
+      writeFileSync(
+        path.join(workspace, "cargo"),
+        "#!/bin/sh\necho sentinel > Cargo.lock\nexit 1\n",
+        { mode: 0o755 },
+      );
+      assert.throws(
+        () =>
+          installValidatedLock(candidate, lock, [], workspace, {
+            ...process.env,
+            PATH: workspace + path.delimiter + process.env.PATH,
+          }),
+        /changed since|concurrent/i,
+      );
+      assert.equal(readFileSync(lock, "utf8"), "sentinel\n");
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  },
+);

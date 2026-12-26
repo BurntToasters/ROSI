@@ -10,9 +10,14 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { assertStableReleaseOverridesAllowed } from "./release-policy.cjs";
+import { verifyWindowsAuthenticode } from "./windows-signing-artifacts.js";
 import { TARGETS as SIDECAR_TARGETS } from "./prepare-sidecars.js";
 import {
   assertStoreBuildIdentity,
+  assertStoreSource,
+  sha256File,
+  storeBuildSource,
   readStoreBuildIdentity,
   resolveCargoTargetDirectory,
 } from "./store-build-identity.js";
@@ -325,7 +330,7 @@ export function planSidecars({
         continue;
       }
     }
-    plan.push({ name, from, to: `${name}.exe` });
+    plan.push({ name, from, to: `${name}.exe`, sha256: digest });
   }
   if (problems.length > 0) {
     throw new Error(
@@ -333,28 +338,6 @@ export function planSidecars({
     );
   }
   return plan;
-}
-
-// rustc writes each option_env! value it compiled in to the crate's dep-info
-// file, as "# env-dep:NAME=VALUE", or with no "=VALUE" when the variable was
-// unset. That record is what the exe was built with. A string search is not
-// used: "msstore" also occurs in unrelated strings in the binary.
-export function compiledDistributionChannel(depInfo) {
-  for (const line of depInfo.split(/\r?\n/)) {
-    const match = line.match(/^# env-dep:ROSI_DISTRIBUTION_CHANNEL(=.*)?$/);
-    if (match) return match[1] ? match[1].slice(1) : "";
-  }
-  return null;
-}
-
-/**
- * Confirms the Cargo build behind `exe` used ROSI_DISTRIBUTION_CHANNEL=msstore.
- * The newest rosi dep-info under target/<triple>/release/deps that records the
- * channel is the most recent compile of the crate. Throws otherwise.
- */
-export function assertStoreChannelBuild({ exe, rustTarget }) {
-  const identity = readStoreBuildIdentity(exe);
-  return assertStoreBuildIdentity({ identity, exe, rustTarget }).channel;
 }
 
 // Maps tauri.conf.json bundle.resources (source relative to src-tauri, dest
@@ -494,131 +477,225 @@ function run(command, args) {
   execFileSync(command, args, { stdio: "inherit", cwd: root });
 }
 
+function invalidateOutput(directory, stem, localOnly, version) {
+  const names = (base) => [
+    `${base}.msixbundle`,
+    ...Object.keys(ARCHES).map((name) => `${base}_${name}.msix`),
+  ];
+  if (!localOnly) {
+    // Retire the earlier flat layout before preflight, including legacy beta
+    // packages which had the same numeric version as stable ones.
+    for (const name of names(`ROSI_${version}`))
+      fs.rmSync(path.join(MSSTORE_DIR, name), { force: true });
+  }
+  if (!fs.existsSync(directory)) return;
+  if (!fs.lstatSync(directory).isDirectory())
+    throw new Error(`Unexpected Store output path: ${directory}`);
+  for (const name of ["package-report.json", ...names(stem)])
+    fs.rmSync(path.join(directory, name), { force: true });
+  // Never recursively delete a published folder containing unrelated files.
+  fs.rmdirSync(directory);
+}
+
+function packArchitecture(makeappx, job) {
+  const { packDir, manifestXml } = job;
+  fs.mkdirSync(path.join(packDir, "Assets"), { recursive: true });
+  for (const file of job.executables)
+    fs.copyFileSync(file.from, path.join(packDir, file.to));
+  for (const resource of job.resources) {
+    fs.mkdirSync(path.dirname(resource.to), { recursive: true });
+    fs.copyFileSync(resource.from, resource.to);
+  }
+  for (const png of listPngAssets(ASSETS_DIR))
+    fs.copyFileSync(
+      path.join(ASSETS_DIR, png),
+      path.join(packDir, "Assets", png),
+    );
+  fs.writeFileSync(path.join(packDir, "AppxManifest.xml"), manifestXml);
+  assertManifestAssets(manifestXml, packDir);
+  run(makeappx, ["pack", "/d", packDir, "/p", job.msix]);
+  removeIfExists(packDir);
+}
+
+function extractBundle(makeappx, bundle, directory, jobs) {
+  run(makeappx, ["unbundle", "/p", bundle, "/d", directory]);
+  const members = fs
+    .readdirSync(directory, { recursive: true })
+    .filter((name) => /\.(?:msix|appx)$/iu.test(name))
+    .map((name) => path.join(directory, name));
+  if (members.length !== jobs.length)
+    throw new Error(
+      "The Store bundle does not contain the expected package count.",
+    );
+  // SDKs may choose different extraction names. Bind each architecture to
+  // the exact bytes of its standalone package and consume each member once.
+  const byDigest = new Map(members.map((file) => [sha256File(file), file]));
+  for (const job of jobs) {
+    const digest = sha256File(job.msix);
+    const member = byDigest.get(digest);
+    if (!member)
+      throw new Error(
+        `The bundled ${job.name} package differs from its original MSIX.`,
+      );
+    byDigest.delete(digest);
+    job.member = member;
+  }
+}
+
+function inspectPackage(makeappx, job, stage, build, verifySignature) {
+  const directory = path.join(stage, `inspect-${job.name}`);
+  run(makeappx, ["unpack", "/p", job.member ?? job.msix, "/d", directory]);
+  const manifest = fs.readFileSync(
+    path.join(directory, "AppxManifest.xml"),
+    "utf8",
+  );
+  const normalize = (xml) => xml.trim().replaceAll("\r\n", "\n");
+  if (normalize(manifest) !== normalize(job.manifestXml))
+    throw new Error(`Unexpected ${job.name} Store manifest after extraction.`);
+  const executables = {};
+  for (const { to, sha256 } of job.executables) {
+    const file = path.join(directory, to);
+    if (sha256File(file) !== sha256)
+      throw new Error(
+        `Unexpected ${job.name} ${to} SHA-256 after Store extraction.`,
+      );
+    executables[to] = sha256;
+  }
+  if (verifySignature)
+    verifyWindowsAuthenticode(path.join(directory, "rosi.exe"), build.version);
+  removeIfExists(directory);
+  return {
+    file: path.basename(job.msix),
+    sha256: sha256File(job.msix),
+    manifest,
+    executables,
+  };
+}
+
 export function main(argv = process.argv.slice(2), env = process.env) {
   if (process.platform !== "win32") throw new Error(nonWindowsMessage());
   const { arch, allowPrerelease } = parseArgs(argv);
   const tauriConf = readJson(TAURI_CONF);
   const version = toStoreVersion(tauriConf.version, { allowPrerelease });
+  const localOnly = Boolean(arch || allowPrerelease);
+  const stem = `${localOnly ? "LOCAL-ONLY-" : ""}ROSI_${version}`;
+  const output = localOnly
+    ? path.join(MSSTORE_DIR, "local", tauriConf.version, arch ?? "bundle")
+    : path.join(MSSTORE_DIR, stem);
+  invalidateOutput(output, stem, localOnly, version);
+  assertStableReleaseOverridesAllowed(env, tauriConf.version);
+  const build = storeBuildSource(root);
+  if (build.version !== tauriConf.version)
+    throw new Error("Store version changed during packaging.");
   const identity = readStoreEnv(env);
   const makeappx = locateMakeappx();
   const exeName = `${cargoPackageName(fs.readFileSync(CARGO_TOML, "utf8"))}.exe`;
   const template = fs.readFileSync(MANIFEST_TEMPLATE, "utf8");
-  const cargoTargetDirectory = resolveCargoTargetDirectory(root, process.env);
+  const cargoTargetDirectory = resolveCargoTargetDirectory(root, env);
   const sidecarManifest = readSidecarManifest();
   const sourceChecksums = {
     ffmpeg: readJson(FFMPEG_CHECKSUMS),
     ytdlp: readJson(YTDLP_CHECKSUMS),
   };
-  if (allowPrerelease) {
+  if (localOnly)
     console.warn(
-      `[msstore-pack] LOCAL TEST PACKAGE: ${tauriConf.version} is packed as ${version}. Do not submit it to Partner Center.`,
+      `[msstore-pack] LOCAL TEST ONLY. ${tauriConf.version} is packed as ${version}. Do not submit to Partner Center.`,
     );
-  }
 
-  // Plan every architecture before touching msstore/, so bad inputs leave no output.
-  const jobs = (arch ? [arch] : Object.keys(ARCHES)).map((name) => {
-    const { msixArch, rustTarget } = ARCHES[name];
-    const exe = path.join(cargoTargetDirectory, rustTarget, "release", exeName);
-    if (!fs.existsSync(exe)) {
-      throw new Error(
-        `Built exe not found: ${exe}. Run npm run build:msstore:win:${name} first.`,
-      );
-    }
-    assertStoreChannelBuild({ exe, rustTarget });
-    const packDir = path.join(MSSTORE_DIR, `pack-${name}`);
-    const manifestXml = renderManifest(template, {
-      IDENTITY_NAME: identity.identityName,
-      PUBLISHER: identity.publisher,
-      PUBLISHER_DISPLAY_NAME: identity.publisherDisplayName,
-      VERSION: version,
-      ARCH: msixArch,
-      DESCRIPTION: tauriConf.bundle.shortDescription,
-      EXECUTABLE: exeName,
-    });
-    return {
-      name,
-      packDir,
-      exe,
-      manifestXml,
-      sidecars: planSidecars({
-        binariesDir: BINARIES_DIR,
+  fs.mkdirSync(path.dirname(output), { recursive: true });
+  const stage = fs.mkdtempSync(path.join(MSSTORE_DIR, ".pack-"));
+  const completed = path.join(stage, "completed");
+  try {
+    // Both builds must match the same source before any package is made.
+    const jobs = (arch ? [arch] : Object.keys(ARCHES)).map((name) => {
+      const { msixArch, rustTarget } = ARCHES[name];
+      const exe = path.join(
+        cargoTargetDirectory,
         rustTarget,
-        manifest: sidecarManifest,
-        sourceChecksums,
-      }),
-      resources: planResources({ tauriConf, srcTauriDir, packDir }),
-      msix: path.join(MSSTORE_DIR, `ROSI_${version}_${name}.msix`),
-    };
-  });
-
-  fs.mkdirSync(MSSTORE_DIR, { recursive: true });
-  // Any new .msix makes an older bundle stale, so both go first.
-  removeIfExists(path.join(MSSTORE_DIR, `ROSI_${version}.msixbundle`));
-  for (const job of jobs) {
-    removeIfExists(job.msix);
-    removeIfExists(job.packDir);
-    fs.mkdirSync(path.join(job.packDir, "Assets"), { recursive: true });
-    try {
-      fs.copyFileSync(job.exe, path.join(job.packDir, exeName));
-      for (const sidecar of job.sidecars) {
-        fs.copyFileSync(sidecar.from, path.join(job.packDir, sidecar.to));
-      }
-      for (const resource of job.resources) {
-        fs.mkdirSync(path.dirname(resource.to), { recursive: true });
-        fs.copyFileSync(resource.from, resource.to);
-      }
-      for (const png of listPngAssets(ASSETS_DIR)) {
-        fs.copyFileSync(
-          path.join(ASSETS_DIR, png),
-          path.join(job.packDir, "Assets", png),
-        );
-      }
-      fs.writeFileSync(
-        path.join(job.packDir, "AppxManifest.xml"),
-        job.manifestXml,
-        "utf8",
+        "release",
+        exeName,
       );
-      assertManifestAssets(job.manifestXml, job.packDir);
-      run(makeappx, ["pack", "/d", job.packDir, "/p", job.msix]);
-      if (!fs.existsSync(job.msix))
-        throw new Error(`makeappx did not create ${job.msix}`);
-      console.log(`Created: ${path.basename(job.msix)}`);
-    } finally {
-      removeIfExists(job.packDir);
-    }
-  }
-
-  if (jobs.length === Object.keys(ARCHES).length) {
-    const bundleName = `ROSI_${version}.msixbundle`;
-    const bundleInput = path.join(MSSTORE_DIR, "bundle-input");
-    removeIfExists(bundleInput);
-    fs.mkdirSync(bundleInput, { recursive: true });
-    try {
-      for (const job of jobs)
-        fs.copyFileSync(
-          job.msix,
-          path.join(bundleInput, path.basename(job.msix)),
+      if (!fs.existsSync(exe)) {
+        throw new Error(
+          `Built exe not found: ${exe}. Run npm run build:msstore:win:${name} first.`,
         );
-      run(makeappx, [
-        "bundle",
-        "/d",
-        bundleInput,
-        "/p",
-        path.join(MSSTORE_DIR, bundleName),
-      ]);
-    } finally {
-      removeIfExists(bundleInput);
+      }
+      const record = assertStoreBuildIdentity({
+        identity: readStoreBuildIdentity(exe),
+        exe,
+        rustTarget,
+        ...build,
+      });
+      const packDir = path.join(stage, `pack-${name}`);
+      const manifestXml = renderManifest(template, {
+        IDENTITY_NAME: identity.identityName,
+        PUBLISHER: identity.publisher,
+        PUBLISHER_DISPLAY_NAME: identity.publisherDisplayName,
+        VERSION: version,
+        ARCH: msixArch,
+        DESCRIPTION: tauriConf.bundle.shortDescription,
+        EXECUTABLE: exeName,
+      });
+      return {
+        name,
+        packDir,
+        manifestXml,
+        executables: [
+          { from: exe, to: exeName, sha256: record.sha256 },
+          ...planSidecars({
+            binariesDir: BINARIES_DIR,
+            rustTarget,
+            manifest: sidecarManifest,
+            sourceChecksums,
+          }),
+        ],
+        resources: planResources({ tauriConf, srcTauriDir, packDir }),
+        msix: path.join(completed, `${stem}_${name}.msix`),
+      };
+    });
+    fs.mkdirSync(completed);
+    for (const job of jobs) packArchitecture(makeappx, job);
+    const verifySignature = env.SKIP_WIN_CODESIGN?.trim() !== "1";
+    const report = {
+      ...build,
+      storeVersion: version,
+      localOnly,
+      authenticodeSubject: verifySignature
+        ? env.AZURE_ARTIFACT_SIGNING_PUBLISHER_DN?.trim()
+        : null,
+      packages: {},
+      bundle: null,
+    };
+    if (!arch) {
+      const file = `${stem}.msixbundle`;
+      const bundle = path.join(stage, file);
+      run(makeappx, ["bundle", "/bv", version, "/d", completed, "/p", bundle]);
+      extractBundle(makeappx, bundle, path.join(stage, "members"), jobs);
+      report.bundle = { file, sha256: sha256File(bundle) };
+      fs.renameSync(bundle, path.join(completed, file));
     }
-    console.log(`Created bundle: ${bundleName}`);
-  } else {
-    console.log(
-      "Single-architecture run: no .msixbundle. Run npm run build:msstore for the bundle.",
+    for (const job of jobs)
+      report.packages[job.name] = inspectPackage(
+        makeappx,
+        job,
+        stage,
+        build,
+        verifySignature,
+      );
+    assertStoreSource(build, storeBuildSource(root));
+    fs.writeFileSync(
+      path.join(completed, "package-report.json"),
+      JSON.stringify(report, null, 2) + "\n",
     );
+    fs.renameSync(completed, output);
+    if (localOnly) console.log(`Local testing only. Packages are in ${output}`);
+    else
+      console.log(
+        `Upload ${path.join(output, report.bundle.file)} to Partner Center for signing.`,
+      );
+  } finally {
+    removeIfExists(stage);
   }
-  console.log(`\nPackages are in: ${MSSTORE_DIR}`);
-  console.log(
-    "Upload the .msixbundle to Partner Center. Partner Center signs it. Store packages are stable-only.",
-  );
 }
 
 function isDirectExecution() {

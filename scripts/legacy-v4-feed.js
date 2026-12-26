@@ -16,6 +16,7 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -255,6 +256,7 @@ function parseArgs(argv) {
     const arg = argv[index];
     if (arg === "--dry-run") options.dryRun = true;
     else if (arg === "--check-urls") options.checkUrls = true;
+    else if (arg === "--recover-interrupted") options.recoverInterrupted = true;
     else if (arg === "--allow-published") options.allowPublished = true;
     else if (arg === "--release") options.release = argv[++index] ?? "";
     else throw new Error(`Unknown argument: ${arg}`);
@@ -313,42 +315,154 @@ async function loadTargetRelease(github, tag, allowPublished) {
   return published;
 }
 
-async function uploadFeed(github, release, files) {
-  const assets = await listAllPages(
-    github.githubApi,
-    `/repos/${REPO_OWNER}/${REPO_NAME}/releases/${release.id}/assets`,
-  );
-  for (const filePath of files) {
-    const name = path.basename(filePath);
-    const wanted = fs.readFileSync(filePath);
-    const existing = assets.find((asset) => asset?.name === name);
-    if (existing) {
-      const current = github.githubApiRaw(
-        "GET",
-        `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${existing.id}`,
-      );
-      if (current === wanted.toString("utf8")) {
-        console.log(`  = ${name} already current`);
-        continue;
-      }
-      github.githubApi(
-        "DELETE",
-        `/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${existing.id}`,
-      );
+// The fixed journal name is also the writer lock. Its asset IDs survive a
+// process exit between the two GitHub renames for a platform.
+const FEED_JOURNAL = "rosi-v4-feed-transaction.json";
+const feedHash = (text) =>
+  crypto.createHash("sha256").update(text).digest("hex");
+
+export async function uploadFeed(
+  github,
+  release,
+  files,
+  { recoverInterrupted = false } = {},
+) {
+  const endpoint = `/repos/${REPO_OWNER}/${REPO_NAME}/releases`;
+  const list = () =>
+    listAllPages(github.githubApi, `${endpoint}/${release.id}/assets`);
+  const url = (asset) => `${endpoint}/assets/${asset.id}`;
+  const read = (asset) => github.githubApiRaw("GET", url(asset));
+  const move = (asset, name) => github.githubApi("PATCH", url(asset), { name });
+  const remove = (asset) => github.githubApi("DELETE", url(asset));
+  const assets = await list();
+  const journal = assets.find((a) => a.name === FEED_JOURNAL);
+
+  async function restore(lock) {
+    const { token, entries } = JSON.parse(read(lock));
+    if (
+      !/^[0-9a-f]{32}$/.test(token) ||
+      !Array.isArray(entries) ||
+      new Set(entries.map((e) => e.name)).size !== entries.length ||
+      entries.some((e) => !LEGACY_FEED_FILES.includes(e.name))
+    ) {
+      throw new Error("Invalid ROSI 4 feed recovery journal.");
     }
-    github.uploadReleaseAsset(release.upload_url, filePath);
-    console.log(`  ^ ${name}`);
+    for (const { name, previous, before, after } of [...entries].reverse()) {
+      const current = await list();
+      const old = current.find((a) => a.id === previous);
+      const live = current.find((a) => a.name === name);
+      const pending = current.find(
+        (a) => a.name === `rosi-v4-stage-${token}-${name}`,
+      );
+      if (
+        previous !== null &&
+        (!old ||
+          (old.name !== name && old.name !== `rosi-v4-old-${token}-${name}`) ||
+          feedHash(read(old)) !== before)
+      ) {
+        throw new Error(
+          `Previous ${name} unavailable. Preserved recovery journal.`,
+        );
+      }
+      if (live && live.id !== previous) {
+        if (feedHash(read(live)) !== after)
+          throw new Error(
+            `Concurrent change to ${name}. Preserved recovery journal.`,
+          );
+        // Retain the replacement until the previous asset is back in place.
+        move(live, `rosi-v4-stage-${token}-${name}`);
+      }
+      if (old && old.name !== name) move(old, name);
+      if (live && live.id !== previous) remove(live);
+      if (pending) remove(pending);
+    }
+    remove(lock);
   }
-  const after = await listAllPages(
-    github.githubApi,
-    `/repos/${REPO_OWNER}/${REPO_NAME}/releases/${release.id}/assets`,
+
+  if (journal) {
+    if (!recoverInterrupted)
+      throw new Error(
+        "A ROSI 4 refresh is pending. Stop the writer before --recover-interrupted.",
+      );
+    await restore(journal);
+    return;
+  }
+  if (recoverInterrupted)
+    throw new Error("No interrupted ROSI 4 feed refresh found.");
+  const desired = new Map(
+    files.map((file) => [path.basename(file), fs.readFileSync(file, "utf8")]),
   );
-  const present = new Set(after.map((asset) => asset?.name));
-  const missing = files
-    .map((filePath) => path.basename(filePath))
-    .filter((name) => !present.has(name));
-  if (missing.length > 0) {
-    throw new Error(`Upload did not attach: ${missing.join(", ")}.`);
+  if (
+    desired.size !== LEGACY_FEED_FILES.length ||
+    LEGACY_FEED_FILES.some((name) => !desired.has(name))
+  )
+    throw new Error("Incomplete ROSI 4 feed.");
+  const entries = [];
+  for (const [name, text] of desired) {
+    const existing = assets.find((a) => a.name === name);
+    const before = existing ? feedHash(read(existing)) : null;
+    const after = feedHash(text);
+    if (before !== after)
+      entries.push({ name, previous: existing?.id ?? null, before, after });
+  }
+  if (!entries.length) return;
+  const token = crypto.randomBytes(16).toString("hex");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rosi-v4-feed-"));
+  try {
+    const upload = (name, text) => {
+      const file = path.join(dir, name);
+      fs.writeFileSync(file, text);
+      const asset = github.uploadReleaseAsset(release.upload_url, file);
+      if (!Number.isSafeInteger(asset?.id) || read(asset) !== text)
+        throw new Error(`Failed to verify uploaded ${name}.`);
+      return asset;
+    };
+    const lock = upload(FEED_JOURNAL, JSON.stringify({ token, entries }));
+    const old = [];
+    try {
+      const staged = entries.map(({ name }) =>
+        upload(`rosi-v4-stage-${token}-${name}`, desired.get(name)),
+      );
+      const current = await list();
+      if (!current.some((a) => a.name === FEED_JOURNAL && a.id === lock.id))
+        throw new Error("Lost ROSI 4 refresh lock.");
+      for (const [i, { name, previous }] of entries.entries()) {
+        const existing = current.find((a) => a.name === name);
+        if ((existing?.id ?? null) !== previous)
+          throw new Error(`Concurrent change to ${name}.`);
+        if (existing) {
+          move(existing, `rosi-v4-old-${token}-${name}`);
+          old.push(existing);
+        }
+        move(staged[i], name);
+      }
+      const installed = await list();
+      for (const [name, text] of desired) {
+        const asset = installed.find((a) => a.name === name);
+        if (!asset || read(asset) !== text)
+          throw new Error(`Failed to verify live ${name}.`);
+      }
+    } catch (error) {
+      try {
+        await restore(lock);
+      } catch (recovery) {
+        throw new Error(
+          `${error.message}. Recovery incomplete: ${recovery.message}. Retry with --recover-interrupted.`,
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+    remove(lock);
+    for (const asset of old) {
+      try {
+        remove(asset);
+      } catch {
+        console.warn("Retained previous ROSI 4 asset " + asset.id);
+      }
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 }
 
@@ -379,6 +493,18 @@ async function main() {
   const targetTag = options.release ?? `v${readPackageVersion()}`;
   const github = require("./github-cli.cjs");
   github.assertGitHubCliAuthenticated();
+  if (options.recoverInterrupted) {
+    if (options.dryRun || options.checkUrls)
+      throw new Error("Recovery must run separately.");
+    const release = await loadTargetRelease(
+      github,
+      targetTag,
+      options.allowPublished,
+    );
+    await uploadFeed(github, release, [], options);
+    console.log("Restored the prior ROSI 4 feed for " + targetTag);
+    return;
+  }
 
   const source = assertLegacySourceRelease(
     github.githubApi(

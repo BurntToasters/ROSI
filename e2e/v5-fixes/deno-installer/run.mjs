@@ -3,6 +3,7 @@
 // and an empty installer directory inside a fresh profile, launches the app
 // once through WebDriver with the real backend, and writes a hashed report
 // under e2e/artifacts/v5-fixes-deno-installer/<stamp>/.
+import { e2eBinaryIsFresh } from "../../../scripts/e2e/build.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -10,7 +11,6 @@ import { spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "../../helpers/profile.js";
 import { cleanupProfile, gitCommit } from "../../../scripts/e2e/common.js";
@@ -31,12 +31,7 @@ const artifactRoot = path.join(
   stamp,
 );
 const binary = process.env.ROSI_E2E_BINARY ?? e2eBinaryPath();
-const buildStamp = e2eStampPath();
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(buildStamp) ||
-  fs.statSync(buildStamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running this suite.",
   );

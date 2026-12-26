@@ -241,12 +241,24 @@ export const config = {
   },
   // One line per finished test. A pass whose grep or specs match no test exits 0,
   // so the gate reads this file to require at least one executed test.
-  afterTest: function recordExecutedTest(test, _context, { passed }) {
+  afterTest: function recordExecutedTest(test, context, { passed, skipped }) {
     const executedPath = process.env.ROSI_E2E_EXECUTED;
     if (!executedPath) return;
+    const active = context?.test;
+    const file = active?.file ?? test.file;
+    const local = file?.startsWith("file:") ? fileURLToPath(file) : file;
+    const title =
+      active?.fullTitle?.() ??
+      [test.parent, test.title].filter(Boolean).join(" ");
+    const relative = local
+      ? path
+          .relative(path.dirname(fileURLToPath(import.meta.url)), local)
+          .split(path.sep)
+          .join("/")
+      : null;
     fs.appendFileSync(
       executedPath,
-      `${JSON.stringify({ title: test.fullTitle ?? test.title, passed: passed === true })}\n`,
+      `${JSON.stringify({ file: relative, title, passed: passed === true, skipped: skipped === true })}\n`,
     );
   },
   after: requestGracefulAppShutdown,

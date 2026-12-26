@@ -3,8 +3,8 @@
 
 use super::publication::{
     publish_caption_sidecars, publish_pending_sources, publish_same_extension_for_session,
-    publish_staged_source, publish_staged_source_with_captions, push_completed_path,
-    retire_staged_source, PendingSourcePublication, PublicationFailure,
+    publish_staged_source, publish_staged_source_with_captions, retire_staged_source,
+    PendingSourcePublication, PublicationFailure,
 };
 use super::{
     active_not_cancelled, append_bounded, complete_session, emit_phase, output_format_from_path,
@@ -69,28 +69,58 @@ fn install_conversion_output_for_session(
     // File installation and fsync run without the session lock, so close
     // requests, cancellation and progress never wait on disk flushes. A cancel
     // that lands meanwhile still sees this output in the batch result.
-    let output = install_conversion_output(temp, input, target, download_dir)
-        .map_err(ConversionFailure::Setup)?;
-    let target = target.to_string();
-    let recorded = output.clone();
-    with_session(id, move |session| {
-        session.conversion_format = Some(target);
-        session.completed_paths.push(recorded);
-    });
-    Ok(output)
+    install_conversion_output(temp, input, target, download_dir).map_err(ConversionFailure::Setup)
 }
 
-fn record_conversion_failure(id: u64, path: &Path, detail: &str) {
-    let path = path.to_path_buf();
-    let detail = detail.to_string();
-    with_session(id, move |session| {
-        if !session.cancelled {
-            session.failed_paths.push(path.clone());
-            session
-                .conversion_failures
-                .push(format!("{}: {detail}", path.display()));
+/// Preserve publication order and avoid revisiting every prior output when
+/// recording a retained source, a conversion, or a cancelled entry.
+#[derive(Default)]
+pub(super) struct PublishedPaths {
+    paths: Vec<PathBuf>,
+    seen: std::collections::HashSet<PathBuf>,
+}
+
+impl PublishedPaths {
+    pub(super) fn push(&mut self, path: PathBuf) {
+        if self.seen.insert(path.clone()) {
+            self.paths.push(path);
         }
-    });
+    }
+}
+
+/// Keep the paths and counts separately. Only diagnostic text is clipped,
+/// and a recovery note always precedes it, including in persisted Activity.
+#[derive(Default)]
+pub(super) struct FailureDetails {
+    text: String,
+    clipped: bool,
+}
+
+impl FailureDetails {
+    pub(super) fn push(&mut self, detail: String) {
+        const LIMIT: usize = 16 * 1024;
+        if self.clipped {
+            return;
+        }
+        if !self.text.is_empty() {
+            self.text.push_str("; ");
+        }
+        let bounded =
+            crate::staging::truncate_to_bytes(&detail, LIMIT.saturating_sub(self.text.len()));
+        self.text.push_str(bounded);
+        self.clipped = bounded.len() < detail.len();
+    }
+
+    fn summary(mut self, recovery: Option<String>) -> Option<String> {
+        if self.clipped {
+            self.text.push_str(" [truncated]");
+        }
+        match recovery {
+            Some(note) if !self.text.is_empty() => Some(format!("{note}; {}", self.text)),
+            Some(note) => Some(note),
+            None => (!self.text.is_empty()).then_some(self.text),
+        }
+    }
 }
 
 struct ConversionTemp {
@@ -258,7 +288,7 @@ fn execute_ffmpeg(
             }
             let text = line.trim();
             if !text.is_empty() {
-                append_bounded(&stderr, text, MAX_ERROR_BUFFER, true);
+                append_bounded(&stderr, text, MAX_ERROR_BUFFER);
                 send_progress(id, format!("[ffmpeg] {text}"));
             }
         })
@@ -346,24 +376,25 @@ fn execute_ffmpeg(
 
 fn probe_media_codecs_for_session(
     id: u64,
-    ffmpeg: &Path,
+    probe: Option<&Path>,
     input: &Path,
 ) -> Result<crate::command_builders::SourceCodecs, String> {
+    let probe = probe.ok_or("No ffprobe executable was found.")?;
     let args = vec![
-        "-hide_banner".to_string(),
+        "-v".into(),
+        "error".into(),
+        "-show_entries".into(),
+        "format=duration,nb_streams:stream=index,codec_type,codec_name:stream_disposition=attached_pic".into(),
+        "-of".into(),
+        "json".into(),
         "-protocol_whitelist".to_string(),
         "file".to_string(),
         "-i".to_string(),
         input.to_string_lossy().into_owned(),
     ];
-    let mut command = crate::process_util::command(ffmpeg, &args, &[], true);
-    let child = match crate::process_util::spawn(&mut command) {
-        Ok(child) => child,
-        Err(error) => {
-            crate::logging::warn(&format!("Failed to spawn ffmpeg codec probe: {error}"));
-            return Err(format!("Could not start the codec probe: {error}"));
-        }
-    };
+    let mut command = crate::process_util::command(probe, &args, &[], true);
+    let child = crate::process_util::spawn(&mut command)
+        .map_err(|error| format!("Could not start ffprobe: {error}"))?;
     let owned_child = Arc::clone(&child);
     let registered = with_session(id, move |session| {
         if session.cancelled {
@@ -380,7 +411,7 @@ fn probe_media_codecs_for_session(
     }
 
     let output =
-        crate::process_util::wait_with_output(&child, CODEC_PROBE_TIMEOUT, 4096, MAX_ERROR_BUFFER);
+        crate::process_util::wait_with_output(&child, CODEC_PROBE_TIMEOUT, MAX_OUTPUT_BUFFER, 4096);
     let owned_child = Arc::clone(&child);
     let cancelled = with_session(id, move |session| {
         if session
@@ -396,27 +427,20 @@ fn probe_media_codecs_for_session(
     if cancelled {
         return Err("The download session was cancelled during its codec probe.".into());
     }
-    match output {
-        Ok(output) if output.timed_out => {
-            crate::logging::warn("FFmpeg codec probe timed out or left output pipes open.");
-            Err("The codec probe timed out or left output pipes open.".into())
-        }
-        Ok(output) if output.stderr.len() >= MAX_ERROR_BUFFER => {
-            crate::logging::warn("FFmpeg codec probe diagnostics reached the capture limit.");
-            Err("The codec probe diagnostics were truncated at the capture limit.".into())
-        }
-        Ok(output) if !output.stderr.contains("Input #") || !output.stderr.contains("Stream #") => {
-            crate::logging::warn(
-                "FFmpeg codec probe returned no complete input stream diagnostics.",
-            );
-            Err("The codec probe did not identify the input streams.".into())
-        }
-        Ok(output) => Ok(crate::command_builders::parse_codecs(&output.stderr)),
-        Err(error) => {
-            crate::logging::warn(&format!("Failed to run ffmpeg codec probe: {error}"));
-            Err(format!("Failed to run the codec probe: {error}"))
-        }
+    let output = output.map_err(|error| format!("Could not read codec probe output: {error}"))?;
+    if output.timed_out
+        || output.code != Some(0)
+        || output.stdout_truncated
+        || !output.stderr.trim().is_empty()
+    {
+        return Err("ffprobe did not complete a clean input inspection.".into());
     }
+    crate::command_builders::parse_codecs(&output.stdout)
+}
+
+struct ConversionTools {
+    ffmpeg: PathBuf,
+    probe: Option<PathBuf>,
 }
 
 struct ConversionPosition {
@@ -436,9 +460,10 @@ fn convert_one(
     download_dir: &Path,
     target: &str,
     effective: &Settings,
-    ffmpeg: &Path,
+    tools: &ConversionTools,
     position: ConversionPosition,
 ) -> Result<ConvertedOutput, ConversionFailure> {
+    let ffmpeg = &tools.ffmpeg;
     let input_ext = input
         .extension()
         .map(|ext| ext.to_string_lossy().to_lowercase())
@@ -469,7 +494,11 @@ fn convert_one(
             target.to_uppercase()
         ),
     );
-    let (codecs, probe_complete) = match probe_media_codecs_for_session(id, ffmpeg, input) {
+    let (codecs, probe_complete) = match probe_media_codecs_for_session(
+        id,
+        tools.probe.as_deref(),
+        input,
+    ) {
         Ok(codecs) => (codecs, true),
         Err(error) => {
             crate::logging::warn(&format!(
@@ -484,39 +513,42 @@ fn convert_one(
     }
     let preserve_original =
         crate::command_builders::must_preserve_original(target, &codecs, probe_complete);
-    // A video encode is planned only when the args carry a `-c:v` encoder
-    // other than copy. The libx264 placeholder reveals this: audio-only
-    // targets and stream copies ignore it. Only a planned encode probes for
-    // a GPU encoder, using this request's FFmpeg.
-    let encode_planned = build_ffmpeg_args(input, input, target, "libx264", Some(&codecs))
-        .windows(2)
-        .any(|pair| pair[0] == "-c:v" && pair[1] == "libx264");
-    let gpu_encoder = if encode_planned && effective.gpu_acceleration {
+    // The optional 0:V:0? mapping excludes cover art and can match nothing.
+    // Only probe hardware for a verified video stream that needs encoding.
+    let encode_planned = codecs.video.is_some()
+        && build_ffmpeg_args(input, input, target, "libx264", Some(&codecs))
+            .windows(2)
+            .any(|pair| pair[0] == "-c:v" && pair[1] == "libx264");
+    let try_gpu = encode_planned && effective.gpu_acceleration;
+    let gpu_encoder = if try_gpu {
         gpu::video_encoder_for(effective, ffmpeg)
     } else {
-        "libx264"
+        None
     };
-    let encoders: Vec<String> = if gpu_encoder == "libx264" {
-        vec!["libx264".to_string()]
-    } else {
-        vec![gpu_encoder.to_string(), "libx264".to_string()]
-    };
-    for (attempt, encoder) in encoders.iter().enumerate() {
+    let attempts = gpu_encoder
+        .into_iter()
+        .map(Some)
+        .chain(std::iter::once(None));
+    for hardware in attempts {
+        if !active_not_cancelled(id) {
+            return Err(ConversionFailure::Cancelled);
+        }
         let staging = reserve_conversion_temp(input, target).map_err(ConversionFailure::Setup)?;
         let temp = &staging.output;
-        let args = build_ffmpeg_args(input, temp, target, encoder, Some(&codecs));
-        // Log GPU use only when this attempt's args really encode with the GPU
-        // encoder.
-        let gpu_attempt = *encoder != "libx264"
-            && args
-                .windows(2)
-                .any(|pair| pair[0] == "-c:v" && pair[1] == *encoder);
-        if gpu_attempt {
+        let encoder = hardware.map_or("libx264", |gpu| gpu.name);
+        let mut args = build_ffmpeg_args(input, temp, target, encoder, Some(&codecs));
+        if let Some(gpu) = hardware {
+            gpu.configure(&mut args);
             send_progress(id, format!("🖥️ Using GPU acceleration ({encoder})"));
-        } else if attempt > 0 {
+        } else if gpu_encoder.is_some() {
             send_progress(
                 id,
                 "⚠️ GPU encoder failed. Retrying conversion on the CPU (libx264).",
+            );
+        } else if try_gpu {
+            send_progress(
+                id,
+                "No compatible GPU encoder is available. Using the CPU (libx264).",
             );
         }
         match execute_ffmpeg(
@@ -561,7 +593,7 @@ fn convert_one(
                     preserve_original,
                 });
             }
-            Err(ConversionFailure::Exit(code, _stderr)) if attempt + 1 < encoders.len() => {
+            Err(ConversionFailure::Exit(code, _stderr)) if hardware.is_some() => {
                 let _ = std::fs::remove_file(temp);
                 send_progress(
                     id,
@@ -617,7 +649,7 @@ fn complete_conversion_batch(
     total_entries: usize,
     completed: Vec<PathBuf>,
     failed: Vec<PathBuf>,
-    failures: Vec<String>,
+    error: Option<String>,
     cancelled: bool,
 ) {
     let final_path = completed.last().cloned();
@@ -632,25 +664,32 @@ fn complete_conversion_batch(
     // Silent cancellations (queue shutdown, replaced sessions) stay silent,
     // matching the download-phase cancellation path.
     let notify = cancelled && with_session(id, |session| session.cancel_notify).unwrap_or(false);
+    let failed_count = failed.len();
     let meta = CompletionMeta {
         format,
         bytes: (!completed.is_empty()).then_some(bytes),
         file_path: final_path,
         output_paths: (!completed.is_empty()).then_some(completed),
-        failed_paths: (!failed.is_empty()).then_some(failed.clone()),
-        error: (!failures.is_empty()).then(|| failures.join("; ")),
+        failed_paths: (!failed.is_empty()).then_some(failed),
+        error,
         progress_message: notify.then(|| CANCELLED_PROGRESS.into()),
         suppress_legacy_complete: cancelled && !notify,
     };
     if cancelled {
         complete_session(id, CANCELLED_STATUS, Outcome::Cancelled, meta);
-    } else if failed.is_empty() {
+    } else if failed_count == 0 && meta.error.is_some() {
+        complete_session(
+            id,
+            "⚠️ Some downloaded files need recovery.",
+            Outcome::Failed,
+            meta,
+        );
+    } else if failed_count == 0 {
         complete_session(id, "🎬 Conversion complete.", Outcome::Success, meta);
     } else {
         let status = format!(
             "❌ Conversion partially failed ({} of {} entries).",
-            failed.len(),
-            total_entries
+            failed_count, total_entries
         );
         complete_session(id, &status, Outcome::Failed, meta);
     }
@@ -677,11 +716,14 @@ pub(super) fn run_conversion(
             stage,
             download_dir,
             effective,
-            ffmpeg,
+            tools: ConversionTools {
+                probe: crate::ffmpeg_guard::resolve_probe(&ffmpeg),
+                ffmpeg,
+            },
             target,
-            completed: Vec::new(),
+            completed: PublishedPaths::default(),
             failed: Vec::new(),
-            failures: Vec::new(),
+            failures: FailureDetails::default(),
             missing_ffmpeg: false,
         }
         .run();
@@ -701,11 +743,11 @@ struct ConversionBatch {
     stage: DownloadStage,
     download_dir: PathBuf,
     effective: Settings,
-    ffmpeg: PathBuf,
+    tools: ConversionTools,
     target: String,
-    completed: Vec<PathBuf>,
+    completed: PublishedPaths,
     failed: Vec<PathBuf>,
-    failures: Vec<String>,
+    failures: FailureDetails,
     missing_ffmpeg: bool,
 }
 
@@ -724,7 +766,7 @@ impl ConversionBatch {
                 &self.download_dir,
                 &self.target,
                 &self.effective,
-                &self.ffmpeg,
+                &self.tools,
                 ConversionPosition { index, count },
             );
             let flow = match converted {
@@ -746,38 +788,33 @@ impl ConversionBatch {
         if self.missing_ffmpeg {
             send_progress(
                 self.id,
-                format!("❌ FFmpeg was not found at {}.", self.ffmpeg.display()),
+                format!(
+                    "❌ FFmpeg was not found at {}.",
+                    self.tools.ffmpeg.display()
+                ),
             );
-            show_ffmpeg_missing_dialog(&self.ffmpeg);
-        }
-        if self.failed.is_empty() {
-            emit_convert_progress(self.id, Some(100.0), "Conversion complete");
+            show_ffmpeg_missing_dialog(&self.tools.ffmpeg);
         }
         self.finish(false);
     }
 
-    /// Report the batch result. Consumes the batch, so its staging is released
-    /// after the session completes. A failed or partial run keeps completed
-    /// files that no entry published (audit H1), matching the
-    /// direct-publication path; a cancelled or clean batch keeps its existing
-    /// discard behavior.
+    /// Report the batch only after checking for files missing from the
+    /// path list. The staging directory is released after completion.
     fn finish(mut self, cancelled: bool) {
         let total_entries = self.downloaded.len();
-        let partial_or_failed = !self.failed.is_empty()
-            || with_session(self.id, |session| session.partial_error.is_some()).unwrap_or(false);
-        if !cancelled && partial_or_failed {
-            if let Some(note) = super::retain_recoverable_leftovers(self.id, &mut self.stage, None)
-            {
-                self.failures.push(note);
-            }
+        let recovery = super::retain_recoverable_leftovers(self.id, &mut self.stage, cancelled);
+        let error = self.failures.summary(recovery);
+        let cancelled = cancelled || !active_not_cancelled(self.id);
+        if !cancelled && error.is_none() {
+            emit_convert_progress(self.id, Some(100.0), "Conversion complete");
         }
         complete_conversion_batch(
             self.id,
             self.target,
             total_entries,
-            self.completed,
+            self.completed.paths,
             self.failed,
-            self.failures,
+            error,
             cancelled,
         );
     }
@@ -796,11 +833,10 @@ impl ConversionBatch {
         });
     }
 
-    /// Record a failed entry in the batch result and on the session.
+    /// Record a failed entry in the batch result.
     fn note_failure(&mut self, failed_path: PathBuf, detail: &str) {
         self.failures
             .push(format!("{}: {detail}", failed_path.display()));
-        record_conversion_failure(self.id, &failed_path, detail);
         self.failed.push(failed_path);
     }
 
@@ -811,7 +847,7 @@ impl ConversionBatch {
             .clone()
             .unwrap_or_else(|| input.to_path_buf());
         if error.media_path.is_some() {
-            push_completed_path(&mut self.completed, failed_path.clone());
+            self.completed.push(failed_path.clone());
         }
         self.note_failure(failed_path, &error.detail);
     }
@@ -821,7 +857,6 @@ impl ConversionBatch {
         match publish_same_extension_for_session(
             self.id,
             input,
-            &self.target,
             &self.download_dir,
             &mut self.stage,
             self.effective.write_subtitles,
@@ -837,7 +872,7 @@ impl ConversionBatch {
                 let detail = failure_message(&error);
                 let failed_path = match &error {
                     ConversionFailure::SetupPublished { path, .. } => {
-                        push_completed_path(&mut self.completed, path.clone());
+                        self.completed.push(path.clone());
                         path.clone()
                     }
                     _ => input.to_path_buf(),
@@ -862,7 +897,7 @@ impl ConversionBatch {
         let output = result.path;
         if !active_not_cancelled(self.id) {
             self.publish_remaining(index);
-            if output.exists() && !self.completed.contains(&output) {
+            if output.exists() {
                 self.completed.push(output);
             }
             return EntryFlow::Cancelled;
@@ -875,7 +910,7 @@ impl ConversionBatch {
             self.id,
             format!("🎉 Successfully converted to {}", output.display()),
         );
-        push_completed_path(&mut self.completed, output);
+        self.completed.push(output);
         EntryFlow::Continue
     }
 
@@ -903,7 +938,7 @@ impl ConversionBatch {
                             path.display()
                         ),
                     );
-                    push_completed_path(&mut self.completed, path);
+                    self.completed.push(path);
                 }
                 Err(error) => {
                     preserve_publication_failed = true;
@@ -924,7 +959,7 @@ impl ConversionBatch {
                 preserve_publication_failed = true;
                 let (failed_path, detail) = match preserved {
                     Ok(path) => {
-                        push_completed_path(&mut self.completed, path.clone());
+                        self.completed.push(path.clone());
                         (path, detail)
                     }
                     Err(preserve_error) => {
@@ -933,7 +968,7 @@ impl ConversionBatch {
                             .clone()
                             .unwrap_or_else(|| input.to_path_buf());
                         if preserve_error.media_path.is_some() {
-                            push_completed_path(&mut self.completed, failed_path.clone());
+                            self.completed.push(failed_path.clone());
                         }
                         (failed_path, format!("{detail}; {}", preserve_error.detail))
                     }
@@ -965,7 +1000,7 @@ impl ConversionBatch {
                         self.id,
                         format!("ℹ️ Preserved replaced original file: {}", path.display()),
                     );
-                    push_completed_path(&mut self.completed, path);
+                    self.completed.push(path);
                 }
                 Err(error) => {
                     // The converted output is already installed, so a failed
@@ -981,7 +1016,7 @@ impl ConversionBatch {
                         format!("⚠️ Could not retire original safely: {}", error.detail),
                     );
                     if let Some(path) = error.media_path {
-                        push_completed_path(&mut self.completed, path);
+                        self.completed.push(path);
                     }
                 }
             }
@@ -995,7 +1030,7 @@ impl ConversionBatch {
                         self.id,
                         format!("ℹ️ Keeping original file: {}", path.display()),
                     );
-                    push_completed_path(&mut self.completed, path);
+                    self.completed.push(path);
                 }
                 Err(error) => self.note_publication_failure(input, error),
             }
@@ -1022,7 +1057,7 @@ impl ConversionBatch {
                     self.id,
                     format!("❌ Conversion failed for {}: {detail}", path.display()),
                 );
-                push_completed_path(&mut self.completed, path.clone());
+                self.completed.push(path.clone());
                 path
             }
             Err(preserve_error) => {
@@ -1031,7 +1066,7 @@ impl ConversionBatch {
                     .clone()
                     .unwrap_or_else(|| input.to_path_buf());
                 if preserve_error.media_path.is_some() {
-                    push_completed_path(&mut self.completed, failed_path.clone());
+                    self.completed.push(failed_path.clone());
                 }
                 let detail = format!("{detail}; {}", preserve_error.detail);
                 send_progress(

@@ -2,8 +2,8 @@ import type {
   DownloadProfile,
   DownloadRequestOptions,
   SubmissionRefusal,
-  SubmissionSource,
 } from '../generated/ipc-types';
+import type { SubmissionFields } from '../commands';
 import { api } from '../api';
 
 export const UI_MESSAGES = {
@@ -32,6 +32,7 @@ export const UI_MESSAGES = {
     >,
     // Empty on purpose: the URL field message already explains the error.
     invalidUrl: '',
+    batch: 'These links will be queued without individual format selections.',
     destination: 'Choose a save location to see what this download will use.',
     formats: 'Select a video or audio format before checking custom options.',
     playlist: 'Fix the playlist selection to see what this download will use.',
@@ -82,7 +83,7 @@ export const UI_MESSAGES = {
     cancelled: 'Cancelled',
     partialCount: (successes: number, total: number) =>
       `${successes} of ${total} entries completed`,
-    filesSaved: (count: number) => `${count} files saved`,
+    filesSaved: (count: number) => `${count} file${count === 1 ? '' : 's'} saved`,
     // Only these common yt-dlp failures get a plain summary; the raw error stays
     // in the row underneath it.
     errors: {
@@ -132,14 +133,15 @@ export const UI_MESSAGES = {
 export type EffectiveOptionsReadiness =
   | { state: 'profile-preview'; profile: DownloadProfile; audioFormat?: string }
   | { state: 'invalid-url' }
+  | { state: 'batch' }
   | { state: 'destination' }
   | { state: 'formats' }
   | { state: 'playlist' }
   | { state: 'settings-saving' }
   | { state: 'settings-unsaved' }
-  | { state: 'ready'; source: SubmissionSource; usesDefaultFolder: boolean }
+  | { state: 'ready'; source: SubmissionFields; usesDefaultFolder: boolean }
   // "Ask every time" is on, but only Rust knows whether a format is still needed.
-  | { state: 'ready'; source: SubmissionSource; askLocation: true };
+  | { state: 'ready'; source: SubmissionFields; askLocation: true };
 
 type EffectiveOptionsRequestBuilder = () => EffectiveOptionsReadiness;
 
@@ -270,6 +272,7 @@ export function refreshEffectiveOptionsSummary(force = false) {
       string
     > = {
       'invalid-url': UI_MESSAGES.options.invalidUrl,
+      batch: UI_MESSAGES.options.batch,
       destination: UI_MESSAGES.options.destination,
       formats: UI_MESSAGES.options.formats,
       playlist: UI_MESSAGES.options.playlist,

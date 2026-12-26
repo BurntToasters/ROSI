@@ -308,9 +308,8 @@ T10. **A refusal is taken for a cancel.** A barrier refusal can carry
 `NOT_AVAILABLE`, so `details` is read before the code. Not E2E: review, the
 refusal needs a save slower than the 10 s barrier.
 T11. **The cancel of a superseded lookup lands after the new reservation and
-stops the new one.** A superseding lookup sends no cancel; Rust's reservation
-ends the old one. Not E2E: review, the order of two blocking tasks cannot be
-forced.
+stops the new one.** Each cancellation carries the settings client and lookup
+sequence. Check `cancel-out-of-order` in `lookup-context.spec.js`.
 T12. **The reschedule after an older change runs while a newer cookie or proxy
 change is unconfirmed.** Only the newest change reschedules. Not E2E: review of
 `prepareCookieContextPreview`.

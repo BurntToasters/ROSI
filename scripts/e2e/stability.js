@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { REPO_ROOT } from "../../e2e/helpers/profile.js";
-import { ARTIFACT_DIR, gitCommit } from "./common.js";
+import { ARTIFACT_DIR, reportSelfHashMatches } from "./common.js";
 import {
   buildCoreRunPlan,
   createE2eRunId,
@@ -119,6 +119,85 @@ export function assertFullStabilitySummary(summary) {
   return summary;
 }
 
+const digest = (bytes) =>
+  crypto.createHash("sha256").update(bytes).digest("hex");
+
+export function archiveRunEvidence(report, dir, root = REPO_ROOT) {
+  const entries = [];
+  const seen = new Set();
+  function archive(relative, bytes, expected) {
+    if (seen.has(relative)) return;
+    seen.add(relative);
+    const file = path.join(dir, relative);
+    const hash = digest(bytes);
+    if (expected && hash !== expected)
+      throw new Error("Screenshot changed before archive: " + relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes, { flag: "wx" });
+    entries.push({
+      file: path.relative(root, file).split(path.sep).join("/"),
+      sha256: hash,
+    });
+  }
+  archive("report.json", Buffer.from(JSON.stringify(report, null, 2) + "\n"));
+  const evidence = (relative, expected) => {
+    if (!relative) return;
+    const from = path.resolve(root, relative);
+    const prefix = path.join(root, "e2e", "artifacts") + path.sep;
+    if (
+      !from.startsWith(prefix) ||
+      !fs.realpathSync(from).startsWith(fs.realpathSync(prefix) + path.sep)
+    )
+      throw new Error("Invalid evidence path " + relative);
+    archive(path.relative(root, from), fs.readFileSync(from), expected);
+  };
+  for (const shot of report.screenshots ?? []) evidence(shot.path, shot.sha256);
+  for (const item of report.scenarios ?? []) {
+    for (const record of [item, ...(item.reports ?? [])]) {
+      if (typeof record.report === "string") evidence(record.report);
+      evidence(record.reportPath);
+    }
+  }
+  return {
+    runId: report.runId,
+    commit: report.commit,
+    sourceTree: report.sourceTree,
+    worktreeDirty: report.worktreeDirty,
+    worktreeStatusSha256: report.worktreeStatusSha256,
+    binarySha256: report.binarySha256,
+    identity: runEvidenceIdentity(report),
+    entries,
+  };
+}
+
+export function runEvidenceIdentity(report) {
+  const keys = [
+    "commit",
+    "sourceTree",
+    "worktreeStatusSha256",
+    "worktreeDirty",
+    "localCargoConfigSha256",
+    "cargoRustflags",
+    "binarySha256",
+    "sidecarSha256",
+    "node",
+    "packageLockSha256",
+    "cargoLockSha256",
+    "npmInstallIdentity",
+    "expectedScenarios",
+  ];
+  return digest(JSON.stringify(keys.map((key) => report[key])));
+}
+
+export function verifyArchivedRun(archive, identity, root = REPO_ROOT) {
+  if (!archive || archive.identity !== identity)
+    throw new Error("Stability inputs changed between runs");
+  for (const { file, sha256 } of archive.entries) {
+    if (digest(fs.readFileSync(path.resolve(root, file))) !== sha256)
+      throw new Error("Archived evidence changed: " + file);
+  }
+}
+
 export async function runStability(
   times,
   runGate,
@@ -149,8 +228,9 @@ export async function runStability(
         ARTIFACT_DIR,
         "stability",
         `${process.platform}-${process.arch}`,
+        stabilityId,
+        "runs",
       );
-  if (!partialPaths) fs.rmSync(runDir, { recursive: true, force: true });
   fs.mkdirSync(runDir, { recursive: true });
   const runs = [];
   const previousRunId = process.env.ROSI_E2E_RUN_ID;
@@ -184,8 +264,20 @@ export async function runStability(
       path.join(runDir, `run-${run}.json`),
       `${JSON.stringify(snapshot, null, 2)}\n`,
     );
+    let archive;
+    if (report) {
+      try {
+        if (!reportSelfHashMatches(report))
+          throw new Error("Gate report digest did not match");
+        archive = archiveRunEvidence(report, path.join(runDir, runId));
+        if (!report.passed) error ??= "Gate report records a failure";
+      } catch (problem) {
+        error = [error, problem.message].filter(Boolean).join("; ");
+      }
+    }
     runs.push({
       run,
+      archive,
       error,
       passed: (report?.scenarios ?? [])
         .filter((scenario) => scenario.status === "passed")
@@ -207,12 +299,23 @@ export async function runStability(
   else process.env.ROSI_E2E_RUN_ID = previousRunId;
   if (previousReuse === undefined) delete process.env.ROSI_E2E_REUSE;
   else process.env.ROSI_E2E_REUSE = previousReuse;
+  const reference = runs.find((run) => run.archive)?.archive;
+  for (const run of runs) {
+    try {
+      verifyArchivedRun(run.archive, reference?.identity);
+    } catch (error) {
+      run.error ??= error.message;
+    }
+  }
   const summary = {
+    evidence: runs.map(({ run, error, archive }) => ({ run, error, archive })),
     app: "ROSI",
     ...(profile ? { profile } : {}),
     platform: process.platform,
     arch: process.arch,
-    commit: gitCommit(),
+    commit: reference?.commit ?? null,
+    worktreeDirty: reference?.worktreeDirty ?? null,
+    worktreeStatusSha256: reference?.worktreeStatusSha256 ?? null,
     finishedAt: new Date().toISOString(),
     fullSuite: partialKind === null,
     scope: {
@@ -233,7 +336,13 @@ export async function runStability(
         ARTIFACT_DIR,
         `e2e-stability-${process.platform}-${process.arch}.json`,
       );
-  if (!partialPaths) assertFullStabilitySummary(summary);
+  if (!partialPaths) {
+    assertFullStabilitySummary(summary);
+    fs.writeFileSync(
+      path.join(runDir, "..", "stability-report.json"),
+      JSON.stringify(summary, null, 2) + "\n",
+    );
+  }
   fs.writeFileSync(file, `${JSON.stringify(summary, null, 2)}\n`);
   console.log(
     `\nStability: ${times - summary.failedRuns.length}/${times} runs passed; ` +

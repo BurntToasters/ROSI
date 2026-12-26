@@ -139,7 +139,10 @@ export function setProgressIndeterminate(status = 'Processing...') {
 
   if (statusEl) renderStatusText(statusEl, status);
   if (percentEl) percentEl.textContent = '';
-  if (bar) bar.classList.add('indeterminate');
+  if (bar) {
+    bar.style.width = '';
+    bar.classList.add('indeterminate');
+  }
   if (barWrapper) {
     barWrapper.removeAttribute('aria-valuenow');
     barWrapper.setAttribute('aria-valuetext', status);
@@ -173,6 +176,11 @@ export function showProgressFailed(status = 'Download failed') {
   const bar = document.getElementById('progress-bar') as HTMLElement | null;
   if (statusEl) renderStatusText(statusEl, status);
   if (bar) bar.classList.remove('indeterminate', 'active-glow');
+  const wrapper = document.getElementById('progress-bar-wrapper');
+  wrapper?.removeAttribute('aria-valuenow');
+  wrapper?.setAttribute('aria-valuetext', status);
+  const details = document.getElementById('progress-details');
+  if (details) details.textContent = '';
 }
 
 export function hideProgressBar() {
@@ -185,6 +193,7 @@ export function hideProgressBar() {
   if (bar) bar.classList.remove('active-glow');
   if (barWrapper) {
     barWrapper.setAttribute('aria-valuenow', '0');
+    barWrapper.removeAttribute('aria-valuetext');
   }
   hideProgressComplete();
 }

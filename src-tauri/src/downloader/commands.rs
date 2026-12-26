@@ -39,6 +39,13 @@ pub(crate) fn start_manual(
 }
 
 #[tauri::command]
+pub async fn get_manual_download() -> Result<crate::types::ManualDownloadSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(super::session_owner::manual_snapshot)
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
 pub async fn cancel_download(session_id: Option<u64>, request_id: Option<String>) {
     // Cancellation waits for helper exit and file publication; keep that off
     // the async runtime's worker threads. Only a manual session is cancelled:

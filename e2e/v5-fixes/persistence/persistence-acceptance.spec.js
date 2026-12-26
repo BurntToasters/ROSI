@@ -247,12 +247,62 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
       observation.invariantPassed = activity.data.entries.length === 1;
     } else if (mode === "queue-legacy-array") {
       const before = await api("getQueue");
-      observation.beforeCount = before.length;
+      const blocked = before.find((row) => row.id === "old-root");
+      assert.equal(blocked.needsFolder, true);
+      assert.equal(blocked.request.videoFormat, "137");
+      assert.equal(blocked.request.presetId, "archived-preset");
+      assert.deepEqual(blocked.request.playlist, {
+        mode: "range",
+        start: 3,
+        end: 5,
+      });
+      assert.equal(before[0].request, undefined);
+      await browser.waitUntil(
+        () =>
+          browser.execute(
+            () =>
+              !!document.querySelector(
+                '[data-queue-id="old-root"] .queue-item-folder',
+              ),
+          ),
+        { timeout: 10_000, timeoutMsg: "folder repair action did not appear" },
+      );
+      assert.equal(
+        (await api("retryQueueItem", blocked.id, "relative")).ok,
+        false,
+      );
+      await api("reorderQueueItem", { id: blocked.id, direction: "up" });
+      assert.ok(
+        await waitForCondition(() => {
+          const [row] = queueRows(readBytes(queuePath));
+          return (
+            row.id === blocked.id &&
+            row.request?.outputPath === blocked.request.outputPath
+          );
+        }, "the saved request disappeared from the primary"),
+      );
+      const replacement = process.env.ROSI_E2E_DOWNLOADS;
+      assert.ok(replacement && path.isAbsolute(replacement));
+      const repairedResult = await api(
+        "retryQueueItem",
+        blocked.id,
+        replacement,
+      );
+      assert.equal(repairedResult.ok, true, JSON.stringify(repairedResult));
+      const [repaired] = await api("getQueue");
+      assert.ok(!repaired.needsFolder);
+      assert.deepEqual(repaired.request, {
+        ...blocked.request,
+        outputPath: replacement,
+      });
+      observation.repaired = repaired.request;
+      assert.equal((await api("removeFromQueue", blocked.id)).ok, true);
+      observation.beforeCount = (await api("getQueue")).length;
       observation.add = await attempt("addToQueue", [itemB]);
       const after = await api("getQueue");
       observation.afterUrls = after.map((item) => item.url);
       observation.invariantPassed =
-        before.length === 1 &&
+        before.length === 2 &&
         after.length === 2 &&
         after[0].url === itemA &&
         (await waitForPersistedUrl(itemB)) &&
@@ -610,6 +660,18 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
         /already queued/i.test(refusal) &&
         observation.afterRetry === 2;
     } else if (mode === "queue-idle-close-backup") {
+      const queueGate = path.join(dataDir, "e2e-hold-queue-load");
+      const activityGate = path.join(dataDir, "e2e-hold-activity-load");
+      await browser.waitUntil(
+        () =>
+          fs.existsSync(queueGate + ".waiting") &&
+          fs.existsSync(activityGate + ".waiting"),
+        { timeout: 8_000, timeoutMsg: "storage gates never engaged" },
+      );
+      // The main window and renderer must exist before either load completes.
+      assert.ok(fs.existsSync(queueGate));
+      observation.readyDuringRestore = true;
+      fs.unlinkSync(queueGate);
       // Q2: the first save rotates the seeded generation A into the backup.
       // A clean close flushes the unchanged queue again; the backup must keep A.
       observation.add = await attempt("addToQueue", [itemB]);
@@ -644,7 +706,10 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
         "main window never closed",
         20_000,
       );
+      observation.idleCloseDuringLoad = fs.existsSync(activityGate);
+      fs.rmSync(activityGate, { force: true });
       observation.invariantPassed =
+        observation.idleCloseDuringLoad &&
         observation.add.ok === true &&
         observation.closeLogged &&
         observation.backupUrlsBeforeClose.length === 1 &&

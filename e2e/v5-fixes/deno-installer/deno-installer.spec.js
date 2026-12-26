@@ -34,7 +34,7 @@ function requiredEnv(name) {
   return value;
 }
 const directory = requiredEnv("ROSI_V5_FIX_ARTIFACTS");
-requiredEnv("ROSI_E2E_DENO_INSTALLER_DIR");
+const INSTALLER_DIR = requiredEnv("ROSI_E2E_DENO_INSTALLER_DIR");
 const PROBE_DIR = requiredEnv("ROSI_E2E_DENO_PROBE_DIR");
 const DOWNLOADS = requiredEnv("ROSI_E2E_DOWNLOADS");
 
@@ -388,6 +388,47 @@ async function waitForToast(fragment) {
 
 describe("V5 fix: a Deno older than 2.3.0 is not installed (N1)", () => {
   after(() => removeProbe());
+
+  if (process.platform === "darwin") {
+    it("verifies Deno after a successful package-manager exit", async () => {
+      await scenario("install-verifies-runtime", async () => {
+        const brew = path.join(INSTALLER_DIR, "brew");
+        const observed = [];
+        fs.writeFileSync(brew, '#!/bin/sh\n[ "$*" = "install deno" ]\n', {
+          mode: 0o700,
+        });
+        try {
+          for (const kind of ["missing", "old", "timeout", "supported"]) {
+            removeProbe();
+            if (kind === "old") writeProbe("deno 2.2.9");
+            if (kind === "timeout") {
+              fs.writeFileSync(
+                probeFile,
+                "#!/bin/sh\nsleep 4\necho deno 2.5.1\n",
+                { mode: 0o700 },
+              );
+            }
+            if (kind === "supported") writeProbe("deno 2.5.1");
+            const result = await api("installDeno");
+            assert.equal(
+              result.success,
+              kind === "supported",
+              JSON.stringify(result),
+            );
+            if (!result.success)
+              assert.match(result.error, /verify Deno 2\.3\.0/);
+            writeProbe("deno 2.5.1");
+            assert.equal(await api("checkDenoInstalled"), true);
+            observed.push({ kind, result });
+          }
+          return { observed };
+        } finally {
+          fs.rmSync(brew, { force: true });
+          removeProbe();
+        }
+      });
+    });
+  }
 
   it("accepts only 2.3.0 or newer and names that executable for yt-dlp", async () => {
     await scenario("version-floor-fixtures", async () => {

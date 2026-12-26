@@ -7,6 +7,7 @@ import {
   closeSync,
   existsSync,
   mkdtempSync,
+  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -234,6 +235,12 @@ export function restoreSnapshot(filePath, snapshot, expectedCurrent = null) {
   const temporaryPath = `${filePath}.${process.pid}.${randomUUID()}.restore`;
   writeFileSync(temporaryPath, snapshot.bytes, { flag: "wx" });
   try {
+    if (expectedCurrent && !snapshotMatches(filePath, expectedCurrent)) {
+      throw new Error(
+        "Concurrent package-lock edit detected; refusing to overwrite " +
+          filePath,
+      );
+    }
     renameSync(temporaryPath, filePath);
   } finally {
     if (existsSync(temporaryPath)) rmSync(temporaryPath, { force: true });
@@ -326,38 +333,45 @@ function main() {
       env.npm_execpath = npm.prefixArgs[0];
     }
 
+    const workspace = path.join(tempRoot, "candidate");
+    mkdirSync(workspace);
+    const inputs = ["package.json", ".npmrc"].map((name) => [
+      name,
+      readSnapshot(path.join(root, name)),
+    ]);
+    for (const [name, file] of inputs) {
+      if (file.existed) writeFileSync(path.join(workspace, name), file.bytes);
+    }
+    const proposed = path.join(workspace, "package-lock.json");
+    if (snapshot.existed) writeFileSync(proposed, snapshot.bytes);
+    env.npm_config_local_prefix = workspace;
+    let candidate;
     try {
       run(npm.command, [...npm.prefixArgs, ...npmUpdateArguments(cachePath)], {
-        cwd: root,
+        cwd: workspace,
         env,
       });
-    } catch (error) {
-      restoreSnapshot(packageLock, snapshot);
-      throw error;
-    }
-
-    const candidate = readSnapshot(packageLock);
-    let auditError;
-    try {
+      candidate = readSnapshot(proposed);
+      if (!candidate.existed)
+        throw new Error("npm did not produce package-lock.json");
       assertVendoredUpdaterParity(root, candidate.bytes);
-      for (const step of npmAuditPlan(root, cachePath, npm)) {
-        run(step.command, step.args, { cwd: root, env });
+      for (const step of npmAuditPlan(workspace, cachePath, npm)) {
+        run(step.command, step.args, { cwd: workspace, env });
       }
-    } catch (error) {
-      auditError = error;
+      if (!snapshotMatches(proposed, candidate))
+        throw new Error("Candidate package-lock changed during audit");
+    } finally {
+      if (!snapshotMatches(packageLock, snapshot)) {
+        throw new Error(
+          "Concurrent package-lock edit detected; preserved " + packageLock,
+        );
+      }
+      for (const [name, file] of inputs) {
+        if (!snapshotMatches(path.join(root, name), file))
+          throw new Error("Concurrent dependency input edit detected: " + name);
+      }
     }
-
-    if (!snapshotMatches(packageLock, candidate)) {
-      throw new Error(
-        "Concurrent package-lock edit detected after npm update; preserved " +
-          packageLock,
-        { cause: auditError },
-      );
-    }
-    if (auditError) {
-      restoreSnapshot(packageLock, snapshot, candidate);
-      throw auditError;
-    }
+    restoreSnapshot(packageLock, candidate, snapshot);
   } finally {
     try {
       if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });

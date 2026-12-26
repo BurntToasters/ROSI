@@ -1,10 +1,14 @@
 //! Settings import and export, and the E2E answer to their native dialogs.
 
-use super::migrate::{migrate_settings, normalized};
-use super::{check_schema, load, save_all};
+use super::migrate::{migrate_profile_settings, migrate_settings, normalized};
+use super::{
+    check_schema, lock_state, locked, read_settings_file, settings_snapshot, write_locked,
+    SettingsFile, SAVE_FENCE,
+};
 use crate::constants::MAX_SETTINGS_IMPORT_BYTES;
 use crate::ipc::{self, IpcResult, INTERNAL_ERROR};
-use crate::types::Settings;
+use crate::types::{DownloadProfile, Settings, SettingsSnapshot};
+use crate::updater::{next_channel_ticket, ChannelTurn};
 use serde_json::Value;
 use tauri_plugin_dialog::DialogExt;
 
@@ -18,6 +22,66 @@ pub struct Exported {
 #[cfg_attr(test, derive(ts_rs::TS))]
 pub struct Imported {
     imported: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<SettingsSnapshot>,
+}
+
+/// Migration is intentionally forgiving once we know we have a ROSI backup.
+/// Older exports may predate profiles or the version field. Common keys like
+/// "theme" or "notifications" alone cannot identify an export.
+fn check_backup(raw: &Value) -> Result<(), String> {
+    check_schema(raw)?;
+    let version = raw.get("settingsVersion");
+    let supported_version = version.is_none_or(|v| v.as_u64().is_some_and(|n| n > 0));
+    let download_settings = raw
+        .get("downloadMode")
+        .and_then(Value::as_str)
+        .and_then(DownloadProfile::parse)
+        .is_some()
+        || raw.get("downloadPresets").is_some_and(Value::is_array)
+        || raw
+            .get("askDownloadLocation")
+            .is_some_and(Value::is_boolean)
+        || raw.get("downloadFolder").is_some_and(Value::is_string)
+        || raw.get("audioOnly").is_some_and(Value::is_boolean);
+    let other_settings = raw.get("hookBrowser").is_some_and(Value::is_boolean)
+        || raw.get("convertEnabled").is_some_and(Value::is_boolean)
+        || raw.get("firstLaunch").is_some_and(Value::is_boolean)
+        || raw.get("advancedOptions").is_some_and(Value::is_boolean);
+    if supported_version && download_settings && (version.is_some() || other_settings) {
+        Ok(())
+    } else {
+        Err("This file is not a supported ROSI settings backup.".into())
+    }
+}
+
+fn export_snapshot() -> Result<Settings, String> {
+    let _guard = lock_state();
+    let SettingsFile::Value(raw) = read_settings_file()? else {
+        return Err("The settings file is missing or damaged.".into());
+    };
+    check_backup(&raw)?;
+    Ok(normalized(migrate_profile_settings(&raw)))
+}
+
+/// The channel and the rest of the import are one write. If a later channel
+/// selection won while the file was being read, keep that choice.
+fn save_import(mut settings: Settings, ticket: u64) -> Result<SettingsSnapshot, String> {
+    let _fence = SAVE_FENCE.read().unwrap_or_else(|p| p.into_inner());
+    let turn = ChannelTurn::claim(ticket);
+    let (previous, snapshot) = locked(|state| -> Result<_, String> {
+        let previous = settings_snapshot()?.update_channel;
+        if turn.is_none() {
+            settings.update_channel = previous;
+        }
+        write_locked(state, &settings)?;
+        state.publish(&settings);
+        Ok((previous, state.snapshot(settings)))
+    })?;
+    if let Some(turn) = turn {
+        turn.saved(snapshot.settings.update_channel, previous);
+    }
+    Ok(snapshot)
 }
 
 /// Name of the E2E-only answer file in the data directory. Only E2E builds read it.
@@ -88,7 +152,8 @@ pub async fn export_settings(app: tauri::AppHandle) -> IpcResult<Exported> {
         let Some(path) = export_target(&app)? else {
             return Ok(false);
         };
-        crate::fs_util::write_json(&path, &load())?;
+        let settings = export_snapshot()?;
+        crate::fs_util::write_json(&path, &settings)?;
         Ok(true)
     })
     .await;
@@ -96,7 +161,7 @@ pub async fn export_settings(app: tauri::AppHandle) -> IpcResult<Exported> {
         Ok(Ok(exported)) => ipc::ok(Exported { exported }),
         Ok(Err(message)) => {
             crate::logging::error(&format!("Failed to export settings: {message}"));
-            ipc::err(INTERNAL_ERROR, "Failed to export settings.")
+            ipc::err(INTERNAL_ERROR, "Could not export settings. Check that your profile is readable and the chosen backup location is writable.")
         }
         Err(error) => {
             crate::logging::error(&format!("Export settings worker failed: {error}"));
@@ -108,33 +173,37 @@ pub async fn export_settings(app: tauri::AppHandle) -> IpcResult<Exported> {
 /// A cancelled dialog is `imported: false` and changes nothing. Real failures stay errors.
 #[tauri::command]
 pub async fn import_settings(app: tauri::AppHandle) -> IpcResult<Imported> {
-    let outcome =
-        tauri::async_runtime::spawn_blocking(move || -> Result<Option<Settings>, String> {
+    let outcome = tauri::async_runtime::spawn_blocking(
+        move || -> Result<Option<SettingsSnapshot>, String> {
             let Some(path) = import_source(&app)? else {
                 return Ok(None);
             };
+            let ticket = next_channel_ticket();
             let raw = crate::fs_util::read_bounded(&path, MAX_SETTINGS_IMPORT_BYTES)?
                 .ok_or_else(|| "Import file disappeared.".to_string())?;
             let parsed: Value = serde_json::from_str(&raw).map_err(|error| error.to_string())?;
-            if !parsed.is_object() {
-                return Err("Imported settings file has invalid structure.".to_string());
-            }
-            check_schema(&parsed)?;
-            let migrated = normalized(migrate_settings(&parsed));
-            save_all(&migrated)?;
+            check_backup(&parsed)?;
+            let migrated = save_import(normalized(migrate_settings(&parsed)), ticket)?;
             crate::gpu::clear_cache();
             Ok(Some(migrated))
-        })
-        .await;
+        },
+    )
+    .await;
     match outcome {
-        Ok(Ok(Some(settings))) => {
-            crate::app_state::emit("settings-imported", settings);
-            ipc::ok(Imported { imported: true })
+        Ok(Ok(Some(snapshot))) => {
+            crate::app_state::emit("settings-imported", snapshot.settings.clone());
+            ipc::ok(Imported {
+                imported: true,
+                snapshot: Some(snapshot),
+            })
         }
-        Ok(Ok(None)) => ipc::ok(Imported { imported: false }),
+        Ok(Ok(None)) => ipc::ok(Imported {
+            imported: false,
+            snapshot: None,
+        }),
         Ok(Err(message)) => {
             crate::logging::warn(&format!("Failed to import settings: {message}"));
-            ipc::err(INTERNAL_ERROR, "Failed to import settings.")
+            ipc::err(INTERNAL_ERROR, "Could not import settings. Choose a readable ROSI settings backup from a supported version.")
         }
         Err(error) => {
             crate::logging::error(&format!("Import settings worker failed: {error}"));

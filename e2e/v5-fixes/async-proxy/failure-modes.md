@@ -166,3 +166,8 @@ open tunnels, a full bounded pending queue followed by HTTP 503, and zero
 active/pending resources after both operation cancellation and guard drop. The
 same result records the existing pipelining check so the new runner proves
 that the second request was never forwarded.
+
+Inject one resolver startup error and one transient accept error. Initialization
+must recover, simultaneous callers must share the same bounded pool, and the
+first vetted connection must still work. Cancellation must interrupt a retry,
+and neither retries nor recovery can relax the pipeline and destination checks.

@@ -173,3 +173,5 @@ no `progress` message during the MP3 or M4A conversion contains "GPU".
    On this macOS host the status depends on the VideoToolbox encoder, which the
    spec does not force; an absent status there would not prove the control.
 3. Windows and Linux GPU detection: not run here.
+
+- W8. A custom audio ID can lead to a video-container conversion with no mapped video. Exercise plain and cover-art audio in download-process.spec.js with the forced hardware-encoder failure marker. Both must succeed without the marker or GPU feedback. A real video must still exercise the hardware fallback.

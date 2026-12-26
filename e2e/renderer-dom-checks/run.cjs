@@ -281,6 +281,24 @@ guard(
   appinfo.flatpak,
 );
 guard(
+  "platform-runtime-choices",
+  [appinfo.failed, appinfo.linuxMissing].every(
+    ({ modalButtons }) =>
+      modalButtons.includes("Open Install Instructions") &&
+      !modalButtons.includes("Install"),
+  ) &&
+    appinfo.failedWizard.denoAction === "Open Install Instructions" &&
+    appinfo.supportedMissing.modalButtons.includes("Install") &&
+    appinfo.ordinary.gpuOptions.some((option) => option.includes("NVENC")) &&
+    appinfo.ordinary.gpuOptions.filter((option) => option.includes("VA-API"))
+      .length === 2,
+  {
+    failed: appinfo.failed,
+    failedWizard: appinfo.failedWizard,
+    linux: appinfo.ordinary,
+  },
+);
+guard(
   "app-info-failure-keeps-a-usable-window",
   noStoreRules(appinfo.failed) &&
     noFlatpakRules(appinfo.failed) &&

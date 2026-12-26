@@ -10,7 +10,8 @@ use std::sync::Mutex;
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 
-pub static MAIN_READY: AtomicBool = AtomicBool::new(false);
+static MAIN_VISIBLE: AtomicBool = AtomicBool::new(false);
+static WINDOW_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CLOSE_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static CLOSE_CONFIRMING: AtomicBool = AtomicBool::new(false);
 static CLOSE_ACKNOWLEDGED: AtomicBool = AtomicBool::new(false);
@@ -26,7 +27,7 @@ static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 // Background stops started when the macOS window closes. A reopened window
 // stays hidden until they finish, so a stop cannot cancel work started in it.
 static BACKGROUND_STOPS: AtomicUsize = AtomicUsize::new(0);
-// Claimed by the first readiness report or the fallback timer. MAIN_READY is
+// Claimed by the first readiness report or the fallback timer. MAIN_VISIBLE is
 // published only when the claimed reveal runs, after the splash fade and the
 // background-stop wait.
 static REVEAL_CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -131,18 +132,6 @@ const WEBVIEW_GUARD_SCRIPT: &str = r#"
 })();
 "#;
 
-/// Native title bar appearance for a saved theme preference. Dark and purple
-/// pin a dark bar so it matches the page even when the system appearance is
-/// light; the renderer keeps it in sync on later theme changes.
-fn window_theme(preference: crate::types::Theme) -> Option<tauri::Theme> {
-    use crate::types::Theme;
-    match preference {
-        Theme::Light => Some(tauri::Theme::Light),
-        Theme::Dark | Theme::Purple => Some(tauri::Theme::Dark),
-        Theme::System => None,
-    }
-}
-
 fn build_main(app: &AppHandle) -> Result<WebviewWindow, String> {
     let config = app
         .config()
@@ -163,8 +152,14 @@ fn build_main(app: &AppHandle) -> Result<WebviewWindow, String> {
     let builder = builder
         .background_throttling(tauri::utils::config::BackgroundThrottlingPolicy::Disabled)
         .focused(!e2e_background());
+    // The renderer applies the native theme before reporting ready. Building
+    // the webview must not load settings or probe a stored destination.
     builder
-        .theme(window_theme(crate::settings::load().theme))
+        .on_page_load(|_, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                crate::app_menu::begin_page();
+            }
+        })
         .initialization_script_for_all_frames(WEBVIEW_GUARD_SCRIPT)
         .on_navigation(move |url| {
             if is_app_url(url) {
@@ -389,7 +384,7 @@ fn reveal_e2e_background(window: &WebviewWindow) {
 /// Create the (hidden) main window if needed, or focus the existing one.
 pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        if MAIN_READY.load(Ordering::SeqCst) {
+        if MAIN_VISIBLE.load(Ordering::SeqCst) {
             reveal(&window);
         } else if let Some(splash) = app.get_webview_window(SPLASH_WINDOW) {
             // Relaunched while still starting: bring the splash forward so the
@@ -398,7 +393,7 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
         }
         return Ok(());
     }
-    MAIN_READY.store(false, Ordering::SeqCst);
+    MAIN_VISIBLE.store(false, Ordering::SeqCst);
     REVEAL_CLAIMED.store(false, Ordering::SeqCst);
     // Only a successful shutdown destroys the main window, so a window built
     // here follows finished shutdown work. A quit keeps its marker.
@@ -406,20 +401,22 @@ pub fn show_main_window(app: &AppHandle) -> Result<(), String> {
         reset_shutdown_marker();
     }
     let window = build_main(app)?;
-    let generation = CLOSE_GENERATION.load(Ordering::SeqCst);
+    let generation = WINDOW_GENERATION.load(Ordering::SeqCst);
     let handle = app.clone();
     // Fallback: reveal even if the renderer never reports readiness.
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(15));
-        if CLOSE_GENERATION.load(Ordering::SeqCst) != generation
-            || REVEAL_CLAIMED.swap(true, Ordering::SeqCst)
-        {
-            return;
-        }
-        crate::logging::warn("Main window did not report ready in time; showing it anyway.");
         let main_thread = handle.clone();
         let _ = handle.run_on_main_thread(move || {
-            MAIN_READY.store(true, Ordering::SeqCst);
+            if WINDOW_GENERATION.load(Ordering::SeqCst) != generation
+                || REVEAL_CLAIMED.swap(true, Ordering::SeqCst)
+            {
+                return;
+            }
+            crate::logging::warn_deferred(
+                "Main window did not report ready in time; showing it anyway.",
+            );
+            MAIN_VISIBLE.store(true, Ordering::SeqCst);
             close_splash(&main_thread);
             reveal(&window);
         });
@@ -434,7 +431,9 @@ pub fn mark_main_window_ready(app: AppHandle, window: WebviewWindow) {
     }
     // Ahead of the reveal claim: the fallback timer may have taken it, and the
     // updater keeps its own once-per-process mark.
+    crate::app_menu::flush_pending_menu_actions();
     crate::updater::renderer_ready();
+    let generation = WINDOW_GENERATION.load(Ordering::SeqCst);
     if REVEAL_CLAIMED.swap(true, Ordering::SeqCst) {
         return;
     }
@@ -453,12 +452,14 @@ pub fn mark_main_window_ready(app: AppHandle, window: WebviewWindow) {
         }
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
+            if WINDOW_GENERATION.load(Ordering::SeqCst) != generation {
+                return;
+            }
             // Published here, after both waits, so a relaunch that finds the
             // window cannot reveal it earlier.
-            MAIN_READY.store(true, Ordering::SeqCst);
+            MAIN_VISIBLE.store(true, Ordering::SeqCst);
             close_splash(&handle);
             reveal(&window);
-            crate::app_menu::flush_pending_menu_actions(&handle);
         });
     });
 }
@@ -552,6 +553,7 @@ pub fn e2e_cancel_close_request(window: WebviewWindow, generation: u64) -> Resul
     CLOSE_ACKNOWLEDGED.store(false, Ordering::SeqCst);
     CLOSE_GENERATION.fetch_add(1, Ordering::SeqCst);
     APP_QUITTING.store(false, Ordering::SeqCst);
+    QUIT_REQUESTED.store(false, Ordering::SeqCst);
     crate::logging::info("E2E close request retired after renderer flush acknowledgement.");
     Ok(())
 }
@@ -581,6 +583,12 @@ fn consume_close_generation(generation: u64) -> bool {
     true
 }
 
+pub(crate) fn closing() -> bool {
+    CLOSE_IN_PROGRESS.load(Ordering::SeqCst)
+        || APP_QUITTING.load(Ordering::SeqCst)
+        || shutdown_started()
+}
+
 fn begin_flush_and_close(app: AppHandle) {
     let generation = {
         let _state = CLOSE_STATE_LOCK
@@ -590,6 +598,7 @@ fn begin_flush_and_close(app: AppHandle) {
         CLOSE_ACKNOWLEDGED.store(false, Ordering::SeqCst);
         CLOSE_GENERATION.fetch_add(1, Ordering::SeqCst) + 1
     };
+    crate::submit::invalidate_window();
     crate::app_state::emit("prepare-for-close", generation);
     std::thread::spawn(move || {
         std::thread::sleep(SETTINGS_FLUSH_TIMEOUT);
@@ -637,14 +646,14 @@ pub fn on_main_close_requested(app: &AppHandle, api: &tauri::CloseRequestApi) {
     if CLOSE_CONFIRMING.swap(true, Ordering::SeqCst) {
         return;
     }
-    let busy = crate::downloader::is_busy() || crate::queue::is_running();
     let handle = app.clone();
-    if !busy {
-        CLOSE_CONFIRMING.store(false, Ordering::SeqCst);
-        begin_flush_and_close(handle);
-        return;
-    }
     std::thread::spawn(move || {
+        // Queue restoration can still be running when the user first closes.
+        if !crate::downloader::is_busy() && !crate::queue::is_running() {
+            begin_flush_and_close(handle);
+            CLOSE_CONFIRMING.store(false, Ordering::SeqCst);
+            return;
+        }
         let mut dialog = handle
             .dialog()
             .message("A download is currently in progress.\n\nClosing ROSI now will cancel the active download. Are you sure?")
@@ -657,6 +666,13 @@ pub fn on_main_close_requested(app: &AppHandle, api: &tauri::CloseRequestApi) {
         if let Some(window) = handle.get_webview_window(MAIN_WINDOW) {
             dialog = dialog.parent(&window);
         }
+        // Only the test profile may supply the native "Close Anyway" response.
+        #[cfg(feature = "e2e")]
+        let confirmed =
+            std::fs::remove_file(crate::app_state::data_dir().join("e2e-confirm-active-close"))
+                .is_ok()
+                || dialog.blocking_show();
+        #[cfg(not(feature = "e2e"))]
         let confirmed = dialog.blocking_show();
         CLOSE_CONFIRMING.store(false, Ordering::SeqCst);
         if confirmed {
@@ -732,8 +748,11 @@ pub async fn notify_settings_flushed(
 }
 
 pub fn on_main_destroyed(app: &AppHandle) {
+    crate::submit::invalidate_window();
+    WINDOW_GENERATION.fetch_add(1, Ordering::SeqCst);
+    crate::app_menu::discard_menu_actions();
     crate::logging::info("Main window closed.");
-    MAIN_READY.store(false, Ordering::SeqCst);
+    MAIN_VISIBLE.store(false, Ordering::SeqCst);
     {
         let _state = CLOSE_STATE_LOCK
             .lock()
@@ -879,6 +898,7 @@ fn force_close(app: AppHandle) {
 }
 
 pub fn stop_active_work() {
+    crate::submit::invalidate_window();
     crate::queue::stop();
     crate::media_info::cancel_all();
 }
@@ -1064,10 +1084,7 @@ fn shutdown_steps(generation: Option<u64>) -> Result<(), String> {
     })?;
     // Activity is saved last: completions from the stop above are recorded
     // as they arrive, and a failed earlier save is retried here.
-    crate::activity::flush_pending().map_err(|error| {
-        crate::logging::error(&format!("Could not save download activity: {error}"));
-        error
-    })
+    flush_records()
 }
 
 /// Stops work started after a completed shutdown and saves what it changed.
@@ -1078,10 +1095,17 @@ fn settle_after_shutdown() -> Result<(), String> {
         crate::logging::error(&format!("Could not confirm the final queue state: {error}"));
         error
     })?;
-    crate::activity::flush_pending().map_err(|error| {
+    flush_records()
+}
+
+fn flush_records() -> Result<(), String> {
+    let activity = crate::activity::flush_pending().inspect_err(|error| {
         crate::logging::error(&format!("Could not save download activity: {error}"));
-        error
-    })
+    });
+    let stats = crate::stats::flush_pending().inspect_err(|error| {
+        crate::logging::error(error);
+    });
+    activity.and(stats)
 }
 
 fn shutdown_for_close(generation: u64) -> Result<ShutdownClaim, String> {

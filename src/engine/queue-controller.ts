@@ -15,6 +15,9 @@ import { settingsTicket } from './settings-store';
 import { ToastType, showToast } from './ui-helpers';
 import { api } from '../api';
 
+let diagnosticsAttempt = 0;
+let queueStatusRevision = 0;
+
 /** Draws what a queue add did. */
 export function showQueuedReply(reply: { added: number; skipped: number; rejected: number }) {
   const parts = [
@@ -85,9 +88,24 @@ export async function extractQueueLinks(
   }
 }
 
+/** The startup read and pushed snapshots use one revision sequence. The
+ * runner is still active in the gap between two downloading rows. */
+export function applyQueueSnapshot(snapshot: RosiQueueSnapshot) {
+  if (snapshot.revision <= queueController.revision) return;
+  queueController.revision = snapshot.revision;
+  queueController.running = snapshot.running;
+  const previous = queueController.pauseReason;
+  queueController.pauseReason = snapshot.pauseReason;
+  renderQueue(snapshot.items);
+  if (previous !== snapshot.pauseReason) {
+    if (snapshot.pauseReason) announceQueueAction(snapshot.pauseReason, 'warning');
+    else if (previous) setQueueStatusMessage('');
+  }
+}
+
 export function updateQueueButtonStates(queue: RosiQueueItem[]) {
   const hasPending = queue.some((item) => item.status === 'pending');
-  const isRunning = queue.some((item) => item.status === 'downloading');
+  const isRunning = queueController.running;
   if (refs.startQueueBtn) {
     // Starting while an item downloads would only queue a second runner.
     refs.startQueueBtn.disabled = queueController.queueActionLocks > 0 || !hasPending || isRunning;
@@ -131,9 +149,13 @@ function clearQueueRowError(id: string) {
 
 export function renderQueue(queue: RosiQueueItem[]) {
   queueController.currentQueue = queue;
-  // Forget errors for items that have left the queue.
-  for (const id of queueController.rowErrors.keys()) {
-    if (!queue.some((item) => item.id === id)) queueController.rowErrors.delete(id);
+  // A changed status also retires the old error, even if a retry later
+  // returns to the same status.
+  if (queueController.rowErrors.size) {
+    const statuses = new Map(queue.map((item) => [item.id, item.status]));
+    for (const [id, error] of queueController.rowErrors) {
+      if (statuses.get(id) !== error.status) queueController.rowErrors.delete(id);
+    }
   }
   updateQueueButtonStates(queue);
   // The panel input is disabled while an action holds the lock, so its focus waits
@@ -153,7 +175,17 @@ export function renderQueue(queue: RosiQueueItem[]) {
         queueController.focusQueueItemId = id;
         const endQueueAction = beginQueueAction();
         try {
-          const result = await api.retryQueueItem(id);
+          const needsFolder = queueController.currentQueue.find(
+            (item) => item.id === id
+          )?.needsFolder;
+          const folder = needsFolder ? await api.selectDownloadLocation() : undefined;
+          if (needsFolder && !folder) {
+            queueController.focusQueueItemId = null;
+            return;
+          }
+          const result = folder
+            ? await api.retryQueueItem(id, folder)
+            : await api.retryQueueItem(id);
           if (!result || !result.ok) {
             queueController.focusQueueItemId = null;
             const message = result?.error?.message || 'Could not retry the queue item.';
@@ -164,11 +196,8 @@ export function renderQueue(queue: RosiQueueItem[]) {
             clearQueueRowError(id);
             // A running queue picks the item up on its own; otherwise the
             // user still has to start it.
-            const queueIsRunning = queueController.currentQueue.some(
-              (item) => item.status === 'downloading'
-            );
             announceQueueAction(
-              queueIsRunning
+              queueController.running
                 ? 'Queued the item again. It will run after the current download.'
                 : 'Queued the item again. Start the queue to run it.'
             );
@@ -207,16 +236,22 @@ export function renderQueue(queue: RosiQueueItem[]) {
         }
       },
       copyDiagnostics: async (item: RosiQueueItem) => {
+        const attempt = ++diagnosticsAttempt;
+        const current = () => attempt === diagnosticsAttempt;
+        setQueueStatusMessage('');
+        const statusRevision = queueStatusRevision;
         // Not awaited here: copyText has to start its write inside the click.
         const report = (async () => {
           const reply = await api.queueItemReport(item.id);
-          if (!reply?.ok) throw new Error('No queue report.');
+          if (!current() || !reply?.ok) throw new Error('No current queue report.');
           return reply.data;
         })();
-        if (await copyText(report)) {
+        const copied = await copyText(report, current);
+        if (!current() || statusRevision !== queueStatusRevision) return;
+        if (copied) {
           setQueueStatusMessage('Copied diagnostics to the clipboard.');
         } else {
-          showToast('Could not copy diagnostics to the clipboard.', { type: 'warning' });
+          announceQueueAction('Could not copy diagnostics to the clipboard.', 'warning');
         }
       },
       openFileLocation: async (filePath: string, id: string) => {
@@ -331,6 +366,7 @@ export function applyQueueItemProgress(event: RosiJobProgressEvent) {
 }
 
 export function setQueueStatusMessage(message: unknown) {
+  queueStatusRevision++;
   const statusEl = refs.queueStatusMessage;
   if (!statusEl) return;
   if (queueController.queueStatusTimer) {
@@ -400,6 +436,9 @@ export const queueController: {
   // A panel focus that was due while the action lock disabled the input. Applied on unlock.
   panelFocusPending: boolean;
   currentQueue: RosiQueueItem[];
+  running: boolean;
+  revision: number;
+  pauseReason: string | null;
   queueStatusTimer: ReturnType<typeof setTimeout> | null;
   queueActionLocks: number;
   rowErrors: Map<string, QueueRowError>;
@@ -409,6 +448,9 @@ export const queueController: {
   focusPanelOnRender: false,
   panelFocusPending: false,
   currentQueue: [],
+  running: false,
+  revision: -1,
+  pauseReason: null,
   queueStatusTimer: null,
   queueActionLocks: 0,
   rowErrors: new Map(),

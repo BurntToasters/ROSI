@@ -1,5 +1,6 @@
 // Startup bindings for playlist scope controls.
-import { resetPlaylistScope, syncPlaylistRangeVisibility } from '../playlist';
+import { markPlaylistEdited, resetPlaylistScope, syncPlaylistRangeVisibility } from '../playlist';
+import { refreshEffectiveOptionsSummary } from '../messages';
 import { byId, refs } from '../refs';
 
 /** Playlist scope radios and range inputs. */
@@ -14,13 +15,16 @@ export function initPlaylistScope() {
 
   document.querySelectorAll<HTMLInputElement>('input[name="playlist-scope"]').forEach((radio) => {
     radio.addEventListener('change', () => {
+      markPlaylistEdited();
       syncPlaylistRangeVisibility();
       if (playlistScopeError) playlistScopeError.textContent = '';
     });
   });
   [playlistRangeStart, playlistRangeEnd].forEach((input) => {
     input?.addEventListener('input', () => {
+      markPlaylistEdited();
       if (playlistScopeError) playlistScopeError.textContent = '';
+      refreshEffectiveOptionsSummary();
     });
   });
   resetPlaylistScope();

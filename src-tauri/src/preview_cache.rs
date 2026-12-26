@@ -43,27 +43,22 @@ struct Entry {
 }
 
 struct Cache {
-    privacy_epoch: u64,
+    /// A lookup that began before this settings revision cannot use the cache.
+    minimum_revision: u64,
     /// Oldest first.
     entries: Vec<Entry>,
 }
 
 impl Cache {
-    /// Drops what expired or predates the caller's privacy epoch. False for a
-    /// caller whose epoch is already behind, which may neither read nor store.
-    fn prune(&mut self, privacy_epoch: u64, now: Instant) -> bool {
-        if privacy_epoch > self.privacy_epoch {
-            self.entries.clear();
-            self.privacy_epoch = privacy_epoch;
-        }
+    fn prune(&mut self, revision: u64, now: Instant) -> bool {
         self.entries
             .retain(|entry| now.saturating_duration_since(entry.stored_at) < LIFETIME);
-        privacy_epoch == self.privacy_epoch
+        revision >= self.minimum_revision
     }
 }
 
 static CACHE: Mutex<Cache> = Mutex::new(Cache {
-    privacy_epoch: 0,
+    minimum_revision: 0,
     entries: Vec::new(),
 });
 
@@ -108,10 +103,20 @@ fn held_bytes(key: &Key, info: &VideoInfo) -> usize {
             .sum::<usize>()
 }
 
-pub fn get(key: &Key, privacy_epoch: u64) -> Option<VideoInfo> {
+pub fn invalidate(revision: u64) {
+    let mut cache = lock();
+    cache.minimum_revision = revision;
+    cache.entries.clear();
+}
+
+pub fn is_current(revision: u64) -> bool {
+    revision >= lock().minimum_revision
+}
+
+pub fn get(key: &Key, revision: u64) -> Option<VideoInfo> {
     let now = now();
     let mut cache = lock();
-    if !cache.prune(privacy_epoch, now) {
+    if !cache.prune(revision, now) {
         return None;
     }
     cache
@@ -122,12 +127,12 @@ pub fn get(key: &Key, privacy_epoch: u64) -> Option<VideoInfo> {
 }
 
 /// Stores a successful preview, evicting the oldest until both limits hold.
-pub fn put(key: Key, privacy_epoch: u64, info: &VideoInfo) {
+pub fn put(key: Key, revision: u64, info: &VideoInfo) {
     let bytes = held_bytes(&key, info);
     let info = info.clone();
     let now = now();
     let mut cache = lock();
-    if !cache.prune(privacy_epoch, now) {
+    if !cache.prune(revision, now) {
         return;
     }
     // Before the size test, so a preview that grew too large leaves no old one.

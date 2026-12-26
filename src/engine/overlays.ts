@@ -131,6 +131,7 @@ export let isModalActive = false;
 export let currentModalData: ModalData | null = null;
 export let previousFocus: Element | null = null;
 export let modalTrapHandler: ((e: KeyboardEvent) => void) | null = null;
+let messageResize: ResizeObserver | null = null;
 export let modalFocusinHandler: ((e: FocusEvent) => void) | null = null;
 export let licensesFocusinHandler: ((e: FocusEvent) => void) | null = null;
 export let modalHideTimer: ReturnType<typeof setTimeout> | null = null;
@@ -138,6 +139,8 @@ export let modalHideGeneration = 0;
 export let modalHidingData: ModalData | null = null;
 
 export function detachModalFocusHandlers(modal: HTMLElement | null) {
+  messageResize?.disconnect();
+  messageResize = null;
   if (modal && modalTrapHandler) modal.removeEventListener('keydown', modalTrapHandler);
   if (modalFocusinHandler) document.removeEventListener('focusin', modalFocusinHandler, true);
   modalTrapHandler = null;
@@ -319,6 +322,8 @@ export function displayNextModal() {
   const safeMessage =
     typeof message === 'string' ? message : message == null ? '' : String(message);
   msgEl.textContent = safeMessage;
+  msgEl.removeAttribute('tabindex');
+  if (!previousFocus) previousFocus = document.activeElement;
   if (extraEl) {
     extraEl.textContent = '';
     if (extra) {
@@ -373,8 +378,6 @@ export function displayNextModal() {
     btnContainer.appendChild(btn);
   });
 
-  if (!previousFocus) previousFocus = document.activeElement;
-
   detachModalFocusHandlers(modal);
   modalTrapHandler = (e: KeyboardEvent) => {
     if (currentModalData !== displayedModalData || getTopActiveOverlayId() !== 'app-modal') {
@@ -384,6 +387,11 @@ export function displayNextModal() {
       e.preventDefault();
       e.stopPropagation();
       dismissActiveModal();
+      return;
+    }
+    if (e.target === msgEl && (e.key === 'PageDown' || e.key === 'PageUp')) {
+      e.preventDefault();
+      msgEl.scrollTop += (e.key === 'PageDown' ? 1 : -1) * msgEl.clientHeight * 0.9;
       return;
     }
     if (e.key !== 'Tab') return;
@@ -429,6 +437,23 @@ export function displayNextModal() {
     if (!focusFirstElement(modal) && typeof modal.focus === 'function') {
       modal.focus();
     }
+  }
+  // Set the scroll stop after the initial focus choice. A short prompt has
+  // no extra stop, even when replacing a longer message in the same element.
+  const syncMessageFocus = () => {
+    if (currentModalData !== displayedModalData) return;
+    if (msgEl.scrollHeight > msgEl.clientHeight) {
+      msgEl.tabIndex = 0;
+    } else {
+      msgEl.removeAttribute('tabindex');
+      if (document.activeElement === msgEl) focusFirstElement(modal);
+    }
+  };
+  msgEl.scrollTop = 0;
+  syncMessageFocus();
+  if (typeof ResizeObserver !== 'undefined') {
+    messageResize = new ResizeObserver(syncMessageFocus);
+    messageResize.observe(msgEl);
   }
   requestAnimationFrame(() => {
     if (currentModalData !== displayedModalData || getTopActiveOverlayId() !== 'app-modal') {

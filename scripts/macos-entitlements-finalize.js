@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+import { notarizationArgs, submitForNotarization } from "./macos-notary.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -20,30 +21,6 @@ const targets = Object.keys(MACOS_TARGETS);
 
 function run(command, args, options = {}) {
   execFileSync(command, args, { stdio: "inherit", ...options });
-}
-
-function notarizationArgs(env) {
-  if (env.APPLE_API_KEY && env.APPLE_API_ISSUER && env.APPLE_API_KEY_PATH) {
-    return [
-      "--key",
-      env.APPLE_API_KEY_PATH,
-      "--key-id",
-      env.APPLE_API_KEY,
-      "--issuer",
-      env.APPLE_API_ISSUER,
-    ];
-  }
-  if (env.APPLE_ID && env.APPLE_PASSWORD && env.APPLE_TEAM_ID) {
-    return [
-      "--apple-id",
-      env.APPLE_ID,
-      "--password",
-      env.APPLE_PASSWORD,
-      "--team-id",
-      env.APPLE_TEAM_ID,
-    ];
-  }
-  return null;
 }
 
 function parseTargets(argv) {
@@ -126,7 +103,7 @@ function signRuntime(appPath, identity) {
 function notarizeApp(appPath, credentials, scratch) {
   const upload = path.join(scratch, "ROSI-notary-upload.zip");
   run("ditto", ["-c", "-k", "--keepParent", appPath, upload]);
-  run("xcrun", ["notarytool", "submit", upload, "--wait", ...credentials]);
+  submitForNotarization(upload, credentials);
   run("xcrun", ["stapler", "staple", appPath]);
   run("xcrun", ["stapler", "validate", appPath]);
   run("spctl", ["--assess", "--type", "execute", "--verbose=2", appPath]);
@@ -313,7 +290,7 @@ export function finalizeMacOSApps(
   }
   if (!identity || !credentials) {
     throw new Error(
-      "APPLE_SIGNING_IDENTITY and Apple notarization credentials are required to finalize a macOS release bundle.",
+      "APPLE_SIGNING_IDENTITY and APPLE_NOTARY_PROFILE or an App Store Connect API key are required to finalize a macOS release bundle.",
     );
   }
   const config = JSON.parse(

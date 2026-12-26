@@ -110,6 +110,11 @@ Limits to understand before enabling it:
   previews and format lookups and clears cached previews. New media requests
   wait for the change to save. If ROSI refuses the change, the pending request
   stops. Review the restored setting before trying again.
+- **Saved media choices do not grant browser access.** Queue starts, retries
+  and Download Again may use cookies only if browser access was enabled when
+  the request was saved and the same browser is still enabled. Otherwise the
+  operation runs without browser cookies. Queue claims pause on a refused
+  settings change, an unsupported profile or an unreviewed external route.
 - **Read errors pause media requests.** A missing settings file uses the
   first-run defaults. If an existing file cannot be read or parsed as a JSON
   object, ROSI blocks media requests rather than assuming a direct connection.

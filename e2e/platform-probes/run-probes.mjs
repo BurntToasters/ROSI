@@ -1,3 +1,4 @@
+import { e2eBinaryIsFresh } from "../../scripts/e2e/build.js";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -7,7 +8,6 @@ import { spawn, spawnSync } from "node:child_process";
 import {
   createE2eProfile,
   e2eBinaryPath,
-  e2eStampPath,
   REPO_ROOT,
 } from "../helpers/profile.js";
 import {
@@ -52,13 +52,7 @@ const directory = securityOnly
 fs.mkdirSync(directory, { recursive: true });
 fs.rmSync(path.join(directory, "observations.json"), { force: true });
 const binary = e2eBinaryPath();
-const stamp = e2eStampPath();
-if (
-  !fs.existsSync(binary) ||
-  !fs.existsSync(stamp) ||
-  fs.readFileSync(stamp, "utf8") !== "e2e-feature-1\n" ||
-  fs.statSync(stamp).mtimeMs < fs.statSync(binary).mtimeMs
-) {
+if (!e2eBinaryIsFresh(binary)) {
   throw new Error(
     "Build a fresh E2E binary with npm run test:e2e before running the audit probes.",
   );

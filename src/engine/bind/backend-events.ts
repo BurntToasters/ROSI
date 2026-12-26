@@ -3,18 +3,18 @@ import { noteActivityUpdate } from './activity';
 import { acceptActivityRevision } from '../../modules/activity';
 import {
   handleManualDownloadCompletion,
+  reconcileManualIdle,
   manualDownload,
   markSubmissionStarted,
   progressIsIdle,
 } from '../manual-download';
 import { currentModalData, showLicenses } from '../overlays';
 import { applyJobProgress, scheduleProgressHide, showProgressBar } from '../progress';
-import { applyQueueItemProgress, renderQueue } from '../queue-controller';
+import { applyQueueItemProgress, applyQueueSnapshot } from '../queue-controller';
 import { refs } from '../refs';
 import { expectImportedSettings, receiveSettingsSnapshot } from '../settings-store';
 import { appendConsoleOutput, toggleSidebar } from '../ui-helpers';
-import { checkForUpdates, notifyUpdateChannelChanged } from '../updater-ui';
-import { isStoreBuild } from '../core';
+import { checkForUpdates } from '../updater-ui';
 import { api } from '../../api';
 
 // A visible prompt or the setup wizard must stay on top: menu actions cannot open
@@ -29,11 +29,6 @@ function isSidebarOpenBlocked(): boolean {
 /** Backend events: progress, completion, queue, activity, and menu actions. */
 export function bindBackendEvents() {
   const { activityPanel, ipcCleanupFunctions, outputEl } = refs;
-  // Newest queue revision rendered so far. Snapshots older than it are dropped.
-  let latestQueueRevision = 0;
-  // Queue snapshots received so far. The startup read carries no revision, so
-  // it is applied only if no snapshot arrived while it was in flight.
-  let queueSnapshotsSeen = 0;
   ipcCleanupFunctions.push(
     api.onProgress((message) => {
       if (!outputEl) return;
@@ -47,8 +42,12 @@ export function bindBackendEvents() {
         // A manual download holds the slot, so a queue event now is a stale one.
         if (manualDownload.started) return;
       } else {
+        if (event.phase === 'idle') {
+          void reconcileManualIdle(event);
+          return;
+        }
         const open = manualDownload.requestId;
-        if (open === null || event.requestId !== open || event.phase === 'idle') return;
+        if (open === null || event.requestId !== open) return;
         markSubmissionStarted();
       }
       const container = document.getElementById('progress-container');
@@ -112,35 +111,19 @@ export function bindBackendEvents() {
     })
   );
 
-  ipcCleanupFunctions.push(
-    api.onQueueUpdate((snapshot) => {
-      // The coordinator always publishes a revisioned snapshot.
-      if (snapshot.revision < latestQueueRevision) return;
-      latestQueueRevision = snapshot.revision;
-      queueSnapshotsSeen += 1;
-      renderQueue(snapshot.items);
-    })
-  );
+  ipcCleanupFunctions.push(api.onQueueUpdate(applyQueueSnapshot));
 
   ipcCleanupFunctions.push(api.onSettingsChanged(receiveSettingsSnapshot));
 
-  // Rust saves an imported channel without telling the updater. Only an import is
-  // announced here: notifying on every snapshot could echo the updater's own writes.
+  // Rust sends the imported snapshot and updates the channel before this event.
   ipcCleanupFunctions.push(
-    api.onSettingsImported((imported) => {
-      // Rust sends the imported snapshot before this event.
+    api.onSettingsImported(() => {
       expectImportedSettings(false);
-      if (!isStoreBuild()) {
-        notifyUpdateChannelChanged(imported.updateChannel ?? 'auto');
-      }
     })
   );
 
-  const snapshotsBeforeRead = queueSnapshotsSeen;
   api
-    .getQueue()
-    .then((queue) => {
-      if (queueSnapshotsSeen === snapshotsBeforeRead) renderQueue(queue);
-    })
+    .getQueueSnapshot()
+    .then(applyQueueSnapshot)
     .catch(() => {});
 }

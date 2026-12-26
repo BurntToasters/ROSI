@@ -36,9 +36,17 @@ const STATUS_LABELS: Record<QueueStatus, string> = {
   cancelled: 'Cancelled',
 };
 
-// Item ids whose failure or cancellation details the user opened. Broadcasts
-// rebuild every row, so the open state lives here and is applied on each render.
-const openDetailIds = new Set<string>();
+// Each list owns its live rows. The native snapshot stays authoritative for
+// order and membership. Reusing a row also keeps open details and keyboard focus.
+interface QueueRow {
+  element: HTMLElement;
+  item: QueueItem;
+  deps: QueueDeps;
+  error: string | null;
+  updatePosition: (position: number, first: boolean, last: boolean) => void;
+}
+
+const renderedLists = new WeakMap<HTMLElement, Map<string, QueueRow>>();
 
 // window.rosiMessages is published by engine/messages.ts before any render runs.
 const uiMessages = () => window.rosiMessages as NonNullable<Window['rosiMessages']>;
@@ -49,7 +57,7 @@ export function resolveQueueSectionElement(root?: Document) {
 }
 
 function getHostname(url: string) {
-  return hostFromUrl(url) || url.slice(0, 40);
+  return hostFromUrl(url) || 'Unknown source';
 }
 
 /**
@@ -57,19 +65,28 @@ function getHostname(url: string) {
  * and no chance of a crafted id breaking the lookup.
  */
 function findQueueRow(queueList: HTMLElement, id: string): HTMLElement | null {
-  const rows = queueList.querySelectorAll<HTMLElement>('.queue-item');
-  for (const row of rows) {
-    if (row.dataset.queueId === id) return row;
-  }
-  return null;
+  const row = renderedLists.get(queueList)?.get(id)?.element;
+  return row?.parentElement === queueList ? row : null;
 }
 
-function getUrlDisplay(url: string) {
+function queueTitle(item: QueueItem) {
+  if (item.filename) return { text: item.filename, title: item.filename };
+  const reference = `#${item.id.slice(-10)}`;
   try {
-    const parsed = new URL(url);
-    return parsed.hostname + parsed.pathname.slice(0, 40);
+    const parsed = new URL(item.url);
+    const path = parsed.hostname + parsed.pathname.slice(0, 40);
+    // Public YouTube IDs can identify a watch link. For arbitrary query
+    // data use the queue's own stable reference, never a token from the URL.
+    const video =
+      /(^|\.)youtube\.com$/.test(parsed.hostname) && parsed.pathname === '/watch'
+        ? parsed.searchParams.get('v')
+        : null;
+    const tag = video && /^[a-zA-Z0-9_-]{11}$/.test(video) ? video : reference;
+    const sensitive = parsed.search || parsed.hash || parsed.username || parsed.password;
+    const text = sensitive || parsed.pathname.length > 40 ? `${tag} | ${path}` : path;
+    return { text, title: sensitive ? text : item.url };
   } catch {
-    return url.slice(0, 56);
+    return { text: reference, title: reference };
   }
 }
 
@@ -108,7 +125,7 @@ function createActionButton(
     button.disabled = true;
     button.setAttribute('aria-busy', 'true');
     void Promise.resolve(action()).finally(() => {
-      button.disabled = false;
+      button.disabled = button.hasAttribute('aria-description');
       button.removeAttribute('aria-busy');
     });
   });
@@ -262,6 +279,8 @@ export function setQueueItemError(
 ): boolean {
   const row = findQueueRow(queueList, id);
   if (!row) return false;
+  const state = renderedLists.get(queueList)?.get(id);
+  if (state) state.error = message;
   Array.from(row.children)
     .filter((child) => child.classList.contains('queue-item-error'))
     .forEach((child) => child.remove());
@@ -269,40 +288,275 @@ export function setQueueItemError(
   return true;
 }
 
+function updateBoundary(button: HTMLButtonElement, disabled: boolean, reason: string) {
+  if (button.hasAttribute('aria-description') === disabled) return;
+  button.disabled = disabled || button.hasAttribute('aria-busy');
+  if (disabled) {
+    button.title = reason;
+    button.setAttribute('aria-description', reason);
+  } else {
+    button.removeAttribute('title');
+    button.removeAttribute('aria-description');
+  }
+}
+
+function createQueueRow(
+  item: QueueItem,
+  deps: QueueDeps,
+  error: string | null,
+  detailsOpen: boolean
+): QueueRow {
+  const hostname = getHostname(item.url);
+  const display = queueTitle(item);
+  const name = item.filename ? `${item.filename} (${hostname})` : display.text;
+  const state: QueueRow = {
+    element: document.createElement('div'),
+    item,
+    deps,
+    error,
+    updatePosition,
+  };
+  const repair = item.needsFolder && item.status !== 'completed' && item.status !== 'downloading';
+  const statusLabel = repair ? 'Saved folder unavailable' : STATUS_LABELS[item.status];
+  const row = state.element;
+  row.className = `queue-item queue-${item.status}`;
+  row.setAttribute('role', 'listitem');
+  row.dataset.queueId = item.id;
+
+  const statusEl = document.createElement('span');
+  statusEl.className = 'queue-item-status';
+  statusEl.setAttribute('aria-hidden', 'true');
+  const srEl = document.createElement('span');
+  srEl.className = 'sr-only';
+  srEl.textContent = `${statusLabel}. ${uiMessages().queue[item.status]}`;
+
+  const content = document.createElement('div');
+  content.className = 'queue-item-content';
+  const title = document.createElement('span');
+  title.className = 'queue-item-title';
+  title.title = display.title;
+  title.textContent = display.text;
+  const meta = document.createElement('span');
+  meta.className = 'queue-item-meta';
+  const metaParts = [statusLabel];
+  if (item.filename) metaParts.push(hostname);
+  const size = formatBytes(item.sizeBytes);
+  if (size) metaParts.push(size);
+  meta.textContent = metaParts.join(' • ');
+  content.append(title, meta);
+  appendProgress(content, item);
+
+  const actions = document.createElement('div');
+  actions.className = 'queue-item-actions';
+
+  let up: HTMLButtonElement | undefined;
+  let down: HTMLButtonElement | undefined;
+  if (repair) {
+    actions.append(
+      createActionButton(
+        'Choose Folder',
+        'queue-item-folder',
+        item,
+        () => state.deps.retryQueueItem(item.id),
+        `Choose a replacement folder for ${name}`
+      )
+    );
+  } else if (item.status === 'pending') {
+    up = createActionButton(
+      'Up',
+      'queue-item-move-up',
+      item,
+      () => state.deps.reorderQueueItem(item.id, 'up'),
+      `Move ${name} up in queue`
+    );
+    down = createActionButton(
+      'Down',
+      'queue-item-move-down',
+      item,
+      () => state.deps.reorderQueueItem(item.id, 'down'),
+      `Move ${name} down in queue`
+    );
+    const remove = createActionButton(
+      'Remove',
+      'queue-item-remove',
+      item,
+      () => state.deps.removeFromQueue(item.id),
+      `Remove ${name} from queue`
+    );
+    actions.append(up, down, remove);
+    // The shortcut listens on the row so it works from any control inside
+    // it. The row itself is deliberately not focusable: a long queue would
+    // otherwise add hundreds of extra tab stops.
+    row.addEventListener('keydown', (event) => {
+      if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
+      event.preventDefault();
+      const direction: QueueDirection = event.key === 'ArrowUp' ? 'up' : 'down';
+      if ((direction === 'up' && up?.disabled) || (direction === 'down' && down?.disabled)) return;
+      void Promise.resolve(state.deps.reorderQueueItem(item.id, direction));
+    });
+  } else if (item.status === 'failed' || item.status === 'cancelled') {
+    const retry = createActionButton(
+      item.status === 'failed' ? 'Retry' : 'Requeue',
+      'queue-item-retry',
+      item,
+      () => state.deps.retryQueueItem(item.id),
+      `${item.status === 'failed' ? 'Retry' : 'Requeue'} ${name}`
+    );
+    const copy = createActionButton(
+      'Copy Details',
+      'queue-item-copy',
+      item,
+      () => state.deps.copyDiagnostics(state.item),
+      `Copy Details for ${name}`
+    );
+    actions.append(retry, copy);
+  } else if (item.status === 'completed' && item.outputPath && deps.openFileLocation) {
+    actions.append(
+      createActionButton(
+        'Open Folder',
+        'queue-item-open',
+        item,
+        () => state.deps.openFileLocation?.(item.outputPath as string, item.id),
+        `Open folder containing ${name}`
+      )
+    );
+  }
+  if (item.status === 'completed' || item.status === 'failed' || item.status === 'cancelled') {
+    actions.append(
+      createActionButton(
+        'Remove',
+        'queue-item-remove',
+        item,
+        () => state.deps.removeFromQueue(item.id),
+        `Remove ${name} from queue`
+      )
+    );
+  }
+
+  row.append(statusEl, srEl, content);
+  if (actions.childElementCount > 0) row.appendChild(actions);
+
+  if (item.status === 'failed' || item.status === 'cancelled') {
+    const details = document.createElement('details');
+    details.className = 'queue-item-details';
+    details.open = detailsOpen;
+    const summary = document.createElement('summary');
+    // The focus restore after a broadcast finds controls by these keys.
+    summary.dataset.queueId = item.id;
+    summary.dataset.queueAction = 'details';
+    summary.textContent = item.status === 'failed' ? 'Failure Details' : 'Cancellation Details';
+    const message = document.createElement('p');
+    message.textContent =
+      item.error ||
+      (item.status === 'cancelled'
+        ? 'This item was cancelled before it completed.'
+        : 'The download failed without additional diagnostic information.');
+    details.append(summary, message);
+    row.appendChild(details);
+  }
+
+  if (error) row.appendChild(buildRowError(error));
+  const labels = Array.from(actions.querySelectorAll('button'), (button) => ({
+    button,
+    label: button.getAttribute('aria-label'),
+  }));
+  let currentPosition = 0;
+  function updatePosition(position: number, first: boolean, last: boolean) {
+    if (currentPosition !== position) {
+      currentPosition = position;
+      for (const { button, label } of labels)
+        button.setAttribute('aria-label', `${label}, item ${position}`);
+    }
+    if (up) updateBoundary(up, first, uiMessages().queue.first);
+    if (down) updateBoundary(down, last, uiMessages().queue.last);
+  }
+  return state;
+}
+
+function sameContent(previous: QueueItem, item: QueueItem) {
+  return (
+    previous.status === item.status &&
+    previous.url === item.url &&
+    previous.needsFolder === item.needsFolder &&
+    previous.filename === item.filename &&
+    previous.outputPath === item.outputPath &&
+    previous.sizeBytes === item.sizeBytes &&
+    previous.error === item.error
+  );
+}
+
+function reconcileRows(queueList: HTMLElement, queue: QueueItem[], deps: QueueDeps) {
+  const rows = renderedLists.get(queueList) ?? new Map<string, QueueRow>();
+  renderedLists.set(queueList, rows);
+  const ids = new Set(queue.map((item) => item.id));
+  for (const [id, state] of rows) {
+    if (ids.has(id)) continue;
+    state.element.remove();
+    rows.delete(id);
+  }
+  const pendingCount = queue.reduce((count, item) => count + Number(item.status === 'pending'), 0);
+  let pending = 0;
+  let cursor = queueList.firstElementChild;
+  queue.forEach((item, index) => {
+    if (item.status === 'pending') pending++;
+    const error = deps.rowErrorFor?.(item) ?? null;
+    let state = rows.get(item.id);
+    if (
+      !state ||
+      state.element.parentElement !== queueList ||
+      !sameContent(state.item, item) ||
+      state.error !== error ||
+      !!state.deps.openFileLocation !== !!deps.openFileLocation
+    ) {
+      const open = state?.element.querySelector('details')?.open ?? false;
+      const replacement = createQueueRow(item, deps, error, open);
+      if (state?.element.parentElement === queueList) {
+        state.element.replaceWith(replacement.element);
+        if (cursor === state.element) cursor = replacement.element;
+      }
+      state = replacement;
+      rows.set(item.id, state);
+    } else {
+      state.item = item;
+      state.deps = deps;
+      if (item.status === 'downloading')
+        updateQueueItemProgress(item, { queueList, queueSection: null, queueCount: null });
+    }
+    state.updatePosition(index + 1, pending === 1, pending === pendingCount);
+    if (state.element !== cursor) queueList.insertBefore(state.element, cursor);
+    cursor = state.element.nextElementSibling;
+  });
+  // Drop the old empty state or any orphaned elements on a resync.
+  while (cursor) {
+    const orphan = cursor;
+    cursor = cursor.nextElementSibling;
+    orphan.remove();
+  }
+}
+
 /** Returns true when a requested focus target (row control or panel input) was focused. */
 export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: QueueDeps): boolean {
   const { queueList, queueSection, queueCount } = elements;
   const {
-    removeFromQueue,
-    retryQueueItem,
-    reorderQueueItem,
-    copyDiagnostics,
-    openFileLocation,
     focusQueueItemId = null,
     focusQueueAction = null,
     focusPanelRequested = false,
     focusPanelControl = null,
-    rowErrorFor,
   } = deps;
 
   if (!queueList || !queueSection) return false;
-  // Forget open state for items that no longer show details.
-  for (const id of Array.from(openDetailIds)) {
-    const stillShowsDetails = queue.some(
-      (item) => item.id === id && (item.status === 'failed' || item.status === 'cancelled')
-    );
-    if (!stillShowsDetails) openDetailIds.delete(id);
-  }
-  // Broadcasts re-render the whole list; keep keyboard focus on the same
-  // control when it still exists afterwards.
+  // A reorder can detach the focused control, and a status change can
+  // replace its row. Restore it by ID and action if still available.
   const focused = document.activeElement;
   const focusedRestore =
     !focusQueueItemId && focused instanceof HTMLElement && queueList.contains(focused)
       ? { id: focused.dataset.queueId, action: focused.dataset.queueAction }
       : null;
-  if (queueCount) queueCount.textContent = String(queue.length);
+  if (queueCount && queueCount.textContent !== String(queue.length))
+    queueCount.textContent = String(queue.length);
   if (queue.length === 0) {
     queueSection.classList.remove('has-items');
+    renderedLists.delete(queueList);
     queueList.replaceChildren();
     const emptyMessage = document.createElement('p');
     emptyMessage.className = 'queue-empty-message';
@@ -317,162 +571,8 @@ export function renderQueue(queue: QueueItem[], elements: QueueElements, deps: Q
     return false;
   }
 
-  const pendingItems = queue.filter((item) => item.status === 'pending');
   queueSection.classList.add('has-items');
-  queueList.replaceChildren();
-  const fragment = document.createDocumentFragment();
-
-  queue.forEach((item) => {
-    const hostname = getHostname(item.url);
-    const statusLabel = STATUS_LABELS[item.status];
-    const row = document.createElement('div');
-    row.className = `queue-item queue-${item.status}`;
-    row.setAttribute('role', 'listitem');
-    row.dataset.queueId = item.id;
-
-    const statusEl = document.createElement('span');
-    statusEl.className = 'queue-item-status';
-    statusEl.setAttribute('aria-hidden', 'true');
-    const srEl = document.createElement('span');
-    srEl.className = 'sr-only';
-    srEl.textContent = `${statusLabel}. ${uiMessages().queue[item.status]}`;
-
-    const content = document.createElement('div');
-    content.className = 'queue-item-content';
-    const title = document.createElement('span');
-    title.className = 'queue-item-title';
-    title.title = item.filename || item.url;
-    title.textContent = item.filename || getUrlDisplay(item.url);
-    const meta = document.createElement('span');
-    meta.className = 'queue-item-meta';
-    const metaParts = [statusLabel];
-    if (item.filename) metaParts.push(hostname);
-    const size = formatBytes(item.sizeBytes);
-    if (size) metaParts.push(size);
-    meta.textContent = metaParts.join(' • ');
-    content.append(title, meta);
-    appendProgress(content, item);
-
-    const actions = document.createElement('div');
-    actions.className = 'queue-item-actions';
-
-    if (item.status === 'pending') {
-      const pendingIndex = pendingItems.findIndex((candidate) => candidate.id === item.id);
-      const up = createActionButton(
-        'Up',
-        'queue-item-move-up',
-        item,
-        () => reorderQueueItem(item.id, 'up'),
-        `Move ${hostname} up in queue`
-      );
-      up.disabled = pendingIndex <= 0;
-      if (up.disabled) {
-        up.title = uiMessages().queue.first;
-        up.setAttribute('aria-description', uiMessages().queue.first);
-      }
-      const down = createActionButton(
-        'Down',
-        'queue-item-move-down',
-        item,
-        () => reorderQueueItem(item.id, 'down'),
-        `Move ${hostname} down in queue`
-      );
-      down.disabled = pendingIndex === pendingItems.length - 1;
-      if (down.disabled) {
-        down.title = uiMessages().queue.last;
-        down.setAttribute('aria-description', uiMessages().queue.last);
-      }
-      const remove = createActionButton(
-        'Remove',
-        'queue-item-remove',
-        item,
-        () => removeFromQueue(item.id),
-        `Remove ${hostname} from queue`
-      );
-      actions.append(up, down, remove);
-      // The shortcut listens on the row so it works from any control inside
-      // it. The row itself is deliberately not focusable: a long queue would
-      // otherwise add hundreds of extra tab stops.
-      row.addEventListener('keydown', (event) => {
-        if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) return;
-        event.preventDefault();
-        const direction: QueueDirection = event.key === 'ArrowUp' ? 'up' : 'down';
-        if ((direction === 'up' && up.disabled) || (direction === 'down' && down.disabled)) return;
-        void Promise.resolve(reorderQueueItem(item.id, direction));
-      });
-    } else if (item.status === 'failed' || item.status === 'cancelled') {
-      const retry = createActionButton(
-        item.status === 'failed' ? 'Retry' : 'Requeue',
-        'queue-item-retry',
-        item,
-        () => retryQueueItem(item.id),
-        `${item.status === 'failed' ? 'Retry' : 'Requeue'} ${hostname}`
-      );
-      const copy = createActionButton(
-        'Copy Details',
-        'queue-item-copy',
-        item,
-        () => copyDiagnostics(item),
-        `Copy Details for ${hostname}`
-      );
-      actions.append(retry, copy);
-    } else if (item.status === 'completed' && item.outputPath && openFileLocation) {
-      actions.append(
-        createActionButton(
-          'Open Folder',
-          'queue-item-open',
-          item,
-          () => openFileLocation(item.outputPath as string, item.id),
-          `Open folder containing ${item.filename || hostname}`
-        )
-      );
-    }
-    if (item.status === 'completed' || item.status === 'failed' || item.status === 'cancelled') {
-      actions.append(
-        createActionButton(
-          'Remove',
-          'queue-item-remove',
-          item,
-          () => removeFromQueue(item.id),
-          `Remove ${item.filename || hostname} from queue`
-        )
-      );
-    }
-
-    row.append(statusEl, srEl, content);
-    if (actions.childElementCount > 0) row.appendChild(actions);
-
-    if (item.status === 'failed' || item.status === 'cancelled') {
-      const details = document.createElement('details');
-      details.className = 'queue-item-details';
-      details.open = openDetailIds.has(item.id);
-      const itemId = item.id;
-      details.addEventListener('toggle', () => {
-        if (details.open) openDetailIds.add(itemId);
-        else openDetailIds.delete(itemId);
-      });
-      const summary = document.createElement('summary');
-      // The focus restore after a broadcast finds controls by these keys.
-      summary.dataset.queueId = item.id;
-      summary.dataset.queueAction = 'details';
-      summary.textContent = item.status === 'failed' ? 'Failure Details' : 'Cancellation Details';
-      const message = document.createElement('p');
-      message.textContent =
-        item.error ||
-        (item.status === 'cancelled'
-          ? 'This item was cancelled before it completed.'
-          : 'The download failed without additional diagnostic information.');
-      details.append(summary, message);
-      row.appendChild(details);
-    }
-
-    const rowError = rowErrorFor?.(item) ?? null;
-    if (rowError) row.appendChild(buildRowError(rowError));
-
-    fragment.appendChild(row);
-  });
-
-  queueList.appendChild(fragment);
+  reconcileRows(queueList, queue, deps);
 
   if (!focusQueueItemId && focusedRestore?.id && focusedRestore.action) {
     const row = findQueueRow(queueList, focusedRestore.id);

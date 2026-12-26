@@ -108,7 +108,35 @@ and its invariant.
     verify the published original remains in `failedPaths` and also appears in
     `outputPaths` with accurate bytes and its actual format.
 
+15. **Incomplete playlist output reports (D2, D3).** A complete MP4 waiting
+    for metadata on entry one or two must survive Cancel, including a Cancel
+    from shutdown. Publish only the reported sibling. Count only its bytes.
+    Retain the unreported MP4 with its original hash, an exact recovery marker
+    and a diagnostic. A partial second transfer must still discard its part.
+    After an otherwise successful exit, a transient output inspection failure
+    or an incomplete path list must never silently succeed or drop a source.
+    Check direct publication and conversion separately.
+16. **Interrupted inventory (D6).** A child that emits a plausible subset
+    of a bilingual video's streams and dies must not authorize deletion.
+    Check both languages and the original hash, plus the converted track.
+    A healthy single-track control must still honor disabled retention.
+17. **Large publication batches (P3, P5, P6).** Unrelated caption names
+    and media must not require a scan per output. Caption matches still
+    need identity checks. A noisy conversion error per entry must not
+    accumulate unbounded text across entries. Keep counts, recovery details
+    and preserved originals. Multiple outputs per input must stay ordered,
+    unique and correctly counted after Activity bounds its path list.
+
 Gate wiring: `scripts/test-e2e.js` runs `download-process-targeted.spec.js` through
 the isolated process-repair wrapper (`ROSI_REPAIRS_SPEC`) as the
 `audit3-native-targeted` scenario. Its result is verified by the same report
 identity checks as `download-process-repairs`.
+
+A silent metadata postprocessor can keep yt-dlp and a whole queue alive.
+Use a shorter inactivity deadline in the isolated profile. A stalled process
+must terminate with a useful Activity error, retained media and a working next
+row. Real progress, including a growing file without console output, must renew
+the deadline. Explicit cancel continues to take precedence over a stall.
+Cold yt-dlp startup can take several seconds. Require proof that the stalled
+helper entered metadata processing. Keep the successful helper writing for
+longer than the whole inactivity limit and measure its elapsed time.

@@ -18,8 +18,15 @@ import {
   RELEASE_SESSION_RELATIVE_PATH,
   isIgnorableReleaseDirtyPath,
   localCargoConfigSha256,
+  cargoRustflagsFingerprint,
+  gitWorktreeState,
   porcelainPaths,
 } from "./e2e/common.js";
+import {
+  archiveRunEvidence,
+  runEvidenceIdentity,
+  verifyArchivedRun,
+} from "./e2e/stability.js";
 
 const scriptDirectory = path.dirname(fileURLToPath(import.meta.url));
 const defaultRoot = path.resolve(scriptDirectory, "..");
@@ -48,6 +55,28 @@ function sha256Text(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
 }
 
+export function checkedNpmInstallHash(root) {
+  const installed = readNpmInstallIdentity(root);
+  const problems = npmInstallIdentityProblems(installed);
+  if (problems.length)
+    throw new Error(
+      "Installed build tools differ from the lock. Run npm ci. " +
+        problems.join("; "),
+    );
+  return sha256Text(JSON.stringify(installed));
+}
+
+export function qualityGateInputs(root = defaultRoot) {
+  const state = gitWorktreeState(root);
+  if (!state.worktreeStatusSha256)
+    throw new Error("Cannot identify the quality gate working tree.");
+  return {
+    ...currentReleaseIdentity(root),
+    worktreeDirty: state.worktreeDirty,
+    worktreeStatusSha256: state.worktreeStatusSha256,
+  };
+}
+
 function currentReleaseIdentity(root = defaultRoot) {
   const packageJson = JSON.parse(
     fs.readFileSync(path.join(root, "package.json"), "utf8"),
@@ -59,6 +88,9 @@ function currentReleaseIdentity(root = defaultRoot) {
     platform: process.platform,
     arch: process.arch,
     node: process.version,
+    npmInstallSha256: checkedNpmInstallHash(root),
+    cargoFlagsSha256: sha256Text(JSON.stringify(cargoRustflagsFingerprint())),
+    localCargoConfigSha256: localCargoConfigSha256(root),
     rustc: command("rustc", ["--version"], root),
     packageLockSha256: sha256File(path.join(root, "package-lock.json")),
     cargoLockSha256: sha256File(path.join(root, "src-tauri", "Cargo.lock")),
@@ -169,6 +201,24 @@ function clearQualityGateProof(root = defaultRoot) {
   fs.rmSync(path.join(root, QUALITY_GATE_RELATIVE_PATH), { force: true });
 }
 
+function qualityArchiveRoot(root, digest) {
+  if (!HEX_SHA256.test(digest)) throw new Error("Missing E2E report hash.");
+  return path.join(root, "e2e", "artifacts", "quality", digest);
+}
+
+export function retainFullE2eEvidence(root, e2e, report) {
+  const dir = qualityArchiveRoot(root, e2e.reportSha256);
+  const archive = archiveRunEvidence(report, dir, root);
+  return {
+    ...e2e,
+    reportPath: path
+      .relative(root, path.join(dir, "report.json"))
+      .split(path.sep)
+      .join("/"),
+    archive,
+  };
+}
+
 function expectedE2eEvidencePaths(root, identity) {
   const binary = process.platform === "win32" ? "rosi.exe" : "rosi";
   return {
@@ -208,7 +258,15 @@ export function localCargoConfigProblem(report, root) {
 }
 
 export function verifyFullE2eEvidence(proof, root, identity) {
-  const { reportPath, binaryPath } = expectedE2eEvidencePaths(root, identity);
+  const paths = expectedE2eEvidencePaths(root, identity);
+  const { binaryPath } = paths;
+  const archive = proof.e2e.archive;
+  const evidenceRoot = archive
+    ? qualityArchiveRoot(root, proof.e2e.reportSha256)
+    : root;
+  const reportPath = archive
+    ? path.join(evidenceRoot, "report.json")
+    : paths.reportPath;
   let report;
   try {
     report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
@@ -218,6 +276,18 @@ export function verifyFullE2eEvidence(proof, root, identity) {
     );
   }
   const { reportSha256: embeddedSha, ...reportBody } = report;
+  if (archive) {
+    if (
+      archive.runId !== report.runId ||
+      !archive.entries?.length ||
+      archive.entries.some(
+        ({ file }) =>
+          !path.resolve(root, file).startsWith(evidenceRoot + path.sep),
+      )
+    )
+      throw new Error("Invalid retained E2E evidence.");
+    verifyArchivedRun(archive, runEvidenceIdentity(report), root);
+  }
   if (report.worktreeDirty === true) {
     throw new Error(
       "Full E2E evidence was recorded from a dirty worktree; rerun the E2E gate from a clean checkout.",
@@ -284,7 +354,7 @@ export function verifyFullE2eEvidence(proof, root, identity) {
       : null;
   const screenshotArtifactProblems = verifyScreenshotArtifacts(
     report.screenshots,
-    root,
+    evidenceRoot,
     identity,
     screenshotScenario,
   );
@@ -410,7 +480,7 @@ function verifyScreenshotArtifacts(screenshots, root, identity, scenario) {
 
 function recordSuccessfulQualityGate(
   root = defaultRoot,
-  { skipE2e = false, gateStartedAt = Date.now() } = {},
+  { skipE2e = false, gateStartedAt = Date.now(), initialInputs } = {},
 ) {
   let status;
   try {
@@ -430,7 +500,18 @@ function recordSuccessfulQualityGate(
       return { recorded: false, dirtyFiles: status };
     }
   }
-  const identity = currentReleaseIdentity(root);
+  const identity = qualityGateInputs(root);
+  if (
+    !initialInputs ||
+    initialInputs.worktreeDirty ||
+    JSON.stringify(identity) !== JSON.stringify(initialInputs)
+  ) {
+    return {
+      recorded: false,
+      dirtyFiles:
+        "Source, installed dependencies or build settings changed during the gate.",
+    };
+  }
   const completedAt = Date.now();
   let evidence;
   if (skipE2e) {
@@ -480,7 +561,14 @@ function recordSuccessfulQualityGate(
   };
   try {
     validateQualityGate(proof, identity, { now: completedAt });
-    if (proof.scope === "full") verifyFullE2eEvidence(proof, root, identity);
+    if (proof.scope === "full") {
+      verifyFullE2eEvidence(proof, root, identity);
+      const report = JSON.parse(
+        fs.readFileSync(path.join(root, proof.e2e.reportPath), "utf8"),
+      );
+      proof.e2e = retainFullE2eEvidence(root, proof.e2e, report);
+      verifyFullE2eEvidence(proof, root, identity);
+    }
   } catch (error) {
     return {
       recorded: false,

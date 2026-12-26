@@ -1,7 +1,6 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
-const { spawnSync } = require("child_process");
 
 const projectRoot = path.resolve(__dirname, "..");
 const checksumsPath = path.join(
@@ -68,8 +67,8 @@ function normalizeArch(value) {
 
 function usage() {
   console.error(
-    "Usage: node scripts/check-ffmpeg.cjs [--all] [--current] [--target <platform:arch>]... [--generate-checksums] [--require-checksums]\n" +
-      "  Checksum mismatches are warnings by default; add --require-checksums to make them fatal.",
+    "Usage: node scripts/check-ffmpeg.cjs [--all] [--current] [--target <platform:arch>]... [--require-checksums]\n" +
+      "  Mismatches always fail. Add --require-checksums to also reject a missing manifest.",
   );
   process.exit(1);
 }
@@ -116,7 +115,6 @@ function dedupeTargets(targets) {
 function parseArgs(args) {
   let explicitAll = false;
   let includeCurrent = false;
-  let generateChecksums = false;
   let requireChecksums = false;
   const targets = [];
 
@@ -131,8 +129,10 @@ function parseArgs(args) {
       continue;
     }
     if (arg === "--generate-checksums") {
-      generateChecksums = true;
-      continue;
+      console.error(
+        "Local files cannot replace pinned checksums. Use npm run get:ffmpeg:update -- --version X.Y.Z with authenticated builder attestations.",
+      );
+      process.exit(1);
     }
     if (arg === "--require-checksums") {
       requireChecksums = true;
@@ -175,7 +175,7 @@ function parseArgs(args) {
     resolvedTargets = dedupeTargets(targets);
   }
 
-  return { targets: resolvedTargets, generateChecksums, requireChecksums };
+  return { targets: resolvedTargets, requireChecksums };
 }
 
 function computeSha256(filePath) {
@@ -252,20 +252,6 @@ function assertNoticeVersions() {
   }
 }
 
-function runVersionProbe(binaryPath) {
-  const result = spawnSync(binaryPath, ["-version"], {
-    encoding: "utf8",
-    timeout: 15_000,
-    windowsHide: true,
-  });
-  return result.error || result.status !== 0 ? "" : String(result.stdout);
-}
-
-/** The version, or null when this host cannot run the binary. */
-function probeFfmpegVersion(binaryPath, probe) {
-  return ffmpegVersionFromOutput(probe(binaryPath));
-}
-
 /**
  * One manifest entry. A version that cannot be probed (another architecture)
  * keeps the one already recorded. Readers ignore the extra field.
@@ -315,69 +301,20 @@ function assembleManifest({ previous, detectedVersion, entries }) {
   return Object.assign(out, rest, entries);
 }
 
-function generateChecksumManifest(targets) {
-  const previous = loadChecksums();
-  const entries = {};
-  let detectedVersion = null;
-  for (const target of targets) {
-    const required = REQUIRED_BINARIES[target.platform][target.arch];
-    const key = `${target.platform}:${target.arch}`;
-    const binaries = {};
-
-    for (const [binaryName, relativePath] of Object.entries(required)) {
-      const absolutePath = path.join(projectRoot, relativePath);
-      if (!fs.existsSync(absolutePath)) {
-        console.error(
-          `Cannot generate checksum - binary missing: ${relativePath}`,
-        );
-        process.exit(1);
-      }
-      binaries[binaryName] = {
-        path: relativePath,
-        sha256: computeSha256(absolutePath),
-      };
-    }
-
-    const probed = probeFfmpegVersion(
-      path.join(projectRoot, required.ffmpeg),
-      runVersionProbe,
-    );
-    detectedVersion = detectedVersion || probed;
-    entries[key] = buildChecksumEntry({
-      binaries,
-      version: probed,
-      previous: previous?.[key],
-    });
-  }
-  const manifest = assembleManifest({ previous, detectedVersion, entries });
-  fs.writeFileSync(
-    checksumsPath,
-    JSON.stringify(manifest, null, 2) + "\n",
-    "utf8",
-  );
-  console.log(`Checksums written to resources/ffmpeg/checksums.json`);
-}
-
-function validateTargets(
-  targets,
-  requireChecksums = false,
-  generating = false,
-) {
+function validateTargets(targets, requireChecksums = false) {
   const missing = [];
   const checksumErrors = [];
   const manifest = loadChecksums();
 
-  // A missing entry is a failure, not a warning. Generation is the one place
-  // that creates entries, so it is exempt.
-  const absentEntries =
-    manifest && !generating ? missingEntryProblems(manifest, targets) : [];
+  // Only the attested update workflow may create entries.
+  const absentEntries = manifest ? missingEntryProblems(manifest, targets) : [];
   if (absentEntries.length > 0) {
     console.error("\nFFmpeg/ffprobe checksum verification failed.");
     for (const item of absentEntries) {
       console.error(`- ${item}`);
     }
     console.error(
-      "\nRegenerate with: node scripts/check-ffmpeg.cjs --all --generate-checksums",
+      "\nRestore resources/ffmpeg/checksums.json from the trusted release and run npm run get:ffmpeg:all.",
     );
     process.exit(1);
   }
@@ -386,7 +323,7 @@ function validateTargets(
     console.error("\nFFmpeg/ffprobe checksum verification failed.");
     console.error("- resources/ffmpeg/checksums.json is missing");
     console.error(
-      "\nGenerate with: node scripts/check-ffmpeg.cjs --all --generate-checksums",
+      "\nRestore the trusted resources/ffmpeg/checksums.json before fetching tools.",
     );
     process.exit(1);
   }
@@ -470,38 +407,20 @@ function validateTargets(
   }
 
   if (checksumErrors.length > 0) {
-    if (requireChecksums) {
-      console.error("\nFFmpeg/ffprobe checksum verification failed.");
-      for (const item of checksumErrors) {
-        console.error(`- ${item}`);
-      }
-      console.error(
-        "\nRegenerate with: node scripts/check-ffmpeg.cjs --generate-checksums",
-      );
-      process.exit(1);
-    } else {
-      console.warn(
-        "\nFFmpeg/ffprobe checksum warnings (non-fatal; pass --require-checksums to enforce):",
-      );
-      for (const item of checksumErrors) {
-        console.warn(`- ${item}`);
-      }
+    console.error("\nFFmpeg/ffprobe checksum verification failed.");
+    for (const item of checksumErrors) {
+      console.error(`- ${item}`);
     }
+    console.error(
+      "\nRestore the trusted committed manifest and re-fetch pinned binaries with npm run get:ffmpeg:all.",
+    );
+    process.exit(1);
   }
 }
 
 function main() {
-  const {
-    targets,
-    generateChecksums: shouldGenerate,
-    requireChecksums,
-  } = parseArgs(process.argv.slice(2));
-  if (shouldGenerate) {
-    validateTargets(targets, requireChecksums, true);
-    generateChecksumManifest(targets);
-  } else {
-    validateTargets(targets, requireChecksums);
-  }
+  const { targets, requireChecksums } = parseArgs(process.argv.slice(2));
+  validateTargets(targets, requireChecksums);
   assertNoticeVersions();
   const checksumNote = loadChecksums()
     ? " (checksums verified)"

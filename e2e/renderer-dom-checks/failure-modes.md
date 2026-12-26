@@ -92,3 +92,10 @@ These are guards, so the fixed check count stays.
   leaves a version link that points nowhere.
 - An ordinary build picks up any of the Store or Flatpak rules, so the guards
   above could pass on markup that hides these controls for everyone.
+
+## Missing platform capability and Linux hardware labels (T2, T7)
+
+Fail only app-info while Deno is missing. Both the wizard and ordinary
+startup must remain usable and show manual instructions without an install
+action. Repeat with a known supported platform and with Linux. Linux GPU
+choices must describe the bundled VA-API and NVENC paths.

@@ -30,8 +30,8 @@ confirmations for a Windows machine with the SDK.
 7. `--allow-prerelease` is passed with a prerelease. Expected: packed as
    `5.0.0.0`, and the output says it is a local test package that must not be
    submitted.
-8. `--allow-prerelease` is passed with a stable version. Expected: no warning
-   about prerelease, same `X.Y.Z.0` output.
+8. `--allow-prerelease` is passed with a stable version. The numeric version
+   remains `X.Y.Z.0` and the output is still local only.
 9. The version has two or four parts (`5.0`, `5.0.0.0`). Expected: refused.
 10. A component is above 65535 (`65536.0.0`). Expected: refused.
 11. The version has build metadata (`5.0.0+abc`). Expected: refused.
@@ -112,10 +112,10 @@ confirmations for a Windows machine with the SDK.
 
 ## Layout and cleanup
 
-40. A pack folder from an earlier failed run exists. Expected: removed before
-    the new layout is written.
-41. After success or failure, `msstore/pack-<arch>` folders are removed.
-    Expected: only `.msix` and `.msixbundle` files remain in `msstore/`.
+40. A pack folder from an earlier failed run exists. Each run must use a new
+    isolated directory and exclude previous contents.
+41. Remove the temporary pack folders after success or failure. A completed
+    output directory contains only packages and their verification report.
 42. Both arches are packed in one run. Expected: one `.msixbundle` is created.
     A single-arch run creates only its `.msix` and says so.
 43. Nothing is written outside `msstore/`.
@@ -139,8 +139,8 @@ confirmations for a Windows machine with the SDK.
     `%LOCALAPPDATA%\Packages\burnttoasters.rosi_*\LocalCache\Roaming\rosi` and
     from the redirected `%APPDATA%\rosi` (see `src-tauri/src/legacy.rs`). No
     Rust code changed for this. The flight must confirm it before public release.
-49. The Store build reports the Store channel (in-app updater hidden). The pack
-    step does not check the channel; the build step sets it.
+49. The Store build reports the Store channel (in-app updater hidden). Check
+    the build record before packing and confirm the installed channel in flight.
 
 ## Audit D4: WebView2 startup recovery
 
@@ -162,3 +162,28 @@ confirmations for a Windows machine with the SDK.
     or compiler output without the ROSI executable blocks packing.
 55. A build using a supported custom `CARGO_TARGET_DIR` records and packs the
     output from that directory, not the default target tree.
+
+## Windows build and packaging (B5, B6, B7)
+
+56. Rebuild only x64 after moving from a beta to stable, or change the commit
+    or working files without changing SemVer. Reject the older executable and
+    its intact record before running MakeAppx. Reject old record formats,
+    inconsistent package, Cargo and Tauri versions, and drift during a build.
+57. A previous stable bundle survives failed preflight, the second pack fails,
+    bundling fails, or MakeAppx exits successfully with missing output. Leave
+    no current upload set in any of these cases. Preserve unrelated files.
+58. A single target or a local prerelease must never replace a stable set with
+    the same numeric version or print upload advice. Label local files and
+    reports, including when the local switch is passed for a stable build.
+59. Store builds sign and verify only rosi.exe. Signed loose helper copies and
+    stale NSIS installers must be irrelevant. Extract the final bundle and
+    both MSIXs. Fail on changed or extra packages, changed manifest, wrong app
+    hash, invalid app signature or version, and any helper digest differing
+    from its upstream pin. Retain both manifests, hashes and source identity.
+60. Warm NSIS outputs include unrelated EXEs and older installers. Verify the
+    four intended runtimes and just the newly built target/version installer.
+    Missing required files must stop the run before post-build signing.
+    Keep the installer bytes that Tauri already signed for the updater.
+61. Exercise these CLIs with disposable compiler, signer and SDK fixtures.
+    On Windows confirm a real signed x64/ARM64 pair, both extracted app
+    versions and publishers, the Store flight channel and a media conversion.

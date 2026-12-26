@@ -1,6 +1,6 @@
 // URL field state, primary action buttons, and activity replay.
 import { batchHintUrls, isValidUrl } from './core';
-import { clearAdvancedFormatSelections, invalidateFormatRequest } from './formats';
+import { invalidateFormatRequest } from './formats';
 import { manualDownload, submitManualDownload } from './manual-download';
 import { refreshEffectiveOptionsSummary } from './messages';
 import { resetPlaylistScope } from './playlist';
@@ -75,7 +75,6 @@ export function syncPrimaryActionState() {
   if (trimmed !== urlActionState.lastFormatUrl) {
     urlActionState.lastFormatUrl = trimmed;
     invalidateFormatRequest();
-    clearAdvancedFormatSelections();
   }
   const hasValue = trimmed.length > 0;
   const hintUrls = batchHintUrls(raw);
@@ -118,9 +117,6 @@ export function syncPrimaryActionState() {
     );
   }
 
-  if (refs.previewBtn && !refs.previewBtn.classList.contains('loading')) {
-    refs.previewBtn.disabled = !validUrl || isBatch;
-  }
   if (
     isBatch ||
     (trimmed !== previewController.lastPreviewUrl && trimmed !== previewController.previewTargetUrl)
@@ -133,8 +129,12 @@ export function syncPrimaryActionState() {
   }
   if (!isBatch && validUrl && trimmed !== previewController.previewTargetUrl) {
     schedulePreview(trimmed);
-  } else if (isBatch) {
-    cancelScheduledPreview();
+  }
+  if (refs.previewBtn && !refs.previewBtn.classList.contains('loading')) {
+    refs.previewBtn.disabled = !validUrl || isBatch;
+  }
+  if (refs.fetchFormatsBtn && !refs.fetchFormatsBtn.classList.contains('loading')) {
+    refs.fetchFormatsBtn.disabled = isBatch;
   }
 }
 

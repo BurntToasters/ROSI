@@ -391,11 +391,23 @@ impl Drop for NetworkSecurityGuard {
     }
 }
 
+#[cfg(feature = "e2e")]
+pub(super) static FAIL_NEXT_ACCEPT: AtomicBool = AtomicBool::new(false);
+
+async fn accept_client(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    #[cfg(feature = "e2e")]
+    if FAIL_NEXT_ACCEPT.swap(false, Ordering::SeqCst) {
+        return Err(io::Error::from(io::ErrorKind::ConnectionAborted));
+    }
+    listener.accept().await
+}
+
 async fn run_proxy(listener: TcpListener, shared: Arc<ProxyShared>, expected_auth: Arc<str>) {
     let semaphore = Arc::new(Semaphore::new(MAX_ACTIVE_PROXY_CLIENTS));
     let drain_slots = Arc::new(Semaphore::new(MAX_DRAINING_REJECTS));
     let mut handlers = JoinSet::new();
     let mut pending = VecDeque::<PendingClient>::new();
+    let mut retry_delay = Duration::from_millis(10);
 
     loop {
         if shared.is_cancelled() {
@@ -444,12 +456,25 @@ async fn run_proxy(listener: TcpListener, shared: Arc<ProxyShared>, expected_aut
             joined = handlers.join_next(), if !handlers.is_empty() => {
                 let _ = joined;
             }
-            accepted = listener.accept() => {
+            accepted = accept_client(&listener) => {
                 let (client, _) = match accepted {
                     Ok(accepted) => accepted,
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
+                    Err(error) if matches!(error.kind(),
+                        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported |
+                        io::ErrorKind::NotConnected | io::ErrorKind::PermissionDenied
+                    ) => break,
+                    Err(_) => {
+                        // Client aborts and temporary descriptor shortages must
+                        // not tear down unrelated, already vetted connections.
+                        tokio::select! {
+                            _ = shared.cancelled() => break,
+                            _ = time::sleep(retry_delay) => {}
+                        }
+                        retry_delay = (retry_delay * 2).min(Duration::from_millis(500));
+                        continue;
+                    }
                 };
+                retry_delay = Duration::from_millis(10);
                 if shared.is_cancelled() {
                     drop(client);
                     break;
@@ -861,7 +886,12 @@ async fn resolve_destination(host: &str, port: u16) -> Option<Vec<SocketAddr>> {
         return Some(vec![SocketAddr::new(ip, port)]);
     }
 
-    let resolver = super::shared_dns_resolver()?;
+    let resolver = match super::DNS_RESOLVER.get() {
+        Some(pool) => Arc::clone(pool),
+        None => tauri::async_runtime::spawn_blocking(super::shared_dns_resolver)
+            .await
+            .ok()??,
+    };
     let mut pending = resolver.enqueue(host, port)?;
     // The worker sends one reply. A closed reply means the worker dropped the
     // job (pool stop or panic), which is a refusal. Dropping this future before

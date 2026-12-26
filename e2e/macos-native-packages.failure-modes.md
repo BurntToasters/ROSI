@@ -31,6 +31,20 @@ machine.
 | MNP21 | The universal and native app share an arm64 or x86_64 host CDHash. A later, smaller notarization ticket supersedes the universal ticket. | Sign the package target into each built plist. Reject duplicate, missing, or malformed host CDHashes before submitting any app. Record all four real host hashes after packaging. |
 | MNP22 | A rebuild reuses a stale target marker or a packaged app loses its marker. | Write the target idempotently before signing. Check the signed target on the app, extracted ZIP, mounted DMG, and native updater input. Preserve the bundle ID and versions. |
 
+### MNP08 feed inventory and recovery
+
+- A stable draft can reject its own signed snapshots as unmanaged, omit an
+  original, or accidentally hash the moving aliases. Check the staged names
+  against the draft inventory with and without Linux ARM64. Reject a missing
+  original, an unrelated snapshot, or a snapshot on a beta draft.
+- A stopped archive migration may leave an original beside an old checksum
+  list, a missing feed, a mismatched signature, or a renamed backup. Never
+  assume a snapshot name alone proves migration. Preserve any interrupted
+  transaction for operator recovery. Refuse a noncanonical stable destination.
+- A delayed writer can mistake a missing alias for a new target or overwrite
+  a newer version. Reject invalid live versions and preserve the stable floor.
+  A newly added beta target may have no stable record yet.
+
 Fixture mode is cross-platform pipeline evidence and does not prove that a
 package was built, signed, stapled, mounted, or smaller. `--require-real-builds`
 must run after the three real builds on macOS, verify every package and mounted

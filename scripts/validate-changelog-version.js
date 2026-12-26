@@ -18,6 +18,27 @@ export function topmostChangelogTag(changelog) {
   return match ? match[1] : null;
 }
 
+// The exact callout, plus one optional blank line after it (CRLF tolerant).
+export const BETA_CALLOUT_PATTERN =
+  /^> \[!NOTE\]\r?\n> 🅱️ This is a Beta build\.\r?\n(?:\r?\n)?/gmu;
+// Any mention of the Beta build, exact or mangled. Counted separately so a
+// malformed callout cannot slip past the exact match and survive promotion.
+export const BETA_MENTION_PATTERN = /This is a Beta build/giu;
+
+export function betaCalloutProblem(baseText, label = "CHANGELOG.md base") {
+  const baseExact = [...baseText.matchAll(BETA_CALLOUT_PATTERN)].length;
+  const baseMentions = [...baseText.matchAll(BETA_MENTION_PATTERN)].length;
+  if (baseExact !== 1 || baseMentions !== 1) {
+    return (
+      label +
+      " must contain exactly one Beta callout, written exactly as " +
+      '"> [!NOTE]" followed by "> 🅱️ This is a Beta build." ' +
+      `(found ${baseExact} exact callout(s) and ${baseMentions} mention(s) of "This is a Beta build").`
+    );
+  }
+  return null;
+}
+
 export function validateChangelogForVersion(changelog, version) {
   const errors = [];
   if (!version || typeof version !== "string") {
@@ -50,8 +71,12 @@ export function validateChangelogForVersion(changelog, version) {
       "changelog-version: CHANGELOG still has placeholder notes (auto-inserted by sync-version; write real notes before tagging)",
     );
   }
+  if (/-beta\.\d+$/.test(version)) {
+    const problem = betaCalloutProblem(changelog, "CHANGELOG.md");
+    if (problem) errors.push("changelog-version: " + problem);
+  }
   if (isStableReleaseVersion(version)) {
-    if (/This is a Beta build/.test(changelog)) {
+    if (/This is a Beta build/i.test(changelog)) {
       errors.push(
         "changelog-version: stable CHANGELOG must not include the Beta callout",
       );

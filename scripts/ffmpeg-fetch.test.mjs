@@ -32,6 +32,9 @@
 //     keeps the old tree and its complete byte/hash inventory unchanged.
 // F26 non-ffmpeg archive files, symlinks, or special files are rejected before
 //     promotion; no archive member beyond the exact 12 expected files is kept.
+
+// F27 a stale ffprobe next to the expected FFmpeg and notices must never be
+//     called verified, even without the strict switch. Refuse pin generation.
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -824,5 +827,91 @@ test("D3: staging promotion rolls back the previous FFmpeg tree when the second 
     assert.equal(fs.existsSync(path.join(installDir, "new-marker")), false);
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// Failure modes: a locked initial directory, a new occupant during rollback,
+// or a stale local probe must never replace the old files or their pins.
+test("failed backup and concurrent directory creation preserve both old and unrelated files", (t) => {
+  const dir = tempDir("first-rename");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const step of [1, 2]) {
+    const installDir = path.join(dir, "live-" + step);
+    const stagedDir = path.join(dir, "stage-" + step);
+    fs.mkdirSync(installDir);
+    fs.mkdirSync(stagedDir);
+    for (const file of ["ffmpeg", "NOTICE.txt"])
+      fs.writeFileSync(path.join(installDir, file), "previous-" + file);
+    let moves = 0,
+      backup;
+    const rename = (from, to) => {
+      if (++moves === step) {
+        if (step === 2) {
+          fs.mkdirSync(installDir);
+          fs.writeFileSync(path.join(installDir, "new"), "unrelated");
+        }
+        throw new Error("locked");
+      }
+      backup = to;
+      fs.renameSync(from, to);
+    };
+    assert.throws(
+      () => updateFfmpeg.promoteStagedTree({ installDir, stagedDir, rename }),
+      /locked/,
+    );
+    if (step === 2)
+      assert.equal(
+        fs.readFileSync(path.join(installDir, "new"), "utf8"),
+        "unrelated",
+      );
+    for (const file of ["ffmpeg", "NOTICE.txt"])
+      assert.equal(
+        fs.readFileSync(path.join(backup ?? installDir, file), "utf8"),
+        "previous-" + file,
+      );
+  }
+});
+
+test("local FFmpeg verification cannot promote a mixed pair to authoritative checksums", async (t) => {
+  const { spawnSync } = await import("node:child_process");
+  const dir = tempDir("reject-mixed");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ff = path.join(dir, "resources", "ffmpeg");
+  fs.mkdirSync(path.join(ff, "linux", "x64"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "scripts"));
+  const cli = path.join(dir, "scripts", "check-ffmpeg.cjs");
+  fs.copyFileSync(require.resolve("./check-ffmpeg.cjs"), cli);
+  const pin = path.join(ff, "checksums.json");
+  for (const file of ["NOTICE.txt", "SOURCE_OFFER.txt"])
+    fs.writeFileSync(path.join(ff, file), "FFmpeg 9.0.2");
+  const binaries = {};
+  for (const tool of ["ffmpeg", "ffprobe"]) {
+    const file = "resources/ffmpeg/linux/x64/" + tool;
+    const contents = tool + " version 9.0.2";
+    binaries[tool] = { path: file, sha256: sha(contents) };
+    fs.writeFileSync(path.join(dir, file), contents);
+  }
+  const pins = JSON.stringify({ version: "9.0.2", "linux:x64": { binaries } });
+  fs.writeFileSync(pin, pins);
+  const check = (...args) =>
+    spawnSync(process.execPath, [cli, "--target", "linux:x64", ...args], {
+      encoding: "utf8",
+    });
+  assert.match(check().stdout, /checksums verified/);
+  fs.writeFileSync(
+    path.join(dir, binaries.ffprobe.path),
+    "ffprobe version 8.0",
+  );
+  for (const flag of [null, "--require-checksums", "--generate-checksums"]) {
+    const result = flag ? check(flag) : check();
+    assert.notEqual(result.status, 0);
+    assert.doesNotMatch(result.stdout, /checksums verified/);
+    assert.match(
+      result.stderr,
+      flag === "--generate-checksums"
+        ? /get:ffmpeg:update/
+        : /ffprobe[\s\S]*get:ffmpeg:all/,
+    );
+    assert.equal(fs.readFileSync(pin, "utf8"), pins);
   }
 });

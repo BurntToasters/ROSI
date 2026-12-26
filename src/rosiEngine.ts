@@ -1,3 +1,4 @@
+import { duringSettingsHandoff } from './engine/lifecycle';
 import { bindActivityControls } from './engine/bind/activity';
 import {
   bindAppShell,
@@ -17,6 +18,7 @@ import {
 import { initSettingsSearch, initSettingsSections } from './engine/bind/settings-sections';
 import { bindKeyboardShortcuts } from './engine/bind/shortcuts';
 import { bindUrlInput } from './engine/bind/url-input';
+import { refreshEffectiveOptionsSummary } from './engine/messages';
 import {
   cancelScheduledPreview,
   invalidatePreviewCookieContext,
@@ -25,10 +27,11 @@ import { renderPresetOptions } from './engine/presets';
 import { byId, refs } from './engine/refs';
 import {
   flushBeforeRestart,
-  flushSettings,
+  flushLifecycleSettings,
   newerVersionOwnsSettings,
   openSettings,
   patchSettings,
+  settingsAvailable,
   settingsStore,
   settingsTicket,
   useFallbackSettings,
@@ -199,6 +202,10 @@ function applyPlatformUi() {
   if (platform === 'linux') {
     document.getElementById('taskbarProgressSetting')?.setAttribute('hidden', '');
     document.getElementById('taskbarProgressLinuxNote')?.classList.remove('hidden');
+    const amd = document.querySelector('#gpuType option[value="amd"]');
+    const intel = document.querySelector('#gpuType option[value="intel"]');
+    if (amd) amd.textContent = 'AMD (VA-API)';
+    if (intel) intel.textContent = 'Intel (VA-API)';
   }
   if (platform === 'darwin') {
     // macOS always uses VideoToolbox; the vendor choice does not apply.
@@ -231,7 +238,7 @@ function isExpiredCloseFlush(error: unknown): boolean {
 function installCloseHandler() {
   setPrepareForCloseHandler(async (generation) => {
     try {
-      const saved = await flushSettings();
+      const saved = await flushLifecycleSettings();
       // A settings file from a newer ROSI is preserved on purpose; it must not
       // keep the app from closing.
       if (!saved && !newerVersionOwnsSettings()) {
@@ -243,7 +250,8 @@ function installCloseHandler() {
         );
         return;
       }
-      await api.notifySettingsFlushed(generation, settingsTicket());
+      const ticket = settingsTicket();
+      await duringSettingsHandoff(() => api.notifySettingsFlushed(generation, ticket));
     } catch (error) {
       if (isExpiredCloseFlush(error)) return;
       const detail = error instanceof Error ? error.message : String(error);
@@ -373,6 +381,9 @@ function applySettingsToControls() {
       if (JSON.stringify(downloadPresets) !== JSON.stringify(previous.downloadPresets)) {
         renderPresetOptions();
       }
+      // A newly adopted profile or preset can change the native description
+      // without changing any field in the renderer's submission key.
+      refreshEffectiveOptionsSummary(true);
     } catch (e) {
       logError('Failed to refresh settings controls', e);
     }
@@ -396,20 +407,22 @@ function bindFeatureControls(ipcCleanupFunctions: Array<() => void>) {
 
   bindUrlInput();
 
-  // Renders the empty or legacy state and binds the activity filter buttons.
-  refs.activityPanel = initActivityPanel({
-    showToast,
-    renderStatusText,
-    formatRelativeTime,
-    revealFileLocation,
-    icon,
-    markUnseen,
-    onReplay: (id) => {
-      replayActivityDownload(id);
-    },
-  });
-
-  bindActivityControls();
+  // Optional history must not prevent the main controls from binding.
+  try {
+    refs.activityPanel = initActivityPanel({
+      showToast,
+      renderStatusText,
+      formatRelativeTime,
+      revealFileLocation,
+      icon,
+      markUnseen,
+      onReplay: replayActivityDownload,
+    });
+    bindActivityControls();
+  } catch (error) {
+    logError('Could not initialize download activity', error);
+    showToast('Could not display download activity.', { type: 'warning' });
+  }
 
   initSettingsSections();
 
@@ -447,6 +460,7 @@ function checkDeno() {
 
 /** Phase 8: first-run wizard, or the regular startup checks. */
 function startWizardOrStartupChecks() {
+  if (!settingsAvailable()) return;
   if (settingsStore.settings.firstLaunch) {
     launchSetupWizard(applyTheme, (outcome) => {
       updateUIFromSettings();

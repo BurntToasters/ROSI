@@ -5,11 +5,14 @@
  * Resolves true when the text reached the clipboard by one of the routes. A
  * promise of the text that rejects writes nothing and resolves false.
  */
-export function copyText(text: string | Promise<string>): Promise<boolean> {
-  return typeof text === 'string' ? copyString(text) : copyPendingText(text);
+export function copyText(
+  text: string | Promise<string>,
+  current: () => boolean = () => true
+): Promise<boolean> {
+  return typeof text === 'string' ? copyString(text, current) : copyPendingText(text, current);
 }
 
-async function copyPendingText(pending: Promise<string>): Promise<boolean> {
+async function copyPendingText(pending: Promise<string>, current: () => boolean): Promise<boolean> {
   // WebKit allows a write only inside the click, so it starts before the text exists.
   const written = writePendingText(pending);
   let text: string;
@@ -18,7 +21,7 @@ async function copyPendingText(pending: Promise<string>): Promise<boolean> {
   } catch {
     return false;
   }
-  return (await written) || copyString(text);
+  return (await written) || (current() && copyString(text, current));
 }
 
 async function writePendingText(pending: Promise<string>): Promise<boolean> {
@@ -33,7 +36,7 @@ async function writePendingText(pending: Promise<string>): Promise<boolean> {
   }
 }
 
-async function copyString(text: string): Promise<boolean> {
+async function copyString(text: string, current: () => boolean): Promise<boolean> {
   try {
     if (navigator.clipboard) {
       await navigator.clipboard.writeText(text);
@@ -42,7 +45,7 @@ async function copyString(text: string): Promise<boolean> {
   } catch {
     // Refused (for example, the window is not focused). Try the fallback.
   }
-  return copyWithTextarea(text);
+  return current() && copyWithTextarea(text);
 }
 
 function copyWithTextarea(text: string): boolean {

@@ -1,10 +1,11 @@
 // The one download the Download button or "Download again" submitted. Rust decides what
 // happens to it; events count only while their request ID is the open one.
-import type { SubmissionReply, SubmissionSource } from '../generated/ipc-types';
+import type { ManualTerminal, SubmissionReply, SubmissionSource } from '../generated/ipc-types';
 import { logError, setButtonIconLabel } from './core';
 import { refusalNotice } from './messages';
 import { capturePlaylistScope, markRefusedRange } from './playlist';
 import {
+  applyJobProgress,
   configureProgressPhases,
   downloadState,
   hideProgressBar,
@@ -101,8 +102,7 @@ export async function submitManualDownload(source: SubmissionSource) {
 }
 
 /** Opens a submission: the running button with Cancel. Returns its request ID. */
-function beginSubmission(): string {
-  const requestId = crypto.randomUUID();
+function beginSubmission(requestId: string = crypto.randomUUID()): string {
   const hadResult = manualDownload.downloadResult !== null;
   dropDownloadResult();
   manualDownload.requestId = requestId;
@@ -197,7 +197,53 @@ export function clearDownloadResult() {
   syncPrimaryActionState();
 }
 
-export function handleManualDownloadCompletion(completion: RosiDownloadCompletion) {
+let manualRevision = 0;
+let lastFinishedSession = 0;
+
+/** Subscribe first. A completion or idle arriving during the read takes
+ * precedence over a delayed running snapshot of that same session. */
+export async function restoreManualDownload() {
+  try {
+    const state = await api.getManualDownload();
+    if (state.revision <= manualRevision || manualDownload.requestId !== null) return;
+    manualRevision = state.revision;
+    if (!state.requestId || !state.sessionId || state.sessionId <= lastFinishedSession) return;
+    beginSubmission(state.requestId);
+    markSubmissionStarted();
+    configureProgressPhases(state.expectMerge, state.expectConvert);
+    if (state.progress) applyJobProgress(state.progress);
+  } catch (error) {
+    logError('Could not restore the active download', error);
+    showToast('Could not check for a running download. Reopen ROSI to retry.', { type: 'error' });
+  }
+}
+
+export async function reconcileManualIdle(event: RosiJobProgressEvent) {
+  if (!event.requestId || !event.sessionId) return;
+  lastFinishedSession = Math.max(lastFinishedSession, event.sessionId);
+  if (event.requestId !== manualDownload.requestId) return;
+  try {
+    const state = await api.getManualDownload();
+    if (
+      state.revision <= manualRevision ||
+      state.sessionId !== event.sessionId ||
+      state.completion?.requestId !== event.requestId ||
+      manualDownload.requestId !== event.requestId
+    )
+      return;
+    manualRevision = state.revision;
+    handleManualDownloadCompletion(state.completion);
+  } catch (error) {
+    logError('Could not confirm the download outcome', error);
+  }
+}
+
+export function handleManualDownloadCompletion(
+  completion: RosiDownloadCompletion | ManualTerminal
+) {
+  if ('sessionId' in completion && completion.requestId && completion.sessionId) {
+    lastFinishedSession = Math.max(lastFinishedSession, completion.sessionId);
+  }
   if (manualDownload.requestId === null || completion.requestId !== manualDownload.requestId) {
     return;
   }
@@ -206,7 +252,7 @@ export function handleManualDownloadCompletion(completion: RosiDownloadCompletio
   endSubmission();
   if (!refs.downloadBtn) return;
 
-  const outputPaths = completion.outputPaths;
+  const outputPaths = 'outputPaths' in completion ? completion.outputPaths : null;
   const outputPath =
     completion.outputPath ??
     (outputPaths && outputPaths.length > 0 ? outputPaths[outputPaths.length - 1] : null) ??

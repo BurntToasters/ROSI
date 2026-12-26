@@ -3,10 +3,14 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { browser } from "@wdio/globals";
 import { api } from "../../helpers/ui.js";
+import { deterministicBytes } from "../../helpers/media-server.js";
 import { waitForNoProcess } from "../../helpers/host.js";
 import {
+  DATA_DIR,
   DOWNLOADS,
   PRIVACY,
   activity,
@@ -31,6 +35,7 @@ import {
   startSubmit,
   submit,
   waitForRow,
+  writeEvidence,
 } from "./support.js";
 
 const AUDIO = { id: "replay-audio", name: "Replay audio", profile: "audio" };
@@ -98,6 +103,184 @@ describe("V5 submit path: folder dialog and replay", () => {
     assert.equal(fs.existsSync(folderSeam), true, "a dialog opened");
   });
 
+  async function importDestination(downloadFolder) {
+    const backup = path.join(DATA_DIR, "destination.json");
+    fs.writeFileSync(
+      backup,
+      JSON.stringify({
+        ...(await api("getSettings")),
+        downloadFolder,
+        askDownloadLocation: false,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(DATA_DIR, "e2e-settings-dialog.json"),
+      JSON.stringify({ path: backup }),
+    );
+    const imported = await api("importSettings");
+    assert.equal(imported.data?.imported, true, JSON.stringify(imported));
+    client = await openClient();
+    return imported.data.snapshot.settings;
+  }
+
+  it("requires a local folder for a foreign drive path", async () => {
+    const evidence = [];
+    for (const drive of ["C:\\Users\\Alex\\Videos", "C:/Users/Alex/Videos"]) {
+      const destination = process.platform === "win32" ? DOWNLOADS : drive;
+      const settings = await importDestination(destination);
+      const foreign = process.platform !== "win32";
+      assert.equal(settings.askDownloadLocation, foreign);
+      assert.equal(settings.downloadFolder, foreign ? "" : DOWNLOADS);
+      armFolderDialog({ path: DOWNLOADS });
+      const url = clip("foreign" + evidence.length);
+      assert.equal(
+        (await submit(client, fields(url), { action: "queue" })).added,
+        1,
+      );
+      assert.equal(fs.existsSync(folderSeam), !foreign);
+      const row = (await rows()).find((item) => item.url === url);
+      savedIn(row, DOWNLOADS);
+      evidence.push({
+        destination,
+        picked: foreign,
+        path: row.request.outputPath,
+      });
+    }
+    writeEvidence("submit", "portable-paths.json", evidence);
+  });
+
+  if (process.platform === "linux") {
+    it("keeps a live stage and queue exclusive across session buses", async () => {
+      const saved = folder("session-owner");
+      await client.save({ downloadFolder: saved });
+      assert.equal(
+        (await submit(client, fields(link("session")), { action: "queue" }))
+          .added,
+        1,
+      );
+      const before = await rows();
+      const requestId = newRequestId();
+      const started = await submit(
+        client,
+        fields(`${clips.baseUrl}/medium.mp4`),
+        { requestId },
+      );
+      assert.equal(started.status, "started");
+      let partial;
+      await browser.waitUntil(
+        () => {
+          partial = fs
+            .readdirSync(saved, { recursive: true })
+            .find((file) => file.endsWith(".part"));
+          return !!partial;
+        },
+        { timeout: 15000, interval: 30 },
+      );
+      const inode = fs.statSync(path.join(saved, partial)).ino;
+      const recovery = path.join(DATA_DIR, "staging-recovery");
+      const markers = fs.readdirSync(recovery);
+      assert.ok(markers.length);
+      // This spec's loopback server cannot send more bytes during spawnSync.
+      const other = spawnSync(
+        "dbus-run-session",
+        ["--", process.env.ROSI_E2E_BINARY],
+        {
+          encoding: "utf8",
+          timeout: 10000,
+          env: { ...process.env, TAURI_WEBDRIVER_PORT: "0" },
+        },
+      );
+      assert.equal(other.status, 1, String(other.error ?? other.stderr));
+      assert.match(other.stderr, /profile is already in use/i);
+      assert.equal(fs.statSync(path.join(saved, partial)).ino, inode);
+      assert.deepEqual(fs.readdirSync(recovery), markers);
+      assert.deepEqual(await rows(), before);
+      const done = await completion(requestId);
+      assert.equal(done.outcome, "success");
+      const bytes = fs.readFileSync(done.outputPath);
+      assert.deepEqual(bytes, deterministicBytes(192 * 1024, "submit:medium"));
+      writeEvidence("submit", "profile-lock.json", [
+        {
+          inode,
+          markers,
+          status: other.status,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        },
+      ]);
+    });
+
+    it("prompts for ungranted Flatpak paths and pauses a revoked queue destination", async () => {
+      const mountTable = path.join(DATA_DIR, "e2e-flatpak-mountinfo");
+      const granted = process.env.ROSI_E2E_XDG_DOWNLOADS;
+      const denied = path.join(process.env.HOME, "Clips");
+      const mount = `42 1 8:1 /Downloads ${granted} rw - ext4 /dev/fixture rw\n`;
+      const revocable = await downloaded(fields(clip("before-revocation")));
+      assert.equal(
+        (
+          await submit(client, fields(clip("queued-before")), {
+            action: "queue",
+          })
+        ).added,
+        1,
+      );
+      fs.writeFileSync(mountTable, mount);
+      try {
+        await importDestination(denied);
+        armFolderDialog({ path: granted });
+        const manual = await downloaded(fields(clip("flatpak-manual")));
+        savedIn(manual, granted);
+        assert.equal(fs.existsSync(denied), false);
+        await client.save({
+          askDownloadLocation: false,
+          downloadFolder: granted,
+        });
+        armFolderDialog({ path: granted });
+        const replay = await downloaded({ kind: "activity", id: revocable.id });
+        savedIn(replay, granted);
+        assert.equal(fs.existsSync(folderSeam), false);
+        assert.equal((await api("startQueue")).ok, true);
+        await browser.waitUntil(
+          async () => (await rows())[0]?.needsFolder === true,
+        );
+        const paused = await api("getQueueSnapshot");
+        assert.equal(paused.running, false);
+        assert.equal(paused.items[0].status, "pending");
+        const readOnly = path.join(granted, "read-only");
+        fs.mkdirSync(readOnly);
+        try {
+          await client.save({ downloadFolder: readOnly });
+          fs.chmodSync(readOnly, 0o555);
+          armFolderDialog({ cancel: true });
+          assert.deepEqual(
+            await submit(client, fields(clip("read-only-grant"))),
+            { status: "cancelled", reason: "folder" },
+          );
+          assert.deepEqual(fs.readdirSync(readOnly), []);
+        } finally {
+          fs.chmodSync(readOnly, 0o755);
+        }
+        await client.save({ downloadFolder: granted });
+        fs.writeFileSync(mountTable, "");
+        armFolderDialog({ cancel: true });
+        assert.deepEqual(
+          await submit(client, fields(clip("revoked-default"))),
+          { status: "cancelled", reason: "folder" },
+        );
+        writeEvidence("submit", "flatpak-grants.json", [
+          {
+            granted,
+            denied,
+            replay: replay.outputPath,
+            manual: manual.outputPath,
+            pause: paused.pauseReason,
+          },
+        ]);
+      } finally {
+        fs.rmSync(mountTable, { force: true });
+      }
+    });
+  }
+
   it("uses the picked folder once and never saves it", async () => {
     const picked = folder("picked");
     await client.save({ askDownloadLocation: true });
@@ -105,6 +288,43 @@ describe("V5 submit path: folder dialog and replay", () => {
     savedIn(await downloaded(fields(clip("picked"))), picked);
     assert.equal(fs.existsSync(folderSeam), false);
     assert.equal(storedFolder(), DOWNLOADS);
+  });
+
+  it("preserves the exact folder through download, replay and queue", async () => {
+    const sibling = folder("Clips");
+    await client.save({ askDownloadLocation: true });
+    if (process.platform === "win32") {
+      armFolderDialog({ path: sibling + " " });
+      assert.equal(await api("selectDownloadLocation"), null);
+    }
+    const picked = folder(
+      process.platform === "win32" ? "Clips\u00a0" : "Clips ",
+    );
+    const check = (entry) => {
+      savedIn(entry, picked);
+      assert.equal(path.dirname(entry.outputPath), picked);
+      assert.ok(fs.statSync(entry.outputPath).size > 0);
+      assert.deepEqual(fs.readdirSync(sibling), []);
+    };
+    armFolderDialog({ path: picked });
+    const manual = await downloaded(fields(clip("exact-manual")));
+    check(manual);
+    await client.save({ askDownloadLocation: false, downloadFolder: sibling });
+    check(await downloaded({ kind: "activity", id: manual.id }));
+    await client.save({ downloadFolder: picked });
+    assert.equal(storedFolder(), picked);
+    const url = clip("exact-queue");
+    assert.equal(
+      (await submit(client, fields(url), { action: "queue" })).added,
+      1,
+    );
+    savedIn((await rows())[0], picked);
+    assert.equal((await api("startQueue")).ok, true);
+    await waitForRow(url, "completed");
+    await browser.waitUntil(async () =>
+      (await activity()).some((entry) => entry.url === url),
+    );
+    check((await activity()).find((entry) => entry.url === url));
   });
 
   it("does nothing when the dialog is dismissed or cannot open", async () => {

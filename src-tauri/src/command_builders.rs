@@ -17,68 +17,66 @@ pub struct SourceCodecs {
     pub other_stream_count: usize,
 }
 
-fn codec_after(stderr: &str, marker: &str, exclude_attached_pictures: bool) -> Option<String> {
-    for line in stderr.lines() {
-        if !line.contains("Stream #") {
-            continue;
-        }
-        if exclude_attached_pictures && line.contains("(attached pic)") {
-            continue;
-        }
-        if let Some(index) = line.find(marker) {
-            let codec: String = line[index + marker.len()..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !codec.is_empty() {
-                return Some(codec);
-            }
-        }
+/// Require a complete ffprobe inventory before trusting the stream counts.
+/// A valid JSON prefix or an omitted stream must not authorize source removal.
+pub fn parse_codecs(json: &str) -> Result<SourceCodecs, String> {
+    #[derive(serde::Deserialize)]
+    struct Inventory {
+        streams: Vec<Stream>,
+        format: Format,
     }
-    None
-}
+    #[derive(serde::Deserialize)]
+    struct Format {
+        nb_streams: usize,
+        duration: Option<String>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Stream {
+        index: usize,
+        codec_name: String,
+        codec_type: String,
+        disposition: Disposition,
+    }
+    #[derive(serde::Deserialize)]
+    struct Disposition {
+        attached_pic: u8,
+    }
 
-pub fn parse_codecs(stderr: &str) -> SourceCodecs {
-    let streams = stderr
-        .lines()
-        .filter(|line| line.contains("Stream #"))
-        .collect::<Vec<_>>();
-    SourceCodecs {
-        video: codec_after(stderr, ": Video: ", true),
-        has_attached_pictures: stderr
-            .lines()
-            .any(|line| line.contains("Stream #") && line.contains("(attached pic)")),
-        audio: codec_after(stderr, ": Audio: ", false),
-        subtitles: streams
-            .iter()
-            .copied()
-            .filter_map(|line| line.split_once(": Subtitle: ").map(|(_, codec)| codec))
-            .filter_map(|codec| {
-                let codec = codec
-                    .chars()
-                    .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
-                    .collect::<String>();
-                (!codec.is_empty()).then_some(codec)
-            })
-            .collect(),
-        duration_seconds: crate::progress::parse_ffmpeg_duration(stderr),
-        video_stream_count: streams
-            .iter()
-            .filter(|line| line.contains(": Video: ") && !line.contains("(attached pic)"))
-            .count(),
-        audio_stream_count: streams
-            .iter()
-            .filter(|line| line.contains(": Audio: "))
-            .count(),
-        other_stream_count: streams
-            .iter()
-            .filter(|line| {
-                !line.contains(": Video: ")
-                    && !line.contains(": Audio: ")
-                    && !line.contains(": Subtitle: ")
-            })
-            .count(),
+    let inventory: Inventory = serde_json::from_str(json)
+        .map_err(|error| format!("Invalid ffprobe stream inventory: {error}"))?;
+    if inventory.streams.is_empty() || inventory.format.nb_streams != inventory.streams.len() {
+        return Err("Inconsistent ffprobe stream count.".into());
     }
+    let mut codecs = SourceCodecs {
+        duration_seconds: inventory
+            .format
+            .duration
+            .and_then(|value| value.parse::<f64>().ok())
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0),
+        ..SourceCodecs::default()
+    };
+    for (index, stream) in inventory.streams.into_iter().enumerate() {
+        if stream.index != index || stream.codec_name.is_empty() {
+            return Err("Missing or incomplete ffprobe stream.".into());
+        }
+        if stream.disposition.attached_pic != 0 {
+            codecs.has_attached_pictures = true;
+            continue;
+        }
+        match stream.codec_type.as_str() {
+            "video" => {
+                codecs.video.get_or_insert(stream.codec_name);
+                codecs.video_stream_count += 1;
+            }
+            "audio" => {
+                codecs.audio.get_or_insert(stream.codec_name);
+                codecs.audio_stream_count += 1;
+            }
+            "subtitle" => codecs.subtitles.push(stream.codec_name),
+            _ => codecs.other_stream_count += 1,
+        }
+    }
+    Ok(codecs)
 }
 
 const CONTAINER_COMPATIBLE_VIDEO: &[&str] = &["h264", "avc1", "hevc", "h265", "mpeg4"];
@@ -398,9 +396,24 @@ fn insert_before_url(args: &mut Vec<String>, items: &[&str]) {
     }
 }
 
+// --no-playlist chooses a video when the URL also names a list. A pure
+// collection can still expand, so reject its first entry before downloading.
+fn current_video_args() -> Vec<String> {
+    [
+        "--no-playlist",
+        "--playlist-items",
+        "1",
+        "--break-match-filters",
+        "!playlist_index",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
 fn playlist_args(options: &DownloadRequestOptions) -> Vec<String> {
     let Some(selection) = &options.playlist else {
-        return vec!["--no-playlist".into()];
+        return current_video_args();
     };
     match selection.mode.as_str() {
         "all" => vec!["--yes-playlist".into()],
@@ -414,9 +427,9 @@ fn playlist_args(options: &DownloadRequestOptions) -> Vec<String> {
                     format!("{start}-{end}"),
                 ]
             }
-            _ => vec!["--no-playlist".into()],
+            _ => current_video_args(),
         },
-        _ => vec!["--no-playlist".into()],
+        _ => current_video_args(),
     }
 }
 
@@ -474,6 +487,10 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         [
             "--print",
             "after_move:filepath",
+            // Resolve the actual selection before progress. Compatible can
+            // fall back to a pair and Best Video can fall back to one file.
+            "--print",
+            "before_dl:rosi-split:%(requested_formats.1.format_id&1|0)s",
             "--newline",
             "--progress",
             "--progress-delta",
@@ -641,15 +658,26 @@ mod audit4_tests {
     #[test]
     fn retain_artwork_and_captions_without_retaining_ordinary_audio() {
         let artwork = parse_codecs(
-            "Input #0\n  Stream #0:0: Audio: aac\n  Stream #0:1: Video: mjpeg (attached pic)\n",
-        );
+            r#"{"format":{"nb_streams":2},"streams":[
+            {"index":0,"codec_type":"audio","codec_name":"aac","disposition":{"attached_pic":0}},
+            {"index":1,"codec_type":"video","codec_name":"mjpeg","disposition":{"attached_pic":1}}
+        ]}"#,
+        )
+        .unwrap();
         assert_eq!(artwork.video, None);
         assert!(must_preserve_original("mp3", &artwork, true));
-        let ordinary = parse_codecs("Input #0\n  Stream #0:0: Audio: aac\n");
+        let ordinary = parse_codecs(
+            r#"{"format":{"nb_streams":1},"streams":[
+            {"index":0,"codec_type":"audio","codec_name":"aac","disposition":{"attached_pic":0}}
+        ]}"#,
+        )
+        .unwrap();
         assert!(!must_preserve_original("mp3", &ordinary, true));
         assert!(must_preserve_original("mp3", &ordinary, false));
-        let captions =
-            parse_codecs("Input #0\n Stream #0:0: Video: h264\n Stream #0:1: Subtitle: subrip\n");
+        let captions = parse_codecs(r#"{"format":{"nb_streams":2},"streams":[
+            {"index":0,"codec_type":"video","codec_name":"h264","disposition":{"attached_pic":0}},
+            {"index":1,"codec_type":"subtitle","codec_name":"subrip","disposition":{"attached_pic":0}}
+        ]}"#).unwrap();
         assert!(must_preserve_original("mp3", &captions, true));
         assert!(!must_preserve_original("mp4", &captions, true));
     }

@@ -827,7 +827,12 @@ async function runE2e(timing, options = {}) {
       // whatever scenarios it wrote.
       wdioPasses: wdioPasses
         .filter((pass) => pass.status !== "pending")
-        .map(({ name, status, reason }) => ({ name, status, reason })),
+        .map(({ name, status, reason, executed }) => ({
+          name,
+          status,
+          reason,
+          executed,
+        })),
       scenarioGroups: groupedScenarioResults(scenarios, expectedScenarios),
       missingScenarios: missing,
       scenarioProblems,

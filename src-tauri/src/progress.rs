@@ -333,20 +333,6 @@ pub fn idle_event(plan: Plan, queue: Option<&QueueProgress>) -> JobProgressEvent
     }
 }
 
-pub fn parse_ffmpeg_duration(stderr: &str) -> Option<f64> {
-    let start = stderr.find("Duration:")? + "Duration:".len();
-    let clock = stderr[start..]
-        .trim_start()
-        .split([',', ' ', '\n'])
-        .next()?;
-    let mut parts = clock.split(':');
-    let hours: f64 = parts.next()?.parse().ok()?;
-    let minutes: f64 = parts.next()?.parse().ok()?;
-    let seconds: f64 = parts.next()?.parse().ok()?;
-    let total = hours * 3600.0 + minutes * 60.0 + seconds;
-    total.is_finite().then_some(total)
-}
-
 pub struct FfmpegProgressState {
     buffer: String,
     duration_seconds: Option<f64>,

@@ -20,6 +20,7 @@ import {
   normalizeUpdaterSignature,
   verifyUpdaterSignatures,
 } from "./updater-signature-verifier.js";
+import { betaAlias, verifyInitialManifest } from "./release-feed.js";
 import { resolveUpdaterTargets } from "./gpg-sign.js";
 import { validateManifestData } from "./validate-updater-manifest.js";
 import {
@@ -442,6 +443,7 @@ export function requiredDraftAssetNames(options = {}) {
   const installers = requiredDraftInstallerNames({ requireLinuxAarch64 });
   const updaterArchives = requiredDraftUpdaterArchiveNames();
   const buildCommits = requiredDraftBuildCommitNames({ requireLinuxAarch64 });
+  const aliases = requiredDraftBetaManifestNames({ requireLinuxAarch64 });
   return Array.from(
     new Set([
       ...installers,
@@ -451,7 +453,10 @@ export function requiredDraftAssetNames(options = {}) {
       ...buildCommits,
       ...buildCommits.map((name) => `${name}.asc`),
       ...requiredDraftStableManifestNames({ requireLinuxAarch64 }),
-      ...requiredDraftBetaManifestNames({ requireLinuxAarch64 }),
+      ...aliases,
+      ...(options.prerelease === false
+        ? aliases.map((name) => "initial-" + name)
+        : []),
       // ROSI 4 reads these from the newest release (npm run release:legacy-v4-feed).
       ...LEGACY_FEED_FILES,
     ]),
@@ -548,8 +553,9 @@ export function assertDraftReleaseShape({
       `Draft ${tag} contains duplicate asset name(s): ${[...new Set(duplicates)].join(", ")}.`,
     );
   }
-  const baseNames = new Set(requiredDraftAssetNames());
+  const baseNames = new Set(requiredDraftAssetNames({ prerelease }));
   const optionalLinuxAarch64Names = requiredDraftAssetNames({
+    prerelease,
     requireLinuxAarch64: true,
   }).filter((name) => !baseNames.has(name));
   const hasOptionalLinuxAarch64 = assetNames.some((name) =>
@@ -557,6 +563,7 @@ export function assertDraftReleaseShape({
   );
   const includeLinuxAarch64 = requireLinuxAarch64 || hasOptionalLinuxAarch64;
   const expectedNames = requiredDraftAssetNames({
+    prerelease,
     requireLinuxAarch64: includeLinuxAarch64,
   });
   const expected = new Set(expectedNames);
@@ -844,6 +851,7 @@ async function verifyDraftGpgAndChecksums({
   listedAssets,
   requireLinuxAarch64 = false,
   targetCommitish,
+  version,
 }) {
   const expectedFingerprint = resolveExpectedGpgSigner({
     keyId: process.env.GPG_KEY_ID,
@@ -957,10 +965,26 @@ async function verifyDraftGpgAndChecksums({
       });
       for (const payloadName of listed) covered.add(payloadName);
     }
+    const betaNames = requiredDraftBetaManifestNames({ requireLinuxAarch64 });
+    const moving = !isPrereleaseVersion(version);
+    if (moving) {
+      for (const name of assetsByName.keys()) {
+        if (!betaAlias.test(name)) continue;
+        if (covered.has(name) || !covered.has("initial-" + name))
+          throw new Error(
+            `Stable checksums must cover initial-${name} and leave the moving alias separate.`,
+          );
+        verifyInitialManifest(
+          name,
+          fs.readFileSync(await downloadByName(name)),
+          fs.readFileSync(await downloadByName("initial-" + name)),
+        );
+      }
+    }
     const requiredPayloadNames = [
       ...signedNames,
       ...requiredDraftStableManifestNames({ requireLinuxAarch64 }),
-      ...requiredDraftBetaManifestNames({ requireLinuxAarch64 }),
+      ...betaNames.map((name) => (moving ? "initial-" + name : name)),
     ];
     const unhashed = requiredPayloadNames.filter((name) => !covered.has(name));
     if (unhashed.length > 0) {
@@ -1098,7 +1122,6 @@ async function main() {
   const tag = `v${version}`;
   const repoOwner = process.env.GH_REPO_OWNER || "BurntToasters";
   const repoName = process.env.GH_REPO_NAME || "ROSI";
-  let requireLinuxAarch64 = isExplicitTruthy(process.env.REQUIRE_LINUX_AARCH64);
   assertGitHubCliAuthenticated();
   const headCommit = currentHeadCommit();
   const release = await loadDraftRelease(repoOwner, repoName, tag);
@@ -1118,20 +1141,13 @@ async function main() {
   );
   const snapshot = buildDraftAssetSnapshot(release.id, listedAssets);
   const assets = listedAssets.map((asset) => asset?.name).filter(Boolean);
-  if (!requireLinuxAarch64) {
-    const baseNames = new Set(requiredDraftAssetNames());
-    const optionalNames = requiredDraftAssetNames({
-      requireLinuxAarch64: true,
-    }).filter((name) => !baseNames.has(name));
-    requireLinuxAarch64 = assets.some((name) => optionalNames.includes(name));
-  }
-  assertDraftReleaseShape({
+  const { requireLinuxAarch64 } = assertDraftReleaseShape({
     release,
     assetNames: assets,
     version,
     headCommit,
     tagCommit,
-    requireLinuxAarch64,
+    requireLinuxAarch64: isExplicitTruthy(process.env.REQUIRE_LINUX_AARCH64),
   });
   const manifestAssets = listedAssets.filter((asset) =>
     /^latest-[a-z0-9_-]+\.json$/i.test(asset?.name || ""),
@@ -1194,6 +1210,7 @@ async function main() {
     manifests,
   });
   await verifyDraftGpgAndChecksums({
+    version,
     repoOwner,
     repoName,
     listedAssets,

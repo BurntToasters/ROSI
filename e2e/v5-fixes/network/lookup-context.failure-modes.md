@@ -73,3 +73,32 @@ clock forward.
 | -------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------- |
 | A proxy with credentials, written into the file by hand, appears in a reply, the captured arguments or the log | `proxy-credentials-stay-private`                      |
 | A cache key is logged or returned                                                                              | Review: `Key` derives neither `Debug` nor `Serialize` |
+
+## Beta 2 regression coverage
+
+- L5. A cancel that arrives before reservation must retire that sequence.
+  A late cancel or reservation for the earlier sequence must leave the replacement
+  running. Exercise both commands with deliberately reordered IPC while the
+  replacement waits for a save. Inspect captured URLs, results and error codes.
+  An old window cannot cancel a new window's request with the same sequence.
+- L6. Two links in one input can parse as a single URL. Both single-target
+  commands must refuse the field before reaching the extractor.
+- L7. Switching from one active cookie or proxy context to another, then back,
+  must produce a miss even if nothing was looked up in between. Editing a
+  dormant browser choice leaves the effective context unchanged. A late
+  success from before the change must never repopulate the cache.
+- L2, L8. In preview-cookies.spec.js, a late playlist reveal must show the
+  selected preset's range and agree with the summary and same-link queue.
+  Refresh preserves an explicit choice. Changing URL resets both range
+  fields for a known or truncated count.
+- L3, L6. Completed discovery must drop choices, options and the combined
+  stream constraint after a route change. Batch actions must ignore format
+  controls and return to normal for a single URL.
+- L4. With the save held, Cancel Preview or Hide Preview must not be
+  followed by a deferred lookup. Explicit retry must remain available.
+- L9, L2. Import changes privacy and the download profile while the URL stays
+  unchanged. The reply must carry the adopted settings and the new preview
+  and summary must use them regardless of event order.
+- P2. During a delayed settings write, typing many valid prefixes must bound
+  concurrent cache probes and retire all obsolete targets. Preserve the
+  original ticket and show the final title.

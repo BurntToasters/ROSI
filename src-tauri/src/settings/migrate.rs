@@ -100,7 +100,7 @@ fn read_upstream_proxy(raw: &Map<String, Value>) -> String {
     }
 }
 
-fn read_download_folder(raw: &Map<String, Value>) -> String {
+fn read_download_folder(raw: &Map<String, Value>, own_profile: bool) -> String {
     let value = raw
         .get("downloadFolder")
         .and_then(Value::as_str)
@@ -109,7 +109,13 @@ fn read_download_folder(raw: &Map<String, Value>) -> String {
     if capped.trim().is_empty() {
         return String::new();
     }
-    validate_download_path(capped).unwrap_or_default()
+    if own_profile || crate::validation::requires_folder_grant() {
+        // Keep a portable preference visible even when this sandbox needs
+        // the user to grant access again. Submission checks the live grant.
+        crate::validation::stored_download_path(capped).unwrap_or_default()
+    } else {
+        validate_download_path(capped).unwrap_or_default()
+    }
 }
 
 fn read_settings_version(raw: &Map<String, Value>) -> u32 {
@@ -165,6 +171,12 @@ fn migrate_settings_from(raw: &Value, own_profile: bool) -> Settings {
         return defaults;
     };
     let download_mode = read_download_mode(raw);
+    let download_folder = read_download_folder(raw, own_profile);
+    let lost_destination = download_folder.is_empty()
+        && raw
+            .get("downloadFolder")
+            .and_then(Value::as_str)
+            .is_some_and(|path| !path.trim().is_empty());
     let (advanced_options, audio_only, best_quality) = (
         download_mode == DownloadProfile::Custom,
         download_mode == DownloadProfile::Audio,
@@ -178,11 +190,8 @@ fn migrate_settings_from(raw: &Value, own_profile: bool) -> Settings {
         dock_collapsed: read_bool(raw, "dockCollapsed", defaults.dock_collapsed),
         download_mode,
         download_presets: sanitize_download_presets(raw.get("downloadPresets")),
-        ask_download_location: read_bool(
-            raw,
-            "askDownloadLocation",
-            defaults.ask_download_location,
-        ),
+        ask_download_location: lost_destination
+            || read_bool(raw, "askDownloadLocation", defaults.ask_download_location),
         advanced_options,
         audio_only,
         audio_format: read_choice(
@@ -219,7 +228,7 @@ fn migrate_settings_from(raw: &Value, own_profile: bool) -> Settings {
         best_quality,
         ffmpeg_path: read_ffmpeg_path(raw, own_profile),
         upstream_proxy: read_upstream_proxy(raw),
-        download_folder: read_download_folder(raw),
+        download_folder,
         hide_support_modal: read_bool(raw, "hideSupportModal", defaults.hide_support_modal),
         check_updates_on_startup: read_bool(
             raw,

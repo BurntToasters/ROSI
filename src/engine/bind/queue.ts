@@ -104,10 +104,13 @@ export function bindQueueControls() {
       if (queueController.queueActionLocks > 0) return;
       // Rust starts only once every edit made up to this click is on disk.
       const ticket = settingsTicket();
+      const beforeStart = queueController.revision;
       const endQueueAction = beginQueueAction();
       try {
         const result = await api.startQueue(ticket);
         if (result && result.ok) {
+          // A very early pause can be delivered before the IPC reply.
+          if (queueController.revision > beforeStart && queueController.pauseReason) return;
           // The queue start reply carries no phase flags, and global settings may not
           // match the queued items. Show only the download phase until a job event
           // reports this session's merge and convert flags.
@@ -132,9 +135,7 @@ export function bindQueueControls() {
   if (clearQueueBtn) {
     clearQueueBtn.addEventListener('click', () => {
       if (queueController.queueActionLocks > 0) return;
-      const downloadRunning = queueController.currentQueue.some(
-        (item) => item.status === 'downloading'
-      );
+      const downloadRunning = queueController.running;
       showModal({
         title: 'Clear Queue',
         // The backend removes every item, including failed and cancelled ones.

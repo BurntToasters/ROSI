@@ -3,12 +3,29 @@
 
 use tauri::AppHandle;
 
-static PENDING_MENU_ACTIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+// Some while waiting for the page's listeners, None after the handshake.
+// Visibility alone never authorizes delivery.
+static PENDING_MENU_ACTIONS: std::sync::Mutex<Option<Vec<String>>> =
+    std::sync::Mutex::new(Some(Vec::new()));
 
-pub fn flush_pending_menu_actions(_app: &AppHandle) {
+pub fn begin_page() {
+    PENDING_MENU_ACTIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(Vec::new);
+}
+
+pub fn discard_menu_actions() {
+    *PENDING_MENU_ACTIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = Some(Vec::new());
+}
+
+pub fn flush_pending_menu_actions() {
     let pending = PENDING_MENU_ACTIONS
         .lock()
-        .map(|mut actions| std::mem::take(&mut *actions))
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
         .unwrap_or_default();
     for action in pending {
         crate::app_state::emit("menu-action", action);
@@ -22,11 +39,15 @@ fn deliver(app: &AppHandle, action: &str) {
             "Failed to show main window for menu action: {error}"
         ));
     }
-    if crate::window::MAIN_READY.load(std::sync::atomic::Ordering::SeqCst) {
-        crate::app_state::emit("menu-action", action.to_string());
-    } else if let Ok(mut pending) = PENDING_MENU_ACTIONS.lock() {
-        pending.push(action.to_string());
+    let mut pending = PENDING_MENU_ACTIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    if let Some(actions) = pending.as_mut() {
+        actions.push(action.to_string());
+        return;
     }
+    drop(pending);
+    crate::app_state::emit("menu-action", action.to_string());
 }
 
 #[cfg(target_os = "macos")]
@@ -34,6 +55,7 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
     use tauri::menu::{AboutMetadata, MenuBuilder, MenuItem, SubmenuBuilder};
     use tauri_plugin_opener::OpenerExt;
 
+    termination::install()?;
     const SETTINGS: &str = "open-settings";
     const CHECK_UPDATES: &str = "check-for-updates";
     const TOGGLE_SIDEBAR: &str = "toggle-sidebar";
@@ -139,4 +161,118 @@ pub fn install(app: &AppHandle) -> Result<(), String> {
 #[cfg(not(target_os = "macos"))]
 pub fn install(_app: &AppHandle) -> Result<(), String> {
     Ok(())
+}
+
+/// Tao exposes applicationWillTerminate: after the decision has already been
+/// made. Add just the missing decision method to its live delegate. Never
+/// replace a delegate or an existing implementation.
+#[cfg(target_os = "macos")]
+mod termination {
+    use std::ffi::{c_char, c_void};
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[link(name = "objc", kind = "dylib")]
+    extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn object_getClass(object: Id) -> Id;
+        fn class_getInstanceMethod(class: Id, name: Sel) -> Id;
+        fn class_addMethod(class: Id, name: Sel, imp: *const c_void, types: *const c_char) -> i8;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_msgSend();
+    }
+
+    // AppKit receives exactly one immediate NSTerminateCancel. ROSI takes
+    // over the asynchronous quit on the ordinary event loop, so the renderer
+    // can still answer and show dialogs. Its eventual app.exit uses Tao's
+    // stop path and cannot reenter applicationShouldTerminate:.
+    extern "C" fn should_terminate(_: Id, _: Sel, _: Id) -> usize {
+        if let Some(app) = crate::app_state::app() {
+            crate::window::request_quit(app);
+        }
+        0
+    }
+
+    // SAFETY: only called on the main thread. NSApplication's singleton
+    // lives for the entire process. All calls use their exact ABI.
+    unsafe fn application() -> Id {
+        let get: unsafe extern "C" fn(Id, Sel) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        get(
+            objc_getClass(c"NSApplication".as_ptr()),
+            sel_registerName(c"sharedApplication".as_ptr()),
+        )
+    }
+
+    pub fn install() -> Result<(), String> {
+        // SAFETY: setup runs on the main thread. Tao owns its delegate, and
+        // class_addMethod keeps the static callback for the process lifetime.
+        // NSUInteger is unsigned long on both supported Mac architectures.
+        unsafe {
+            let app = application();
+            let get: unsafe extern "C" fn(Id, Sel) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let delegate = get(app, sel_registerName(c"delegate".as_ptr()));
+            let class = object_getClass(delegate);
+            let selector = sel_registerName(c"applicationShouldTerminate:".as_ptr());
+            if class.is_null()
+                || !class_getInstanceMethod(class, selector).is_null()
+                || class_addMethod(
+                    class,
+                    selector,
+                    should_terminate as *const c_void,
+                    c"Q@:@".as_ptr(),
+                ) == 0
+            {
+                return Err("Could not install the native quit confirmation handler.".into());
+            }
+            // Refresh AppKit's optional delegate method cache.
+            let set: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            set(app, sel_registerName(c"setDelegate:".as_ptr()), delegate);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "e2e")]
+    pub fn terminate() {
+        // SAFETY: synchronous command on the main thread of the isolated
+        // E2E application. Only its own NSApplication receives terminate:.
+        unsafe {
+            let send: unsafe extern "C" fn(Id, Sel, Id) =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            send(
+                application(),
+                sel_registerName(c"terminate:".as_ptr()),
+                std::ptr::null_mut(),
+            );
+        }
+    }
+}
+
+#[cfg(feature = "e2e")]
+#[tauri::command]
+pub fn e2e_macos_lifecycle(window: tauri::WebviewWindow, action: String) -> Result<(), String> {
+    if window.label() != crate::app_state::MAIN_WINDOW {
+        return Err("Only the main window may exercise the application menu.".into());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use tauri::Manager;
+        match action.as_str() {
+            "terminate" => {
+                termination::terminate();
+                return Ok(());
+            }
+            "menu" => {
+                begin_page();
+                deliver(window.app_handle(), "open-settings");
+                deliver(window.app_handle(), "show-licenses");
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+    Err(format!("Unsupported native lifecycle action: {action}"))
 }

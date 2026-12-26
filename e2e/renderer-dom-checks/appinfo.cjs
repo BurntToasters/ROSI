@@ -32,7 +32,7 @@ const BUILD = {
   packaged: true,
 };
 
-async function start(info, { firstLaunch = false } = {}) {
+async function start(info, { firstLaunch = false, denoInstalled = true } = {}) {
   const dom = new JSDOM(html, {
     url: "http://localhost",
     runScripts: "outside-only",
@@ -59,6 +59,7 @@ async function start(info, { firstLaunch = false } = {}) {
       openSettings: () =>
         Promise.resolve({
           settings,
+          available: true,
           revision: 1,
           privacyEpoch: 0,
           clientId: 1,
@@ -69,10 +70,17 @@ async function start(info, { firstLaunch = false } = {}) {
           : Promise.reject(new Error("app info unavailable")),
       checkDenoInstalled: () => {
         denoChecks += 1;
-        return Promise.resolve(true);
+        return Promise.resolve(denoInstalled);
       },
       logError: (message) => logged.push(message),
       getQueue: () => Promise.resolve([]),
+      getQueueSnapshot: () =>
+        Promise.resolve({
+          revision: 0,
+          items: [],
+          running: false,
+          pauseReason: null,
+        }),
       getDownloadActivity: () => ok({ revision: 1, rows: [] }),
     },
     {
@@ -104,7 +112,19 @@ async function start(info, { firstLaunch = false } = {}) {
   const byId = (id) => w.document.getElementById(id);
   const hidden = (element) => element.classList.contains("hidden");
   const version = byId("versionLink");
+  if (firstLaunch && !denoInstalled) {
+    for (let i = 0; i < 4; i += 1) byId("wizard-next").click();
+    await turn();
+  }
   const state = {
+    gpuOptions: Array.from(byId("gpuType").options, (option) => option.text),
+    denoAction: byId("wizard-deno-action").hidden
+      ? null
+      : byId("wizard-deno-action").textContent,
+    modalButtons: Array.from(
+      w.document.querySelectorAll("#modal-buttons button"),
+      (button) => button.textContent.trim(),
+    ),
     version: version.textContent,
     versionHref: version.getAttribute("href"),
     checkButtonDisplay: byId("checkUpdateBtn").style.display,
@@ -135,7 +155,13 @@ async function start(info, { firstLaunch = false } = {}) {
     storeWizard: await start(store, { firstLaunch: true }),
     ordinaryWizard: await start(BUILD, { firstLaunch: true }),
     flatpak: await start({ ...BUILD, flatpak: true }),
-    failed: await start(null),
+    failed: await start(null, { denoInstalled: false }),
+    failedWizard: await start(null, {
+      firstLaunch: true,
+      denoInstalled: false,
+    }),
+    linuxMissing: await start(BUILD, { denoInstalled: false }),
+    supportedMissing: await start(store, { denoInstalled: false }),
   };
   console.log(JSON.stringify(result, null, 2));
   process.exit(0);

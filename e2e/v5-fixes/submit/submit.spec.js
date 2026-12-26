@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { browser } from "@wdio/globals";
 import { api } from "../../helpers/ui.js";
+import {
+  startMediaServer,
+  deterministicBytes,
+} from "../../helpers/media-server.js";
 import { waitForNoProcess } from "../../helpers/host.js";
 import {
   PRESET_MESSAGE,
@@ -137,6 +141,24 @@ describe("V5 submit path", () => {
     });
     assert.equal(described.ok, false, JSON.stringify(described));
     await nothingHappened("malformed payloads");
+  });
+
+  it("requires both reorder fields and returns a null unit result", async () => {
+    await queuedRequest("first");
+    await queuedRequest("second");
+    const [first, second] = await rows();
+    for (const request of [{ id: second.id }, { direction: "up" }, {}]) {
+      const result = await api("reorderQueueItem", request);
+      assert.equal(result.ok, false);
+      assert.equal(result.error.code, "VALIDATION_ERROR");
+    }
+    assert.equal((await rows())[0].id, first.id);
+    const result = await api("reorderQueueItem", {
+      id: second.id,
+      direction: "up",
+    });
+    assert.deepEqual(result, { ok: true, data: null });
+    assert.equal((await rows())[0].id, second.id);
   });
 
   it("refuses a ticket that the settings barrier refuses", async () => {
@@ -384,6 +406,76 @@ describe("V5 submit path", () => {
     const url = link("cleared-both");
     assert.equal((await describeFields(fields(url, both))).needsFormat, true);
     await refused(fields(url, both), "format", NO_FORMAT);
+  });
+
+  it("requires a playlist choice before fetching entries on a playlist-only page", async () => {
+    const page =
+      "<html><head><title>Choice</title></head><body>" +
+      [1, 2, 3].map((i) => `<video src="/choice-${i}.mp4"></video>`).join("") +
+      "</body></html>";
+    const routes = {
+      "/choice.html": { body: Buffer.from(page), contentType: "text/html" },
+    };
+    for (const i of [1, 2, 3])
+      routes[`/choice-${i}.mp4`] = {
+        body: deterministicBytes(65536, "playlist-" + i),
+      };
+    const origin = await startMediaServer(routes);
+    try {
+      for (const [source, playlist, indices] of [
+        ["choice.html", { mode: "current" }, []],
+        ["choice.html", undefined, []],
+        ["choice-1.mp4", { mode: "current" }, [1]],
+        ["choice-3.mp4?list=choice&index=3", { mode: "current" }, [3]],
+        ["choice.html", range(2, 2), [2]],
+        ["choice.html", { mode: "all" }, [1, 2, 3]],
+      ]) {
+        origin.requests.length = 0;
+        const requestId = newRequestId();
+        const url = origin.baseUrl + "/" + source;
+        const reply = await submit(client, fields(url, { playlist }), {
+          requestId,
+        });
+        assert.equal(reply.status, "started", JSON.stringify(reply));
+        const done = await completion(requestId);
+        assert.equal(
+          done.outcome,
+          indices.length ? "success" : "failed",
+          JSON.stringify(done),
+        );
+        const urls = [
+          ...new Set(
+            origin.requests
+              .filter((r) => r.method === "GET" && r.path.endsWith(".mp4"))
+              .map((r) => r.path),
+          ),
+        ].sort();
+        assert.deepEqual(
+          urls,
+          indices.map((i) => `/choice-${i}.mp4`),
+        );
+        const [record] = await activity();
+        assert.equal(record.url, url);
+        assert.equal(
+          record.outputPaths?.length ?? 0,
+          indices.length,
+          JSON.stringify(record),
+        );
+        if (!indices.length) assert.match(record.error, /Entire playlist/);
+        const files = record.outputPaths ?? [];
+        assert.equal(new Set(files).size, indices.length);
+        const contents = files.map((file) => fs.readFileSync(file));
+        for (const i of indices) {
+          const expected = routes[`/choice-${i}.mp4`].body;
+          assert.ok(
+            contents.some((bytes) => bytes.equals(expected)),
+            JSON.stringify(files),
+          );
+        }
+      }
+    } finally {
+      await origin.close();
+    }
   });
 
   it("describes what a submit runs, without side effects", async () => {

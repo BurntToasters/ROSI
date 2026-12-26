@@ -15,6 +15,7 @@ export function requiredDraftBuildCommitNames(options?: {
   requireLinuxAarch64?: boolean;
 }): string[];
 export function requiredDraftAssetNames(options?: {
+  prerelease?: boolean;
   requireLinuxAarch64?: boolean;
 }): string[];
 export function assertBuildCommitRecords(options: {
@@ -33,7 +34,7 @@ export function assertDraftReleaseShape(options: {
   headCommit?: string;
   tagCommit?: string | null;
   requireLinuxAarch64?: boolean;
-}): { tag: string; missing: string[] };
+}): { tag: string; missing: string[]; requireLinuxAarch64: boolean };
 export interface GitHubReleaseRef {
   id?: number;
   tag_name?: string;

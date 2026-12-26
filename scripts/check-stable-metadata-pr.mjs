@@ -7,7 +7,12 @@ import {
   macBundleVersionFromSemver,
   syncChangelogForVersion,
 } from "./sync-version-helpers.js";
-import { validateChangelogForVersion } from "./validate-changelog-version.js";
+import {
+  BETA_MENTION_PATTERN,
+  BETA_CALLOUT_PATTERN,
+  betaCalloutProblem,
+  validateChangelogForVersion,
+} from "./validate-changelog-version.js";
 
 // `git show` of a large changelog or metainfo file can exceed the 1 MiB default.
 export const GIT_MAX_BUFFER = 64 * 1024 * 1024;
@@ -256,23 +261,9 @@ function assertDocumentedReleaseMetadata(
   assertMetainfoReleasePromotion(baseText, headText, headVersion);
 }
 
-// The exact callout, plus one optional blank line after it (CRLF tolerant).
-const BETA_CALLOUT_PATTERN =
-  /^> \[!NOTE\]\r?\n> 🅱️ This is a Beta build\.\r?\n(?:\r?\n)?/gmu;
-// Any mention of the Beta build, exact or mangled. Counted separately so a
-// malformed callout cannot slip past the exact match and survive promotion.
-const BETA_MENTION_PATTERN = /This is a Beta build/giu;
-
 function assertChangelogReleasePromotion(baseText, headText, headVersion) {
-  const baseExact = [...baseText.matchAll(BETA_CALLOUT_PATTERN)].length;
-  const baseMentions = [...baseText.matchAll(BETA_MENTION_PATTERN)].length;
-  if (baseExact !== 1 || baseMentions !== 1) {
-    throw new Error(
-      "CHANGELOG.md base must contain exactly one Beta callout, written exactly as " +
-        '"> [!NOTE]" followed by "> 🅱️ This is a Beta build." ' +
-        `(found ${baseExact} exact callout(s) and ${baseMentions} mention(s) of "This is a Beta build").`,
-    );
-  }
+  const error = betaCalloutProblem(baseText);
+  if (error) throw new Error(error);
   const headMentions = [...headText.matchAll(BETA_MENTION_PATTERN)].length;
   if (headMentions !== 0) {
     throw new Error(

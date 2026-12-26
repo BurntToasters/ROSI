@@ -4,13 +4,11 @@
 /**
  * update-ffmpeg.cjs
  *
- * Moves all targets to a new FFmpeg build from FFMPEG_DL_SERVER:
- *   1. backs up resources/ffmpeg/ (binaries + checksums.json)
- *   2. drops the old manifest so new hashes are accepted
- *   3. downloads all 6 targets, regenerates checksums.json, re-checks
- *   4. on any failure or Ctrl+C, restores the backup untouched
+ * Stage all six targets before moving the live installation. Verify all
+ * twelve builder attestations, both host versions and the bundled notices
+ * before writing pins. Keep the backup until promotion succeeds.
  *
- * Usage: npm run get:ffmpeg:update
+ * Usage: npm run get:ffmpeg:update -- --version X.Y.Z
  * (FFMPEG_DL_SERVER comes from .env via `dotenv -e .env --`; children inherit it.)
  */
 
@@ -258,16 +256,15 @@ function verifyVersionPair({ stageRoot, platform, arch, version, probe }) {
 
 function promoteStagedTree({ stagedDir, installDir, rename = fs.renameSync }) {
   const backup = `${installDir}.backup-${process.pid}-${Date.now()}`;
-  let oldMoved = false;
+  // A failed first move still leaves the live tree in place.
+  rename(installDir, backup);
   try {
-    rename(installDir, backup);
-    oldMoved = true;
     rename(stagedDir, installDir);
   } catch (error) {
     try {
       if (fs.existsSync(installDir))
-        fs.rmSync(installDir, { recursive: true, force: true });
-      if (oldMoved && fs.existsSync(backup)) rename(backup, installDir);
+        throw new Error("Another directory now occupies the install path");
+      rename(backup, installDir);
     } catch (rollbackError) {
       throw new Error(
         `FFmpeg promotion failed (${error instanceof Error ? error.message : String(error)}) and rollback failed (${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}); previous tree remains at ${backup}.`,
@@ -275,7 +272,13 @@ function promoteStagedTree({ stagedDir, installDir, rename = fs.renameSync }) {
     }
     throw error;
   }
-  fs.rmSync(backup, { recursive: true, force: true });
+  try {
+    fs.rmSync(backup, { recursive: true, force: true });
+  } catch {
+    console.warn(
+      "FFmpeg installed. Could not remove the previous backup at " + backup,
+    );
+  }
 }
 
 function currentRuntimeTarget() {
@@ -387,7 +390,7 @@ function main() {
       `\nUpdate failed: ${error instanceof Error ? error.message : String(error)}`,
     );
     console.error(
-      "The existing resources/ffmpeg tree was not promoted or changed.",
+      "FFmpeg upgrade did not finish. Check any reported backup path before retrying.",
     );
     process.exitCode = 1;
   } finally {

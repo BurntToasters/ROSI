@@ -5,12 +5,14 @@ import { waitForPrepareForCloseListener } from './api';
 import './modules/icons';
 import './rosiEngine';
 import { call } from './commands';
+import { restoreManualDownload } from './engine/manual-download';
 import { installE2eHookIfEnabled } from './e2e-hook';
 
 window.addEventListener('load', () => {
   void (async () => {
     await window.__ROSI_RENDERER_STARTUP_READY__;
     await waitForPrepareForCloseListener();
+    await restoreManualDownload();
     try {
       await installE2eHookIfEnabled();
     } catch (error) {

@@ -50,7 +50,8 @@ const MAX_DNS_ANSWER_COUNT: usize = 32;
 const DNS_RESOLUTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DNS_RESOLVER_START_TIMEOUT: Duration = Duration::from_secs(1);
 
-static DNS_RESOLVER: OnceLock<Option<Arc<DnsResolverPool>>> = OnceLock::new();
+static DNS_RESOLVER: OnceLock<Arc<DnsResolverPool>> = OnceLock::new();
+static DNS_START: Mutex<Option<Instant>> = Mutex::new(None);
 static NEXT_DNS_JOB_ID: AtomicU64 = AtomicU64::new(1);
 
 struct DnsJob {
@@ -362,10 +363,37 @@ impl DnsResolverPool {
     }
 }
 
+// A short resource shortage must not permanently disable DNS. Serialize cold
+// starts, cache successes only and cool down after a failed retry sequence.
+fn start_with_retry<T>(mut start: impl FnMut() -> Result<T, String>) -> Option<T> {
+    for delay in [0, 25, 100] {
+        if delay > 0 {
+            thread::sleep(Duration::from_millis(delay));
+        }
+        match start() {
+            Ok(pool) => return Some(pool),
+            Err(error) => crate::logging::warn_deferred(&error),
+        }
+    }
+    None
+}
+
 fn shared_dns_resolver() -> Option<Arc<DnsResolverPool>> {
-    DNS_RESOLVER
-        .get_or_init(|| DnsResolverPool::start().ok().map(Arc::new))
-        .clone()
+    if let Some(pool) = DNS_RESOLVER.get() {
+        return Some(pool.clone());
+    }
+    let mut retry_at = DNS_START.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(pool) = DNS_RESOLVER.get() {
+        return Some(pool.clone());
+    }
+    if retry_at.is_some_and(|deadline| Instant::now() < deadline) {
+        return None;
+    }
+    let Some(pool) = start_with_retry(DnsResolverPool::start) else {
+        *retry_at = Some(Instant::now() + Duration::from_secs(1));
+        return None;
+    };
+    Some(DNS_RESOLVER.get_or_init(|| Arc::new(pool)).clone())
 }
 
 fn stop_dns_resolver(shared: &DnsResolverShared) {

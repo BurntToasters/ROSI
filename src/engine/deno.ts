@@ -1,5 +1,6 @@
 // Deno detection, reminder, and install flow.
 import { RosiSettings, appInfo, isFlatpakBuild, logError } from './core';
+import { duringSettingsHandoff } from './lifecycle';
 import { UI_MESSAGES, setRuntimeCheckFailed } from './messages';
 import { showModal } from './overlays';
 import { openExternalLink, showToast } from './ui-helpers';
@@ -8,8 +9,9 @@ import { api } from '../api';
 import type { InstallResult, SettingsTicket } from '../generated/ipc-types';
 
 // Automatic Deno install uses winget (Windows) or Homebrew (macOS) only when found.
-export function isLinuxPlatform() {
-  return appInfo.current?.platform === 'linux';
+export function canInstallDeno() {
+  const platform = appInfo.current?.platform;
+  return platform === 'darwin' || platform === 'win32';
 }
 
 export const DENO_INSTALL_DOCS = 'https://docs.deno.com/runtime/getting_started/installation/';
@@ -59,11 +61,9 @@ export function reportDenoInstallFailure(message: string) {
     title: 'Installation Failed',
     message: denoFailureText(message),
     buttons: [
-      {
-        label: UI_MESSAGES.wizard.installDeno,
-        primary: true,
-        action: () => retryDenoInstall(),
-      },
+      ...(canInstallDeno()
+        ? [{ label: UI_MESSAGES.wizard.installDeno, primary: true, action: retryDenoInstall }]
+        : []),
       {
         label: UI_MESSAGES.wizard.installInstructions,
         action: () => {
@@ -101,7 +101,7 @@ export async function checkDenoInstallation(
     const isInstalled = await api.checkDenoInstalled();
     setRuntimeCheckFailed(false);
 
-    if (!isInstalled && isLinuxPlatform()) {
+    if (!isInstalled && !canInstallDeno()) {
       showModal({
         title: 'Deno Required for Full YouTube Functionality',
         message:
@@ -166,7 +166,7 @@ export async function checkDenoInstallation(
                         const ticket = await flushBeforeRestart();
                         if (!ticket) return;
                         try {
-                          await api.restartApp(ticket);
+                          await duringSettingsHandoff(() => api.restartApp(ticket));
                         } catch (error) {
                           showRestartFailure(error);
                         }

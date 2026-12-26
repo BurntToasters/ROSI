@@ -235,3 +235,40 @@ or unreadable bytes. Ordinary saves keep their recovery path.
 | H6.25 | A newer-schema refusal or partial validation behaves differently for a media flush                                | Review check: the valid-object path is unchanged through `write_unlocked` → `guard_before_replace` and `settings_file_is_newer`; rejected fields still save the valid ones. The updater G05 mode remains.                                                                                              |
 | H6.26 | Existing `api.saveSettings(patch)` callers now send `forMedia` or stop compiling                                   | Review check: the second argument and `forMedia` are optional, omitted unless true, and Rust reads `Option<bool>`.                                                                                                                                                                                     |
 | H6.27 | The media refusal is reported as saved or its error notification disappears                                        | `settings-unreadable` asserts the media save fails with the settings message and the file is unchanged; review check: the read error takes the existing `show_save_error` branch.                                                                                                                      |
+
+## Queue destination repair
+
+In the legacy-array launch a row with a saved destination outside the allowed
+roots must never become a URL-only row. Keep its folder, format, preset and
+range on disk. Show a folder action, refuse an invalid replacement and validate
+the chosen replacement while keeping the original media choices. Legacy rows
+without any request remain eligible for the normal settings fallback.
+
+## Mixed history, totals and legacy source recovery (H4–H7, C2, C3)
+
+The records spec uses two temporary profiles in this runner.
+
+- H4. A list containing rejected records is overwritten if a recovery copy
+  fails. Force that fault, verify unchanged bytes, then allow writes and check
+  that both the old and new records survive alongside one exact backup.
+  Repeated idle starts must not make additional private copies.
+- C2. Exact or whitespace-equivalent IDs select another entry's source, folder
+  or options. Require unique IDs, replay the second row via the panel, and
+  compare the actual request on disk and after restart.
+- C3. An inactive Audio profile appears instead of Compatible. Compare both
+  migrated request and row against an enabled Audio control.
+- H5. A partial result loses its class or invents a count when reloaded.
+  Verify the unknown count and persisted saved total on a bounded sample.
+- H6. An unreadable file looks like zero downloads. A malformed counter,
+  a transient read error, or a write error before or after rename can lose
+  increments or count them twice. Hide and restore the file, use real jobs,
+  retry reads, close and reopen, and check reset clears pending increments.
+  Keep the newer-schema and damaged-file controls.
+- H7. A transient source read error clears import intent and an idle close
+  creates an empty replacement. Require the notice and retry marker, no idle
+  queue file, and one recovered item. After a deliberate edit, keep the v5
+  queue. Verify the restored source bytes in either case.
+- Q2. A saved queue row can restore permission after a restart. Add a row
+  with browser integration on, turn it off and close. On relaunch, verify
+  both the saved opt-in and the current opt-out. Start the row against the
+  local fixture and check the native flag recorder before accepting success.
