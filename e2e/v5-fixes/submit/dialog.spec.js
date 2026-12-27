@@ -281,6 +281,130 @@ describe("V5 submit path: folder dialog and replay", () => {
     });
   }
 
+  if (process.platform === "linux" || process.platform === "darwin") {
+    it("uses the Flatpak document mount and its runtime alias until the grant is revoked", async () => {
+      const table = path.join(DATA_DIR, "e2e-flatpak-mountinfo");
+      const run = path.join(fs.realpathSync(DATA_DIR), "e2e-flatpak-run");
+      const mount = path.join(run, "flatpak/doc");
+      const alias = path.join(run, "user/1000/doc");
+      const exported = path.join(mount, "a1234/Clips");
+      const picked = path.join(alias, "a1234/Clips");
+      const setMount = (root, mode = "rw", type = "fuse.portal") => {
+        const escaped = root.replaceAll(" ", "\\040");
+        fs.writeFileSync(
+          table,
+          `43 1 0:1 /by-app/run.rosie.rosi ${escaped} ${mode},nosuid - ${type} portal rw\n`,
+        );
+      };
+      const choose = async (directory, expected = null) => {
+        armFolderDialog({ path: directory });
+        assert.equal(await api("selectDownloadLocation"), expected, directory);
+      };
+      const outputs = [];
+      const check = (entry, directory) => {
+        savedIn(entry, directory);
+        const file = fs.realpathSync(entry.outputPath);
+        assert.equal(path.dirname(file), exported);
+        const bytes = fs.readFileSync(file);
+        assert.deepEqual(bytes, deterministicBytes(64 * 1024, "submit:clip"));
+        outputs.push({
+          path: entry.outputPath,
+          sha256: createHash("sha256").update(bytes).digest("hex"),
+        });
+      };
+
+      fs.mkdirSync(exported, { recursive: true });
+      fs.mkdirSync(path.dirname(alias), { recursive: true });
+      fs.symlinkSync("../../flatpak/doc", alias);
+      setMount(mount);
+      try {
+        await client.save({ askDownloadLocation: true });
+        armFolderDialog({ path: picked });
+        const manual = await downloaded(fields(clip("portal-manual")));
+        check(manual, picked);
+        const imported = await importDestination(exported);
+        assert.equal(imported.downloadFolder, exported);
+        assert.equal(imported.askDownloadLocation, false);
+        armFolderDialog({ cancel: true });
+        const replay = { kind: "activity", id: manual.id };
+        check(await downloaded(replay), picked);
+        const enqueue = async (url) => {
+          const reply = await submit(client, fields(url), { action: "queue" });
+          assert.equal(reply.added, 1, JSON.stringify(reply));
+        };
+        const url = clip("portal-queued");
+        await enqueue(url);
+        assert.equal((await api("startQueue")).ok, true);
+        await waitForRow(url, "completed");
+        await browser.waitUntil(
+          async () =>
+            !(await api("getQueueSnapshot")).running &&
+            (await activity()).some((entry) => entry.url === url),
+        );
+        check(
+          (await activity()).find((entry) => entry.url === url),
+          exported,
+        );
+        assert.equal(fs.existsSync(folderSeam), true);
+
+        const revoked = clip("portal-revoked");
+        await enqueue(revoked);
+        fs.renameSync(exported, exported + ".revoked");
+        assert.equal((await api("startQueue")).ok, true);
+        await browser.waitUntil(async () =>
+          (await rows()).some((row) => row.url === revoked && row.needsFolder),
+        );
+        const paused = await api("getQueueSnapshot");
+        assert.equal(paused.running, false);
+        assert.equal(
+          paused.items.find((r) => r.url === revoked).status,
+          "pending",
+        );
+        assert.deepEqual(await submit(client, replay), {
+          status: "cancelled",
+          reason: "folder",
+        });
+        assert.equal(fs.existsSync(folderSeam), false);
+        assert.equal(fs.existsSync(exported), false);
+        fs.renameSync(exported + ".revoked", exported);
+
+        setMount(mount, "ro");
+        await choose(picked);
+        setMount(mount, "rw", "tmpfs");
+        await choose(picked);
+        setMount(mount);
+        for (const mode of [0o555, 0o666]) {
+          try {
+            fs.chmodSync(exported, mode);
+            await choose(picked);
+          } finally {
+            fs.chmodSync(exported, 0o755);
+          }
+        }
+        const other = path.join(run, "other");
+        fs.mkdirSync(path.join(other, "a1234/Clips"), { recursive: true });
+        fs.symlinkSync(other, path.join(exported, "escape"));
+        await choose(path.join(picked, "escape/new"));
+        fs.symlinkSync(exported, path.join(mount, "a1234/linked"));
+        await choose(path.join(alias, "a1234/linked"));
+        fs.unlinkSync(alias);
+        fs.symlinkSync(other, alias);
+        setMount(other);
+        await choose(picked);
+        assert.deepEqual(fs.readdirSync(other), ["a1234"]);
+        fs.unlinkSync(alias);
+        fs.mkdirSync(picked, { recursive: true });
+        setMount(alias);
+        await choose(picked, picked);
+        writeEvidence("submit", "flatpak-portal.json", [
+          { mount, alias, outputs, pause: paused.pauseReason },
+        ]);
+      } finally {
+        fs.rmSync(table, { force: true });
+      }
+    });
+  }
+
   it("uses the picked folder once and never saves it", async () => {
     const picked = folder("picked");
     await client.save({ askDownloadLocation: true });
@@ -294,11 +418,15 @@ describe("V5 submit path: folder dialog and replay", () => {
     const sibling = folder("Clips");
     await client.save({ askDownloadLocation: true });
     if (process.platform === "win32") {
-      armFolderDialog({ path: sibling + " " });
-      assert.equal(await api("selectDownloadLocation"), null);
+      const spaced = folder("Clips\u00a0");
+      for (const refused of [sibling + " ", spaced, path.join(spaced, "in")]) {
+        armFolderDialog({ path: refused });
+        assert.equal(await api("selectDownloadLocation"), null, refused);
+      }
+      assert.deepEqual(fs.readdirSync(spaced), []);
     }
     const picked = folder(
-      process.platform === "win32" ? "Clips\u00a0" : "Clips ",
+      process.platform === "win32" ? "Clips\u00a02" : "Clips ",
     );
     const check = (entry) => {
       savedIn(entry, picked);

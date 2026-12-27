@@ -19,12 +19,15 @@ function requiredEnv(name) {
 const directory = requiredEnv("ROSI_V5_FIX_ARTIFACTS");
 const downloads = requiredEnv("ROSI_E2E_DOWNLOADS");
 const mediaUrl = requiredEnv("ROSI_WATCHDOG_URL");
+const queuedUrl = requiredEnv("ROSI_WATCHDOG_QUEUED_URL");
 const handshakePath = requiredEnv("ROSI_WATCHDOG_HANDSHAKE");
 const killDonePath = requiredEnv("ROSI_WATCHDOG_KILL_DONE");
 
 describe("V5 A8: process watchdog", () => {
   it("starts a slow download and waits for the runner to kill ROSI", async () => {
     await waitForAppReady();
+    // This row never starts. The relaunch must still show it as pending.
+    assert.equal((await api("addToQueue", [queuedUrl])).ok, true);
     const response = await api("downloadVideo", {
       url: mediaUrl,
       outputPath: downloads,

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
@@ -1641,6 +1642,56 @@ describe("ROSI main window", () => {
       expectedComponentText,
       "the rendered yt-dlp component license differs from the packaged source",
     );
+    const cargo = JSON.parse(
+      fs.readFileSync(path.join(publicDir, "licenses-cargo.json"), "utf8"),
+    );
+    const { packages } = JSON.parse(
+      fs.readFileSync(
+        path.join(publicDir, "../resources/cargo-notices.json"),
+        "utf8",
+      ),
+    );
+    assert.equal(counts.cargo, Object.keys(cargo).length);
+    assert.deepEqual(
+      JSON.parse(
+        fs.readFileSync(
+          path.join(publicDir, "licenses-cargo-unresolved.json"),
+          "utf8",
+        ),
+      ),
+      {},
+    );
+    const recovered = Object.keys(cargo).filter(
+      (key) => cargo[key].licenseTextStatus === "source-revision",
+    );
+    assert.deepEqual(recovered.sort(), Object.keys(packages).sort());
+    const rendered = await browser.execute((keys) => {
+      const doc = document.getElementById("licenses-frame").contentDocument;
+      const cards = doc.querySelectorAll(
+        "#cargo-licenses-container .npm-package-card",
+      );
+      const text = {};
+      for (const card of cards) {
+        const key =
+          "cargo:" + card.querySelector(".npm-package-name").textContent;
+        if (keys.includes(key))
+          text[key] = card.querySelector("pre")?.textContent ?? "";
+      }
+      return JSON.stringify(text).replace(
+        /[\u0080-\uffff]/g,
+        (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+      );
+    }, recovered);
+    const displayed = JSON.parse(rendered);
+    for (const key of recovered) {
+      assert.ok(displayed[key], `missing license for ${key}`);
+      assert.equal(
+        createHash("sha256").update(displayed[key]).digest("hex"),
+        packages[key].sha256,
+        `rendered license differs from the pinned source for ${key}`,
+      );
+    }
+    counts.recoveredCargoNotices = recovered.length;
     // Licence links in the frame must reach api.openExternal through the main
     // window's postMessage listener. Forged or unsafe messages must not.
     const linkUrl = "https://www.gnu.org/licenses/old-licenses/gpl-2.0.html";

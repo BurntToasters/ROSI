@@ -32,6 +32,9 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 - **Queue:** Choose a replacement for an unavailable folder without losing the other options. Reopening the window restores active downloads and updates.
 - **History:** Partial playlists show how many files were saved. Failed history backups and statistics writes can be retried.
 - **Setup:** ROSI checks the installed Deno version before reporting success and leaves an existing profile intact when you skip setup.
+- **Fix:** On macOS, updating to this version no longer adds extra files that break the installed app's code signature.
+- **Fix:** On Windows, a folder whose name ends in a space of any kind is refused before the download starts. Files could end up in a different folder.
+- **Fix:** On Linux, the Flatpak accepts folders chosen with the folder picker on systems that mount them under `/run/flatpak/doc`.
 
 ## Changes in `v5.2.0-beta.1:`
 

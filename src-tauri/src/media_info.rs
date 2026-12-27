@@ -96,12 +96,16 @@ fn e2e_capture_ytdlp_args(command: &str, args: &[String]) -> Option<String> {
         hide_next = argument == "--proxy";
         redacted.push(argument.as_str());
     }
-    let line = serde_json::json!({ "command": command, "args": redacted }).to_string();
+    // One write per record: lookups released together must not share a line.
+    let line = format!(
+        "{}\n",
+        serde_json::json!({ "command": command, "args": redacted })
+    );
     let written = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
-        .and_then(|mut file| writeln!(file, "{line}"));
+        .and_then(|mut file| file.write_all(line.as_bytes()));
     Some(match written {
         Ok(()) => format!("E2E capture recorded the {command} yt-dlp arguments."),
         Err(error) => format!(

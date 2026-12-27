@@ -340,7 +340,8 @@ or the last published beta if the soak gate was waived.
 Apply the following checks to each architecture shipped.
 
 - **macOS, user-owned app location:** the update replaces the app, and the app
-  relaunches as `X.Y.Z`.
+  relaunches as `X.Y.Z`. `codesign --verify --deep --strict` and
+  `spctl --assess --type execute` accept the installed app.
 - **macOS, admin-owned `/Applications`:** the update asks for administrator
   approval where needed and replaces the app. Record any failure in full.
 - **Windows x64 NSIS and Windows ARM64 NSIS:** the update installs over the beta,

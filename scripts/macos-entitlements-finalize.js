@@ -9,6 +9,7 @@ import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { macosSigningPlan } from "./macos-entitlements.js";
 import {
+  archiveMacOSApp,
   assertMacOSPackageTarget,
   MACOS_PACKAGE_TARGET_KEY,
   MACOS_TARGETS,
@@ -118,7 +119,7 @@ function refreshUpdaterArchive({ appPath, archivePath, version }) {
   const signature = `${archivePath}.sig`;
   const stagedSignature = `${staged}.sig`;
   try {
-    run("tar", ["-czf", staged, "-C", path.dirname(appPath), "ROSI.app"]);
+    archiveMacOSApp(appPath, staged);
     const tauri = path.join(
       root,
       "node_modules",

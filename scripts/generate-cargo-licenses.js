@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   lstatSync,
@@ -15,6 +16,7 @@ import {
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = dirname(scriptDir);
@@ -25,7 +27,10 @@ const unresolvedOutputPath = join(
   "public",
   "licenses-cargo-unresolved.json",
 );
-const requireComplete = process.argv.includes("--require-complete");
+const noticePath = join(repoRoot, "resources", "cargo-notices.json");
+const refreshSources = process.argv.includes("--refresh-sources");
+const requireComplete =
+  refreshSources || process.argv.includes("--require-complete");
 const sourceCheckouts = new Map();
 
 // Some crates are published from a workspace that excludes `.cargo_vcs_info`
@@ -274,7 +279,20 @@ function checkoutSourceRevision(repository, revision) {
     runGit(["init", "--quiet"], checkoutDir);
     runGit(["remote", "add", "origin", repository], checkoutDir);
     runGit(["fetch", "--quiet", "--depth=1", "origin", revision], checkoutDir);
-    runGit(["checkout", "--quiet", "--detach", "FETCH_HEAD"], checkoutDir);
+    // Check out the pinned commit with the same line endings on every host.
+    runGit(
+      [
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.eol=lf",
+        "checkout",
+        "--quiet",
+        "--detach",
+        revision,
+      ],
+      checkoutDir,
+    );
   } catch (error) {
     rmSync(checkoutDir, { recursive: true, force: true });
     throw error;
@@ -308,7 +326,7 @@ function findSourceLicenseInCheckout(pkg, vcs, checkoutRoot, repository) {
         text,
         repository,
         revision: vcs.revision,
-        directory: relative(checkoutRoot, current) || ".",
+        directory: relative(checkoutRoot, current).split(sep).join("/") || ".",
       };
     }
     if (current === checkoutRoot) break;
@@ -406,7 +424,51 @@ function reviewedSourceOmissionForPackage(pkg, vcs) {
   return review;
 }
 
-function toLicenseEntry(pkg) {
+function digest(text) {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+// Project-specific notices may cover many crates and revisions. Keep the
+// attribution per crate, and store each distinct text once as readable lines.
+function sourceNotices(licenses) {
+  const packages = {};
+  const texts = {};
+  for (const key of Object.keys(licenses).sort()) {
+    const entry = licenses[key];
+    if (entry.licenseTextStatus !== "source-revision") continue;
+    const sha256 = digest(entry.licenseText);
+    packages[key] = {
+      ...entry.licenseTextSource,
+      sourcePath: entry.sourcePath,
+      sha256,
+    };
+    texts[sha256] ??= entry.licenseText.split("\n");
+  }
+  return { packages, texts };
+}
+
+function readPinnedNotice(pkg, vcs, notices) {
+  const key = `cargo:${pkg.name}@${pkg.version}`;
+  const pin = notices.packages[key];
+  const repository = normalizedRepositoryUrl(vcs.repository || pkg.repository);
+  if (
+    !pin ||
+    !repository ||
+    pin.repository !== repository ||
+    pin.revision !== vcs.revision ||
+    pin.sourcePath !== vcs.pathInRepository
+  )
+    return null;
+  const text = notices.texts[pin.sha256]?.join("\n");
+  if (!text || digest(text) !== pin.sha256) {
+    throw new Error(
+      `Missing or damaged Cargo notice for ${key} in ${noticePath}`,
+    );
+  }
+  return { text, repository, revision: pin.revision, directory: pin.directory };
+}
+
+function toLicenseEntry(pkg, notices) {
   const licenses =
     typeof pkg.license === "string" && pkg.license.trim()
       ? pkg.license.trim()
@@ -419,10 +481,13 @@ function toLicenseEntry(pkg) {
 
   const bundledText = readLicenseTexts(pkg);
   const vcs = bundledText ? null : sourceRevisionForPackage(pkg);
-  const sourceRevisionResult =
-    requireComplete && !bundledText && vcs
+  // Strict verification always uses the upstream checkout, even if a local
+  // copy exists. An unavailable checkout must never count as an omission.
+  const sourceRevisionResult = !vcs
+    ? null
+    : requireComplete
       ? readSourceRevisionLicenseTexts(pkg, vcs)
-      : null;
+      : readPinnedNotice(pkg, vcs, notices);
   const reviewedOmission = reviewedSourceOmissionForPackage(pkg, vcs);
   const sourceOmission =
     !bundledText &&
@@ -495,6 +560,9 @@ function toLicenseEntry(pkg) {
 }
 
 function buildCargoLicenses(metadata) {
+  const notices = requireComplete
+    ? null
+    : JSON.parse(readFileSync(noticePath, "utf8"));
   const { reachable, workspaceMembers } = computeReachablePackageIds(metadata);
   const packages = Array.isArray(metadata.packages) ? metadata.packages : [];
 
@@ -510,7 +578,7 @@ function buildCargoLicenses(metadata) {
   const entries = {};
   for (const pkg of reachablePackages) {
     const key = `cargo:${pkg.name}@${pkg.version}`;
-    entries[key] = toLicenseEntry(pkg);
+    entries[key] = toLicenseEntry(pkg, notices);
   }
 
   return Object.fromEntries(
@@ -539,8 +607,11 @@ function main() {
     `[licenses:cargo] Wrote ${Object.keys(licenses).length} cargo entries to ${outputPath}`,
   );
   if (missingText > 0) {
+    const source = requireComplete
+      ? "immutable upstream revisions"
+      : "pinned offline notices";
     const message =
-      `${missingText} package license text(s) could not be recovered from their crates.io packages or immutable upstream source revisions. ` +
+      `${missingText} package license text(s) could not be recovered from their crates.io packages or ${source}. ` +
       `Exact unresolved report: ${unresolvedOutputPath}. Generic SPDX references are informational, not a substitute for required binary notices.`;
     if (requireComplete) {
       console.error(`[licenses:cargo] FAILED: ${message}`);
@@ -549,7 +620,23 @@ function main() {
     }
     console.warn(`[licenses:cargo] WARNING: ${message}`);
     console.warn(
-      "[licenses:cargo] Re-run with --require-complete for a fail-closed release compliance gate.",
+      "[licenses:cargo] Run npm run licenses:cargo:strict -- --refresh-sources to recover and review new notices.",
+    );
+    return;
+  }
+  if (requireComplete) {
+    const fresh = sourceNotices(licenses);
+    if (refreshSources) {
+      writeFileSync(noticePath, `${JSON.stringify(fresh, null, 2)}\n`, "utf8");
+    } else if (
+      !isDeepStrictEqual(fresh, JSON.parse(readFileSync(noticePath, "utf8")))
+    ) {
+      throw new Error(
+        "Offline Cargo notices differ from the verified sources. Run npm run licenses:cargo:strict -- --refresh-sources and review the changes.",
+      );
+    }
+    console.log(
+      `[licenses:cargo] ${refreshSources ? "Updated" : "Verified"} ${Object.keys(fresh.packages).length} upstream notices, ${Object.keys(fresh.texts).length} distinct texts.`,
     );
   }
 }

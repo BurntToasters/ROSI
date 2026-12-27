@@ -386,3 +386,15 @@ it cannot settle that wait either.
   bundles. Failure to confirm the reverse exchange must retain the previous
   Contents and report its path. Check the Dock file reference in the existing
   macOS integration harness, including the privileged script without elevation.
+
+## Prompt cleanup between scenarios
+
+The fixture can fail, or hide a failure, without a fault in ROSI:
+
+- C1. A prompt that is closing stays `active` with its old buttons during the
+  200 ms fade. The queued prompt then takes its place in the same turn. A
+  cleanup that reads the buttons during the fade looks for OK on a prompt that
+  offers Later. Wait until the fade ends before the buttons are read.
+- C2. The fade ends with no prompt queued. Cleanup must not wait for one.
+- C3. An error thrown in cleanup replaces the scenario's own error. Read the
+  recorded check before blaming the scenario.

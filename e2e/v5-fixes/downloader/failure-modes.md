@@ -152,8 +152,10 @@ tried, up to 8 times, then the original error is returned.
 
 E2E acceptance (macOS only, exFAT image via hdiutil): a download completes into
 the exFAT folder, and a pre-existing same-named file keeps its original bytes
-(sha256 unchanged). The runner mounts the image and records the case. On
-Linux/other, the case is recorded as `skipped` with a reason unless
+(sha256 unchanged). ROSI removes the stage after it records the download, so a
+listing taken at once can still show `.rosi-retire-*`. Wait up to 10 s for it to
+go; a folder still there afterwards fails. The runner mounts the image and
+records the case. On Linux/other, the case is recorded as `skipped` with a reason unless
 ROSI_V5_FIX_EXFAT_MOUNT supplies a mount.
 
 ## Finding 4: crashes leave no trace (panic hook)
@@ -584,6 +586,24 @@ group with `ps`.
 12. Windows: the watchdog is `cfg(unix)`. Windows children use Job Objects
     instead. The case is recorded as skipped on win32 with an allowance; the
     Job Object path has no case here.
+
+### Relaunch after a forced exit (5.2 Beta 2 T1), written before the check
+
+The same case relaunches ROSI on the profile that the killed process left
+behind. On Linux the relaunch runs under its own session bus, so only the
+profile lock can tell the two sessions apart.
+
+1. The profile lock outlives ROSI, for example through a helper that inherited
+   its descriptor. The next launch then refuses a profile that nobody owns.
+   The runner waits for the helpers to end, then requires the app to start.
+2. The lock file is treated as the lock. The file stays after a crash, so its
+   presence alone must not refuse the relaunch. Linux checks that it is there.
+3. The killed session's stage is never recovered, or its partial file is
+   published as a finished download. A complete file placed in the live stage
+   must arrive with its exact bytes, and no `.part` file may leave the stage.
+4. The recovery record stays behind and is processed again on every launch.
+5. The pending queue row is lost, duplicated or started by the relaunch.
+6. The relaunched session cannot write. A new download must finish.
 
 ## Beta.3 backend: C6 AppImage update backup sweep (Linux only)
 

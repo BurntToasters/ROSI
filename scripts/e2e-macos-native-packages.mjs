@@ -12,6 +12,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  archiveMacOSApp,
   assertArchitectureCompatibility,
   assertBundleVersions,
   assertMinimumMacOSVersion,
@@ -19,6 +20,7 @@ import {
   normalizeDmgPackage,
   packageOutputPath,
   MACOS_TARGETS,
+  updaterArchiveMembers,
   verifyAppBundle,
   verifyMacOSHostHashes,
 } from "./zip-macos.js";
@@ -1131,6 +1133,74 @@ async function main() {
         return { verification: "fixture", distinct };
       },
     );
+
+    if (process.platform === "darwin") {
+      await scenario(
+        "MNP23",
+        "updater archives keep the app signature after a literal extraction",
+        () => {
+          const run = (command, args) =>
+            spawnSync(command, args, { encoding: "utf8" });
+          const ok = (command, args) => {
+            const result = run(command, args);
+            assert.equal(result.status, 0, `${command}: ${result.stderr}`);
+          };
+          const app = path.join(scratch, "updater", "ROSI.app");
+          const contents = path.join(app, "Contents");
+          fs.mkdirSync(path.join(contents, "MacOS"), { recursive: true });
+          fs.mkdirSync(path.join(contents, "Resources"));
+          fs.copyFileSync("/usr/bin/true", path.join(contents, "MacOS/rosi"));
+          const notice = path.join(contents, "Resources/NOTICE.txt");
+          fs.writeFileSync(notice, "notice\n");
+          fs.writeFileSync(
+            path.join(contents, "Info.plist"),
+            `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>run.rosie.rosi.fixture</string>
+<key>CFBundleExecutable</key><string>rosi</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+`,
+          );
+          ok("codesign", ["--force", "--sign", "-", app]);
+          ok("xattr", ["-w", "run.rosie.fixture", "1", notice]);
+          // Write every member as a file, as the updater does.
+          const verifyExtracted = (archive) => {
+            const directory = fs.mkdtempSync(path.join(scratch, "literal-"));
+            ok("tar", [
+              "--options",
+              "!mac-ext",
+              "-xzf",
+              archive,
+              "-C",
+              directory,
+            ]);
+            return run("codesign", [
+              "--verify",
+              "--deep",
+              "--strict",
+              path.join(directory, "ROSI.app"),
+            ]);
+          };
+          const shipped = path.join(scratch, "shipped.app.tar.gz");
+          archiveMacOSApp(app, shipped);
+          const valid = verifyExtracted(shipped);
+          assert.equal(valid.status, 0, valid.stderr);
+
+          const plain = path.join(scratch, "plain.app.tar.gz");
+          ok("tar", ["-czf", plain, "-C", path.dirname(app), "ROSI.app"]);
+          expectFailure(() => updaterArchiveMembers(plain), /AppleDouble/);
+          const broken = verifyExtracted(plain);
+          assert.notEqual(broken.status, 0);
+          assert.match(broken.stderr, /sealed resource/);
+          return {
+            verification: "ad-hoc signed fixture through system tar",
+            members: updaterArchiveMembers(shipped),
+            refusedArchive: broken.stderr.trim().split("\n")[0],
+          };
+        },
+      );
+    }
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }

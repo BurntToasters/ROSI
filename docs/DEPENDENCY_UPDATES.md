@@ -40,3 +40,25 @@ node scripts/cargo-safe-update.mjs --manifest-path src-tauri/Cargo.toml
 `npm run u` runs both updaters plus version synchronization. Neither updater
 changes the Rust pin; update `rust-toolchain.toml` separately when the toolchain
 itself should move.
+
+## Cargo license notices
+
+Some crates ship their license notice only at the root of their upstream
+workspace. Development builds use `resources/cargo-notices.json` to include
+those notices without fetching the source repositories. Each record identifies
+the exact crate version, repository, commit, crate path, notice directory
+and SHA-256 of the displayed text. Entries with identical text share one copy.
+
+After a dependency change, refresh the file if the set of source notices
+changes. The refresh reads the locked graph and fetches the pinned commits.
+It leaves the file unchanged if a required notice cannot be recovered.
+
+```sh
+npm run licenses:cargo:strict -- --refresh-sources
+git diff -- resources/cargo-notices.json
+npm run release:licenses
+```
+
+Review each changed source and its notice. The strict gate fetches the
+sources independently and checks the offline copy. A reviewed omission
+requires its own evidence. Never use a generic SPDX label as recovered text.

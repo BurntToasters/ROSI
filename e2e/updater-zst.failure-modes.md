@@ -79,5 +79,9 @@ Rosetta sysctl, arch) must still be confirmed on real macOS hardware.
 7. Per-arch input bundles in release builds must have valid Developer ID code
    signatures, stapled notarization tickets, and pass Gatekeeper assessment
    (`spctl`) before being repacked.
-8. The E2E test harness supports a strict `--require-real-builds` mode to prevent
+8. Extended attributes on the built app must not become `._*` members. The
+   updater unpacks every member literally, so each one adds an unsigned file
+   to the installed app. `tar` hides them by default, so the pre-pack check
+   must read the raw member list.
+9. The E2E test harness supports a strict `--require-real-builds` mode to prevent
    synthetic bundles from being accepted as final release proof.

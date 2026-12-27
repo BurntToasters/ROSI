@@ -13,7 +13,7 @@ pub(super) fn active() -> bool {
     if fixture().is_file() {
         return true;
     }
-    crate::platform::flatpak()
+    cfg!(target_os = "linux") && crate::platform::flatpak()
 }
 
 fn mount_table() -> Option<String> {
@@ -27,7 +27,7 @@ fn mount_table() -> Option<String> {
 
 /// The mount point is field five. Kernel escaping keeps whitespace and
 /// backslashes in a path distinct from field separators.
-fn writable_mount(table: &str, base: &Path) -> bool {
+fn writable_mount(table: &str, base: &Path, filesystem: Option<&str>) -> bool {
     let Some(base) = base.to_str() else {
         return false;
     };
@@ -42,6 +42,8 @@ fn writable_mount(table: &str, base: &Path) -> bool {
             && fields
                 .next()
                 .is_some_and(|flags| flags.split(',').any(|flag| flag == "rw"))
+            && filesystem
+                .is_none_or(|kind| fields.any(|field| field == "-") && fields.next() == Some(kind))
     })
 }
 
@@ -96,6 +98,32 @@ fn inside_grant(path: &Path, base: &Path, for_creation: bool) -> bool {
     false
 }
 
+fn document_locations() -> (PathBuf, Option<PathBuf>) {
+    #[cfg(feature = "e2e")]
+    if fixture().is_file() {
+        let data = crate::app_state::data_dir();
+        let run = data.canonicalize().unwrap_or(data).join("e2e-flatpak-run");
+        return (run.join("flatpak/doc"), Some(run.join("user/1000/doc")));
+    }
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute() && dir.parent().is_some())
+        .map(|dir| dir.join("doc"));
+    (PathBuf::from("/run/flatpak/doc"), runtime)
+}
+
+/// Return the root as spelled in the request and the sandbox mount it may
+/// alias. Loading a preference needs only this lexical check.
+pub(super) fn document_root(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let (mount, runtime) = document_locations();
+    let root = if path.starts_with(&mount) {
+        mount.clone()
+    } else {
+        runtime.filter(|dir| path.starts_with(dir))?
+    };
+    (path != root).then_some((root, mount))
+}
+
 pub(super) fn granted(path: &Path, for_creation: bool) -> bool {
     let Some(table) = mount_table() else {
         return false;
@@ -106,16 +134,25 @@ pub(super) fn granted(path: &Path, for_creation: bool) -> bool {
             && base.parent().is_some()
             && home.as_ref() != Some(base)
             && path.starts_with(base)
-            && writable_mount(&table, base)
+            && writable_mount(&table, base, None)
             && inside_grant(path, base, for_creation)
         {
             return true;
         }
     }
-    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) else {
+    let Some((root, mount)) = document_root(path) else {
         return false;
     };
-    let root = runtime.join("doc");
+    // Flatpak links $XDG_RUNTIME_DIR/doc to /run/flatpak/doc. Older
+    // sandboxes mount it directly. Resolve only this known root, never
+    // the user-supplied document ID or exported folder.
+    let Ok(actual) = root.canonicalize() else {
+        return false;
+    };
+    if (actual != root && actual != mount) || !writable_mount(&table, &actual, Some("fuse.portal"))
+    {
+        return false;
+    }
     let Ok(relative) = path.strip_prefix(&root) else {
         return false;
     };
@@ -125,5 +162,9 @@ pub(super) fn granted(path: &Path, for_creation: bool) -> bool {
     let (Some(id), Some(folder)) = (parts.next(), parts.next()) else {
         return false;
     };
-    writable_mount(&table, &root) && inside_grant(path, &root.join(id).join(folder), for_creation)
+    inside_grant(
+        &actual.join(relative),
+        &actual.join(id).join(folder),
+        for_creation,
+    )
 }

@@ -71,18 +71,18 @@ it: S = `submit.spec.js`, D = `dialog.spec.js`, C = `cancel.spec.js`.
 
 ## Request IDs and cancel
 
-| ID  | Failure                                                                       | Spec |
-| --- | ----------------------------------------------------------------------------- | ---- |
-| C1  | A cancel during the barrier wait is lost                                      | C    |
-| C2  | A cancel while the dialog is open is lost                                     | C    |
-| C3  | A cancel sent right after the call is lost, or yields two outcomes            | C    |
-| C4  | A cancel after the start leaves yt-dlp running or records no or two outcomes  | C    |
-| C5  | A cancel for request A stops request B                                        | C    |
-| C6  | A cancel for an unknown ID changes something                                  | C    |
-| C7  | A cancelled queue add is still admitted                                       | C    |
-| C8  | Events lack the request ID, or the activity or queue file stores it           | C    |
-| C9  | A new submit after a cancel is refused while the old session is shutting down | C    |
-| C10 | An unrelated process containing barrier or m=next- is mistaken for a surviving download. Keep a decoy running for the barrier case. Require each started yt-dlp to carry the exact per-request test URL, and never print unrelated command lines. | C |
+| ID  | Failure                                                                                                                                                                                                                                           | Spec |
+| --- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---- |
+| C1  | A cancel during the barrier wait is lost                                                                                                                                                                                                          | C    |
+| C2  | A cancel while the dialog is open is lost                                                                                                                                                                                                         | C    |
+| C3  | A cancel sent right after the call is lost, or yields two outcomes                                                                                                                                                                                | C    |
+| C4  | A cancel after the start leaves yt-dlp running or records no or two outcomes                                                                                                                                                                      | C    |
+| C5  | A cancel for request A stops request B                                                                                                                                                                                                            | C    |
+| C6  | A cancel for an unknown ID changes something                                                                                                                                                                                                      | C    |
+| C7  | A cancelled queue add is still admitted                                                                                                                                                                                                           | C    |
+| C8  | Events lack the request ID, or the activity or queue file stores it                                                                                                                                                                               | C    |
+| C9  | A new submit after a cancel is refused while the old session is shutting down                                                                                                                                                                     | C    |
+| C10 | An unrelated process containing barrier or m=next- is mistaken for a surviving download. Keep a decoy running for the barrier case. Require each started yt-dlp to carry the exact per-request test URL, and never print unrelated command lines. | C    |
 
 ## Notifications
 
@@ -235,9 +235,28 @@ only that video. Compare the exact published bytes with the selected entries.
   Remove write access after saving the destination. Require the folder dialog
   before any staging, then restore permissions during cleanup.
   An existing file in a granted folder must still pass reveal validation.
+- Flatpak can mount the document portal at `/run/flatpak/doc` and expose
+  `$XDG_RUNTIME_DIR/doc` as a symlink. Checking only the displayed mount path
+  rejects valid picks. Exercise both spellings and the older direct runtime
+  mount in an isolated Unix profile. Verify imported settings, a manual
+  download and replay through the alias, and queued output through the real
+  mount. Compare the files with the served bytes and retain their hashes.
+- A writable shared mount alone must never authorize a missing document,
+  a symlink substituted for the export, a link escaping the export, or an
+  alias redirected to another writable mount. Reject a different filesystem
+  mounted at the expected portal location, read-only mounts and
+  directories without write or search access. Revoking a grant after enqueue
+  must leave the row pending and make replay ask again. Refused destinations
+  must remain untouched. This fixture does not establish host persistence
+  after a real sandbox exits.
 - Startup recovery must validate the default destination too. A configured
   path ending in a space must not cause a sweep of its unspaced sibling.
   An unavailable default grant must be left alone.
+- On Windows, yt-dlp replaces a trailing dot or any trailing whitespace
+  character in each folder name with `#`. A folder ending in a no-break space
+  then receives nothing, and the file lands in a new folder beside it. Refuse
+  such a folder before staging, also when it is a parent of the chosen one.
+  Whitespace inside a name must keep working.
 - On Windows, an empty file named ffmpeg.exe can be selected as executable.
   Use a real empty tool directory so the first transfer falls back consistently
   before removing the saved directory and replaying the record.

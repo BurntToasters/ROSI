@@ -20,7 +20,10 @@ import zlib from "zlib";
 import { isDirectExecutionOf } from "./direct-execution.mjs";
 import { macosRuntimeEntitlementPlan } from "./macos-entitlements.js";
 import { verifyReleaseSession } from "./release-session.js";
-import { assertMacOSPackageTarget } from "./zip-macos.js";
+import {
+  assertMacOSPackageTarget,
+  updaterArchiveMembers,
+} from "./zip-macos.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -177,9 +180,7 @@ function verifyDeveloperIdSignature(targetPath, label) {
 
 /** Z04.2: one top-level ROSI.app, and executables built for `arch`. Z04.7: code sign & staple. */
 function assertPerArchBundle(input, arch, { verifySignature = false } = {}) {
-  const members = run("tar", ["-tzf", input], { maxBuffer: 64 * 1024 * 1024 })
-    .split("\n")
-    .filter(Boolean);
+  const members = updaterArchiveMembers(input);
   const outside = members.filter((name) => !name.startsWith(BUNDLE_PREFIX));
   if (members.length === 0 || outside.length > 0) {
     throw new Error(

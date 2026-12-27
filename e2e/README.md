@@ -259,7 +259,9 @@ result is inferred from existing E2E report files.
 
 - `v5-fixes/downloader/run.mjs`: `process-watchdog` (A8) SIGKILLs ROSI during a
   slow download and checks the yt-dlp process group with `ps` (macOS and Linux;
-  win32 is allowed to skip). `appimage-sweep` (C6) is Linux only; macOS and
+  win32 is allowed to skip). `forced-exit-recovery` (T1) then relaunches the
+  same profile, on Linux under a separate session bus, and checks the recovered
+  stage, the pending queue row and a new download. `appimage-sweep` (C6) is Linux only; macOS and
   Windows record allowed skips. `cancel-ownership.spec.js` cases (c) and (c2)
   cover a stale and a live `cancel_download({sessionId})`.
 - `v5-fixes/queue-coordinator/cancel-records.spec.js`: concurrent cancel and

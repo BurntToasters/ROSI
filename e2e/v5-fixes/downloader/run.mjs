@@ -50,11 +50,13 @@ const sourceFiles = [
   "e2e/v5-fixes/downloader/cancel-ownership.spec.js",
   "e2e/v5-fixes/downloader/long-path.spec.js",
   "e2e/v5-fixes/downloader/process-watchdog.spec.js",
+  "e2e/v5-fixes/downloader/forced-exit-recovery.spec.js",
   "e2e/v5-fixes/downloader/appimage-sweep.spec.js",
   "e2e/v5-fixes/downloader/staging-cap.spec.js",
   "e2e/v5-fixes/downloader/retained-format-stream.spec.js",
   "e2e/v5-fixes/downloader/log-redaction.spec.js",
   "e2e/v5-fixes/downloader/failure-modes.md",
+  "src-tauri/src/app_state.rs",
   "src-tauri/src/fs_util.rs",
   "src-tauri/src/staging.rs",
   "src-tauri/vendor/tauri-plugin-updater/src/appimage_install.rs",
@@ -81,11 +83,13 @@ const startedAt = new Date().toISOString();
 
 // One wdio launch with its own profile. The spec writes its checks into
 // specDir/report.json; the runner folds that into the top-level report.
-function runSpec(name, profile, env, specDir) {
+function runSpec(name, profile, env, specDir, launcher = []) {
   fs.mkdirSync(specDir, { recursive: true });
+  const [command, ...args] = [...launcher, process.execPath];
   const result = spawnSyncTree(
-    process.execPath,
+    command,
     [
+      ...args,
       path.join(REPO_ROOT, "node_modules", "@wdio", "cli", "bin", "wdio.js"),
       "run",
       path.join(REPO_ROOT, "e2e", "wdio.conf.js"),
@@ -760,17 +764,24 @@ function plantAppImageRoots(profile) {
   };
   const capture = (dir, bytes, install = manifest.appImage) => {
     fs.mkdirSync(dir);
-    fs.writeFileSync(path.join(dir, "current_app.AppImage"), bytes, {mode: 0o755});
-    if (install) fs.writeFileSync(path.join(dir, "recovery.complete"), bytes.length + "\n" + install);
+    fs.writeFileSync(path.join(dir, "current_app.AppImage"), bytes, {
+      mode: 0o755,
+    });
+    if (install)
+      fs.writeFileSync(
+        path.join(dir, "recovery.complete"),
+        bytes.length + "\n" + install,
+      );
   };
   const good = recoveryImage(2);
-  fs.writeFileSync(manifest.appImage, recoveryImage(3), {mode: 0o755});
+  fs.writeFileSync(manifest.appImage, recoveryImage(3), { mode: 0o755 });
   capture(manifest.stale, recoveryImage(1));
   fs.lutimesSync(manifest.stale, twoDaysAgo, twoDaysAgo);
   capture(manifest.newest, good);
   fs.lutimesSync(manifest.newest, anHourAgo, anHourAgo);
   manifest.newestSha256 = hash(good);
-  const interrupted = (pid) => path.join(cacheRoot, ".tauri-appimage-update-" + pid + "-1");
+  const interrupted = (pid) =>
+    path.join(cacheRoot, ".tauri-appimage-update-" + pid + "-1");
   fs.mkdirSync(interrupted(900005));
   fs.mkdirSync(interrupted(900006));
   fs.writeFileSync(path.join(interrupted(900006), "next_app.AppImage"), good);
@@ -1020,8 +1031,11 @@ async function runWatchdogCase() {
   const mediaUrl = `${server.baseUrl}/watchdog-slow.mp4`;
   const handshakePath = path.join(specDir, "handshake.json");
   const killDonePath = path.join(specDir, "kill-done");
+  const queuedUrl = `${server.baseUrl}/watchdog-queued.mp4`;
   const checks = [];
   const record = (check, details) => checks.push({ name: check, ...details });
+  let recovery = null;
+  let crash = null;
   let child = null;
   let wdioOutput = "";
   let childExit = null;
@@ -1048,6 +1062,7 @@ async function runWatchdogCase() {
           ROSI_E2E_SPECS: `${SPEC_DIR}/${name}.spec.js`,
           ROSI_V5_FIX_ARTIFACTS: specDir,
           ROSI_WATCHDOG_URL: mediaUrl,
+          ROSI_WATCHDOG_QUEUED_URL: queuedUrl,
           ROSI_WATCHDOG_HANDSHAKE: handshakePath,
           ROSI_WATCHDOG_KILL_DONE: killDonePath,
         },
@@ -1112,6 +1127,17 @@ async function runWatchdogCase() {
       ytdlpPid: ytdlp.pid,
       pgid: ytdlp.pgid,
     });
+    // A playlist entry that finished before the crash sits in the live stage.
+    const records = path.join(profile.dataDir, "staging-recovery");
+    const markers = fs.readdirSync(records);
+    if (markers.length !== 1) {
+      throw new Error(`expected one stage record, found ${markers.length}`);
+    }
+    const marker = path.join(records, markers[0]);
+    const stage = JSON.parse(fs.readFileSync(marker, "utf8")).stagePath;
+    const finished = deterministicBytes(64 * 1024, "forced-exit-finished");
+    fs.writeFileSync(path.join(stage, "finished.mp4"), finished);
+    crash = { marker, stage, queuedUrl, finishedSha256: hash(finished) };
     const killedAt = Date.now();
     process.kill(watchdog.ppid, "SIGKILL");
     const groupMembers = (rows) =>
@@ -1148,6 +1174,11 @@ async function runWatchdogCase() {
         path.join(profile.downloads, "watchdog-slow.mp4"),
       ),
     });
+    record("the killed session left its stage and record behind", {
+      invariantPassed: fs.existsSync(marker) && fs.existsSync(stage),
+      stageFiles: fs.readdirSync(stage).sort(),
+      lockFile: fs.existsSync(path.join(profile.dataDir, ".rosi-profile.lock")),
+    });
     // A finished child's group is unregistered and never signalled later. The
     // registered set lives only inside the watchdog, so no outside observation
     // can show it. Recorded as unproven: it is not in `checks`.
@@ -1164,13 +1195,24 @@ async function runWatchdogCase() {
     }
     await server.close();
     fs.writeFileSync(path.join(specDir, "wdio.log"), wdioOutput);
+    if (crash) {
+      const manifest = path.join(profile.profileDir, "forced-exit.json");
+      fs.writeFileSync(manifest, JSON.stringify(crash));
+      recovery = runSpec(
+        "forced-exit-recovery",
+        profile,
+        { ROSI_FORCED_EXIT_MANIFEST: manifest },
+        dirFor("forced-exit-recovery"),
+        process.platform === "linux" ? ["dbus-run-session", "--"] : [],
+      );
+    }
     cleanupProfile(profile.profileDir);
   }
   const status =
     checks.length > 0 && checks.every((check) => check.invariantPassed === true)
       ? "passed"
       : "failed";
-  return {
+  const watchdogCase = {
     name,
     spec: `e2e/v5-fixes/downloader/${name}.spec.js`,
     status,
@@ -1179,6 +1221,7 @@ async function runWatchdogCase() {
     checks,
     artifacts: path.relative(REPO_ROOT, specDir),
   };
+  return recovery ? [watchdogCase, recovery] : [watchdogCase];
 }
 
 if (process.platform === "win32") {
@@ -1189,8 +1232,15 @@ if (process.platform === "win32") {
     reason:
       "platform: win32; the process watchdog is POSIX only (src-tauri/src/process_watchdog.rs). Windows children use Job Objects, which this case does not cover",
   });
+  skipped.push({
+    name: "forced-exit-recovery",
+    spec: "e2e/v5-fixes/downloader/forced-exit-recovery.spec.js",
+    status: "skipped",
+    reason:
+      "platform: win32; the case continues from the POSIX process-watchdog case",
+  });
 } else {
-  cases.push(await runWatchdogCase());
+  cases.push(...(await runWatchdogCase()));
 }
 
 const allCases = [...cases, ...skipped];

@@ -95,10 +95,17 @@ describe("V5 fix: no-replace install fallback on exFAT", () => {
         mediaSha256: sha256(mediaBytes),
         installedSha256: installedBytes.map(sha256),
       });
+      // The stage is removed after the download is recorded.
+      const leftovers = () =>
+        fs.readdirSync(mount).filter((name) => name.startsWith(".rosi-"));
+      await browser
+        .waitUntil(() => leftovers().length === 0, {
+          timeout: 10_000,
+          interval: 100,
+        })
+        .catch(() => {});
       record("no placeholder left behind", {
-        invariantPassed: !fs
-          .readdirSync(mount)
-          .some((name) => name.startsWith(".rosi-")),
+        invariantPassed: leftovers().length === 0,
         entries: fs.readdirSync(mount),
       });
     } finally {

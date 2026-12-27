@@ -39,6 +39,24 @@ advisories that beta 2 reported without review.
 5. An offline source-fetch failure is mistaken for proof that upstream has no
    notice.
 
+## Cargo notices in development and release builds
+
+1. A development build replaces previously verified workspace notices with
+   empty entries. Generate offline from the locked graph and require the same
+   text and source attribution as a fresh strict run.
+2. The package name and version match but the repository, revision or crate
+   path changed. Never reuse that notice. A missing or damaged text must not
+   pass its SHA-256 check.
+3. Several packages share a notice. Deduplication must preserve the original
+   source and exact license directory for each package, including the two
+   winapi targets. Preserve upstream-specific notices such as objc2's.
+4. The strict fetch fails, or a new crate has no license text. A previous
+   snapshot must neither satisfy strict verification nor be overwritten by
+   a partial refresh. Reviewed omissions remain separate from recovered text.
+5. The generator emits valid notices but the packaged viewer omits or changes
+   them. Compare every recovered package card with the checked-in text in the
+   native licenses scenario. Require an empty unresolved report.
+
 ## F09: versioned bundled binary license notices
 
 1. The bundled-license manifest omits the version-matched yt-dlp component

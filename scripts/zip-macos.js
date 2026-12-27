@@ -84,6 +84,48 @@ function compareVersions(left, right) {
   return 0;
 }
 
+/**
+ * List an updater archive the way the updater reads it. `tar` normally hides
+ * the `._*` members that hold extended attributes. The updater would write them
+ * into the app as unsigned files, which breaks its code signature.
+ */
+export function updaterArchiveMembers(archive) {
+  const members = execFileSync(
+    "tar",
+    ["--options", "!mac-ext", "-tzf", archive],
+    { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
+  )
+    .split("\n")
+    .filter(Boolean);
+  const metadata = members.filter((name) =>
+    path.posix.basename(name).startsWith("._"),
+  );
+  if (metadata.length > 0) {
+    throw new Error(
+      `${archive}: ${metadata.length} AppleDouble members would break the installed app's signature, starting with ${metadata[0]}`,
+    );
+  }
+  return members;
+}
+
+/** Archive a signed app for the updater, without extended attributes. */
+export function archiveMacOSApp(appPath, archive) {
+  execFileSync(
+    "tar",
+    [
+      "--no-xattrs",
+      "--no-mac-metadata",
+      "-czf",
+      archive,
+      "-C",
+      path.dirname(appPath),
+      path.basename(appPath),
+    ],
+    { stdio: "inherit", env: { ...process.env, COPYFILE_DISABLE: "1" } },
+  );
+  updaterArchiveMembers(archive);
+}
+
 export function assertMinimumMacOSVersion(binary, arch, minimum, required) {
   if (compareVersions(minimum, required) > 0) {
     throw new Error(

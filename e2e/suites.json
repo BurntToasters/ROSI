@@ -924,6 +924,12 @@
     },
     {
       "scenario": "v5-fixes/downloader",
+      "case": "forced-exit-recovery",
+      "platform": "win32",
+      "reason": "The case relaunches ROSI after the POSIX process-watchdog case kills it, and that case does not run on Windows."
+    },
+    {
+      "scenario": "v5-fixes/downloader",
       "case": "appimage-sweep",
       "platform": "darwin",
       "reason": "The AppImage backup sweep is compiled for Linux only (src-tauri/src/staging.rs, main.rs), so the case cannot run on macOS."

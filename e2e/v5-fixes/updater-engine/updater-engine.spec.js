@@ -115,9 +115,22 @@ async function waitForCancelToast() {
   );
 }
 
+// A closing prompt keeps its buttons while it fades, and a queued prompt then
+// takes its place. The buttons are read only after the fade.
 async function dismissModal() {
-  const modal = await modalState();
-  if (modal.active) {
+  let modal = null;
+  await browser.waitUntil(
+    async () => {
+      modal = await modalState();
+      return !modal.hiding;
+    },
+    {
+      timeout: 5_000,
+      interval: 50,
+      timeoutMsg: "the closing prompt never finished its fade",
+    },
+  );
+  if (modal.open) {
     await clickModalButton(modal.buttons.includes("Later") ? "Later" : "OK");
   }
 }
@@ -1077,12 +1090,7 @@ describe("Updater engine failure modes", () => {
       });
     } finally {
       fs.writeFileSync(settingsPath, original);
-      const modal = await modalState();
-      if (modal.active) {
-        await clickModalButton(
-          modal.buttons.includes("Later") ? "Later" : "OK",
-        );
-      }
+      await dismissModal();
       await setUpdateChannel("stable");
       await settleEngine();
     }

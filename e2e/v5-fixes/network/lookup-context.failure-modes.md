@@ -102,3 +102,6 @@ clock forward.
 - P2. During a delayed settings write, typing many valid prefixes must bound
   concurrent cache probes and retire all obsolete targets. Preserve the
   original ticket and show the final title.
+- Harness. One save can release two lookups at the same moment. If the argument
+  log writes a line and its newline separately, the two records can share a line
+  and the spec cannot parse it. Append each record in a single write.

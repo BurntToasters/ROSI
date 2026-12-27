@@ -264,7 +264,7 @@ pub(crate) fn redact_urls_in_text(text: &str) -> String {
 // ---------------------------------------------------------------------------
 // Paths
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", all(target_os = "macos", feature = "e2e")))]
 mod flatpak;
 
 pub fn is_absolute_path(value: &str) -> bool {
@@ -274,9 +274,9 @@ pub fn is_absolute_path(value: &str) -> bool {
 }
 
 pub(crate) fn requires_folder_grant() -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "e2e")))]
     return flatpak::active();
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", all(target_os = "macos", feature = "e2e"))))]
     false
 }
 
@@ -325,7 +325,7 @@ pub fn is_path_within(candidate: &Path, base: &Path) -> bool {
 /// `/Volumes/Macintosh HD/...` or a link in the home folder from reaching
 /// system folders.
 fn is_allowed_download_base(resolved: &Path) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "e2e")))]
     if flatpak::active() {
         return flatpak::granted(resolved, true);
     }
@@ -632,13 +632,9 @@ fn is_allowed_download_base_lexical(resolved: &Path) -> bool {
     }
     // In Flatpak, folders picked outside the granted xdg dirs come back from
     // the file-chooser portal as document-portal exports the user approved.
-    if cfg!(target_os = "linux") && crate::platform::flatpak() {
-        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
-            let doc_root = Path::new(&runtime).join("doc");
-            if resolved != doc_root && is_path_within(resolved, &doc_root) {
-                return true;
-            }
-        }
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "e2e")))]
+    if flatpak::active() && flatpak::document_root(resolved).is_some() {
+        return true;
     }
     #[cfg(windows)]
     if resolved.is_absolute() {
@@ -674,10 +670,11 @@ fn check_download_path(value: &str, allowed: fn(&Path) -> bool) -> Result<String
         return Err(path_error("Download path must be an absolute path."));
     }
     // Windows can silently direct a non-verbatim name to the same name
-    // without a trailing space or dot. Refuse ambiguous components.
+    // without a trailing space or dot. yt-dlp replaces a trailing dot or any
+    // trailing whitespace with `#`, which names another folder. Refuse both.
     #[cfg(windows)]
     if Path::new(value).components().any(|component| {
-        matches!(component, Component::Normal(name) if name.to_string_lossy().ends_with([' ', '.']))
+        matches!(component, Component::Normal(name) if name.to_string_lossy().ends_with(|c: char| c == '.' || c.is_whitespace()))
     }) {
         return Err(path_error("Windows folder names cannot end in spaces or dots."));
     }
@@ -770,7 +767,7 @@ pub fn validate_file_location(value: &Value) -> Result<String, IpcError> {
 }
 
 pub fn validate_file_path(raw: &str) -> Result<String, IpcError> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", all(target_os = "macos", feature = "e2e")))]
     if flatpak::active() {
         return check_file_path(raw, |resolved| flatpak::granted(resolved, false));
     }
