@@ -572,6 +572,74 @@ describe("state and updater repair E2E", () => {
     }
   });
 
+  it("closes over text that was never a setting", async () => {
+    const original = await api("getSettings");
+    const seeded = await api("saveSettings", {
+      ...original,
+      writeSubtitles: true,
+      subtitleLangs: "en",
+      upstreamProxy: "",
+    });
+    assert.equal(seeded.ok, true, JSON.stringify(seeded));
+    const settingsFile = path.join(DATA_DIR, "settings.json");
+    const closed = [];
+    try {
+      for (const [id, key, text, stored] of [
+        ["subtitleLangsInput", "subtitleLangs", "en, es", "en"],
+        ["subtitleLangsInput", "subtitleLangs", "", "en"],
+        ["upstreamProxyInput", "upstreamProxy", "ftp://127.0.0.1:1", ""],
+      ]) {
+        await reloadRenderer();
+        await browser.execute(
+          (field, value) => {
+            const bridge = window.__ROSI_E2E__.api;
+            window.auditNotify = bridge.notifySettingsFlushed;
+            window.auditFlushed = 0;
+            // Answer the close without letting the window go.
+            bridge.notifySettingsFlushed = async (generation) => {
+              await window.__TAURI__.core.invoke("e2e_cancel_close_request", {
+                generation,
+              });
+              window.auditFlushed += 1;
+            };
+            const input = document.getElementById(field);
+            // Keep the real field focused while the native close arrives.
+            document.body.append(input);
+            input.focus();
+            input.value = value;
+            input.dispatchEvent(new Event("input", { bubbles: true }));
+            void window.__TAURI__.window.getCurrentWindow().close();
+          },
+          id,
+          text,
+        );
+        await browser.waitUntil(
+          () => browser.execute(() => window.auditFlushed === 1),
+          {
+            timeout: 1_400,
+            interval: 50,
+            timeoutMsg: `${id} "${text}" kept the window open`,
+          },
+        );
+        const page = await browser.execute(() => {
+          window.__ROSI_E2E__.api.notifySettingsFlushed = window.auditNotify;
+          return document.body.innerText;
+        });
+        assert.doesNotMatch(page, /could not be saved before closing/);
+        assert.equal(
+          JSON.parse(fs.readFileSync(settingsFile, "utf8"))[key],
+          stored,
+        );
+        closed.push({ id, text, stored });
+      }
+      record("settings-close-over-invalid-text", { closed });
+    } finally {
+      const restored = await api("saveSettings", original);
+      assert.equal(restored.ok, true, restored.error?.message);
+      await reloadRenderer();
+    }
+  });
+
   it("keeps wizard and Deno settings attached across successive saves", async () => {
     assert.ok(DATA_DIR, "ROSI_E2E_DATA_DIR is not set");
     const original = await api("getSettings");

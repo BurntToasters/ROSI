@@ -78,8 +78,11 @@ fn install_download_output_named(
     Err("Could not find an unused name for a downloaded output.".to_string())
 }
 
+/// Every text track yt-dlp can leave beside the media. The user asked for its
+/// language, so a track that no player reads is still saved, not held back.
 const CAPTION_EXTENSIONS: &[&str] = &[
-    "ass", "json3", "lrc", "srt", "ssa", "srv1", "srv2", "srv3", "ttml", "vtt",
+    "ass", "dfxp", "json", "json3", "lrc", "sami", "sbv", "scc", "srt", "ssa", "srv1", "srv2",
+    "srv3", "tt", "ttml", "vtt", "xml",
 ];
 
 fn caption_sidecar_paths(

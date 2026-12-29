@@ -80,6 +80,9 @@ patch -p1 -d <pristine-2.14.1-dir> -i ROSI.patch
   `recover_macos_live_bundle` roll back a partial swap by moving `Contents` back, including a
   whole-bundle backup left by the 5.0.x updater. When the user-owned path is not
   writable, the privileged AppleScript path runs with quoted arguments.
+  A backup that an interrupted update left empty, partly deleted or unreadable is removed when
+  the installed app is complete, through the privileged path if the user may not. A file, a
+  link or another app at that path stops the update, and the error names the path.
 - macOS archives: `extract_macos_app_archive` picks gzip (Tauri `.app.tar.gz`) or zstd (ROSI
   per-arch `.app.tar.zst`, `scripts/pack-macos-updater-zst.js`) by magic bytes and rejects
   anything else. zstd frames may not ask for a window above 2^27

@@ -130,9 +130,10 @@ the E2E binary hash checks are described in the manifest and runner.
   (`scripts/e2e/process-tree.js`: `taskkill /T` on Windows, a process-group kill
   elsewhere). Each outer timeout is larger than the inner budgets it wraps. The
   long-term runner makes 15 launches with 180 s budgets, so its outer budget is
-  15 x 180 s plus 120 s. The persistence runner makes 30 launches with 180 s
-  budgets (22 seed modes, two settings-authority phases and six records
-  phases), so its outer budget is 30 x 180 s plus 120 s.
+  15 x 180 s plus 120 s. The persistence runner makes up to 32 launches with 180 s
+  budgets (22 seed modes, two settings-authority phases, six records phases
+  and, on macOS, two session-end phases), so its outer budget is 32 x 180 s
+  plus 120 s.
   `scripts/e2e-runners.test.mjs` checks these counts against the runner files.
 - Before each WebdriverIO pass and each runner stage, the gate waits up to 15 s
   for the embedded WebDriver port (127.0.0.1:4445, or `TAURI_WEBDRIVER_PORT`) to
@@ -309,8 +310,14 @@ Each area keeps its failure inventory beside its specs.
   Time** folder dialog and Download Again), `cancel.spec.js` (request IDs),
   `notify.spec.js` (the finished-download and finished-queue notifications),
   `rows.spec.js` (activity rows, the queue item report, app info, the ticketed
-  queue start), and `removed-commands.spec.js` (the old command names are
-  refused).
+  queue start), `playlist-scope.spec.js` (the **Entire playlist** choice after a
+  refused link, in the form, the queue and Activity), and
+  `removed-commands.spec.js` (the old command names are refused).
+- `v5-fixes/download-options/subtitle-tracks.spec.js`: chat replay and subtitle
+  tracks that are not captions, with and without conversion.
+- `v5-fixes/persistence/session-end.spec.js` (macOS): the answer to a logout,
+  while ROSI stays open and when it quits. `persistence/run.mjs` launches it
+  twice.
 - `v5-fixes/persistence/settings-authority.spec.js`: settings order, barriers,
   privacy epoch, derived rules, presets, and section reset. `persistence/run.mjs`
   launches it twice.

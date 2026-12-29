@@ -282,6 +282,91 @@ describe("V5 submit path: folder dialog and replay", () => {
   }
 
   if (process.platform === "linux" || process.platform === "darwin") {
+    it("accepts a linked media folder whose target Flatpak mounted", async () => {
+      const table = path.join(DATA_DIR, "e2e-flatpak-mountinfo");
+      const media =
+        process.platform === "linux"
+          ? process.env.ROSI_E2E_XDG_DOWNLOADS
+          : path.join(process.env.HOME, "Movies");
+      const disk = path.join(fs.realpathSync(DATA_DIR), "e2e-other-disk");
+      const target = path.join(disk, "Downloads");
+      const outside = path.join(disk, "Private");
+      const existed = fs.existsSync(media);
+      const setMount = (root, mode = "rw") =>
+        fs.writeFileSync(
+          table,
+          `42 1 8:1 /Downloads ${root.replaceAll(" ", "\\040")} ${mode} - ext4 /dev/fixture rw\n`,
+        );
+      const link = (to) => {
+        fs.rmSync(media, { force: true });
+        fs.symlinkSync(to, media);
+      };
+      const choose = async (directory, accepted) => {
+        armFolderDialog({ path: directory });
+        assert.equal(
+          await api("selectDownloadLocation"),
+          accepted ? directory : null,
+          directory,
+        );
+      };
+      fs.mkdirSync(target, { recursive: true });
+      fs.mkdirSync(outside);
+      if (existed) fs.renameSync(media, `${media}.before`);
+      try {
+        // A plain folder below a linked home folder, as on this Mac's own
+        // temporary path. The table always names the real location.
+        fs.mkdirSync(media);
+        setMount(fs.realpathSync(media));
+        await choose(media, true);
+        fs.rmdirSync(media);
+
+        link(target);
+        setMount(target);
+        await choose(media, true);
+        await choose(target, true);
+        await client.save({
+          askDownloadLocation: false,
+          downloadFolder: media,
+        });
+        armFolderDialog({ cancel: true });
+        const saved = await downloaded(fields(clip("linked-media")));
+        savedIn(saved, media);
+        assert.equal(fs.existsSync(folderSeam), true, "a dialog opened");
+        const file = fs.realpathSync(saved.outputPath);
+        assert.equal(path.dirname(file), target);
+        const bytes = fs.readFileSync(file);
+        assert.deepEqual(bytes, deterministicBytes(64 * 1024, "submit:clip"));
+        fs.symlinkSync(outside, path.join(target, "escape"));
+        await choose(path.join(media, "escape"), false);
+
+        setMount(target, "ro");
+        await choose(media, false);
+        setMount(media);
+        await choose(media, false);
+        setMount(target);
+        link(outside);
+        await choose(media, false);
+        const home = fs.realpathSync(process.env.HOME);
+        link(home);
+        setMount(home);
+        await choose(media, false);
+        assert.deepEqual(fs.readdirSync(outside), []);
+        writeEvidence("submit", "flatpak-linked-media.json", [
+          {
+            media,
+            target,
+            file,
+            sha256: createHash("sha256").update(bytes).digest("hex"),
+          },
+        ]);
+      } finally {
+        fs.rmSync(table, { force: true });
+        fs.rmSync(folderSeam, { force: true });
+        fs.rmSync(media, { recursive: true, force: true });
+        if (existed) fs.renameSync(`${media}.before`, media);
+      }
+    });
+
     it("uses the Flatpak document mount and its runtime alias until the grant is revoked", async () => {
       const table = path.join(DATA_DIR, "e2e-flatpak-mountinfo");
       const run = path.join(fs.realpathSync(DATA_DIR), "e2e-flatpak-run");

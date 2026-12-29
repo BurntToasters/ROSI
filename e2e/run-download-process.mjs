@@ -584,6 +584,13 @@ if TOOL_KIND == "ffmpeg" and os.path.isfile(metadata_hold):
         with open(metadata_hold + ".ready", "w", encoding="utf-8") as file:
             file.write(input_name)
         time.sleep(60)
+slept = ${JSON.stringify(path.join(fixtureDir, "slept-through"))}
+if TOOL_KIND == "ffmpeg" and "slept-" in input_name and os.path.isfile(slept):
+    # The spec stops every process here, resumes them and removes the file.
+    with open(slept + ".ready", "w", encoding="utf-8") as file:
+        file.write("conversion" if "-progress" in args else "postprocessing")
+    while os.path.isfile(slept):
+        time.sleep(0.05)
 if TOOL_KIND == "ffmpeg" and "postprocess-active" in input_name:
     heartbeat = os.path.join(os.path.dirname(input_path.split("file:", 1)[-1]), ".active.part")
     started = time.monotonic()
@@ -829,6 +836,8 @@ const mediaRoutes = {
   "/stage-batch.mp4": { file: tone },
   "/postprocess-stalled.mp4": { file: tone },
   "/postprocess-active.mp4": { file: tone },
+  "/slept-postprocessing.mp4": { file: tone },
+  "/slept-conversion.mp4": { file: tone },
   "/b.mp4": { file: tone },
   "/cancel-between-first.mp4": { file: tone },
   "/cancel-between-second.mp4": { file: tone },

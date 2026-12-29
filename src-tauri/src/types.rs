@@ -306,6 +306,10 @@ pub struct DownloadCompletion {
     /// The submission this ended. Set on the event only, never stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
+    /// The link opened a playlist, but one video was asked for. Set on the
+    /// event only, never stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_refused: Option<bool>,
 }
 
 /// Download activity with the revision of the change that produced it. The
@@ -367,6 +371,8 @@ pub struct ActivityRow {
     pub url: String,
     pub error: Option<String>,
     pub error_kind: Option<ActivityErrorKind>,
+    /// The link opened a playlist, so only a replay of the playlist can work.
+    pub playlist_refused: bool,
     pub completed_at: u64,
     pub can_replay: bool,
 }
@@ -471,6 +477,10 @@ pub struct QueueItem {
     /// request or sweep the old folder until the user chooses a valid one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub needs_folder: Option<bool>,
+    /// The link opened a playlist, so a plain retry would fail again. Set in
+    /// display snapshots only; the saved error decides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playlist_refused: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -490,6 +500,8 @@ pub struct ManualTerminal {
     pub request_id: String,
     pub outcome: Outcome,
     pub output_path: Option<String>,
+    /// The link, when it was refused because it opens a playlist.
+    pub refused_playlist: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1161,7 +1173,12 @@ pub enum SubmissionSource {
         playlist: Option<SubmissionPlaylist>,
     },
     /// A stored record, to download again. `id` is its `DownloadCompletion.id`.
-    Activity { id: String },
+    Activity {
+        id: String,
+        /// Download every entry of a link that was refused as a playlist.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        entire_playlist: Option<bool>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

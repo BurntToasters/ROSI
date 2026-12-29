@@ -24,7 +24,7 @@ interface RosiActivityPanelDeps {
   revealFileLocation: (filePath: string) => Promise<void>;
   icon: (name: string, size: number) => SVGSVGElement | null;
   markUnseen: (tab: string) => void;
-  onReplay: (id: string) => void;
+  onReplay: (id: string, entirePlaylist?: boolean) => void;
 }
 
 interface RosiActivityPanel {

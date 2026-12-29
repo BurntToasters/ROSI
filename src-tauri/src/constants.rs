@@ -12,6 +12,8 @@ pub const GPU_DETECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A conversion fails only when FFmpeg reports no progress for this long.
 /// Long re-encodes may take far longer in total.
 pub const FFMPEG_STALL_TIMEOUT: Duration = Duration::from_secs(600);
+/// yt-dlp and the media tools it starts can work without any output.
+pub const YTDLP_STALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 pub const CODEC_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_OUTPUT_BUFFER: usize = 500_000;
 pub const MAX_ERROR_BUFFER: usize = 100_000;

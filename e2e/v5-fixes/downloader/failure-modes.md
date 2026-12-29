@@ -922,3 +922,18 @@ Newer abandoned work must never evict a completed Linux recovery copy. Seed
 empty, next-only, truncated, corrupted, foreign-installation and unmarked
 directories alongside two completed captures. Record the SHA-256 of the newest
 usable capture and require the prior completed capture to be pruned.
+
+### 5.2 Beta 2 audit DL-1
+
+Written before the repair. macOS flushes a finished file with
+`F_FULLFSYNC`. Many network shares refuse it with ENOTSUP, and the finished
+download then stays hidden in staging. No share is available here, so an E2E
+hook answers the full flush with that error and records that it was used.
+
+- A direct download and a converted one must both be published with the served
+  bytes, and no staging folder may remain.
+- Only "not supported" may fall back to the ordinary flush. Any other error
+  must still stop the publication.
+- The same flush writes settings, the queue and the staging marker, so those
+  files need the fallback too.
+- A download to a real share is still a manual check.

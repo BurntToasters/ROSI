@@ -241,6 +241,7 @@ pub fn normalize_record(value: &Value) -> Option<DownloadCompletion> {
         started_at,
         completed_at,
         request_id: None,
+        playlist_refused: None,
     })
 }
 

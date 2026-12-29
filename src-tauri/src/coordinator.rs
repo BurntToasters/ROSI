@@ -83,6 +83,7 @@ pub enum QueueCommand {
     Retry {
         id: String,
         replacement: Option<Box<DownloadRequestOptions>>,
+        entire_playlist: bool,
         reply: Sender<IpcResult<()>>,
     },
     Reorder {
@@ -533,6 +534,7 @@ fn retry(
     queue: &mut QueueState,
     id: &str,
     replacement: Option<Box<DownloadRequestOptions>>,
+    entire_playlist: bool,
 ) -> IpcResult<()> {
     if queue.load_unavailable.is_some() {
         return ipc::err(NOT_AVAILABLE, QUEUE_UNAVAILABLE);
@@ -545,6 +547,12 @@ fn retry(
         return ipc::err(
             VALIDATION_ERROR,
             "Check this item's download folder before retrying.",
+        );
+    }
+    if entire_playlist && !crate::downloader::playlist_refused(row.error.as_deref()) {
+        return ipc::err(
+            VALIDATION_ERROR,
+            "This item was not refused as a playlist. Retry it instead.",
         );
     }
     let pending_repair = row.status == QueueStatus::Pending && replacement.is_some();
@@ -569,6 +577,9 @@ fn retry(
         if matches!(queue.pause_reason, Some(queue::PauseReason::Folder)) {
             queue.pause_reason = None;
         }
+    }
+    if let Some(request) = item.request.as_mut().filter(|_| entire_playlist) {
+        request.playlist = Some(crate::submit::entire_playlist());
     }
     queue::clear_attempt(item);
     item.status = QueueStatus::Pending;
@@ -738,9 +749,10 @@ impl Coordinator {
             QueueCommand::Retry {
                 id,
                 replacement,
+                entire_playlist,
                 reply,
             } => {
-                let _ = reply.send(retry(queue, &id, replacement));
+                let _ = reply.send(retry(queue, &id, replacement, entire_playlist));
             }
             QueueCommand::Reorder { id, up, reply } => {
                 let _ = reply.send(reorder(queue, &id, up));
@@ -1067,11 +1079,16 @@ pub fn remove_item(id: String) -> IpcResult<()> {
     request_ipc(|reply| Command::Queue(QueueCommand::Remove { id, reply }))
 }
 
-pub fn retry_item(id: String, replacement: Option<Box<DownloadRequestOptions>>) -> IpcResult<()> {
+pub fn retry_item(
+    id: String,
+    replacement: Option<Box<DownloadRequestOptions>>,
+    entire_playlist: bool,
+) -> IpcResult<()> {
     request_ipc(|reply| {
         Command::Queue(QueueCommand::Retry {
             id,
             replacement,
+            entire_playlist,
             reply,
         })
     })

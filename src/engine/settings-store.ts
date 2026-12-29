@@ -536,9 +536,10 @@ export function confirmInterruptActiveWork(action: string): Promise<boolean> {
 
 /** Native shortcuts do not always blur the editor. Dispatch its usual
  * validation and save before the drain, then check again if the user typed
- * more while that drain was in flight. */
-export async function flushLifecycleSettings(): Promise<boolean> {
-  const rejectedBefore = rejectedEdits;
+ * more while that drain was in flight. Closing drops text that is not a valid
+ * setting; a restart or reset stops at it, as the user can still correct it. */
+export async function flushLifecycleSettings(closing = false): Promise<boolean> {
+  let rejectedBefore = rejectedEdits;
   for (;;) {
     const active = document.activeElement;
     const input = active instanceof HTMLInputElement && TYPED_FIELDS[active.id] ? active : null;
@@ -547,8 +548,16 @@ export async function flushLifecycleSettings(): Promise<boolean> {
     if (input && field && value !== String(settingsStore.settings[field] ?? '')) {
       input.dispatchEvent(new Event('change', { bubbles: true }));
     }
-    if (input?.getAttribute('aria-invalid') === 'true') return false;
-    if (!(await flushSettings()) || rejectedEdits !== rejectedBefore) return false;
+    if (!closing && input?.getAttribute('aria-invalid') === 'true') return false;
+    const flushed = await flushSettings();
+    const refused = rejectedEdits !== rejectedBefore;
+    // Rust refused the text and its control shows the old value again. The next
+    // turn confirms the rest; a failed save still stops the close.
+    if (closing && refused && !lastSaveFailed && !kept.length) {
+      rejectedBefore = rejectedEdits;
+      continue;
+    }
+    if (!flushed || refused) return false;
     if (document.activeElement === active && input?.value === value) return true;
   }
 }

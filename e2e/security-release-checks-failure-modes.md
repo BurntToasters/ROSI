@@ -56,6 +56,17 @@ advisories that beta 2 reported without review.
 5. The generator emits valid notices but the packaged viewer omits or changes
    them. Compare every recovered package card with the checked-in text in the
    native licenses scenario. Require an empty unresolved report.
+6. Git for Windows writes a linked license file as a small file that holds the
+   link target, because symbolic links are off by default. The strict check
+   takes that target as license text, stops every Windows and Store release,
+   and a refresh there would pin it for all systems. Decide what is a link from
+   the modes in the commit. The same commit must give the same directory and
+   text with links on and off, for a package directory, for its declared
+   license file and for a name with a space. A regular license file whose text
+   is short must still count. A failed mode lookup must fail the check, not
+   return an empty list of links.
+7. CI images can turn symbolic links on, which hides item 6. The Windows job
+   must turn them off for the strict check.
 
 ## F09: versioned bundled binary license notices
 

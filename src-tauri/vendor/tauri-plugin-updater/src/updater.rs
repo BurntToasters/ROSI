@@ -2069,13 +2069,17 @@ fn restore_macos_live_bundle(
     Ok(())
 }
 
-/// An empty real directory at the backup path is what an update leaves when
-/// it stops between creating the backup and moving `Contents` into it.
+/// ROSI: an interrupted update leaves an empty, partly deleted or unreadable
+/// folder at the backup path. A file, a link or another app is not ours.
 #[cfg(target_os = "macos")]
-fn macos_backup_is_empty_dir(backup: &Path) -> bool {
-    std::fs::symlink_metadata(backup)
-        .is_ok_and(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-        && std::fs::read_dir(backup).is_ok_and(|mut entries| entries.next().is_none())
+fn macos_backup_is_leftover(
+    backup: &Path,
+    expected: &crate::install_safety::MacosBundleIdentity,
+) -> bool {
+    std::fs::symlink_metadata(backup).is_ok_and(|metadata| metadata.is_dir())
+        && (std::fs::symlink_metadata(backup.join("Contents/Info.plist")).is_err()
+            || crate::install_safety::macos_app_bundle_identity(backup)
+                .is_some_and(|found| found.bundle_identifier == expected.bundle_identifier))
 }
 
 #[cfg(target_os = "macos")]
@@ -2093,29 +2097,28 @@ fn recover_macos_live_bundle(
 ) -> Result<MacosRecoveryDisposition> {
     let live_complete = macos_bundle_matches(live, expected);
     let backup_complete = macos_bundle_matches(backup, expected);
-    let mut backup_exists = match std::fs::symlink_metadata(backup) {
+    let backup_exists = match std::fs::symlink_metadata(backup) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(error.into()),
     };
-    if backup_exists && !backup_complete && macos_backup_is_empty_dir(backup) {
-        match std::fs::remove_dir(backup) {
-            Ok(()) => backup_exists = false,
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && live_complete => {
-                return Ok(MacosRecoveryDisposition::RequiresPrivilegedSwap);
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
     if live_complete {
         if backup_exists {
-            if !backup_complete {
+            let removed = if backup_complete {
+                remove_validated_macos_backup(backup, expected)
+            } else if macos_backup_is_leftover(backup, expected) {
+                // Nothing can be restored from it, and nothing needs to be.
+                remove_macos_bundle_entry(backup)
+            } else {
                 return Err(Error::Io(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "refusing to remove an incomplete or identity-mismatched updater backup",
+                    format!(
+                        "The update needs the path {}, but something else is there. Move it away and try again.",
+                        backup.display()
+                    ),
                 )));
-            }
-            return match remove_validated_macos_backup(backup, expected) {
+            };
+            return match removed {
                 Ok(()) => Ok(MacosRecoveryDisposition::ReadyForUnprivilegedSwap),
                 Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
                     Ok(MacosRecoveryDisposition::RequiresPrivilegedSwap)
@@ -3770,6 +3773,61 @@ mod macos_dock_identity_tests {
         assert!(leftovers(root.path()).is_empty());
     }
 
+    fn mode(path: &Path) -> u32 {
+        std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(path).unwrap().permissions())
+            & 0o777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        let permissions = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path, permissions).unwrap();
+    }
+
+    // UPD-2, without an administrator.
+    #[test]
+    fn macos_recovery_removes_a_useless_backup_and_nothing_else() {
+        for partial in ["Contents/Info.plist", "Contents/MacOS", "Contents"] {
+            let (root, app, backup) = installed_fixture();
+            write_bundle(&backup, "older");
+            remove_macos_bundle_entry(&backup.join(partial)).unwrap();
+            std::fs::write(backup.join("left"), "over").unwrap();
+            update_for(&app).install_inner(&update_archive("new")).unwrap();
+            assert_eq!(version(&app), "new", "{partial}");
+            assert!(leftovers(root.path()).is_empty(), "{partial}");
+        }
+
+        for foreign in ["bundle", "file", "link"] {
+            let (root, app, backup) = installed_fixture();
+            let elsewhere = root.path().join("elsewhere");
+            write_bundle(&elsewhere, "other");
+            match foreign {
+                "bundle" => {
+                    write_bundle(&backup, "other");
+                    let info = backup.join("Contents/Info.plist");
+                    let text = std::fs::read_to_string(&info).unwrap();
+                    let other = text.replace("run.rosie.rosi", "com.example.other");
+                    assert_ne!(other, text);
+                    std::fs::write(&info, other).unwrap();
+                }
+                "file" => std::fs::write(&backup, "not a folder").unwrap(),
+                _ => std::os::unix::fs::symlink(&elsewhere, &backup).unwrap(),
+            }
+            let error = update_for(&app).install_inner(&update_archive("new")).unwrap_err();
+            assert!(error.to_string().contains(backup.to_str().unwrap()), "{foreign}: {error}");
+            assert_eq!(version(&app), "old", "{foreign}");
+            assert!(std::fs::symlink_metadata(&backup).is_ok(), "{foreign}");
+            assert_eq!(version(&elsewhere), "other", "{foreign}");
+            let stage = tempfile::tempdir().unwrap();
+            write_bundle(stage.path(), "new");
+            if foreign != "link" {
+                let script = MACOS_PRIVILEGED_INSTALL_SCRIPT;
+                assert!(!run_admin_script(script, &app, stage.path(), &backup), "{foreign}");
+                assert!(std::fs::symlink_metadata(&backup).is_ok(), "{foreign}");
+                assert_eq!(version(&app), "old", "{foreign}");
+            }
+        }
+    }
+
     fn run_admin_script(script: &str, app: &Path, stage: &Path, backup: &Path) -> bool {
         let body = script.replace(" with administrator privileges", "")
             + "\non run argv\nreturn installUpdate(item 1 of argv, item 2 of argv, item 3 of argv, item 4 of argv, item 5 of argv)\nend run\n";
@@ -3817,6 +3875,35 @@ mod macos_dock_identity_tests {
             std::fs::remove_dir_all(&backup).unwrap();
         }
         assert!(leftovers(root.path()).is_empty());
+
+        // UPD-2: what an interrupted run leaves must not stop the next update.
+        let failing = MACOS_PRIVILEGED_INSTALL_SCRIPT.replace(step, "exit 1");
+        let stage = tempfile::tempdir().unwrap();
+        write_bundle(stage.path(), "newer");
+        assert!(!run_admin_script(&failing, &app, stage.path(), &backup));
+        assert_eq!(mode(&backup), 0o755, "the next update must be able to read the backup");
+        set_mode(&backup, 0o000);
+        assert_eq!(
+            recover_macos_live_bundle(&app, &backup, &identity()).unwrap(),
+            MacosRecoveryDisposition::RequiresPrivilegedSwap
+        );
+        set_mode(&backup, 0o700);
+        for partial in ["Contents/Info.plist", "Contents/MacOS", "Contents"] {
+            if !backup.exists() {
+                write_bundle(&backup, "partial");
+            }
+            remove_macos_bundle_entry(&backup.join(partial)).unwrap();
+            std::fs::write(backup.join("left"), "over").unwrap();
+            let stage = tempfile::tempdir().unwrap();
+            write_bundle(stage.path(), partial);
+            assert!(
+                run_admin_script(MACOS_PRIVILEGED_INSTALL_SCRIPT, &app, stage.path(), &backup),
+                "{partial}"
+            );
+            assert_eq!(version(&app), partial);
+            assert_eq!(inode(&app), inode_before);
+            assert!(leftovers(root.path()).is_empty(), "{partial}");
+        }
 
         // Recovery inside the script: installed Contents missing, backup complete.
         std::fs::create_dir(&backup).unwrap();

@@ -9,13 +9,14 @@ use super::{
     read_lines, retain_recoverable_leftovers, wait_for_readers, with_session, CompletionMeta,
 };
 use crate::constants::*;
+use crate::process_util::{stall_limit, Silence};
 use crate::staging::{format_stream_stem, is_ytdlp_intermediate, DownloadStage};
 use crate::types::{Outcome, Settings};
 use crate::validation::{is_path_within, redact_urls_in_text, resolve_path};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::SystemTime;
 
 fn is_active(id: u64) -> bool {
     with_session(id, |_| ()).is_some()
@@ -54,49 +55,38 @@ fn stage_progress(directory: &Path) -> Option<(u64, SystemTime)> {
     Some((size, newest))
 }
 
-fn inactivity_timeout() -> Duration {
-    #[cfg(feature = "e2e")]
-    if let Ok(value) =
-        std::fs::read_to_string(crate::app_state::data_dir().join("e2e-ytdlp-stall-ms"))
-    {
-        if let Ok(ms) = value.parse::<u64>() {
-            return Duration::from_millis(ms.clamp(1000, 60_000));
-        }
-    }
-    Duration::from_secs(15 * 60)
-}
-
 /// A single deadline covers yt-dlp and its private media launcher. Both
 /// belong to the managed process tree, including any forwarded media tool.
 fn wait_for_ytdlp(
     child: &Arc<crate::process_util::ManagedChild>,
     directory: &Path,
-    last_output: &Mutex<Instant>,
+    silence: &Mutex<Silence>,
 ) -> std::io::Result<Option<std::process::ExitStatus>> {
-    let timeout = inactivity_timeout();
+    let timeout = stall_limit("e2e-ytdlp-stall-ms", YTDLP_STALL_TIMEOUT);
     let mut previous = None;
+    // The folder is read only every third of the limit, not at each look.
+    let mut since_check = Silence::new();
     loop {
-        if let Some(status) = child.wait_timeout(timeout / 3)? {
+        if let Some(status) = child.wait_timeout(Silence::STEP.min(timeout / 3))? {
             return Ok(Some(status));
         }
-        if last_output
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .elapsed()
-            < timeout / 3
-        {
-            previous = None;
+        let check = since_check.look() >= timeout / 3;
+        let quiet = silence.lock().unwrap_or_else(|p| p.into_inner()).look();
+        if !check {
             continue;
         }
-        let progress = stage_progress(directory);
-        let mut last = last_output.lock().unwrap_or_else(|p| p.into_inner());
-        if previous.is_some() && progress.is_some() && progress != previous {
-            *last = Instant::now();
+        if quiet < timeout / 3 {
+            previous = None;
+        } else {
+            let progress = stage_progress(directory);
+            if previous.is_some() && progress.is_some() && progress != previous {
+                silence.lock().unwrap_or_else(|p| p.into_inner()).reset();
+            } else if quiet >= timeout {
+                return Ok(None);
+            }
+            previous = progress;
         }
-        previous = progress;
-        if last.elapsed() >= timeout {
-            return Ok(None);
-        }
+        since_check.reset();
     }
 }
 
@@ -116,23 +106,23 @@ pub(super) fn watch_ytdlp(child: Arc<crate::process_util::ManagedChild>, watch: 
     } = watch;
     let stdout_buffer = Arc::new(Mutex::new(String::new()));
     let stderr_buffer = Arc::new(Mutex::new(String::new()));
-    let last_output = Arc::new(Mutex::new(Instant::now()));
+    let silence = Arc::new(Mutex::new(Silence::new()));
     let stdout_reader = {
-        let last_output = Arc::clone(&last_output);
+        let silence = Arc::clone(&silence);
         let buffer = Arc::clone(&stdout_buffer);
         let proxy_url = proxy_url.clone();
         read_lines(child.take_stdout(), move |line| {
             if line.is_empty() || !is_active(id) {
                 return;
             }
-            *last_output.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+            silence.lock().unwrap_or_else(|p| p.into_inner()).reset();
             let sanitized = line.replace(&proxy_url, "<ephemeral proxy credentials>");
             append_bounded(&buffer, &sanitized, MAX_OUTPUT_BUFFER);
             handle_ytdlp_line(id, &sanitized, false);
         })
     };
     let stderr_reader = {
-        let last_output = Arc::clone(&last_output);
+        let silence = Arc::clone(&silence);
         let buffer = Arc::clone(&stderr_buffer);
         let proxy_url = proxy_url.clone();
         let stderr = child.take_stderr();
@@ -150,14 +140,14 @@ pub(super) fn watch_ytdlp(child: Arc<crate::process_util::ManagedChild>, watch: 
             if line.is_empty() || !is_active(id) {
                 return;
             }
-            *last_output.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+            silence.lock().unwrap_or_else(|p| p.into_inner()).reset();
             let sanitized = line.replace(&proxy_url, "<ephemeral proxy credentials>");
             append_bounded(&buffer, &sanitized, MAX_ERROR_BUFFER);
             handle_ytdlp_line(id, &sanitized, true);
         })
     };
     std::thread::spawn(move || {
-        let waited = wait_for_ytdlp(&child, &stage.directory, &last_output);
+        let waited = wait_for_ytdlp(&child, &stage.directory, &silence);
         let stalled = matches!(waited, Ok(None));
         let code = match waited {
             Ok(Some(status)) => status.code(),
@@ -626,7 +616,7 @@ fn finish_failed_exit(mut exit: YtdlpExit) {
         })
         .unwrap_or(false);
     let mut failure = match ytdlp_failure_reason(&exit.stderr) {
-        _ if scope_rejected => "This link opens a playlist. Choose Entire playlist or Selected range, or paste a single video link.".to_string(),
+        _ if scope_rejected => super::PLAYLIST_REFUSED.to_string(),
         Some(reason) => format!("{reason} (yt-dlp exited with code {code})"),
         None => format!("yt-dlp process exited with code {code}"),
     };

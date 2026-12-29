@@ -64,7 +64,12 @@ partialPlaylist?: boolean | null, sizeBytes?: number | null, format?: string | n
 /**
  * The submission this ended. Set on the event only, never stored.
  */
-requestId?: string | null, };
+requestId?: string | null,
+/**
+ * The link opened a playlist, but one video was asked for. Set on the
+ * event only, never stored.
+ */
+playlistRefused?: boolean | null, };
 
 export type DownloadActivitySnapshot = { revision: number,
 /**
@@ -88,7 +93,11 @@ failedCount: number | null,
 /**
  * Null when there is no file to offer.
  */
-revealPath: string | null, url: string, error: string | null, errorKind: ActivityErrorKind | null, completedAt: number, canReplay: boolean, };
+revealPath: string | null, url: string, error: string | null, errorKind: ActivityErrorKind | null,
+/**
+ * The link opened a playlist, so only a replay of the playlist can work.
+ */
+playlistRefused: boolean, completedAt: number, canReplay: boolean, };
 
 export type DistributionChannel = "github" | "msstore";
 
@@ -123,7 +132,11 @@ expectMerge: boolean,
  */
 expectConvert: boolean, };
 
-export type ManualTerminal = { requestId: string, outcome: Outcome, outputPath: string | null, };
+export type ManualTerminal = { requestId: string, outcome: Outcome, outputPath: string | null,
+/**
+ * The link, when it was refused because it opens a playlist.
+ */
+refusedPlaylist: string | null, };
 
 export type ManualDownloadSnapshot = { revision: number, sessionId: number | null, requestId: string | null, expectMerge: boolean, expectConvert: boolean, progress: JobProgressEvent | null, completion: ManualTerminal | null, };
 
@@ -134,7 +147,12 @@ export type QueueItem = { id: string, url: string, status: QueueStatus, addedAt:
  * The saved destination no longer passes validation. Never execute this
  * request or sweep the old folder until the user chooses a valid one.
  */
-needsFolder?: boolean | null, filename?: string | null, outputPath?: string | null, sizeBytes?: number | null, error?: string | null, };
+needsFolder?: boolean | null,
+/**
+ * The link opened a playlist, so a plain retry would fail again. Set in
+ * display snapshots only; the saved error decides it.
+ */
+playlistRefused?: boolean | null, filename?: string | null, outputPath?: string | null, sizeBytes?: number | null, error?: string | null, };
 
 export type QueueSnapshot = { revision: number, items: Array<QueueItem>, running: boolean, pauseReason: string | null, };
 
@@ -174,7 +192,11 @@ mainUrl?: string | null, presetId?: string | null, presetApplied?: boolean | nul
 /**
  * Present only while the playlist controls are visible.
  */
-playlist?: SubmissionPlaylist | null, } | { "kind": "activity", id: string, };
+playlist?: SubmissionPlaylist | null, } | { "kind": "activity", id: string,
+/**
+ * Download every entry of a link that was refused as a playlist.
+ */
+entirePlaylist?: boolean | null, };
 
 export type SubmissionFormats = {
 /**

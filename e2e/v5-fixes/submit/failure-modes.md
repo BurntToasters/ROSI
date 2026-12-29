@@ -270,3 +270,46 @@ Drop the completion event and hold that warning at the log file while the
 writer owns its lock. The session and queue must still answer, including an
 old cancellation. Refuse a false pass if the log lock was never held or if
 the storage delay expires before the replies. Always release the writer.
+
+## Collections (5.2 Beta 2 audit SUB-1, SUB-2)
+
+Written before the repair. Spec: `playlist-scope.spec.js`. The fixtures are RSS
+feeds on the loopback server, because a feed link has no `list=` or `/playlist`
+to mark it as a playlist.
+
+- One dead entry makes the preview exit 1, so the playlist choice stays hidden
+  and the refusal names controls that are not on screen. Require the choice
+  after typing the link, without a request for any entry, and publish the
+  healthy entries through Entire playlist and the Download button.
+- The preview can fail for another reason. Block the feed for the preview only,
+  then require the choice to appear when the download is refused. It must not
+  appear if the field holds another link by then, and it must keep the range
+  fields usable.
+- A single video must still preview as one video, with no playlist choice.
+- A queued batch, a row stored by 5.1 and Download Again carry the mode
+  `current` and are refused each time. Require the row and the Activity record
+  to offer the whole playlist in place of a retry that cannot work. Check that
+  the offered action publishes every entry, survives a restart of the queue
+  view, and is not offered for other failures.
+- A retry must change the playlist mode only. The folder, profile and
+  subtitles of the stored request stay as they were.
+- A missed completion event is recovered from the live snapshot. The choice
+  must appear on that path too.
+- A caller must not use the new argument on a row that was not refused as a
+  playlist, or together with a replacement folder.
+
+## A linked media folder inside Flatpak (5.2 Beta 2 audit LIFE-5)
+
+Written before the repair. Flatpak recreates a linked Downloads folder as a
+link and mounts its target. A home folder below a link (`/home` on some
+systems) has the same effect. The mount table then names the real folder.
+
+- The granted folder is refused, so each download asks for a folder. Accept
+  the link and the real folder, and check a real file in the target.
+- Following the link must not widen the grant. Refuse a target that is not
+  mounted, a read-only target, and a mount that names only the link.
+- A link inside the granted folder must not lead out of it.
+- A media folder that is a link to the home folder is a disabled default and
+  grants nothing, also when the home folder is mounted.
+- The document portal keeps its own rule: a link in place of an exported
+  folder stays refused. The existing portal case covers it.

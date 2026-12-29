@@ -106,7 +106,7 @@ struct Fields {
 
 enum Source {
     Fields(Fields),
-    Activity(String),
+    Activity { id: String, entire: bool },
 }
 
 impl From<SubmissionSource> for Source {
@@ -127,7 +127,13 @@ impl From<SubmissionSource> for Source {
                 formats,
                 playlist,
             }),
-            SubmissionSource::Activity { id } => Self::Activity(id),
+            SubmissionSource::Activity {
+                id,
+                entire_playlist,
+            } => Self::Activity {
+                id,
+                entire: entire_playlist == Some(true),
+            },
         }
     }
 }
@@ -178,6 +184,15 @@ fn screen_playlist(playlist: &SubmissionPlaylist) -> Option<PlaylistSelection> {
             let (start, end) = (bound(playlist.start)?, bound(playlist.end)?);
             (start <= end).then(|| selection("range", Some(start), Some(end)))
         }
+    }
+}
+
+/// The choice a job refused as a playlist can be repeated with.
+pub(crate) fn entire_playlist() -> PlaylistSelection {
+    PlaylistSelection {
+        mode: "all".to_string(),
+        start: None,
+        end: None,
     }
 }
 
@@ -412,7 +427,7 @@ impl Submission {
 
     fn run(&self, source: Source, action: SubmissionAction) -> Step<SubmissionReply> {
         match source {
-            Source::Activity(record) => self.replay(&record),
+            Source::Activity { id, entire } => self.replay(&id, entire),
             Source::Fields(fields) => {
                 let settings = self.barrier()?;
                 let links = crate::queue::split_links(&fields.text)
@@ -539,7 +554,7 @@ impl Submission {
 
     /// Download a stored record again. Its snapshot is complete, so no preset
     /// is consulted and it replays after its preset was deleted.
-    fn replay(&self, record_id: &str) -> Step<SubmissionReply> {
+    fn replay(&self, record_id: &str, entire: bool) -> Step<SubmissionReply> {
         let settings = self.barrier()?;
         queue_free()?;
         let record = crate::activity::find(record_id)
@@ -548,6 +563,9 @@ impl Submission {
         let (settings, picked) = self.ask_folder(settings, Some(&record.request.output_path))?;
         queue_free()?;
         let mut request = record.request;
+        if entire && downloader::playlist_refused(record.error.as_deref()) {
+            request.playlist = Some(entire_playlist());
+        }
         if let Some(folder) = picked {
             request.output_path = folder;
         }
@@ -599,7 +617,7 @@ pub async fn submit_download(
         }
         let source = Source::from(source.into_typed(VALIDATION_ERROR, invalid)?);
         let action = action.into_typed(VALIDATION_ERROR, invalid)?;
-        if matches!(source, Source::Activity(_)) && action == SubmissionAction::Queue {
+        if matches!(source, Source::Activity { .. }) && action == SubmissionAction::Queue {
             return Err(IpcError::new(VALIDATION_ERROR, invalid));
         }
         let ticket = ticket.into_typed(VALIDATION_ERROR, "The settings ticket is invalid.")?;
@@ -638,7 +656,7 @@ pub async fn describe_submission(
         .map(Source::from)
     {
         Ok(Source::Fields(fields)) => fields,
-        Ok(Source::Activity(_)) => {
+        Ok(Source::Activity { .. }) => {
             return ipc::err(VALIDATION_ERROR, "Only the URL fields can be described.")
         }
         Err(error) => return ipc::from_error(error),

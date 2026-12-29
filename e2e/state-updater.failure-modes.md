@@ -309,3 +309,20 @@ With the real app running in its isolated profile, launch the same binary
 without an override, with an empty one and with a relative one. Require exit
 code 2 before Tauri initialization. Check a temporary home profile sentinel
 for changed bytes, and ensure it acquired no sibling files.
+
+## Closing with an unfinished settings field (5.2 Beta 2 audit UI-1)
+
+Written before the repair. A title bar click or shortcut does not blur the
+field, so close sends its text first.
+
+- Subtitle text that is not a language list never becomes a setting, but it
+  stops the close with a message about a save. Focus the field with such text
+  and close. Require the acknowledgement, no toast, no native notice and the
+  stored value unchanged.
+- A proxy that Rust refuses does the same on the first attempt. Require the
+  same result on the first attempt.
+- A valid edit in the focused field must still be saved before the close, and a
+  save that fails must still keep the window open. The existing close cases
+  cover both.
+- Restart, reset and update installation still stop at a refused value,
+  because the user is in the window and can see the field.

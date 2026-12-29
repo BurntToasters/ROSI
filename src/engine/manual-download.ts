@@ -2,8 +2,9 @@
 // happens to it; events count only while their request ID is the open one.
 import type { ManualTerminal, SubmissionReply, SubmissionSource } from '../generated/ipc-types';
 import { logError, setButtonIconLabel } from './core';
-import { refusalNotice } from './messages';
-import { capturePlaylistScope, markRefusedRange } from './playlist';
+import { refreshEffectiveOptionsSummary, refusalNotice } from './messages';
+import { capturePlaylistScope, markRefusedRange, showPlaylistScope } from './playlist';
+import { getSelectedPreset } from './presets';
 import {
   applyJobProgress,
   configureProgressPhases,
@@ -278,8 +279,26 @@ export function handleManualDownloadCompletion(
     }
   } else if (completion.outcome === 'failed') {
     showProgressFailed();
+    offerPlaylistScope(completion);
   }
   scheduleProgressHide(progressIsIdle);
+}
+
+/**
+ * The refusal asks for a playlist choice, and only a preview shows the controls.
+ * The preview can fail where the download did not, so show them here as well.
+ */
+function offerPlaylistScope(completion: RosiDownloadCompletion | ManualTerminal) {
+  const refused =
+    'refusedPlaylist' in completion
+      ? completion.refusedPlaylist
+      : completion.playlistRefused
+        ? completion.url
+        : null;
+  // The controls belong to the link in the field. It may be another one by now.
+  if (!refused || refs.urlInput?.value.trim() !== refused) return;
+  showPlaylistScope(null, getSelectedPreset()?.playlist);
+  refreshEffectiveOptionsSummary();
 }
 
 // Owned by the renderer controller; set during startup and updated while it runs.

@@ -163,12 +163,20 @@ pub fn install(_app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Answers a logout, restart or shutdown that waits for ROSI. False when
+/// macOS did not ask, so the caller ends the process itself.
+#[cfg(target_os = "macos")]
+pub fn answer_session_end(leaving: bool) -> bool {
+    termination::answer(leaving)
+}
+
 /// Tao exposes applicationWillTerminate: after the decision has already been
 /// made. Add just the missing decision method to its live delegate. Never
 /// replace a delegate or an existing implementation.
 #[cfg(target_os = "macos")]
 mod termination {
     use std::ffi::{c_char, c_void};
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     type Id = *mut c_void;
     type Sel = *mut c_void;
@@ -183,15 +191,96 @@ mod termination {
         fn objc_msgSend();
     }
 
-    // AppKit receives exactly one immediate NSTerminateCancel. ROSI takes
-    // over the asynchronous quit on the ordinary event loop, so the renderer
-    // can still answer and show dialogs. Its eventual app.exit uses Tao's
-    // stop path and cannot reenter applicationShouldTerminate:.
+    const TERMINATE_CANCEL: usize = 0;
+    const TERMINATE_LATER: usize = 2;
+    /// Set while macOS waits for ROSI before a logout, restart or shutdown.
+    static ASKED: AtomicBool = AtomicBool::new(false);
+
+    // ROSI takes over the asynchronous quit on the ordinary event loop, so the
+    // renderer can still answer and show dialogs. A menu or Dock quit gets an
+    // immediate NSTerminateCancel, and the eventual app.exit uses Tao's stop
+    // path, which cannot reenter applicationShouldTerminate:. The end of the
+    // login session is different: "cancel" would call it off, so AppKit waits
+    // and `answer` tells it what became of the quit.
     extern "C" fn should_terminate(_: Id, _: Sel, _: Id) -> usize {
-        if let Some(app) = crate::app_state::app() {
-            crate::window::request_quit(app);
+        let Some(app) = crate::app_state::app() else {
+            return TERMINATE_CANCEL;
+        };
+        // SAFETY: AppKit calls this delegate method on the main thread.
+        let asked = unsafe { session_is_ending() };
+        if asked {
+            ASKED.store(true, Ordering::SeqCst);
         }
-        0
+        crate::window::request_quit(app);
+        // A restart that is already under way owns the exit and never answers.
+        // An answer that was given already is delivered after this returns.
+        if asked && (crate::window::quit_requested() || !ASKED.swap(false, Ordering::SeqCst)) {
+            return TERMINATE_LATER;
+        }
+        TERMINATE_CANCEL
+    }
+
+    /// Only the quit event for a logout, restart or shutdown states a reason.
+    unsafe fn session_is_ending() -> bool {
+        const QUIT_REASON: u32 = u32::from_be_bytes(*b"why?");
+        let get: unsafe extern "C" fn(Id, Sel) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let attribute: unsafe extern "C" fn(Id, Sel, u32) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let manager = get(
+            objc_getClass(c"NSAppleEventManager".as_ptr()),
+            sel_registerName(c"sharedAppleEventManager".as_ptr()),
+        );
+        // Messages to nil return nil, so a quit without an event has no reason.
+        let event = get(manager, sel_registerName(c"currentAppleEvent".as_ptr()));
+        !attribute(
+            event,
+            sel_registerName(c"attributeDescriptorForKeyword:".as_ptr()),
+            QUIT_REASON,
+        )
+        .is_null()
+    }
+
+    /// Tells macOS whether ROSI leaves, if it is waiting to know. AppKit then
+    /// ends the process itself, through Tao's applicationWillTerminate:.
+    pub fn answer(leaving: bool) -> bool {
+        #[link(name = "System", kind = "dylib")]
+        extern "C" {
+            static _dispatch_main_q: c_void;
+            fn dispatch_async_f(queue: *const c_void, context: Id, work: extern "C" fn(Id));
+        }
+        extern "C" fn reply(leaving: Id) {
+            // SAFETY: the main queue runs this on the main thread, and
+            // BOOL is one byte on both supported Mac architectures.
+            unsafe {
+                let send: unsafe extern "C" fn(Id, Sel, i8) =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                send(
+                    application(),
+                    sel_registerName(c"replyToApplicationShouldTerminate:".as_ptr()),
+                    i8::from(!leaving.is_null()),
+                );
+            }
+        }
+        if !ASKED.swap(false, Ordering::SeqCst) {
+            return false;
+        }
+        crate::logging::info(if leaving {
+            "Telling macOS that ROSI is ready to quit."
+        } else {
+            "Telling macOS that ROSI stays open."
+        });
+        // Not through Tao's event loop: a reply can end the process at once,
+        // which must not happen inside one of its callbacks.
+        // SAFETY: the context is a flag, never dereferenced.
+        unsafe {
+            dispatch_async_f(
+                &raw const _dispatch_main_q,
+                usize::from(leaving) as Id,
+                reply,
+            );
+        }
+        true
     }
 
     // SAFETY: only called on the main thread. NSApplication's singleton
@@ -235,6 +324,103 @@ mod termination {
         Ok(())
     }
 
+    /// Sends ROSI the quit event of a logout, as loginwindow does, and saves the
+    /// error in the reply. Another thread sends it, so it arrives as an event.
+    #[cfg(feature = "e2e")]
+    pub fn end_session(after_close: bool) {
+        #[repr(C, packed(2))]
+        struct Descriptor {
+            kind: u32,
+            data: *mut c_void,
+        }
+        #[link(name = "ApplicationServices", kind = "framework")]
+        extern "C" {
+            fn AEGetRegisteredMachPort() -> u32;
+            fn AECreateDesc(
+                kind: u32,
+                data: *const c_void,
+                size: isize,
+                out: *mut Descriptor,
+            ) -> i16;
+            fn AECreateAppleEvent(
+                class: u32,
+                id: u32,
+                target: *const Descriptor,
+                return_id: i16,
+                transaction: i32,
+                out: *mut Descriptor,
+            ) -> i16;
+            fn AEPutAttributePtr(
+                event: *mut Descriptor,
+                key: u32,
+                kind: u32,
+                data: *const c_void,
+                size: isize,
+            ) -> i16;
+            fn AEGetParamPtr(
+                event: *const Descriptor,
+                key: u32,
+                wanted: u32,
+                actual: *mut u32,
+                data: *mut c_void,
+                size: isize,
+                actual_size: *mut isize,
+            ) -> i16;
+            fn AESendMessage(
+                event: *const Descriptor,
+                reply: *mut Descriptor,
+                mode: i32,
+                ticks: isize,
+            ) -> i32;
+        }
+        const fn code(value: &[u8; 4]) -> u32 {
+            u32::from_be_bytes(*value)
+        }
+        std::thread::spawn(move || {
+            while after_close && crate::app_state::main_window().is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let empty = || Descriptor {
+                kind: code(b"null"),
+                data: std::ptr::null_mut(),
+            };
+            let (mut target, mut event, mut reply) = (empty(), empty(), empty());
+            let reason = code(b"rlgo");
+            let mut error = 0i32;
+            // SAFETY: every pointer names a live value of the stated size, and
+            // the descriptors live until this short E2E process ends.
+            let sent = unsafe {
+                // Addressed by process ID, it would skip AppKit's event queue.
+                let port = AEGetRegisteredMachPort();
+                AECreateDesc(code(b"port"), (&raw const port).cast(), 4, &mut target);
+                AECreateAppleEvent(code(b"aevt"), code(b"quit"), &target, -1, 0, &mut event);
+                AEPutAttributePtr(
+                    &mut event,
+                    code(b"why?"),
+                    code(b"enum"),
+                    (&raw const reason).cast(),
+                    4,
+                );
+                // kAEWaitReply, and the 30 seconds in ticks.
+                let sent = AESendMessage(&event, &mut reply, 3, 30 * 60);
+                AEGetParamPtr(
+                    &reply,
+                    code(b"errn"),
+                    code(b"long"),
+                    std::ptr::null_mut(),
+                    (&raw mut error).cast(),
+                    4,
+                    std::ptr::null_mut(),
+                );
+                sent
+            };
+            let _ = std::fs::write(
+                crate::app_state::data_dir().join("e2e-session-end-reply"),
+                format!("{{\"sent\":{sent},\"error\":{error}}}"),
+            );
+        });
+    }
+
     #[cfg(feature = "e2e")]
     pub fn terminate() {
         // SAFETY: synchronous command on the main thread of the isolated
@@ -263,6 +449,10 @@ pub fn e2e_macos_lifecycle(window: tauri::WebviewWindow, action: String) -> Resu
         match action.as_str() {
             "terminate" => {
                 termination::terminate();
+                return Ok(());
+            }
+            "logout" | "logout-after-close" => {
+                termination::end_session(action == "logout-after-close");
                 return Ok(());
             }
             "menu" => {

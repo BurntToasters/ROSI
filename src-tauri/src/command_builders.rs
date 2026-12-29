@@ -628,9 +628,20 @@ pub fn build_ytdlp_args(input: YtdlpArgsInput<'_>) -> (Vec<String>, Vec<String>)
         } else {
             "en"
         };
+        // `all` and patterns also match YouTube chat replay, which is not a
+        // caption and can be far larger than the video.
+        let without_chat = format!("{langs},-live_chat");
+        let selected = if langs
+            .split(',')
+            .any(|part| part == "all" || part.contains(['.', '*']))
+        {
+            &without_chat
+        } else {
+            langs
+        };
         insert_before_url(
             &mut args,
-            &["--write-subs", "--embed-subs", "--sub-langs", langs],
+            &["--write-subs", "--embed-subs", "--sub-langs", selected],
         );
         status.push(format!("💬 Subtitles enabled ({langs})"));
     }

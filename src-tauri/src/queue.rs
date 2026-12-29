@@ -103,6 +103,8 @@ impl QueueState {
                     completed_at: item.completed_at,
                     request: None,
                     needs_folder: item.needs_folder,
+                    playlist_refused: downloader::playlist_refused(item.error.as_deref())
+                        .then_some(true),
                     filename: item.filename.clone(),
                     output_path: item.output_path.clone(),
                     size_bytes: item.size_bytes,
@@ -399,6 +401,7 @@ fn normalize_item(value: &Value, used_ids: &mut HashSet<String>) -> Option<Queue
         completed_at: None,
         request,
         needs_folder,
+        playlist_refused: None,
         filename: None,
         output_path: None,
         size_bytes: None,
@@ -865,6 +868,7 @@ fn synthetic_completion(
         started_at: item.started_at.unwrap_or(now),
         completed_at: now,
         request_id: None,
+        playlist_refused: None,
     }
 }
 
@@ -1193,6 +1197,7 @@ mod persistence_tests {
             completed_at: None,
             request: None,
             needs_folder: None,
+            playlist_refused: None,
             filename: None,
             output_path: None,
             size_bytes: None,
@@ -1727,6 +1732,7 @@ pub(crate) fn add_rows(
             completed_at: None,
             request,
             needs_folder: None,
+            playlist_refused: None,
             filename: None,
             output_path: None,
             size_bytes: None,
@@ -1771,6 +1777,7 @@ pub async fn remove_from_queue(id: FalliblePayload<String>) -> IpcResult<()> {
 pub async fn retry_queue_item(
     id: FalliblePayload<String>,
     output_path: Option<String>,
+    entire_playlist: Option<bool>,
 ) -> IpcResult<()> {
     run_blocking(move || match typed_queue_item_id(id) {
         Ok(id) => {
@@ -1798,7 +1805,7 @@ pub async fn retry_queue_item(
             } else {
                 None
             };
-            coordinator::retry_item(id, replacement)
+            coordinator::retry_item(id, replacement, entire_playlist == Some(true))
         }
         Err(error) => ipc::from_error(error),
     })
@@ -2090,6 +2097,7 @@ mod run_drain_tests {
             completed_at: None,
             request: None,
             needs_folder: None,
+            playlist_refused: None,
             filename: None,
             output_path: None,
             size_bytes: None,
@@ -2133,6 +2141,7 @@ mod run_drain_tests {
             started_at: 1,
             completed_at: 2,
             request_id: None,
+            playlist_refused: None,
         }
     }
 

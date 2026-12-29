@@ -371,6 +371,121 @@ describe("ROSI audit 3 native targeted repairs", () => {
     }
   });
 
+  it("keeps work that the computer slept through", async () => {
+    await waitForAppReady();
+    const client = await openClient();
+    const hold = path.join(fixtures, "slept-through");
+    const out = path.join(downloads, "slept");
+    fs.mkdirSync(out);
+    // ROSI and everything it started. The page's own processes keep running.
+    const processes = () => {
+      const { stdout } = spawnSync("ps", ["-axo", "pid=,ppid=,command="], {
+        encoding: "utf8",
+      });
+      const all = stdout
+        .split("\n")
+        .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
+        .filter(Boolean)
+        .map(([, pid, parent, command]) => ({ pid, parent, command }));
+      const found = all.filter(
+        ({ command, parent }) =>
+          command.startsWith(process.env.ROSI_E2E_BINARY) &&
+          !all.some(
+            (other) =>
+              other.pid === parent &&
+              other.command.startsWith(process.env.ROSI_E2E_BINARY),
+          ),
+      );
+      assert.equal(found.length, 1, "exactly one ROSI must be running");
+      for (const { pid } of found) {
+        found.push(...all.filter(({ parent }) => parent === pid));
+      }
+      return found.map(({ pid }) => Number(pid));
+    };
+    const signal = (pids, name) =>
+      pids.forEach((pid) => {
+        try {
+          process.kill(pid, name);
+        } catch (error) {
+          if (error.code !== "ESRCH") throw error;
+        }
+      });
+    const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      // The wait before and after the sleep counts too, about 4 s in all, so
+      // the limits stay well above it.
+      for (const [phase, limitMs, seam] of [
+        ["postprocessing", 12_000, "e2e-ytdlp-stall-ms"],
+        ["conversion", 12_000, "e2e-ffmpeg-stall-ms"],
+      ]) {
+        const convert = phase === "conversion";
+        const limit = path.join(DATA_DIR, seam);
+        await client.save({
+          downloadFolder: out,
+          embedMetadata: !convert,
+          convertEnabled: convert,
+          convertFormat: "m4a",
+          keepOriginalAfterConvert: false,
+          gpuAcceleration: false,
+        });
+        fs.rmSync(`${hold}.ready`, { force: true });
+        fs.writeFileSync(hold, "");
+        fs.writeFileSync(limit, String(limitMs));
+        const url = `${media}/slept-${phase}.mp4`;
+        const reply = await submit(client, fields(url));
+        assert.equal(reply.status, "started", JSON.stringify(reply));
+        await browser.waitUntil(() => fs.existsSync(`${hold}.ready`), {
+          timeout: 30_000,
+          timeoutMsg: `${phase} never started`,
+        });
+        assert.equal(fs.readFileSync(`${hold}.ready`, "utf8"), phase);
+        // A real sleep freezes everything at once. Here ROSI must never run
+        // while a tool is stopped: macOS reports that as the tool's exit.
+        const pids = processes();
+        const [rosi, ...tools] = pids;
+        const sleptMs = limitMs + 2_000;
+        try {
+          signal([rosi], "SIGSTOP");
+          await pause(200);
+          signal(tools, "SIGSTOP");
+          await pause(sleptMs);
+        } finally {
+          signal(tools, "SIGCONT");
+          await pause(200);
+          signal([rosi], "SIGCONT");
+        }
+        // The first check after the wake must come before the tool goes on.
+        await pause(1_500);
+        fs.rmSync(hold);
+        const done = await activity(url);
+        assert.equal(done.outcome, "success", JSON.stringify(done));
+        assert.equal(path.extname(done.outputPath), convert ? ".m4a" : ".mp4");
+        assert.ok(
+          probeStreams(done.outputPath).some((s) => s.codec_type === "audio"),
+        );
+        record(`slept-through-${phase}`, {
+          limitMs,
+          sleptMs,
+          processes: pids.length,
+          sha256: hashFile(done.outputPath),
+          invariantPassed: true,
+        });
+        fs.rmSync(limit);
+      }
+    } finally {
+      fs.rmSync(hold, { force: true });
+      for (const seam of ["e2e-ytdlp-stall-ms", "e2e-ffmpeg-stall-ms"]) {
+        fs.rmSync(path.join(DATA_DIR, seam), { force: true });
+      }
+      await client.save({
+        downloadFolder: downloads,
+        embedMetadata: false,
+        convertEnabled: false,
+        keepOriginalAfterConvert: true,
+      });
+    }
+  });
+
   async function unreportedMedia(modes) {
     await waitForAppReady();
     const client = await openClient();

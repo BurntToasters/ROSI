@@ -78,6 +78,7 @@ fn row(entry: &DownloadCompletion) -> ActivityRow {
         reveal_path,
         url: entry.url.clone(),
         error_kind: error.as_deref().and_then(error_kind),
+        playlist_refused: crate::downloader::playlist_refused(error.as_deref()),
         error,
         completed_at: entry.completed_at,
         // Every stored record keeps its complete request.

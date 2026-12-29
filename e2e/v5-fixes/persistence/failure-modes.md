@@ -272,3 +272,40 @@ The records spec uses two temporary profiles in this runner.
   with browser integration on, turn it off and close. On relaunch, verify
   both the saved opt-in and the current opt-out. Start the row against the
   local fixture and check the native flag recorder before accepting success.
+
+## 5.2 Beta 2 audit Q-1 and Q-3
+
+Written before the repair.
+
+- Q-1. A statistics file that can be read but holds no statistics keeps the
+  last increment pending for the whole session, and close, reset, restart and
+  update installation then refuse to go on. Finish a real download over such a
+  file and close the window. Require a normal close, the same bytes on disk, a
+  log entry, and the queue and Activity saved. Reset Stats must still recover.
+  A write that a retry can fix must still settle at close (the `before` fault).
+- Q-3. A pending row whose folder is unavailable offers only Choose Folder. It
+  cannot be removed or moved, and each run stops at it. In the legacy-array
+  launch, use the buttons on the row, not the API: Remove one such row, and
+  move the other with its button and with Alt+Arrow. Require the usual focus
+  after each action, and the folder repair must still work afterwards.
+
+## The end of a macOS session (5.2 Beta 2 audit LIFE-1)
+
+macOS asks each app to quit before a logout, restart or shutdown and waits for
+the answer. An immediate "cancel" ends the logout with no reason shown, even
+when ROSI is idle and quits a moment later.
+
+- The answer comes before ROSI has decided. Hold the settings reply and check
+  that the sender has heard nothing.
+- ROSI stays open, but macOS keeps waiting. End the close and require the
+  error -128 in the reply, a usable window and an editable queue.
+- ROSI quits, but macOS was told that the user canceled. Require that the
+  process ends, the window closed through the normal flow and the queue is
+  saved. Test it with the window open and with ROSI only in the Dock.
+- The settings reply, dialogs and window events stop while AppKit waits in its
+  own run loop. The same close then never finishes, so the process stays.
+- A quit from the menu or the Dock changes. It has no reason, gets the
+  immediate cancel as before, and keeps its existing case in `cancel.spec.js`.
+- ROSI is already restarting for an update. That restart owns the exit and
+  never answers, so ROSI answers "cancel" at once instead of blocking macOS.
+- Manual: one real logout, once idle and once with a download running.

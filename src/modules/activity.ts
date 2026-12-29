@@ -164,6 +164,7 @@ function legacyRows(): ActivityRow[] {
     url: '',
     error: null,
     errorKind: null,
+    playlistRefused: false,
     completedAt: entry.timestamp,
     canReplay: false,
   }));
@@ -197,7 +198,7 @@ function createActivityActionButton(
   iconName: string,
   label: string,
   ariaLabel: string,
-  actionKey: 'replay' | 'copy' | 'reveal',
+  actionKey: 'replay' | 'playlist' | 'copy' | 'reveal',
   action: () => void
 ) {
   const button = document.createElement('button');
@@ -225,7 +226,21 @@ function appendActivityRowActions(
   deps: RosiActivityPanelDeps
 ) {
   const { showToast, revealFileLocation, icon, onReplay } = deps;
-  if (row.canReplay) {
+  if (row.canReplay && row.playlistRefused) {
+    // Downloading the same link again would be refused again.
+    actions.appendChild(
+      createActivityActionButton(
+        icon,
+        'list',
+        'Download Entire Playlist',
+        `Download the entire playlist for ${row.title}`,
+        'playlist',
+        () => {
+          onReplay(row.id, true);
+        }
+      )
+    );
+  } else if (row.canReplay) {
     actions.appendChild(
       createActivityActionButton(
         icon,

@@ -123,6 +123,14 @@ struct CompletionMeta {
     suppress_legacy_complete: bool,
 }
 
+/// The whole error of a job whose link opened a playlist while it asked for one
+/// video. Saved rows are recognized by it, so the offer survives a restart.
+pub(crate) const PLAYLIST_REFUSED: &str = "This link opens a playlist. Choose Entire playlist, or put the link in the URL field and choose Selected range.";
+
+pub(crate) fn playlist_refused(error: Option<&str>) -> bool {
+    error.is_some_and(|error| error.starts_with(PLAYLIST_REFUSED))
+}
+
 fn output_format_from_path(path: &Path) -> Option<String> {
     path.extension()
         .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
@@ -217,6 +225,7 @@ fn finish_locked(
         started_at: session.started_at,
         completed_at: crate::app_state::now_ms(),
         request_id: None,
+        playlist_refused: None,
     };
     if let Some(message) = meta.progress_message {
         crate::app_state::emit("progress", message);
@@ -230,6 +239,7 @@ fn finish_locked(
         "download-complete",
         DownloadCompletion {
             request_id: session.request_id.clone(),
+            playlist_refused: playlist_refused(completion.error.as_deref()).then_some(true),
             ..completion.clone()
         },
     );

@@ -481,8 +481,30 @@ fn cancel_close() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Every caller abandons the close for good, so a quit it belonged to is over.
-    QUIT_REQUESTED.store(false, Ordering::SeqCst);
+    abandon_quit();
     cancel_close_locked();
+}
+
+/// ROSI stays open: forget the quit, and tell macOS if a logout waits for it.
+fn abandon_quit() {
+    QUIT_REQUESTED.store(false, Ordering::SeqCst);
+    APP_QUITTING.store(false, Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    crate::app_menu::answer_session_end(false);
+}
+
+/// The quit is confirmed. AppKit ends the process itself when it asked.
+fn leave(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    if crate::app_menu::answer_session_end(true) {
+        return;
+    }
+    app.exit(0);
+}
+
+#[cfg(target_os = "macos")]
+pub fn quit_requested() -> bool {
+    QUIT_REQUESTED.load(Ordering::SeqCst)
 }
 
 fn cancel_close_locked() {
@@ -552,8 +574,7 @@ pub fn e2e_cancel_close_request(window: WebviewWindow, generation: u64) -> Resul
     CLOSE_CONFIRMING.store(false, Ordering::SeqCst);
     CLOSE_ACKNOWLEDGED.store(false, Ordering::SeqCst);
     CLOSE_GENERATION.fetch_add(1, Ordering::SeqCst);
-    APP_QUITTING.store(false, Ordering::SeqCst);
-    QUIT_REQUESTED.store(false, Ordering::SeqCst);
+    abandon_quit();
     crate::logging::info("E2E close request retired after renderer flush acknowledgement.");
     Ok(())
 }
@@ -633,8 +654,7 @@ pub fn on_main_close_requested(app: &AppHandle, api: &tauri::CloseRequestApi) {
         // A package manager is running Deno's installer. Closing under it would
         // leave the install half-done, so the window stays open and any quit
         // request is withdrawn, as a cancelled close is.
-        QUIT_REQUESTED.store(false, Ordering::SeqCst);
-        APP_QUITTING.store(false, Ordering::SeqCst);
+        abandon_quit();
         crate::notices::show(
             "Deno Is Installing",
             "ROSI will stay open until the Deno install finishes. Close ROSI again after it completes.",
@@ -678,8 +698,7 @@ pub fn on_main_close_requested(app: &AppHandle, api: &tauri::CloseRequestApi) {
         if confirmed {
             begin_flush_and_close(handle);
         } else {
-            QUIT_REQUESTED.store(false, Ordering::SeqCst);
-            APP_QUITTING.store(false, Ordering::SeqCst);
+            abandon_quit();
         }
     });
 }
@@ -771,7 +790,7 @@ pub fn on_main_destroyed(app: &AppHandle) {
         return;
     }
     if APP_QUITTING.load(Ordering::SeqCst) {
-        app.exit(0);
+        leave(app);
     }
 }
 
@@ -802,14 +821,13 @@ pub fn request_quit(app: &AppHandle) {
         None => {
             let handle = app.clone();
             std::thread::spawn(move || match join_shutdown() {
-                Ok(()) => handle.exit(0),
+                Ok(()) => leave(&handle),
                 Err(error) => {
-                    QUIT_REQUESTED.store(false, Ordering::SeqCst);
-                    APP_QUITTING.store(false, Ordering::SeqCst);
+                    abandon_quit();
                     crate::notices::show(
                         "Could Not Quit ROSI",
                         &format!(
-                            "ROSI could not save the download queue, so it will remain open.\n\n{error}"
+                            "ROSI could not save its data, so it will remain open.\n\n{error}"
                         ),
                         crate::notices::NoticeKind::Error,
                         false,
@@ -853,8 +871,7 @@ fn offer_forced_close(
         FORCED_CLOSE_DIALOG_VISIBLE.store(false, Ordering::SeqCst);
         on_dismiss();
         if !close {
-            QUIT_REQUESTED.store(false, Ordering::SeqCst);
-            APP_QUITTING.store(false, Ordering::SeqCst);
+            abandon_quit();
             return;
         }
         std::thread::spawn(move || force_close(handle));
@@ -1102,10 +1119,8 @@ fn flush_records() -> Result<(), String> {
     let activity = crate::activity::flush_pending().inspect_err(|error| {
         crate::logging::error(&format!("Could not save download activity: {error}"));
     });
-    let stats = crate::stats::flush_pending().inspect_err(|error| {
-        crate::logging::error(error);
-    });
-    activity.and(stats)
+    crate::stats::flush_pending();
+    activity
 }
 
 fn shutdown_for_close(generation: u64) -> Result<ShutdownClaim, String> {

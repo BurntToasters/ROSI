@@ -271,7 +271,72 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
         (await api("retryQueueItem", blocked.id, "relative")).ok,
         false,
       );
-      await api("reorderQueueItem", { id: blocked.id, direction: "up" });
+      // Each action goes through the row itself (Q-3).
+      const order = async () => (await api("getQueue")).map((row) => row.id);
+      const focused = () =>
+        browser.execute(() => [
+          document.activeElement?.dataset.queueId,
+          document.activeElement?.dataset.queueAction,
+        ]);
+      const press = (id, action) =>
+        browser.execute(
+          (row, name) => {
+            const button = document.querySelector(
+              `[data-queue-id="${row}"] .${name}`,
+            );
+            button.focus();
+            button.click();
+          },
+          id,
+          action,
+        );
+      const becomes = async (expected, focus) => {
+        await browser.waitUntil(
+          async () =>
+            JSON.stringify(await order()) === JSON.stringify(expected),
+          {
+            timeout: 10_000,
+            timeoutMsg: `the queue never became ${expected}`,
+          },
+        );
+        await browser.waitUntil(
+          async () => JSON.stringify(await focused()) === JSON.stringify(focus),
+          {
+            timeout: 10_000,
+            timeoutMsg: `focus never reached ${focus}`,
+          },
+        );
+      };
+      await press("old-unwanted", "queue-item-remove");
+      await becomes(
+        ["legacy-a", "old-root"],
+        ["old-root", "queue-item-remove"],
+      );
+      await press("old-root", "queue-item-move-up");
+      await browser.waitUntil(async () => (await order())[0] === "old-root", {
+        timeout: 10_000,
+        timeoutMsg: "the row did not move up",
+      });
+      for (const [key, expected] of [
+        ["ArrowDown", ["legacy-a", "old-root"]],
+        ["ArrowUp", ["old-root", "legacy-a"]],
+      ]) {
+        await browser.execute((name) => {
+          const button = document.querySelector(
+            '[data-queue-id="old-root"] .queue-item-folder',
+          );
+          button.focus();
+          button.dispatchEvent(
+            new KeyboardEvent("keydown", {
+              key: name,
+              altKey: true,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        }, key);
+        await becomes(expected, ["old-root", "queue-item-folder"]);
+      }
       assert.ok(
         await waitForCondition(() => {
           const [row] = queueRows(readBytes(queuePath));
@@ -302,7 +367,7 @@ describe("v5 persistence acceptance (findings 2, 3, 15, 16)", () => {
       const after = await api("getQueue");
       observation.afterUrls = after.map((item) => item.url);
       observation.invariantPassed =
-        before.length === 2 &&
+        before.length === 3 &&
         after.length === 2 &&
         after[0].url === itemA &&
         (await waitForPersistedUrl(itemB)) &&

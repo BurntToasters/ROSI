@@ -1213,7 +1213,7 @@ pub(crate) fn bounded_file_name(stem: &str, label: &str, extension: Option<&str>
 /// caller's rename and identity checks decide whether the file is usable.
 #[cfg(not(windows))]
 pub(crate) fn sync_staged_file(path: &Path) -> std::io::Result<()> {
-    match std::fs::File::open(path).and_then(|file| file.sync_all()) {
+    match std::fs::File::open(path).and_then(|file| crate::fs_util::sync_file(&file)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
             crate::logging::warn(&format!(

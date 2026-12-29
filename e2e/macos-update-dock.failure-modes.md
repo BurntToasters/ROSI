@@ -99,3 +99,21 @@ including an unsupported reverse exchange. Keep the old copy at a named
 recovery path outside temporary staging. Run the exact privileged script
 against a disposable install without elevation, interrupt it immediately
 before and after the exchange and check both Contents and the outer file ID.
+
+### 5.2 Beta 2 audit UPD-2
+
+Written before the repair. An administrator update that stops after it made
+the backup leaves a hidden folder beside the app. The user cannot read it, so
+every later update stops before the administrator prompt.
+
+- The backup cannot be read. Ask for an administrator instead of failing.
+  The test removes all permissions from the folder, as its owner cannot read
+  it then either.
+- The backup is only partly deleted. It cannot restore anything while the
+  installed app is complete, so remove it. Do so without an administrator
+  when the user may, and in the script otherwise.
+- A complete backup of another app, a file or a link at that path is not
+  ROSI's. Never remove it, and name the path in the error.
+- The backup stays private to the administrator. The script must leave it
+  readable, so that the next update can check it without a prompt.
+- An incomplete backup beside an incomplete app must still stop the update.

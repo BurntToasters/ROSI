@@ -72,16 +72,11 @@ fn can_create(directory: &Path) -> bool {
     }
 }
 
-/// Reject missing grants, dangling links and symlinks out of the grant.
-/// Only missing descendants of an existing granted directory may be created.
+/// Reject missing grants, dangling links and symlinks out of the grant, whose
+/// real folder is `base`. Only missing descendants of an existing granted
+/// directory may be created.
 fn inside_grant(path: &Path, base: &Path, for_creation: bool) -> bool {
-    if !path.starts_with(base) || !base.is_dir() {
-        return false;
-    }
-    let Ok(real_base) = base.canonicalize() else {
-        return false;
-    };
-    if real_base != base {
+    if !base.is_dir() {
         return false;
     }
     for ancestor in path.ancestors() {
@@ -128,14 +123,19 @@ pub(super) fn granted(path: &Path, for_creation: bool) -> bool {
     let Some(table) = mount_table() else {
         return false;
     };
-    let home = crate::app_state::home_dir();
+    let home = crate::app_state::home_dir().and_then(|home| home.canonicalize().ok());
     for base in crate::app_state::media_dirs() {
+        // Flatpak recreates a linked folder as a link and mounts its target,
+        // so only the real folder is in the mount table.
+        let Ok(real) = base.canonicalize() else {
+            continue;
+        };
         if base.is_absolute()
-            && base.parent().is_some()
-            && home.as_ref() != Some(base)
-            && path.starts_with(base)
-            && writable_mount(&table, base, None)
-            && inside_grant(path, base, for_creation)
+            && real.parent().is_some()
+            && home.as_ref() != Some(&real)
+            && (path.starts_with(base) || path.starts_with(&real))
+            && writable_mount(&table, &real, None)
+            && inside_grant(path, &real, for_creation)
         {
             return true;
         }
@@ -162,9 +162,8 @@ pub(super) fn granted(path: &Path, for_creation: bool) -> bool {
     let (Some(id), Some(folder)) = (parts.next(), parts.next()) else {
         return false;
     };
-    inside_grant(
-        &actual.join(relative),
-        &actual.join(id).join(folder),
-        for_creation,
-    )
+    let export = actual.join(id).join(folder);
+    // A link in place of the export is not the folder the user approved.
+    export.canonicalize().is_ok_and(|real| real == export)
+        && inside_grant(&actual.join(relative), &export, for_creation)
 }

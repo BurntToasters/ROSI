@@ -349,6 +349,15 @@ jobs:
       - name: Verify synchronized version files are committed
         run: git diff --exit-code
       - run: node scripts/prepare-sidecars.js --allow-stub-ffmpeg --target ${{ matrix.triple }}
+      # Windows release machines run this check with Git's default of no symbolic
+      # links. The runner image turns them on, so turn them off here.
+      - name: Strict Cargo license notices without symbolic links
+        if: matrix.os == 'windows-latest'
+        env:
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: core.symlinks
+          GIT_CONFIG_VALUE_0: "false"
+        run: npm run licenses:cargo:strict
       - run: npm run licenses
       - name: Unsigned tauri build (no bundle)
         env:

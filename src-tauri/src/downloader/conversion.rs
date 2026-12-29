@@ -14,6 +14,7 @@ use super::{
 use crate::command_builders::build_ffmpeg_args;
 use crate::constants::*;
 use crate::gpu;
+use crate::process_util::{stall_limit, Silence};
 use crate::progress;
 use crate::staging::{
     bounded_file_name, create_private_dir, install_no_replace, remove_dir_retrying,
@@ -256,14 +257,12 @@ fn execute_ffmpeg(
     let progress_state = Arc::new(Mutex::new(progress::FfmpegProgressState::new(
         duration_seconds,
     )));
-    let last_output = Arc::new(Mutex::new(std::time::Instant::now()));
+    let silence = Arc::new(Mutex::new(Silence::new()));
     let stdout_reader = {
         let state = Arc::clone(&progress_state);
-        let last_output = Arc::clone(&last_output);
+        let silence = Arc::clone(&silence);
         read_lines(child.take_stdout(), move |line| {
-            if let Ok(mut at) = last_output.lock() {
-                *at = std::time::Instant::now();
-            }
+            silence.lock().unwrap_or_else(|p| p.into_inner()).reset();
             if !active_not_cancelled(id) {
                 return;
             }
@@ -281,11 +280,9 @@ fn execute_ffmpeg(
     let stderr = Arc::new(Mutex::new(String::new()));
     let stderr_reader = {
         let stderr = Arc::clone(&stderr);
-        let last_output = Arc::clone(&last_output);
+        let silence = Arc::clone(&silence);
         read_lines(child.take_stderr(), move |line| {
-            if let Ok(mut at) = last_output.lock() {
-                *at = std::time::Instant::now();
-            }
+            silence.lock().unwrap_or_else(|p| p.into_inner()).reset();
             let text = line.trim();
             if !text.is_empty() {
                 append_bounded(&stderr, text, MAX_ERROR_BUFFER);
@@ -296,14 +293,11 @@ fn execute_ffmpeg(
 
     let mut timed_out = false;
     // `-progress` reports about twice a second, so silence means a stall.
+    let limit = stall_limit("e2e-ffmpeg-stall-ms", FFMPEG_STALL_TIMEOUT);
     let waited = loop {
-        match child.wait_timeout(std::time::Duration::from_secs(1)) {
+        match child.wait_timeout(Silence::STEP) {
             Ok(None) => {
-                let silent_for = last_output
-                    .lock()
-                    .map(|at| at.elapsed())
-                    .unwrap_or_default();
-                if silent_for >= FFMPEG_STALL_TIMEOUT {
+                if silence.lock().unwrap_or_else(|p| p.into_inner()).look() >= limit {
                     break Ok(None);
                 }
             }

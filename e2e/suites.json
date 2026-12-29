@@ -626,6 +626,12 @@
       "allowedSkips": []
     },
     {
+      "name": "settings-close-over-invalid-text",
+      "feature": "settings",
+      "owner": "state-repairs",
+      "allowedSkips": []
+    },
+    {
       "name": "settings-captured-wizard-deno",
       "feature": "settings",
       "owner": "state-repairs",

@@ -32,6 +32,7 @@ const refreshSources = process.argv.includes("--refresh-sources");
 const requireComplete =
   refreshSources || process.argv.includes("--require-complete");
 const sourceCheckouts = new Map();
+const sourceCheckoutLinks = new Map();
 
 // Some crates are published from a workspace that excludes `.cargo_vcs_info`
 // and its root license files. Keep only exact, independently verifiable
@@ -184,7 +185,11 @@ function isRealPathWithin(root, candidate) {
   }
 }
 
-function readLicenseTextsFromDirectory(packageDir, licenseFile = null) {
+function readLicenseTextsFromDirectory(
+  packageDir,
+  licenseFile = null,
+  committedLinks = new Set(),
+) {
   const realPackageDir = realpathSync(packageDir);
   const names = new Set(
     readdirSync(packageDir).filter((name) =>
@@ -214,6 +219,7 @@ function readLicenseTextsFromDirectory(packageDir, licenseFile = null) {
     }
     const stat = lstatSync(filePath);
     if (!stat.isFile() || stat.isSymbolicLink()) continue;
+    if (committedLinks.has(filePath)) continue;
     const text = readFileSync(filePath, "utf8").trim();
     const attributionOnly = /^(authors|copyright)(?:[._-].*)?$/i.test(name);
     if (text && (!attributionOnly || hasLicenseTerms(text))) {
@@ -267,6 +273,19 @@ function runGit(args, cwd) {
       `git ${args[0]} failed with exit code ${result.status}: ${(result.stderr || result.stdout).trim()}`,
     );
   }
+  return result.stdout;
+}
+
+// Git for Windows writes a symbolic link as a small file that holds the link
+// target. Only the modes in the commit tell it from a license text.
+function readCommittedLinks(checkoutDir, revision) {
+  const links = new Set();
+  const listing = runGit(["ls-tree", "-r", "-z", revision], checkoutDir);
+  for (const entry of listing.split("\0")) {
+    if (!entry.startsWith("120000 ")) continue;
+    links.add(resolve(checkoutDir, entry.slice(entry.indexOf("\t") + 1)));
+  }
+  return links;
 }
 
 function checkoutSourceRevision(repository, revision) {
@@ -292,6 +311,10 @@ function checkoutSourceRevision(repository, revision) {
         revision,
       ],
       checkoutDir,
+    );
+    sourceCheckoutLinks.set(
+      checkoutDir,
+      readCommittedLinks(checkoutDir, revision),
     );
   } catch (error) {
     rmSync(checkoutDir, { recursive: true, force: true });
@@ -320,6 +343,7 @@ function findSourceLicenseInCheckout(pkg, vcs, checkoutRoot, repository) {
     const text = readLicenseTextsFromDirectory(
       current,
       current === packageDir ? pkg.license_file : null,
+      sourceCheckoutLinks.get(checkoutRoot),
     );
     if (text) {
       return {
@@ -364,6 +388,7 @@ function cleanupSourceCheckouts() {
     rmSync(checkoutDir, { recursive: true, force: true });
   }
   sourceCheckouts.clear();
+  sourceCheckoutLinks.clear();
 }
 
 function spdxReferences(licenses) {
@@ -657,6 +682,8 @@ if (isDirectExecution()) {
 export {
   REVIEWED_SOURCE_OMISSIONS,
   SOURCE_REVISION_OVERRIDES,
+  checkoutSourceRevision,
+  cleanupSourceCheckouts,
   findSourceLicenseInCheckout,
   normalizedRepositoryUrl,
   readLicenseTextsFromDirectory,

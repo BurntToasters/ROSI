@@ -761,17 +761,21 @@ fn fetch_video_info(
     if reservation.is_cancelled() {
         return Err(FetchError::Cancelled(VIDEO_INFO_CANCELLED));
     }
-    let mut args = vec!["--dump-single-json".to_string()];
-    if mode == "all" {
-        args.extend([
-            "--yes-playlist".to_string(),
-            "--flat-playlist".to_string(),
-            "--playlist-end".to_string(),
-            PLAYLIST_PREVIEW_ENTRY_LIMIT.to_string(),
-        ]);
-    } else {
-        args.push("--no-playlist".to_string());
-    }
+    // A channel, album or feed has nothing in its link that marks it. Always
+    // list entries without opening them, so a dead entry cannot fail the
+    // preview. A single video is not affected.
+    let mut args = vec![
+        "--dump-single-json".to_string(),
+        if mode == "all" {
+            "--yes-playlist"
+        } else {
+            "--no-playlist"
+        }
+        .to_string(),
+        "--flat-playlist".to_string(),
+        "--playlist-end".to_string(),
+        PLAYLIST_PREVIEW_ENTRY_LIMIT.to_string(),
+    ];
     args.extend([
         "--no-warnings".to_string(),
         "--skip-download".to_string(),

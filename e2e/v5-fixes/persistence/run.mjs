@@ -135,6 +135,15 @@ const seeds = {
             playlist: { mode: "range", start: 3, end: 5 },
           },
         },
+        {
+          id: "old-unwanted",
+          url: itemE,
+          status: "pending",
+          request: {
+            outputPath:
+              process.platform === "win32" ? "C:\\Windows\\System32" : "/etc",
+          },
+        },
       ]),
     ),
   "queue-backup-previous": (dir) =>
@@ -384,6 +393,20 @@ for (const phase of ["live", "relaunch"]) {
   });
 }
 cleanupProfile(authorityProfile.profileDir);
+
+if (process.platform === "darwin") {
+  for (const mode of ["session-end-open", "session-end-closed"]) {
+    const profile = createE2eProfile();
+    const { result, observation } = launch(
+      mode,
+      "session-end.spec.js",
+      profile,
+      { ROSI_PERSISTENCE_MODE: mode },
+    );
+    addObservation(observation, result);
+    cleanupProfile(profile.profileDir);
+  }
+}
 
 // A v4 queue that cannot be read at launch, with and without a later v5
 // edit. Keep the same profile and compare hashes across idle closes.

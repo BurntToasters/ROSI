@@ -27,12 +27,15 @@ ROSI! A cross platform yt-dlp GUI built on Tauri V2!
 ## Changes in `v5.2.0-beta.2:`
 
 - **Downloads:** A refused preset save keeps your current choices. ROSI keeps completed playlist files for recovery if a later item stops.
-- **Playlists:** A page containing only a playlist now asks you to choose a range or the entire playlist before downloading. A new link clears the old range.
+- **Playlists:** A page containing only a playlist now asks you to choose a range or the entire playlist before downloading. A new link clears the old range. The queue and History offer "Entire Playlist" for a link that still needs this choice.
 - **Privacy:** Queued downloads and Download Again respect browser opt-out. A failed reset no longer retries when you type a URL.
 - **Queue:** Choose a replacement for an unavailable folder without losing the other options. Reopening the window restores active downloads and updates.
 - **History:** Partial playlists show how many files were saved. Failed history backups and statistics writes can be retried.
 - **Setup:** ROSI checks the installed Deno version before reporting success and leaves an existing profile intact when you skip setup.
 - **Fix:** On macOS, updating to this version no longer adds extra files that break the installed app's code signature.
+- **Fix:** On macOS, an update that stopped after the administrator prompt no longer blocks later updates.
+- **Fix:** On macOS, downloads to a network folder that refuses a full disk flush no longer fail at the last step.
+- **Fix:** On Windows, a conversion no longer stops because the computer was asleep.
 - **Fix:** On Windows, a folder whose name ends in a space of any kind is refused before the download starts. Files could end up in a different folder.
 - **Fix:** On Linux, the Flatpak accepts folders chosen with the folder picker on systems that mount them under `/run/flatpak/doc`.
 

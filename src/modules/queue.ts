@@ -13,7 +13,7 @@ interface QueueElements {
 
 interface QueueDeps {
   removeFromQueue: (id: string) => Promise<unknown> | unknown;
-  retryQueueItem: (id: string) => Promise<unknown> | unknown;
+  retryQueueItem: (id: string, entirePlaylist?: boolean) => Promise<unknown> | unknown;
   reorderQueueItem: (id: string, direction: QueueDirection) => Promise<unknown> | unknown;
   copyDiagnostics: (item: QueueItem) => Promise<unknown> | unknown;
   openFileLocation?: (filePath: string, queueItemId: string) => Promise<unknown> | unknown;
@@ -111,7 +111,7 @@ function createActionButton(
   const button = document.createElement('button');
   button.type = 'button';
   const variant =
-    className === 'queue-item-retry'
+    className === 'queue-item-retry' || className === 'queue-item-playlist'
       ? 'btn--primary'
       : className === 'queue-item-remove'
         ? 'btn--neutral btn--danger-hover'
@@ -361,7 +361,8 @@ function createQueueRow(
         `Choose a replacement folder for ${name}`
       )
     );
-  } else if (item.status === 'pending') {
+  }
+  if (item.status === 'pending') {
     up = createActionButton(
       'Up',
       'queue-item-move-up',
@@ -394,14 +395,23 @@ function createQueueRow(
       if ((direction === 'up' && up?.disabled) || (direction === 'down' && down?.disabled)) return;
       void Promise.resolve(state.deps.reorderQueueItem(item.id, direction));
     });
-  } else if (item.status === 'failed' || item.status === 'cancelled') {
-    const retry = createActionButton(
-      item.status === 'failed' ? 'Retry' : 'Requeue',
-      'queue-item-retry',
-      item,
-      () => state.deps.retryQueueItem(item.id),
-      `${item.status === 'failed' ? 'Retry' : 'Requeue'} ${name}`
-    );
+  } else if (!repair && (item.status === 'failed' || item.status === 'cancelled')) {
+    // A plain retry of a refused playlist is refused again.
+    const retry = item.playlistRefused
+      ? createActionButton(
+          'Entire Playlist',
+          'queue-item-playlist',
+          item,
+          () => state.deps.retryQueueItem(item.id, true),
+          `Download the entire playlist for ${name}`
+        )
+      : createActionButton(
+          item.status === 'failed' ? 'Retry' : 'Requeue',
+          'queue-item-retry',
+          item,
+          () => state.deps.retryQueueItem(item.id),
+          `${item.status === 'failed' ? 'Retry' : 'Requeue'} ${name}`
+        );
     const copy = createActionButton(
       'Copy Details',
       'queue-item-copy',
@@ -478,6 +488,7 @@ function sameContent(previous: QueueItem, item: QueueItem) {
     previous.status === item.status &&
     previous.url === item.url &&
     previous.needsFolder === item.needsFolder &&
+    previous.playlistRefused === item.playlistRefused &&
     previous.filename === item.filename &&
     previous.outputPath === item.outputPath &&
     previous.sizeBytes === item.sizeBytes &&

@@ -175,3 +175,20 @@ no `progress` message during the MP3 or M4A conversion contains "GPU".
 3. Windows and Linux GPU detection: not run here.
 
 - W8. A custom audio ID can lead to a video-container conversion with no mapped video. Exercise plain and cover-art audio in download-process.spec.js with the forced hardware-encoder failure marker. Both must succeed without the marker or GPU feedback. A real video must still exercise the hardware fallback.
+
+## Subtitle tracks that are not captions (5.2 Beta 2 audit DL-3)
+
+Written before the repair. Spec: `subtitle-tracks.spec.js`. A page with a real
+video lists its tracks with `srclang`, which yt-dlp uses as the language.
+
+- The language `all`, or a pattern such as `.*`, also selects YouTube chat
+  replay. The track must not be requested, and the video and its captions must
+  be saved. A plain language list must reach yt-dlp unchanged.
+- Another text track (JSON, and DFXP or XML with an output that cannot hold
+  subtitles) stays in staging after a clean exit, and the finished job is
+  reported as failed. Require success, the track beside the video under the
+  name of the video, and no staging folder. Check a plain download and a
+  conversion.
+- A track that yt-dlp cannot save must still fail the job. That is a separate
+  decision and is not changed here.
+- A published track must never replace a file that is already there.

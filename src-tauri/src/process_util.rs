@@ -371,6 +371,52 @@ impl Drop for WindowsJob {
     }
 }
 
+/// How long a child has shown no sign of life. Windows keeps its clock running
+/// while the computer sleeps, so one long gap between two looks is a sleep, not
+/// silence, and counts as `LONGEST_STEP`.
+pub struct Silence {
+    seen: std::time::Instant,
+    total: Duration,
+}
+
+impl Silence {
+    /// How often to look.
+    pub const STEP: Duration = Duration::from_secs(1);
+    const LONGEST_STEP: Duration = Duration::from_secs(2);
+
+    pub fn new() -> Self {
+        Self {
+            seen: std::time::Instant::now(),
+            total: Duration::ZERO,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Counts the time since the last look and returns the whole silence.
+    pub fn look(&mut self) -> Duration {
+        let now = std::time::Instant::now();
+        self.total += now.duration_since(self.seen).min(Self::LONGEST_STEP);
+        self.seen = now;
+        self.total
+    }
+}
+
+/// The silence after which a child counts as stalled. The test profile may
+/// shorten it through the named file.
+pub fn stall_limit(_seam: &str, limit: Duration) -> Duration {
+    #[cfg(feature = "e2e")]
+    if let Some(ms) = std::fs::read_to_string(crate::app_state::data_dir().join(_seam))
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms.clamp(1000, 60_000));
+    }
+    limit
+}
+
 impl ManagedChild {
     fn state(&self) -> std::sync::MutexGuard<'_, ManagedState> {
         self.state

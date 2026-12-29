@@ -181,6 +181,7 @@ pub async fn e2e_notifications(
                 started_at: 0,
                 completed_at: 0,
                 request_id: None,
+                playlist_refused: None,
             });
         }
         e2e::snapshot()

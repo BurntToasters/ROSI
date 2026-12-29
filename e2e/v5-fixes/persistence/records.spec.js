@@ -260,5 +260,20 @@ describe("History and statistics recovery", () => {
     assert.equal(fs.readFileSync(stats, "utf8"), malformed);
     assert.equal((await api("resetStats")).ok, true);
     assert.equal((await api("getStats")).totalDownloads, 0);
+    // Q-1: a file that is not statistics must not hold the window open.
+    fs.writeFileSync(stats, malformed);
+    await withMedia("/row-2.mp4", () => replay(original[1]));
+    assert.equal(fs.readFileSync(stats, "utf8"), malformed);
+    const [saved] = (await snapshot()).entries;
+    await closeWindow();
+    assert.equal(fs.readFileSync(stats, "utf8"), malformed);
+    assert.match(
+      fs.readFileSync(file("logs/rosi.log"), "utf8"),
+      /download statistics.*not saved/i,
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(activityPath)).items[0].id,
+      saved.id,
+    );
   });
 });

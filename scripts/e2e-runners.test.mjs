@@ -1105,7 +1105,12 @@ test("each outer runner timeout exceeds the inner budgets it wraps", () => {
     /"records-(?:idle|idle-again|repair|reopen|edit|preserved)"/g,
   );
   assert.equal(recordPhases, 6);
-  const persistenceLaunches = seedModes + 2 + recordPhases;
+  const sessionEnds = countIn(
+    "e2e/v5-fixes/persistence/run.mjs",
+    /"session-end-(?:open|closed)"/g,
+  );
+  assert.equal(sessionEnds, 2);
+  const persistenceLaunches = seedModes + 2 + recordPhases + sessionEnds;
   assert.ok(
     PERSISTENCE_RUNNER_TIMEOUT_MS >
       persistenceLaunches * LAUNCH_MS + TREE_KILL_GRACE_MS,

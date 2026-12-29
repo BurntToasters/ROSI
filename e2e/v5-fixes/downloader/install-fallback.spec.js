@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { browser } from "@wdio/globals";
 import { api, waitForAppReady } from "../../helpers/app-bridge.js";
 import {
@@ -116,4 +117,92 @@ describe("V5 fix: no-replace install fallback on exFAT", () => {
       "V5 fallback invariant failed; see report.json",
     );
   });
+
+  // DL-1: many network shares refuse the full flush that macOS uses.
+  if (process.platform === "darwin") {
+    it("publishes when the folder refuses a full flush", async () => {
+      const fault = path.join(
+        requiredEnv("ROSI_E2E_DATA_DIR"),
+        "e2e-full-flush-error",
+      );
+      const downloads = path.join(requiredEnv("ROSI_E2E_DOWNLOADS"), "flush");
+      fs.mkdirSync(downloads, { recursive: true });
+      const media = path.join(downloads, "source.mp4");
+      execFileSync(process.env.ROSI_E2E_FFMPEG || "ffmpeg", [
+        ...["-y", "-loglevel", "error"],
+        ...["-f", "lavfi", "-i", "testsrc=size=160x120:rate=10:duration=1"],
+        ...["-c:v", "mpeg4", media],
+      ]);
+      const body = fs.readFileSync(media);
+      fs.rmSync(media);
+      const server = await startMediaServer({ "/flush.mp4": { body } });
+      const run = async (name, error, options = {}) => {
+        fs.writeFileSync(fault, String(error));
+        const url = `${server.baseUrl}/flush.mp4?${name}`;
+        const response = await api("downloadVideo", {
+          url,
+          outputPath: downloads,
+          convertEnabled: false,
+          hookBrowser: false,
+          gpuAcceleration: false,
+          ...options,
+        });
+        assert.equal(response.ok, true, JSON.stringify(response));
+        let entry;
+        await browser.waitUntil(
+          async () => {
+            const activity = await api("getDownloadActivity");
+            entry = activity.data.entries.find((item) => item.url === url);
+            return Boolean(entry);
+          },
+          {
+            timeout: 120_000,
+            interval: 250,
+            timeoutMsg: `${name} did not end`,
+          },
+        );
+        return {
+          entry,
+          used: fs.readFileSync(fault, "utf8").includes("used"),
+          size: entry.outputPath ? fs.statSync(entry.outputPath).size : 0,
+        };
+      };
+      try {
+        const ENOTSUP = 45;
+        const EIO = 5;
+        const direct = await run("direct", ENOTSUP);
+        record("a refused full flush still publishes the download", {
+          invariantPassed:
+            direct.used &&
+            direct.entry.outcome === "success" &&
+            sha256(fs.readFileSync(direct.entry.outputPath)) === sha256(body),
+          ...direct,
+        });
+        const converted = await run("converted", ENOTSUP, {
+          convertEnabled: true,
+          convertFormat: "mov",
+        });
+        record("a refused full flush still publishes the conversion", {
+          invariantPassed:
+            converted.used &&
+            converted.entry.outcome === "success" &&
+            converted.entry.outputPath.endsWith(".mov") &&
+            converted.size > 0,
+          ...converted,
+        });
+        const broken = await run("broken", EIO);
+        record("another flush error still stops the publication", {
+          invariantPassed: broken.used && broken.entry.outcome === "failed",
+          ...broken,
+        });
+      } finally {
+        fs.rmSync(fault, { force: true });
+        await server.close();
+      }
+      assert.ok(
+        report.checks.every((check) => check.invariantPassed !== false),
+        "the flush fallback failed; see report.json",
+      );
+    });
+  }
 });

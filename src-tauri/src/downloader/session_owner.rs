@@ -85,6 +85,8 @@ pub(super) fn manual_finished(completion: &DownloadCompletion) {
                         .output_path
                         .clone()
                         .or_else(|| completion.output_paths.as_ref()?.last().cloned()),
+                    refused_playlist: super::playlist_refused(completion.error.as_deref())
+                        .then(|| completion.url.clone()),
                 });
             }
         }

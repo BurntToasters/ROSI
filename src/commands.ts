@@ -75,7 +75,10 @@ export interface Commands {
     result: Envelope<Ipc.ExtractedQueueUrls>;
   };
   remove_from_queue: { args: { id: string }; result: Envelope<null> };
-  retry_queue_item: { args: { id: string; outputPath?: string }; result: Envelope<null> };
+  retry_queue_item: {
+    args: { id: string; outputPath?: string; entirePlaylist?: boolean };
+    result: Envelope<null>;
+  };
   reorder_queue_item: { args: { request: Ipc.QueueReorderInput }; result: Envelope<null> };
   clear_queue: { args: void; result: Envelope<null> };
   clear_finished_queue: { args: void; result: Envelope<Ipc.RemovedCount> };

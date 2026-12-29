@@ -188,15 +188,15 @@ pub fn record(completion: &DownloadCompletion) {
     }
 }
 
-pub fn flush_pending() -> Result<(), String> {
+/// One last try before ROSI closes, restarts or installs an update. The totals
+/// never stop any of these: a damaged file would fail the same way every time.
+pub fn flush_pending() {
     let mut pending = PENDING.lock().unwrap_or_else(|p| p.into_inner());
     if pending.attempted.is_none() && pending.queued.is_none() {
-        return Ok(());
+        return;
     }
-    match pending.settle() {
-        Ok(_) => Ok(()),
-        Err(_) if fs_util::is_newer_schema_file(&stats_path(), MAX_STATS_FILE_BYTES) => Ok(()),
-        Err(error) => Err(format!("Could not save download statistics: {error}")),
+    if let Err(error) = pending.settle() {
+        crate::logging::warn(&format!("Download statistics were not saved: {error}"));
     }
 }
 

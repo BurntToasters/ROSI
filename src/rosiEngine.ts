@@ -238,7 +238,7 @@ function isExpiredCloseFlush(error: unknown): boolean {
 function installCloseHandler() {
   setPrepareForCloseHandler(async (generation) => {
     try {
-      const saved = await flushLifecycleSettings();
+      const saved = await flushLifecycleSettings(true);
       // A settings file from a newer ROSI is preserved on purpose; it must not
       // keep the app from closing.
       if (!saved && !newerVersionOwnsSettings()) {

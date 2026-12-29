@@ -145,8 +145,9 @@ async function requestGracefulAppShutdown() {
   if (globalThis.rosiMainWindowClosed) {
     // On Windows and Linux closing the last window exits ROSI, taking the
     // embedded WebDriver server with it, so the session cannot be deleted.
-    // macOS keeps the app (and the server) running without a window.
-    if (process.platform !== "darwin") {
+    // macOS keeps the app (and the server) running without a window, unless
+    // the scenario ended ROSI as well.
+    if (process.platform !== "darwin" || globalThis.rosiProcessEnded) {
       activeBrowser.sessionId = undefined;
       await waitForEmbeddedPortRelease(WEBDRIVER_PORT);
     }

@@ -170,7 +170,7 @@ export function renderQueue(queue: RosiQueueItem[]) {
       focusQueueAction: queueController.focusQueueAction,
       focusPanelRequested: panelFocusWanted && !panelLocked,
       focusPanelControl: refs.queueUrlInput,
-      retryQueueItem: async (id: string) => {
+      retryQueueItem: async (id: string, entirePlaylist?: boolean) => {
         if (refuseDuringQueueAction()) return;
         queueController.focusQueueItemId = id;
         const endQueueAction = beginQueueAction();
@@ -185,7 +185,9 @@ export function renderQueue(queue: RosiQueueItem[]) {
           }
           const result = folder
             ? await api.retryQueueItem(id, folder)
-            : await api.retryQueueItem(id);
+            : entirePlaylist
+              ? await api.retryQueueItem(id, undefined, true)
+              : await api.retryQueueItem(id);
           if (!result || !result.ok) {
             queueController.focusQueueItemId = null;
             const message = result?.error?.message || 'Could not retry the queue item.';

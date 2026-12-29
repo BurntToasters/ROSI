@@ -72,7 +72,11 @@ export interface RosiRendererApi {
     ticket?: import('./generated/ipc-types').SettingsTicket
   ) => Promise<void>;
   removeFromQueue: (id: string) => Promise<RosiIpcResult<null>>;
-  retryQueueItem: (id: string, outputPath?: string) => Promise<RosiIpcResult<null>>;
+  retryQueueItem: (
+    id: string,
+    outputPath?: string,
+    entirePlaylist?: boolean
+  ) => Promise<RosiIpcResult<null>>;
   reorderQueueItem: (
     request: Commands['reorder_queue_item']['args']['request']
   ) => Promise<RosiIpcResult<null>>;
@@ -215,8 +219,12 @@ export const api: RosiRendererApi = {
   notifySettingsFlushed: (generation, ticket) =>
     call('notify_settings_flushed', ticket ? { generation, ticket } : { generation }),
   removeFromQueue: (id) => call('remove_from_queue', { id }),
-  retryQueueItem: (id, outputPath) =>
-    call('retry_queue_item', outputPath ? { id, outputPath } : { id }),
+  retryQueueItem: (id, outputPath, entirePlaylist) =>
+    call('retry_queue_item', {
+      id,
+      ...(outputPath && { outputPath }),
+      ...(entirePlaylist && { entirePlaylist }),
+    }),
   reorderQueueItem: (request) => call('reorder_queue_item', { request }),
   clearQueue: () => call('clear_queue'),
   clearFinishedQueue: () => call('clear_finished_queue'),

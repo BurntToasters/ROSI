@@ -45,7 +45,7 @@ export function isDownloadButtonIdle(): boolean {
 }
 
 // ── Activity replay ─────────────────────────────────────────────────────────
-export function replayActivityDownload(id: string) {
+export function replayActivityDownload(id: string, entirePlaylist?: boolean) {
   if (manualDownload.requestId !== null) {
     // Before the start this is a second click. After it, say why nothing happens.
     if (manualDownload.started) {
@@ -53,7 +53,11 @@ export function replayActivityDownload(id: string) {
     }
     return;
   }
-  void submitManualDownload({ kind: 'activity', id });
+  void submitManualDownload({
+    kind: 'activity',
+    id,
+    ...(entirePlaylist && { entirePlaylist }),
+  });
 }
 
 export function setDownloadButtonLabel(label: string) {

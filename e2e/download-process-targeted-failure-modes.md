@@ -140,3 +140,23 @@ the deadline. Explicit cancel continues to take precedence over a stall.
 Cold yt-dlp startup can take several seconds. Require proof that the stalled
 helper entered metadata processing. Keep the successful helper writing for
 longer than the whole inactivity limit and measure its elapsed time.
+
+## A computer that sleeps during a download (5.2 Beta 2 audit LIFE-2)
+
+Written before the repair. On Windows the clock behind both inactivity limits
+also runs while the computer sleeps, so the first check after a wake sees a
+silence of hours. macOS and Linux pause that clock, so the case stops ROSI and
+all its child processes for longer than the limit instead.
+
+ROSI stops first and resumes last. macOS answers `waitid` for a stopped child
+even when only exits are asked for, and ROSI then ends the tool as if it had
+exited. A real sleep never stops one process without the other.
+
+- yt-dlp is silent in postprocessing when the computer sleeps. ROSI must not
+  stop it at the wake. Require a successful download with the source's audio.
+- FFmpeg converts when the computer sleeps. Same requirement for the
+  converted file.
+- Capping the counted time must not disable the limits. The stalled
+  postprocessor above must still fail, and a growing file must still pass.
+- Checking once a second must not scan the staging folder more often than
+  before. Review check: the scan keeps its own timer of a third of the limit.

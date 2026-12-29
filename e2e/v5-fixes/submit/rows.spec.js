@@ -132,6 +132,7 @@ describe("V5 activity rows and app facts", () => {
       error: null,
       errorKind: null,
       completedAt: 2_000,
+      playlistRefused: false,
       canReplay: true,
     });
     const facts = (id) => {

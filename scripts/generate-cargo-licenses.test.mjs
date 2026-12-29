@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
+  lstatSync,
   mkdtempSync,
   mkdirSync,
   rmSync,
@@ -12,6 +14,8 @@ import test from "node:test";
 import {
   REVIEWED_SOURCE_OMISSIONS,
   SOURCE_REVISION_OVERRIDES,
+  checkoutSourceRevision,
+  cleanupSourceCheckouts,
   findSourceLicenseInCheckout,
   normalizedRepositoryUrl,
   readLicenseTextsFromDirectory,
@@ -176,4 +180,90 @@ test("source-only license omissions are explicit and package-version scoped", ()
     reviewedSourceOmissionForPackage({ name: "sigchld", version: "0.2.6" }),
     null,
   );
+});
+
+// Failure modes: e2e/security-release-checks-failure-modes.md, Cargo notices 6.
+test("a checkout without symbolic links recovers the same license as one with them", () => {
+  const root = mkdtempSync(join(tmpdir(), "rosi-license-symlink-test-"));
+  const identity = {
+    GIT_AUTHOR_NAME: "test",
+    GIT_AUTHOR_EMAIL: "test@example.com",
+    GIT_COMMITTER_NAME: "test",
+    GIT_COMMITTER_EMAIL: "test@example.com",
+  };
+  const git = (args, input) =>
+    execFileSync("git", args, {
+      cwd: root,
+      encoding: "utf8",
+      env: { ...process.env, ...identity },
+      input,
+    }).trim();
+  const add = (mode, path, text) => {
+    const blob = git(["hash-object", "-w", "--stdin"], text);
+    git(["update-index", "--add", "--cacheinfo", `${mode},${blob},${path}`]);
+  };
+  const saved = Object.fromEntries(
+    ["GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"].map(
+      (name) => [name, process.env[name]],
+    ),
+  );
+  const recover = (symlinks, pathInRepository, licenseFile = null) => {
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "core.symlinks";
+    process.env.GIT_CONFIG_VALUE_0 = String(symlinks);
+    try {
+      const checkout = checkoutSourceRevision(root, revision);
+      const linked = lstatSync(join(checkout, "linked", "LICENSE-MIT"));
+      const result = findSourceLicenseInCheckout(
+        { license_file: licenseFile },
+        { revision, pathInRepository },
+        checkout,
+        "https://example.com/repository.git",
+      );
+      return { result, isLink: linked.isSymbolicLink() };
+    } finally {
+      cleanupSourceCheckouts();
+    }
+  };
+  let revision;
+  try {
+    git(["init", "--quiet"]);
+    git(["config", "uploadpack.allowAnySHA1InWant", "true"]);
+    add("100644", "LICENSE-MIT", "Permission is hereby granted to all.\n");
+    add("120000", "linked/LICENSE-MIT", "../LICENSE-MIT");
+    add("100644", "linked/src/lib.rs", "\n");
+    add("120000", "declared/my terms.txt", "../LICENSE-MIT");
+    add("100644", "declared/lib.rs", "\n");
+    add("100644", "short/LICENSE", "../LICENSE-MIT");
+    revision = git([
+      "commit-tree",
+      git(["write-tree"]),
+      "-m",
+      "license fixture",
+    ]);
+    git(["update-ref", "refs/heads/fixture", revision]);
+
+    const cases = [
+      ["linked", null, "."],
+      ["declared", "my terms.txt", "."],
+      ["short", null, "short"],
+    ];
+    for (const [path, licenseFile, directory] of cases) {
+      const without = recover(false, path, licenseFile);
+      assert.equal(without.isLink, false, "the fixture must be a plain file");
+      assert.equal(without.result?.directory, directory, path);
+      // Windows accounts may not create links, so only POSIX compares both.
+      if (process.platform !== "win32") {
+        const withLinks = recover(true, path, licenseFile);
+        assert.equal(withLinks.isLink, true);
+        assert.deepEqual(without.result, withLinks.result, path);
+      }
+    }
+  } finally {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -74,7 +74,7 @@ pub fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), String> {
         let mut file = options.open(&temp).map_err(|error| error.to_string())?;
         file.write_all(contents)
             .map_err(|error| error.to_string())?;
-        file.sync_all().map_err(|error| error.to_string())?;
+        sync_file(&file).map_err(|error| error.to_string())?;
         drop(file);
         rename_replacing(&temp, path)?;
         sync_directory(parent)
@@ -123,6 +123,44 @@ pub(crate) fn retry_transient_lock<T>(
     }
 }
 
+/// `File::sync_all`, with an ordinary flush where macOS cannot do a full one.
+/// `F_FULLFSYNC` asks the drive to empty its cache, which many network shares
+/// and some file system drivers do not support. Other errors are returned.
+pub fn sync_file(file: &std::fs::File) -> std::io::Result<()> {
+    let result = full_sync(file);
+    #[cfg(target_os = "macos")]
+    if let Err(error) = &result {
+        use std::os::fd::AsRawFd;
+        // Match the number: std gives ENOTSUP no stable error kind.
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EOPNOTSUPP | libc::ENOTTY | libc::EINVAL)
+        ) {
+            // SAFETY: the descriptor stays open for the whole call.
+            return match unsafe { libc::fsync(file.as_raw_fd()) } {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            };
+        }
+    }
+    result
+}
+
+/// The E2E hook holds an error number and is marked when it answers a flush.
+fn full_sync(file: &std::fs::File) -> std::io::Result<()> {
+    #[cfg(feature = "e2e")]
+    {
+        let fault = crate::app_state::data_dir().join("e2e-full-flush-error");
+        if let Ok(text) = std::fs::read_to_string(&fault) {
+            if let Some(code) = text.split(' ').next().and_then(|code| code.parse().ok()) {
+                let _ = std::fs::write(&fault, format!("{code} used"));
+                return Err(std::io::Error::from_raw_os_error(code));
+            }
+        }
+    }
+    file.sync_all()
+}
+
 /// Flush a directory entry after a completed atomic rename. Windows uses the
 /// `MOVEFILE_WRITE_THROUGH` rename flag because Rust does not expose a portable
 /// directory handle flush there.
@@ -130,7 +168,7 @@ pub fn sync_directory(directory: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
         std::fs::File::open(directory)
-            .and_then(|file| file.sync_all())
+            .and_then(|file| sync_file(&file))
             .map_err(|error| error.to_string())
     }
     #[cfg(windows)]
